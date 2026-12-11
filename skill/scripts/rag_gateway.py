@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import html
 import json
+import os
 import secrets
 import sys
 import time
@@ -781,7 +782,10 @@ def run_server(args: argparse.Namespace) -> int:
                 async with app["comfy_sem"]:
                     await comfy_free_memory(session, unload_models=True)
                     comfy_state["last_family"] = ""
-                    log(f"[rag_gateway] idle-unloaded ComfyUI models after {comfy_idle_unload_sec}s")
+                    print(
+                        f"[rag_gateway] idle-unloaded ComfyUI models after {comfy_idle_unload_sec}s",
+                        flush=True,
+                    )
             except asyncio.CancelledError:
                 return
             except Exception:  # noqa: BLE001
