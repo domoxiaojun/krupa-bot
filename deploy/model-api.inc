@@ -1,37 +1,93 @@
-# VPS 的 HTTPS 站点转发片断：宿主机回环 18090 映射到 g4bot 容器的 SSH 反向转发端口。
-# OpenAI / Anthropic / RAG 模型 API：
+# 1Panel / OpenResty 站点反代片断（可直接保存为站点 proxy/colab-model-api.conf）
+# 宿主机 127.0.0.1:18090 映射到 g4bot 容器的 SSH 反向转发端口（-> Colab 127.0.0.1:18060 rag_gateway）。
+#
+# 特点：
+#   - 不声明 `location /`，不与 1Panel 已有的 `proxy/root.conf`（g4bot /telegram/webhook 等）冲突；
+#   - 一次性打通 OpenAI/Anthropic/RAG/媒体 API（/v1/*）、健康检查（/health、/metrics）
+#     以及 ComfyUI API / 媒体下载 / WebSocket（/system_stats、/prompt、/history、/view、/upload/、/ws 等）；
+#   - 若还希望直接在浏览器通过本域名打开 ComfyUI 完整前端页面（/、/assets/*、/api/*），
+#     请参见同目录 `openresty-1panel-full.conf` 将精确的 g4bot 路径分流到 18092、根路径 `/` 回源到 18090。
+
+# 1. OpenAI / Anthropic / RAG / OpenAI 兼容图片与视频生成 API（含 /v1/health）
 location ^~ /v1/ {
     proxy_pass http://127.0.0.1:18090;
     proxy_http_version 1.1;
     proxy_set_header Host 127.0.0.1;
     proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Connection "";
+
+    # 支持大上下文、高清 base64/multipart 图像上传与长耗时 LTX-2.5 视频渲染
+    client_max_body_size 512m;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_connect_timeout 10s;
+    proxy_read_timeout 900s;
+    proxy_send_timeout 900s;
+}
+
+# 2. 统一健康检查与 Basalt 指标（/health 无鉴权；/metrics 由网关透传校验）
+location = /health {
+    proxy_pass http://127.0.0.1:18090;
+    proxy_http_version 1.1;
+    proxy_set_header Host 127.0.0.1;
     proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Connection "";
-
-    # Authorization、x-api-key 和 anthropic-version 随原请求转发。
-    client_max_body_size 256m;
     proxy_buffering off;
     proxy_cache off;
-    proxy_read_timeout 900s;
+    proxy_read_timeout 30s;
 }
 
-# 可选同域 ComfyUI 转发（启用 COMFYUI_ENABLED=1 时，在 server {} 中保留精确的 /telegram/webhook /api/v1/status /healthz 后，
-# 将以下片断用于根路径，支持浏览器 Cookie 登录与 /ws WebSocket）：
-# location / {
-#     proxy_pass http://127.0.0.1:18090;
-#     proxy_http_version 1.1;
-#     proxy_set_header Host 127.0.0.1;
+location = /metrics {
+    proxy_pass http://127.0.0.1:18090;
+    proxy_http_version 1.1;
+    proxy_set_header Host 127.0.0.1;
     proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
-#     proxy_set_header X-Forwarded-Host $host;
-#     proxy_set_header X-Forwarded-Proto $scheme;
-#     proxy_set_header Upgrade $http_upgrade;
-#     proxy_set_header Connection "upgrade";
-#     client_max_body_size 512m;
-#     proxy_buffering off;
-#     proxy_cache off;
-#     proxy_read_timeout 3600s;
-#     proxy_send_timeout 3600s;
-# }
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 30s;
+}
+
+# 3. ComfyUI WebSocket（无需 http {} 级 map 变量，兼容任意 OpenResty server {} 片段）
+location = /ws {
+    proxy_pass http://127.0.0.1:18090;
+    proxy_http_version 1.1;
+    proxy_set_header Host 127.0.0.1;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+
+# 4. ComfyUI 程序化接口与媒体读取（供 comfy_media.py workflow、/view 下载与浏览器登录页使用）
+location ~ ^/(?:_comfy_auth(?:/.*)?|system_stats|prompt|queue|free|interrupt|view|view_metadata|embeddings|extensions|object_info(?:/.*)?|history(?:/.*)?|upload/.*|models(?:/.*)?|api/.*)$ {
+    proxy_pass http://127.0.0.1:18090;
+    proxy_http_version 1.1;
+    proxy_set_header Host 127.0.0.1;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Connection "";
+
+    client_max_body_size 512m;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_connect_timeout 10s;
+    proxy_read_timeout 900s;
+    proxy_send_timeout 900s;
+}

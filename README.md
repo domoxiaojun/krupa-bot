@@ -194,7 +194,9 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 
 两份 SSH 编排都为主实例预留 `18090`，并将 `18095` 至 `18099` 逐一映射到宿主机回环，可再接入五个独立实例。新建实例可选 `ssh:18095` 或 `both:CF域名:18095`；「新建实例」会列出尚未绑定的 SSH 端口。若已在 `.env` 自定义 `SSH_TUNNEL_LISTEN_PORTS`，请将要使用的端口逐个列入，以逗号分隔。需要公网访问额外实例时，在 1Panel 中将它的独立域名反代至对应的回环端口。
 
-[完整 Nginx 模板](deploy/nginx-g4bot.conf)已包含 `/v1/`。在已有的 1Panel 站点上，[模型反代片段](deploy/model-api.inc)可单独保存为站点 `proxy/colab-model-api.conf`，由 HTTPS `server` 的 `proxy/*.conf` 加载。典型 1Panel 站点采用这种布局，`proxy/root.conf` 保存 webhook、状态和健康检查规则。同一个 `server` 只需加载一次 `/v1/`。
+[完整 Nginx 模板](deploy/nginx-g4bot.conf)已包含 `/v1/` 与同域 ComfyUI/WebSocket。在 1Panel OpenResty 站点上提供两种零冲突方案：
+- **仅补齐全部 API / 健康检查 / ComfyUI 接口（不改现有 `proxy/root.conf`）**：将 [deploy/model-api.inc](deploy/model-api.inc) 保存为站点 `proxy/colab-model-api.conf`，即可打通 `/v1/*`（含 `/v1/images/*`、`/v1/videos/*`、`/v1/health`）、`/health`、`/metrics`、`/ws`、`/view`、`/upload/*`、`/prompt`、`/history/*`、`/system_stats`、`/_comfy_auth/*`；
+- **同域打开完整 ComfyUI 浏览器 Web UI + g4bot Webhook/API**：用 [deploy/openresty-1panel-full.conf](deploy/openresty-1panel-full.conf) 替换 `proxy/root.conf`（精确将 `/telegram/webhook`、`/api/v1/status`、`/healthz` 分流到 `18092`，其余 `/v1/`、`/ws` 和 `/` 统一回源到 `18090`），注意不要在同一 `server` 下重复加载 `location /` 或 `location ^~ /v1/`。
 
 宿主机访问 `http://127.0.0.1:18090/v1/models` 应收到 401，携带实例模型密钥应能列出 `qwen4`。
 
