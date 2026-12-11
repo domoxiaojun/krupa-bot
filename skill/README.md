@@ -29,7 +29,9 @@ colab-g4-basalt/
     ├── ctl_g4.sh                                # 统一运维入口（status/hw/restart/rebuild/logs/attach-ssh/verify-ssh/smoke）
     ├── start_g4.sh                              # 单账号一键部署与两阶段端到端验收
     ├── stop_g4.sh                               # 优雅停机（manual_stop、停隧道、停会话）
-    ├── rag_gateway.py                           # 统一 18060 HTTP 网关（分流 /v1/embeddings 与 /v1/rerank，含 --self-test）
+    ├── rag_gateway.py                           # 统一 18060 HTTP/WS 网关（分流 Basalt/RAG/ComfyUI + OpenAI /v1/images & /v1/videos，含 --self-test）
+    ├── comfy_workflows.py                       # Krea-2 Turbo BF16 & LTX-2.5 INT8 ComfyUI 工作流构造器（零依赖，含 --self-test）
+    ├── comfy_media.py                           # 跨 Agent 通用零依赖 CLI + MCP stdio Server（生图/改图/视频/自定义工作流）
     ├── boot_g4.py                               # 远端并行编译+HF拉取、tmux解耦(cf/ssh/both隧道)、.boot_ready、--dry-run
     ├── colab_probe.py                           # 单进程快速账号/余额/会话探针
     ├── grab_g4.sh                               # 单账号循环抢占

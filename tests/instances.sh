@@ -116,6 +116,7 @@ grep -q 'Cloudflare endpoint: authenticated model qwen4 available' "$fixture/att
 grep -q 'SSH endpoint: authenticated model qwen4 unavailable' "$fixture/attach-failed.log"
 grep -Fxq /content/colab-g4-basalt/attach_boot.py "$fixture/acc3/uploads"
 grep -Fxq /content/colab-g4-basalt/rag_gateway.py "$fixture/acc3/uploads"
+grep -Fxq /content/colab-g4-basalt/comfy_workflows.py "$fixture/acc3/uploads"
 [[ $(cat "$FIXTURE_CLOUD/acc3.gpu") == g4_acc3 ]]
 # A foreign session must survive a managed deployment attempt on its account.
 echo foreign >"$FIXTURE_CLOUD/acc2.gpu"

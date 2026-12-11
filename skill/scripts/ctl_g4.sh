@@ -380,9 +380,10 @@ cmd_restart_basalt() {
   nonce="hot-${rebuild_flag}-$(date +%s)-$$"
   build_remote_env "$nonce"
 
-  echo "[ctl_g4] uploading remote.env + boot_g4.py + rag_gateway.py to $acc/$sess (nonce=$nonce)"
+  echo "[ctl_g4] uploading remote.env + boot_g4.py + rag_gateway.py + comfy_workflows.py to $acc/$sess (nonce=$nonce)"
   noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/boot_g4.py
   noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
+  noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
   noproxy_colab -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
 
   local -a extra_args=("--restart-basalt-only")

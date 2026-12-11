@@ -31,11 +31,17 @@ import hashlib
 import hmac
 import html
 import json
+import secrets
 import sys
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import comfy_workflows  # noqa: E402
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -318,6 +324,14 @@ def resolve_route(
             return ("rerank", "/v1/rerank")
 
     if comfy_enabled:
+        if m == "POST" and clean == "/v1/images/generations":
+            return ("images_gen", "/v1/images/generations")
+        if m == "POST" and clean == "/v1/images/edits":
+            return ("images_edit", "/v1/images/edits")
+        if m == "POST" and clean == "/v1/videos/generations":
+            return ("videos_gen", "/v1/videos/generations")
+        if m == "GET" and clean.startswith("/v1/videos/generations/") and len(clean) > len("/v1/videos/generations/"):
+            return ("videos_poll", clean)
         if clean == "/v1" or clean.startswith("/v1/") or clean in _BASALT_EXACT_PATHS:
             return ("basalt", clean)
         return ("comfyui", clean)
@@ -361,6 +375,21 @@ def _pick_model_entry(payload: Any, alias: str) -> dict[str, Any]:
     return {"id": alias, "object": "model", "owned_by": "llama.cpp"}
 
 
+def _comfy_model_ids_for_packs(comfy_packs: str) -> list[str]:
+    norm = (comfy_packs or "all").strip().lower()
+    if norm == "none":
+        return []
+    if norm == "all":
+        return ["krea2-turbo", "ltx-2.5"]
+    parts = {p.strip() for p in norm.split(",") if p.strip()}
+    ids: list[str] = []
+    if "all" in parts or "krea2" in parts:
+        ids.append("krea2-turbo")
+    if "all" in parts or "ltx25" in parts:
+        ids.append("ltx-2.5")
+    return ids
+
+
 def merge_models_payload(
     basalt_payload: Optional[dict[str, Any]],
     embed_ok: bool,
@@ -369,8 +398,11 @@ def merge_models_payload(
     rerank_alias: str,
     embed_payload: Optional[dict[str, Any]] = None,
     rerank_payload: Optional[dict[str, Any]] = None,
+    *,
+    comfy_ok: bool = False,
+    comfy_packs: str = "",
 ) -> dict[str, Any]:
-    """Merge Basalt /v1/models list (first/primary) with healthy embed/rerank aliases."""
+    """Merge Basalt /v1/models list (first/primary) with healthy embed/rerank and ComfyUI media aliases."""
     merged: dict[str, Any] = {}
     if isinstance(basalt_payload, dict):
         merged.update(basalt_payload)
@@ -391,6 +423,12 @@ def merge_models_payload(
         if ok and alias and alias not in seen_ids:
             data.append(_pick_model_entry(src_payload, alias))
             seen_ids.add(alias)
+
+    if comfy_ok:
+        for mid in _comfy_model_ids_for_packs(comfy_packs):
+            if mid not in seen_ids:
+                data.append({"id": mid, "object": "model", "owned_by": "comfyui"})
+                seen_ids.add(mid)
 
     merged["data"] = data
     return merged
@@ -670,6 +708,600 @@ def run_server(args: argparse.Namespace) -> int:
                 await ws_client.close(code=1011, message=f"upstream error: {type(exc).__name__}".encode("utf-8"))
         return ws_client
 
+    def public_base_url(request: "web.Request") -> str:
+        proto = "https" if is_https_request(request) else "http"
+        xf_host = request.headers.get("X-Forwarded-Host", "").split(",", 1)[0].strip()
+        host = xf_host or request.headers.get("Host", "").strip()
+        return f"{proto}://{host}" if host else ""
+
+    def _decode_b64_payload(raw_val: str) -> bytes:
+        s = (raw_val or "").strip()
+        if s.startswith("data:") and "," in s:
+            s = s.split(",", 1)[1]
+        return base64.b64decode(s, validate=False)
+
+    async def comfy_upload_image(
+        session: "aiohttp.ClientSession",
+        img_bytes: bytes,
+        filename: str = "input.png",
+    ) -> str:
+        ext = Path(filename).suffix.lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+            ext = ".png"
+        safe_name = f"api_{secrets.token_hex(8)}{ext}"
+        form = aiohttp.FormData()
+        form.add_field("image", img_bytes, filename=safe_name, content_type="application/octet-stream")
+        form.add_field("type", "input")
+        form.add_field("overwrite", "true")
+        async with session.post(
+            f"{comfy_base}/upload/image",
+            data=form,
+            timeout=aiohttp.ClientTimeout(total=60),
+        ) as resp:
+            raw = await resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"ComfyUI /upload/image HTTP {resp.status}: {raw.decode('utf-8', 'replace')[:300]}")
+            parsed = json.loads(raw.decode("utf-8", "replace"))
+            name = str(parsed.get("name") or safe_name)
+            sub = str(parsed.get("subfolder") or "").strip("/")
+            return f"{sub}/{name}" if sub else name
+
+    async def comfy_free_memory(
+        session: "aiohttp.ClientSession",
+        *,
+        unload_models: bool = False,
+    ) -> None:
+        try:
+            async with session.post(
+                f"{comfy_base}/free",
+                json={"unload_models": bool(unload_models), "free_memory": True},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ):
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    comfy_state: dict[str, Any] = {"last_family": ""}
+
+    async def comfy_submit_workflow(
+        session: "aiohttp.ClientSession",
+        workflow: dict[str, Any],
+        *,
+        family: str = "",
+    ) -> str:
+        # When switching ComfyUI model families (e.g. Krea-2 <-> LTX-2.5), unload previous weights
+        # proactively so both ~35 GB families never co-reside inside the shared 45 GiB VRAM budget.
+        last_family = str(comfy_state.get("last_family") or "")
+        if family and last_family and last_family != family:
+            await comfy_free_memory(session, unload_models=True)
+        if family:
+            comfy_state["last_family"] = family
+
+        client_id = f"g4gw-{secrets.token_hex(6)}"
+        async with session.post(
+            f"{comfy_base}/prompt",
+            json={"prompt": workflow, "client_id": client_id},
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            raw = await resp.read()
+            try:
+                pdata = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                pdata = {}
+            if resp.status != 200:
+                err_detail = pdata.get("node_errors") or pdata.get("error") or raw.decode("utf-8", "replace")[:400]
+                raise ValueError(f"ComfyUI rejected workflow (HTTP {resp.status}): {err_detail}")
+            if isinstance(pdata.get("node_errors"), dict) and pdata["node_errors"]:
+                raise ValueError(f"ComfyUI node_errors: {json.dumps(pdata['node_errors'], ensure_ascii=False)[:500]}")
+            prompt_id = str(pdata.get("prompt_id") or "").strip()
+            if not prompt_id:
+                raise RuntimeError(f"ComfyUI /prompt missing prompt_id: {pdata}")
+            return prompt_id
+
+    async def comfy_execute_workflow(
+        session: "aiohttp.ClientSession",
+        workflow: dict[str, Any],
+        *,
+        family: str = "",
+        timeout_sec: float = 300.0,
+        free_vram: bool = False,
+    ) -> list[dict[str, str]]:
+        sem: asyncio.Semaphore = app["comfy_sem"]
+        async with sem:
+            prompt_id = await comfy_submit_workflow(session, workflow, family=family)
+            deadline = time.monotonic() + timeout_sec
+            history_entry: Optional[dict[str, Any]] = None
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.5)
+                st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
+                if st == 200 and isinstance(hdata, dict) and prompt_id in hdata:
+                    entry = hdata[prompt_id]
+                    if isinstance(entry, dict):
+                        status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+                        status_str = str(status_obj.get("status_str") or "").lower()
+                        if status_str == "error":
+                            msgs = status_obj.get("messages") or []
+                            raise RuntimeError(f"ComfyUI execution error: {json.dumps(msgs, ensure_ascii=False)[:500]}")
+                        outs = comfy_workflows.extract_history_outputs(entry)
+                        if outs or bool(status_obj.get("completed")):
+                            history_entry = entry
+                            break
+
+            if free_vram:
+                await comfy_free_memory(session, unload_models=False)
+
+            if history_entry is None:
+                raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {int(timeout_sec)}s")
+            outputs = comfy_workflows.extract_history_outputs(history_entry)
+            if not outputs:
+                raise RuntimeError(f"ComfyUI prompt {prompt_id} completed without output files")
+            return outputs
+
+    async def comfy_fetch_output_bytes(
+        session: "aiohttp.ClientSession",
+        desc: dict[str, str],
+    ) -> bytes:
+        qs = urllib.parse.urlencode(
+            {
+                "filename": desc["filename"],
+                "subfolder": desc.get("subfolder", ""),
+                "type": desc.get("type", "output"),
+            }
+        )
+        async with session.get(
+            f"{comfy_base}/view?{qs}",
+            timeout=aiohttp.ClientTimeout(total=120),
+        ) as resp:
+            raw = await resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"ComfyUI /view HTTP {resp.status}")
+            return raw
+
+    def _output_view_url(request: "web.Request", desc: dict[str, str]) -> str:
+        qs = urllib.parse.urlencode(
+            {
+                "filename": desc["filename"],
+                "subfolder": desc.get("subfolder", ""),
+                "type": desc.get("type", "output"),
+            }
+        )
+        base = public_base_url(request)
+        return f"{base}/view?{qs}" if base else f"/view?{qs}"
+
+    async def _read_media_request(request: "web.Request") -> tuple[dict[str, Any], dict[str, tuple[bytes, str]]]:
+        """Accept either application/json or multipart/form-data (standard OpenAI SDK image/video upload)."""
+        ctype = (request.content_type or "").lower()
+        fields: dict[str, Any] = {}
+        files: dict[str, tuple[bytes, str]] = {}
+        if ctype.startswith("multipart/"):
+            reader = await request.multipart()
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                name = part.name or ""
+                if not name:
+                    continue
+                if part.filename:
+                    data = await part.read(decode=False)
+                    files[name] = (data, part.filename)
+                else:
+                    text = await part.text()
+                    fields[name] = text
+        else:
+            try:
+                body = await request.json()
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"invalid JSON body: {exc}") from exc
+            if not isinstance(body, dict):
+                raise ValueError("JSON body must be an object")
+            fields = body
+        return fields, files
+
+    def _opt_int(fields: dict[str, Any], key: str, default: Optional[int] = None) -> Optional[int]:
+        v = fields.get(key)
+        if v is None or v == "":
+            return default
+        return int(v)
+
+    def _opt_float(fields: dict[str, Any], key: str, default: float) -> float:
+        v = fields.get(key)
+        if v is None or v == "":
+            return default
+        return float(v)
+
+    def _opt_bool(fields: dict[str, Any], key: str, default: bool = False) -> bool:
+        v = fields.get(key)
+        if isinstance(v, bool):
+            return v
+        if v is None or v == "":
+            return default
+        return str(v).strip().lower() not in ("0", "false", "no", "off")
+
+    async def handle_images_gen(
+        request: "web.Request",
+        session: "aiohttp.ClientSession",
+        t0: int,
+    ) -> "web.StreamResponse":
+        try:
+            fields, _files = await _read_media_request(request)
+            prompt = str(fields.get("prompt") or "").strip()
+            if not prompt:
+                return web.json_response({"error": {"message": "prompt is required"}}, status=400)
+            w, h = comfy_workflows.parse_size(
+                fields.get("size"),
+                width=_opt_int(fields, "width"),
+                height=_opt_int(fields, "height"),
+                default=(1024, 1024),
+                step=16,
+            )
+            n = _opt_int(fields, "n", 1) or 1
+            steps = _opt_int(fields, "steps", 8) or 8
+            cfg_val = _opt_float(fields, "cfg", 1.0)
+            seed = _opt_int(fields, "seed")
+            neg = str(fields.get("negative_prompt") or "")
+            resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
+            free_vram = _opt_bool(fields, "free_vram", False)
+
+            wf, used_seed = comfy_workflows.build_krea2_t2i_workflow(
+                prompt,
+                width=w,
+                height=h,
+                batch_size=n,
+                steps=steps,
+                cfg=cfg_val,
+                seed=seed,
+                negative_prompt=neg,
+            )
+            outputs = await comfy_execute_workflow(
+                session, wf, family="krea2", timeout_sec=300.0, free_vram=free_vram
+            )
+            data_items: list[dict[str, Any]] = []
+            for desc in outputs:
+                item: dict[str, Any] = {
+                    "revised_prompt": prompt,
+                    "seed": used_seed,
+                    "filename": desc["filename"],
+                    "url": _output_view_url(request, desc),
+                }
+                if resp_fmt != "url":
+                    img_bytes = await comfy_fetch_output_bytes(session, desc)
+                    item["b64_json"] = base64.b64encode(img_bytes).decode("ascii")
+                data_items.append(item)
+            log_access(request.method, request.path, "images_gen", 200, t0)
+            return web.json_response(
+                {
+                    "created": int(time.time()),
+                    "model": str(fields.get("model") or "krea2-turbo"),
+                    "width": w,
+                    "height": h,
+                    "seed": used_seed,
+                    "data": data_items,
+                },
+                status=200,
+            )
+        except ValueError as exc:
+            log_access(request.method, request.path, "images_gen", 400, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=400)
+        except TimeoutError as exc:
+            log_access(request.method, request.path, "images_gen", 504, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=504)
+        except Exception as exc:  # noqa: BLE001
+            log_access(request.method, request.path, "images_gen", 502, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=502)
+
+    async def handle_images_edit(
+        request: "web.Request",
+        session: "aiohttp.ClientSession",
+        t0: int,
+    ) -> "web.StreamResponse":
+        try:
+            fields, files = await _read_media_request(request)
+            prompt = str(fields.get("prompt") or "").strip()
+            if not prompt:
+                return web.json_response({"error": {"message": "prompt is required"}}, status=400)
+
+            img_bytes: Optional[bytes] = None
+            img_fname = "input.png"
+            if "image" in files:
+                img_bytes, img_fname = files["image"]
+            elif "image[]" in files:
+                img_bytes, img_fname = files["image[]"]
+            elif fields.get("image_b64"):
+                img_bytes = _decode_b64_payload(str(fields["image_b64"]))
+            elif fields.get("image") and isinstance(fields.get("image"), str):
+                img_bytes = _decode_b64_payload(str(fields["image"]))
+            if not img_bytes:
+                return web.json_response(
+                    {"error": {"message": "image file (multipart) or image_b64 (JSON) is required"}},
+                    status=400,
+                )
+
+            mask_bytes: Optional[bytes] = None
+            mask_fname = "mask.png"
+            if "mask" in files:
+                mask_bytes, mask_fname = files["mask"]
+            elif fields.get("mask_b64"):
+                mask_bytes = _decode_b64_payload(str(fields["mask_b64"]))
+
+            uploaded_img = await comfy_upload_image(session, img_bytes, img_fname)
+            uploaded_mask: Optional[str] = None
+            mask_from_alpha = True
+            mask_channel_pref = str(fields.get("mask_channel") or "auto").strip().lower()
+            if mask_bytes:
+                uploaded_mask = await comfy_upload_image(session, mask_bytes, mask_fname)
+                if mask_channel_pref == "alpha":
+                    mask_from_alpha = True
+                elif mask_channel_pref in ("red", "luma", "gray", "grayscale"):
+                    mask_from_alpha = False
+                else:
+                    mask_from_alpha = comfy_workflows.png_has_alpha(mask_bytes)
+
+            default_denoise = 0.75 if uploaded_mask else 0.60
+            denoise = _opt_float(fields, "denoise", default_denoise)
+            steps = _opt_int(fields, "steps", 8) or 8
+            cfg_val = _opt_float(fields, "cfg", 1.0)
+            seed = _opt_int(fields, "seed")
+            neg = str(fields.get("negative_prompt") or "")
+            resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
+            free_vram = _opt_bool(fields, "free_vram", False)
+
+            wf, used_seed = comfy_workflows.build_krea2_edit_workflow(
+                prompt,
+                uploaded_img,
+                mask_filename=uploaded_mask,
+                mask_from_alpha=mask_from_alpha,
+                denoise=denoise,
+                steps=steps,
+                cfg=cfg_val,
+                seed=seed,
+                negative_prompt=neg,
+            )
+            outputs = await comfy_execute_workflow(
+                session, wf, family="krea2", timeout_sec=300.0, free_vram=free_vram
+            )
+            data_items: list[dict[str, Any]] = []
+            for desc in outputs:
+                item: dict[str, Any] = {
+                    "revised_prompt": prompt,
+                    "seed": used_seed,
+                    "denoise": denoise,
+                    "filename": desc["filename"],
+                    "url": _output_view_url(request, desc),
+                }
+                if resp_fmt != "url":
+                    out_bytes = await comfy_fetch_output_bytes(session, desc)
+                    item["b64_json"] = base64.b64encode(out_bytes).decode("ascii")
+                data_items.append(item)
+            log_access(request.method, request.path, "images_edit", 200, t0)
+            return web.json_response(
+                {
+                    "created": int(time.time()),
+                    "model": str(fields.get("model") or "krea2-turbo"),
+                    "seed": used_seed,
+                    "denoise": denoise,
+                    "data": data_items,
+                },
+                status=200,
+            )
+        except ValueError as exc:
+            log_access(request.method, request.path, "images_edit", 400, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=400)
+        except TimeoutError as exc:
+            log_access(request.method, request.path, "images_edit", 504, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=504)
+        except Exception as exc:  # noqa: BLE001
+            log_access(request.method, request.path, "images_edit", 502, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=502)
+
+    async def handle_videos_gen(
+        request: "web.Request",
+        session: "aiohttp.ClientSession",
+        t0: int,
+    ) -> "web.StreamResponse":
+        try:
+            fields, files = await _read_media_request(request)
+            prompt = str(fields.get("prompt") or "").strip()
+            if not prompt:
+                return web.json_response({"error": {"message": "prompt is required"}}, status=400)
+
+            img_bytes: Optional[bytes] = None
+            img_fname = "start.png"
+            if "image" in files:
+                img_bytes, img_fname = files["image"]
+            elif fields.get("image_b64"):
+                img_bytes = _decode_b64_payload(str(fields["image_b64"]))
+
+            uploaded_img: Optional[str] = None
+            if img_bytes:
+                uploaded_img = await comfy_upload_image(session, img_bytes, img_fname)
+
+            w, h = comfy_workflows.parse_size(
+                fields.get("size"),
+                width=_opt_int(fields, "width"),
+                height=_opt_int(fields, "height"),
+                default=(1280, 704),
+                step=64,
+                minimum=512,
+                maximum=1920,
+            )
+            duration = _opt_float(fields, "duration", 5.0)
+            frames = _opt_int(fields, "frames")
+            fps = _opt_int(fields, "fps", 24) or 24
+            seed = _opt_int(fields, "seed")
+            strength = _opt_float(fields, "strength", 0.7)
+            v_cfg = _opt_float(fields, "video_cfg", 1.0)
+            a_cfg = _opt_float(fields, "audio_cfg", 1.0)
+            neg = str(fields.get("negative_prompt") or comfy_workflows.DEFAULT_LTX25_NEGATIVE)
+            video_vae = str(fields.get("video_vae") or comfy_workflows.DEFAULT_LTX25_VIDEO_VAE).strip()
+            resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
+            free_vram = _opt_bool(fields, "free_vram", True)
+            async_mode = _opt_bool(fields, "async", False)
+            model_label = str(fields.get("model") or "ltx-2.5")
+
+            wf, used_seed, meta = comfy_workflows.build_ltx25_video_workflow(
+                prompt,
+                image_filename=uploaded_img,
+                width=w,
+                height=h,
+                duration_sec=duration,
+                frames=frames,
+                fps=fps,
+                seed=seed,
+                strength=strength,
+                video_cfg=v_cfg,
+                audio_cfg=a_cfg,
+                negative_prompt=neg,
+                video_vae_name=video_vae,
+            )
+            if async_mode:
+                # Non-blocking submit + short poll avoids Cloudflare's ~100s HTTP 524 origin timeout.
+                async with app["comfy_sem"]:
+                    prompt_id = await comfy_submit_workflow(session, wf, family="ltx25")
+                jobs: dict[str, dict[str, Any]] = app["video_jobs"]
+                if len(jobs) > 200:
+                    for old_k in list(jobs.keys())[:50]:
+                        jobs.pop(old_k, None)
+                jobs[prompt_id] = {
+                    "model": model_label,
+                    "seed": used_seed,
+                    "meta": meta,
+                    "response_format": resp_fmt,
+                    "free_vram": free_vram,
+                    "created": int(time.time()),
+                    "freed": False,
+                }
+                log_access(request.method, request.path, "videos_gen(async)", 202, t0)
+                return web.json_response(
+                    {
+                        "id": prompt_id,
+                        "status": "queued",
+                        "poll_url": f"/v1/videos/generations/{prompt_id}",
+                        "model": model_label,
+                        "seed": used_seed,
+                        **meta,
+                    },
+                    status=202,
+                )
+
+            outputs = await comfy_execute_workflow(
+                session, wf, family="ltx25", timeout_sec=900.0, free_vram=free_vram
+            )
+            data_items: list[dict[str, Any]] = []
+            for desc in outputs:
+                item: dict[str, Any] = {
+                    "filename": desc["filename"],
+                    "subfolder": desc.get("subfolder", ""),
+                    "mime_type": "video/mp4",
+                    "url": _output_view_url(request, desc),
+                    "seed": used_seed,
+                    **meta,
+                }
+                if resp_fmt != "url":
+                    vid_bytes = await comfy_fetch_output_bytes(session, desc)
+                    item["b64_json"] = base64.b64encode(vid_bytes).decode("ascii")
+                data_items.append(item)
+            log_access(request.method, request.path, "videos_gen", 200, t0)
+            return web.json_response(
+                {
+                    "created": int(time.time()),
+                    "model": model_label,
+                    "seed": used_seed,
+                    **meta,
+                    "data": data_items,
+                },
+                status=200,
+            )
+        except ValueError as exc:
+            log_access(request.method, request.path, "videos_gen", 400, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=400)
+        except TimeoutError as exc:
+            log_access(request.method, request.path, "videos_gen", 504, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=504)
+        except Exception as exc:  # noqa: BLE001
+            log_access(request.method, request.path, "videos_gen", 502, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=502)
+
+    async def handle_videos_poll(
+        request: "web.Request",
+        session: "aiohttp.ClientSession",
+        clean_path: str,
+        t0: int,
+    ) -> "web.StreamResponse":
+        prompt_id = clean_path.split("/v1/videos/generations/", 1)[1].strip("/")
+        if not prompt_id or "/" in prompt_id:
+            return web.json_response({"error": {"message": "invalid job id"}}, status=400)
+        jobs: dict[str, dict[str, Any]] = app["video_jobs"]
+        job_meta = jobs.get(prompt_id) or {}
+        resp_fmt = (
+            request.query.get("response_format", "").strip().lower()
+            or str(job_meta.get("response_format") or "b64_json")
+        )
+        try:
+            st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
+            if st != 200 or not isinstance(hdata, dict) or prompt_id not in hdata:
+                return web.json_response(
+                    {
+                        "id": prompt_id,
+                        "status": "running",
+                        "model": job_meta.get("model", "ltx-2.5"),
+                        "seed": job_meta.get("seed"),
+                        **(job_meta.get("meta") or {}),
+                    },
+                    status=200,
+                )
+            entry = hdata[prompt_id]
+            status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+            if str(status_obj.get("status_str") or "").lower() == "error":
+                msgs = status_obj.get("messages") or []
+                return web.json_response(
+                    {
+                        "id": prompt_id,
+                        "status": "failed",
+                        "error": {"message": f"ComfyUI execution error: {json.dumps(msgs, ensure_ascii=False)[:500]}"},
+                    },
+                    status=200,
+                )
+            outputs = comfy_workflows.extract_history_outputs(entry)
+            if not outputs and not bool(status_obj.get("completed")):
+                return web.json_response({"id": prompt_id, "status": "running"}, status=200)
+
+            if job_meta.get("free_vram", True) and not job_meta.get("freed"):
+                await comfy_free_memory(session, unload_models=False)
+                if prompt_id in jobs:
+                    jobs[prompt_id]["freed"] = True
+
+            data_items: list[dict[str, Any]] = []
+            for desc in outputs:
+                item: dict[str, Any] = {
+                    "filename": desc["filename"],
+                    "subfolder": desc.get("subfolder", ""),
+                    "mime_type": "video/mp4",
+                    "url": _output_view_url(request, desc),
+                    "seed": job_meta.get("seed"),
+                    **(job_meta.get("meta") or {}),
+                }
+                if resp_fmt != "url":
+                    vid_bytes = await comfy_fetch_output_bytes(session, desc)
+                    item["b64_json"] = base64.b64encode(vid_bytes).decode("ascii")
+                data_items.append(item)
+            log_access(request.method, request.path, "videos_poll", 200, t0)
+            return web.json_response(
+                {
+                    "id": prompt_id,
+                    "status": "completed",
+                    "created": job_meta.get("created", int(time.time())),
+                    "model": job_meta.get("model", "ltx-2.5"),
+                    "seed": job_meta.get("seed"),
+                    **(job_meta.get("meta") or {}),
+                    "data": data_items,
+                },
+                status=200,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_access(request.method, request.path, "videos_poll", 502, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=502)
+
     async def handle_all(request: "web.Request") -> "web.StreamResponse":
         t0 = time.monotonic_ns()
         method = request.method
@@ -717,10 +1349,19 @@ def run_server(args: argparse.Namespace) -> int:
                 log_access(method, path, "health", status_code, t0)
             return web.json_response(payload, status=status_code)
 
-        if route in ("models", "embed", "rerank"):
+        if route in ("models", "embed", "rerank", "images_gen", "images_edit", "videos_gen", "videos_poll"):
             if not check_auth(request.headers, expected_key):
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
+
+        if route == "images_gen":
+            return await handle_images_gen(request, session, t0)
+        if route == "images_edit":
+            return await handle_images_edit(request, session, t0)
+        if route == "videos_gen":
+            return await handle_videos_gen(request, session, t0)
+        if route == "videos_poll":
+            return await handle_videos_poll(request, session, upstream_path, t0)
 
         if route == "comfyui":
             ok, auth_kind = check_comfy_auth(request.headers, comfy_key)
@@ -749,13 +1390,17 @@ def run_server(args: argparse.Namespace) -> int:
                 b_hdrs["Host"] = host_hdr
             if rag_enabled:
                 llama_hdrs = {"Authorization": f"Bearer {expected_key}"}
-                (b_res, e_res, r_res) = await asyncio.gather(
+                (b_res, e_res, r_res, comfy_ok) = await asyncio.gather(
                     probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0),
                     probe_json(session, f"{embed_base}/v1/models", headers=llama_hdrs, timeout_sec=3.0),
                     probe_json(session, f"{rerank_base}/v1/models", headers=llama_hdrs, timeout_sec=3.0),
+                    check_comfy_health(session),
                 )
             else:
-                b_res = await probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0)
+                (b_res, comfy_ok) = await asyncio.gather(
+                    probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0),
+                    check_comfy_health(session),
+                )
                 e_res = (503, None)
                 r_res = (503, None)
             b_status, b_payload = b_res
@@ -775,6 +1420,8 @@ def run_server(args: argparse.Namespace) -> int:
                 args.rerank_alias,
                 embed_payload=e_payload,
                 rerank_payload=r_payload,
+                comfy_ok=comfy_enabled and comfy_ok,
+                comfy_packs=comfy_packs,
             )
             log_access(method, path, "models", 200, t0)
             return web.json_response(merged, status=200)
@@ -853,14 +1500,17 @@ def run_server(args: argparse.Namespace) -> int:
             timeout=timeout,
             auto_decompress=False,
         )
+        app["comfy_sem"] = asyncio.Semaphore(2)
+        app["video_jobs"] = {}
 
     async def on_cleanup(app: "web.Application") -> None:
         client = app.get("http_client")
         if client is not None:
             await client.close()
 
-    # Disable aiohttp's 1 MiB body limit to support 1M context prompts, base64 images, and ComfyUI uploads.
-    app = web.Application(client_max_size=0)
+    # Use explicit 512 MiB body cap (matching Nginx) rather than 0, because aiohttp 3.10+
+    # multipart readers treat client_max_size=0 as 0-byte limit and raise HTTP 413.
+    app = web.Application(client_max_size=512 * 1024 * 1024)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_route("*", "/{tail:.*}", handle_all)
@@ -961,6 +1611,12 @@ def run_self_test() -> int:
     assert resolve_route("GET", "/metrics", rag_enabled=True, comfy_enabled=True) == ("basalt", "/metrics")
     assert resolve_route("GET", "/api/state/stream", rag_enabled=True, comfy_enabled=True) == ("basalt", "/api/state/stream")
     assert resolve_route("GET", "/_comfy_auth/login", rag_enabled=True, comfy_enabled=True) == ("comfy_auth", "/_comfy_auth/login")
+    # OpenAI-compatible media routes (active only when comfy_enabled=True)
+    assert resolve_route("POST", "/v1/images/generations", rag_enabled=True, comfy_enabled=True) == ("images_gen", "/v1/images/generations")
+    assert resolve_route("POST", "/v1/images/edits", rag_enabled=True, comfy_enabled=True) == ("images_edit", "/v1/images/edits")
+    assert resolve_route("POST", "/v1/videos/generations", rag_enabled=True, comfy_enabled=True) == ("videos_gen", "/v1/videos/generations")
+    assert resolve_route("GET", "/v1/videos/generations/pid-123", rag_enabled=True, comfy_enabled=True) == ("videos_poll", "/v1/videos/generations/pid-123")
+    assert resolve_route("POST", "/v1/images/generations", rag_enabled=True, comfy_enabled=False) == ("basalt", "/v1/images/generations")
     # ComfyUI-only mode (rag_enabled=False, comfy_enabled=True)
     assert resolve_route("POST", "/v1/embeddings", rag_enabled=False, comfy_enabled=True) == ("basalt", "/v1/embeddings")
     assert resolve_route("GET", "/", rag_enabled=False, comfy_enabled=True) == ("comfyui", "/")
@@ -1004,6 +1660,33 @@ def run_self_test() -> int:
     )
     ids = [m["id"] for m in merged_models["data"]]
     assert ids == ["qwen4", "qwen3-embed", "qwen3-rerank"], f"unexpected merged ids: {ids}"
+
+    merged_with_comfy = merge_models_payload(
+        {"object": "list", "data": [{"id": "qwen4", "object": "model", "owned_by": "basalt"}]},
+        True,
+        "qwen3-embed",
+        True,
+        "qwen3-rerank",
+        comfy_ok=True,
+        comfy_packs="all",
+    )
+    assert [m["id"] for m in merged_with_comfy["data"]] == [
+        "qwen4",
+        "qwen3-embed",
+        "qwen3-rerank",
+        "krea2-turbo",
+        "ltx-2.5",
+    ]
+    merged_krea_only = merge_models_payload(
+        {"object": "list", "data": [{"id": "qwen4"}]},
+        False,
+        "qwen3-embed",
+        False,
+        "qwen3-rerank",
+        comfy_ok=True,
+        comfy_packs="krea2",
+    )
+    assert [m["id"] for m in merged_krea_only["data"]] == ["qwen4", "krea2-turbo"]
 
     dedup_models = merge_models_payload(
         {"object": "list", "data": [{"id": "qwen4"}, {"id": "qwen3-embed"}]},

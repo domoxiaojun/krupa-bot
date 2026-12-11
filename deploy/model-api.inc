@@ -12,7 +12,7 @@ location ^~ /v1/ {
     client_max_body_size 256m;
     proxy_buffering off;
     proxy_cache off;
-    proxy_read_timeout 600s;
+    proxy_read_timeout 900s;
 }
 
 # 可选同域 ComfyUI 转发（启用 COMFYUI_ENABLED=1 时，在 server {} 中保留精确的 /telegram/webhook /api/v1/status /healthz 后，

@@ -290,7 +290,12 @@ def validate_comfyui_config() -> None:
         )
     if not COMFYUI_ENABLED:
         return
-    resolve_comfyui_packs(COMFYUI_PACKS)
+    packs = resolve_comfyui_packs(COMFYUI_PACKS)
+    if "ltx25" in packs and not os.environ.get("HF_TOKEN", "").strip():
+        log(
+            "[boot_g4] NOTE: COMFYUI_PACKS includes 'ltx25' (Lightricks/LTX-2.5 is a gated HuggingFace repo); "
+            "ensure HF_TOKEN is set with license accepted if weights are not already staged."
+        )
     if (not COMFYUI_ALLOW_MXFP8) and ("mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()):
         raise SystemExit(
             "[boot_g4] FATAL: COMFYUI_ENABLED=1 is incompatible with MXFP8 weights (~40+ GiB VRAM). "
@@ -1982,7 +1987,11 @@ def write_gateway_runner(
     gw_hash = ""
     if gateway_script.is_file():
         import hashlib
-        gw_hash = hashlib.sha256(gateway_script.read_bytes()).hexdigest()[:16]
+        h = hashlib.sha256(gateway_script.read_bytes())
+        wf_mod = gateway_script.parent / "comfy_workflows.py"
+        if wf_mod.is_file():
+            h.update(wf_mod.read_bytes())
+        gw_hash = h.hexdigest()[:16]
     env_lines = (f"# gateway_sha256={gw_hash}",) if gw_hash else ()
     return _write_timestamped_runner(
         work_dir / "run_rag_gateway.sh",
@@ -2941,6 +2950,21 @@ def run_dry_run() -> int:
             assert "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" in c_txt
             if not COMFYUI_ALLOW_HIGHVRAM:
                 assert "--highvram" not in c_txt and "--gpu-only" not in c_txt
+            # Cross-verify comfy_workflows.py default asset names match COMFYUI_PACK_SPECS targets 1-for-1.
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import comfy_workflows as _cw
+            all_targets = {rel for files in COMFYUI_PACK_SPECS.values() for _, _, rel, _ in files}
+            for expected_rel in (
+                f"models/diffusion_models/{_cw.DEFAULT_KREA2_UNET}",
+                f"models/text_encoders/{_cw.DEFAULT_KREA2_CLIP}",
+                f"models/vae/{_cw.DEFAULT_KREA2_VAE}",
+                f"models/diffusion_models/{_cw.DEFAULT_LTX25_UNET}",
+                f"models/text_encoders/{_cw.DEFAULT_LTX25_CLIP}",
+                f"models/vae/{_cw.DEFAULT_LTX25_VIDEO_VAE}",
+                f"models/vae/{_cw.DEFAULT_LTX25_AUDIO_VAE}",
+                f"models/latent_upscale_models/{_cw.DEFAULT_LTX25_UPSCALER}",
+            ):
+                assert expected_rel in all_targets, f"workflow default missing from COMFYUI_PACK_SPECS: {expected_rel}"
         if gateway_enabled():
             g_txt = runners_by_name["run_rag_gateway.sh"]
             assert f"--port {PORT}" in g_txt and f"127.0.0.1:{BASALT_INTERNAL_PORT}" in g_txt

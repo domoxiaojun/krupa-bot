@@ -657,6 +657,7 @@ PY
 
 noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$BOOT_PY" /content/colab-g4-basalt/boot_g4.py
 noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
+noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
 if [[ "$TUNNEL_MODE" != "ssh" ]]; then
   noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/work/cf-tunnel.token
   noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/colab-g4-basalt/cf-tunnel.token
@@ -701,7 +702,7 @@ source /content/colab-g4-basalt/.env
 set +a
 mkdir -p /content/work /content/colab-g4-basalt/logs
 chmod 600 /content/colab-g4-basalt/.env /content/work/cf-tunnel.token /content/work/ssh-tunnel.key /content/work/ssh-tunnel.known_hosts 2>/dev/null || true
-chmod 755 /content/colab-g4-basalt/rag_gateway.py 2>/dev/null || true
+chmod 755 /content/colab-g4-basalt/rag_gateway.py /content/colab-g4-basalt/comfy_workflows.py 2>/dev/null || true
 exec python3 -u /content/colab-g4-basalt/boot_g4.py \
   >>/content/colab-g4-basalt/logs/boot_g4.log 2>&1
 '''), encoding='utf-8')
