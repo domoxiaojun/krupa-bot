@@ -930,6 +930,19 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		combo := strings.TrimPrefix(data, "combo:")
 		var toast string
 		switch combo {
+		case "plan_b_adult":
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.ModelPreset = "official-nvfp4"
+				st.ModelPresetSelected = true
+				st.KVDtype = "nvfp4"
+				st.RAGEnabled = "0"
+				st.ComfyUIEnabled = "1"
+				st.ComfyUIPacks = "adult"
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存方案B配置失败: "+err.Error(), true)
+				return
+			}
+			toast = "已切到方案B成人满血（NVFP4+nvfp4 KV+42G预留+Chroma BF16+Illustrious v15+Wan 2.2 FP16），点「热重启生效」"
 		case "plan_a":
 			if err := b.updateSettings(func(st *config.BotStateData) {
 				st.ModelPreset = "official-nvfp4"

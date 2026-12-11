@@ -325,6 +325,8 @@ def resolve_route(
             return ("rerank", "/v1/rerank")
 
     if comfy_enabled:
+        if m == "GET" and clean == "/v1/loras":
+            return ("loras_list", "/v1/loras")
         if m == "POST" and clean == "/v1/images/generations":
             return ("images_gen", "/v1/images/generations")
         if m == "POST" and clean == "/v1/images/edits":
@@ -376,19 +378,83 @@ def _pick_model_entry(payload: Any, alias: str) -> dict[str, Any]:
     return {"id": alias, "object": "model", "owned_by": "llama.cpp"}
 
 
-def _comfy_model_ids_for_packs(comfy_packs: str) -> list[str]:
+_COMFY_META_PACKS: dict[str, tuple[str, ...]] = {
+    "all": ("krea2", "ltx25"),
+    "adult": ("chroma", "illustrious", "wan22_hq"),
+    "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
+    "adult_img": ("chroma", "illustrious"),
+}
+
+_COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
+    "chroma": "chroma1-hd",
+    "illustrious": "wai-illustrious",
+    "wan22_hq": "wan2.2-hq",
+    "wan22_fp8": "wan2.2-fp8",
+    "krea2": "krea2-turbo",
+    "ltx25": "ltx-2.5",
+}
+
+
+def _expand_comfy_packs(comfy_packs: str) -> list[str]:
     norm = (comfy_packs or "all").strip().lower()
     if norm == "none":
         return []
-    if norm == "all":
-        return ["krea2-turbo", "ltx-2.5"]
-    parts = {p.strip() for p in norm.split(",") if p.strip()}
-    ids: list[str] = []
-    if "all" in parts or "krea2" in parts:
-        ids.append("krea2-turbo")
-    if "all" in parts or "ltx25" in parts:
-        ids.append("ltx-2.5")
-    return ids
+    out: list[str] = []
+    for part in norm.split(","):
+        p = part.strip()
+        if not p or p == "none":
+            continue
+        expanded = _COMFY_META_PACKS.get(p, (p,))
+        for sub in expanded:
+            if sub in _COMFY_PACK_TO_MODEL_ID and sub not in out:
+                out.append(sub)
+    return out
+
+
+def _comfy_model_ids_for_packs(comfy_packs: str) -> list[str]:
+    return [_COMFY_PACK_TO_MODEL_ID[p] for p in _expand_comfy_packs(comfy_packs)]
+
+
+def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tuple[str, str]:
+    """Resolve requested image model string to (family, canonical_model_id)."""
+    m = (requested_model or "").strip().lower()
+    if m in ("chroma", "chroma1", "chroma1-hd", "chroma-hd", "realistic"):
+        return ("chroma", "chroma1-hd")
+    if m in ("illustrious", "wai-illustrious", "wai", "anime", "sdxl", "noobai"):
+        return ("illustrious", "wai-illustrious")
+    if m in ("krea2", "krea2-turbo", "krea"):
+        return ("krea2", "krea2-turbo")
+    # Default / "auto" / generic OpenAI aliases (e.g. dall-e-3 / gpt-image-1): pick best installed image family.
+    for pack, fam, cid in (
+        ("chroma", "chroma", "chroma1-hd"),
+        ("illustrious", "illustrious", "wai-illustrious"),
+        ("krea2", "krea2", "krea2-turbo"),
+    ):
+        if pack in active_packs:
+            return (fam, cid)
+    return ("krea2", "krea2-turbo")
+
+
+def resolve_video_backend(requested_model: str, active_packs: list[str]) -> tuple[str, str]:
+    """Resolve requested video model string to (family, canonical_model_id)."""
+    m = (requested_model or "").strip().lower()
+    if m in ("wan2.2-hq", "wan22-hq", "wan22_hq", "wan-hq"):
+        return ("wan22_hq", "wan2.2-hq")
+    if m in ("wan2.2-fp8", "wan22-fp8", "wan22_fp8", "wan-fp8", "wan2.2-t2v"):
+        return ("wan22_fp8", "wan2.2-fp8")
+    if m in ("wan", "wan2.2", "wan22", "wan2.2-i2v"):
+        if "wan22_hq" in active_packs:
+            return ("wan22_hq", "wan2.2-hq")
+        if "wan22_fp8" in active_packs:
+            return ("wan22_fp8", "wan2.2-fp8")
+        return ("wan22_hq", "wan2.2-hq")
+    if m in ("ltx", "ltx2.5", "ltx-2.5", "ltx25"):
+        return ("ltx25", "ltx-2.5")
+    # Default / "auto": pick best installed video family.
+    for pack, cid in (("wan22_hq", "wan2.2-hq"), ("wan22_fp8", "wan2.2-fp8"), ("ltx25", "ltx-2.5")):
+        if pack in active_packs:
+            return (pack, cid)
+    return ("ltx25", "ltx-2.5")
 
 
 def merge_models_payload(
@@ -725,11 +791,14 @@ def run_server(args: argparse.Namespace) -> int:
         session: "aiohttp.ClientSession",
         img_bytes: bytes,
         filename: str = "input.png",
+        *,
+        prefix: str = "api",
     ) -> str:
         ext = Path(filename).suffix.lower()
         if ext not in (".png", ".jpg", ".jpeg", ".webp"):
             ext = ".png"
-        safe_name = f"api_{secrets.token_hex(8)}{ext}"
+        safe_prefix = "".join(ch for ch in (prefix or "") if ch.isalnum() or ch in "_-") or "api"
+        safe_name = f"{safe_prefix}_{secrets.token_hex(8)}{ext}"
         form = aiohttp.FormData()
         form.add_field("image", img_bytes, filename=safe_name, content_type="application/octet-stream")
         form.add_field("type", "input")
@@ -763,9 +832,10 @@ def run_server(args: argparse.Namespace) -> int:
             pass
 
     comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "60")))
-    comfy_state: dict[str, Any] = {"last_family": "", "idle_task": None}
+    comfy_state: dict[str, Any] = {"last_family": "", "idle_task": None, "idle_gen": 0}
 
     def _cancel_idle_unload() -> None:
+        comfy_state["idle_gen"] = int(comfy_state.get("idle_gen") or 0) + 1
         t = comfy_state.get("idle_task")
         if t is not None and not t.done():
             t.cancel()
@@ -775,11 +845,15 @@ def run_server(args: argparse.Namespace) -> int:
         if comfy_idle_unload_sec <= 0:
             return
         _cancel_idle_unload()
+        my_gen = int(comfy_state["idle_gen"])
 
         async def _delayed() -> None:
             try:
                 await asyncio.sleep(comfy_idle_unload_sec)
                 async with app["comfy_sem"]:
+                    # Re-check generation after acquiring comfy_sem so a newly arrived job is never interrupted.
+                    if int(comfy_state.get("idle_gen") or 0) != my_gen:
+                        return
                     await comfy_free_memory(session, unload_models=True)
                     comfy_state["last_family"] = ""
                     print(
@@ -829,6 +903,39 @@ def run_server(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"ComfyUI /prompt missing prompt_id: {pdata}")
             return prompt_id
 
+    active_comfy_packs = _expand_comfy_packs(comfy_packs)
+    comfy_input_dir = Path(os.environ.get("COMFYUI_INPUT_DIR", "/content/work/ComfyUI/input"))
+
+    async def comfy_wait_prompt(
+        session: "aiohttp.ClientSession",
+        prompt_id: str,
+        *,
+        timeout_sec: float = 900.0,
+    ) -> list[dict[str, str]]:
+        deadline = time.monotonic() + timeout_sec
+        history_entry: Optional[dict[str, Any]] = None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
+            if st == 200 and isinstance(hdata, dict) and prompt_id in hdata:
+                entry = hdata[prompt_id]
+                if isinstance(entry, dict):
+                    status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+                    status_str = str(status_obj.get("status_str") or "").lower()
+                    if status_str == "error":
+                        msgs = status_obj.get("messages") or []
+                        raise RuntimeError(f"ComfyUI execution error: {json.dumps(msgs, ensure_ascii=False)[:500]}")
+                    outs = comfy_workflows.extract_history_outputs(entry)
+                    if outs or bool(status_obj.get("completed")):
+                        history_entry = entry
+                        break
+        if history_entry is None:
+            raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {int(timeout_sec)}s")
+        outputs = comfy_workflows.extract_history_outputs(history_entry)
+        if not outputs:
+            raise RuntimeError(f"ComfyUI prompt {prompt_id} completed without output files")
+        return outputs
+
     async def comfy_execute_workflow(
         session: "aiohttp.ClientSession",
         workflow: dict[str, Any],
@@ -838,39 +945,52 @@ def run_server(args: argparse.Namespace) -> int:
         free_vram: bool = False,
     ) -> list[dict[str, str]]:
         sem: asyncio.Semaphore = app["comfy_sem"]
+        is_video_family = family in ("ltx25", "wan22_hq", "wan22_fp8")
         async with sem:
             prompt_id = await comfy_submit_workflow(session, workflow, family=family)
-            deadline = time.monotonic() + timeout_sec
-            history_entry: Optional[dict[str, Any]] = None
-            while time.monotonic() < deadline:
-                await asyncio.sleep(0.5)
-                st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
-                if st == 200 and isinstance(hdata, dict) and prompt_id in hdata:
-                    entry = hdata[prompt_id]
-                    if isinstance(entry, dict):
-                        status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
-                        status_str = str(status_obj.get("status_str") or "").lower()
-                        if status_str == "error":
-                            msgs = status_obj.get("messages") or []
-                            raise RuntimeError(f"ComfyUI execution error: {json.dumps(msgs, ensure_ascii=False)[:500]}")
-                        outs = comfy_workflows.extract_history_outputs(entry)
-                        if outs or bool(status_obj.get("completed")):
-                            history_entry = entry
-                            break
-
-            if free_vram:
-                await comfy_free_memory(session, unload_models=(family == "ltx25"))
-                if family == "ltx25":
-                    comfy_state["last_family"] = ""
-            elif family == "krea2":
-                _schedule_idle_unload(session)
-
-            if history_entry is None:
-                raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {int(timeout_sec)}s")
-            outputs = comfy_workflows.extract_history_outputs(history_entry)
-            if not outputs:
-                raise RuntimeError(f"ComfyUI prompt {prompt_id} completed without output files")
+            try:
+                outputs = await comfy_wait_prompt(session, prompt_id, timeout_sec=timeout_sec)
+            finally:
+                if free_vram or is_video_family:
+                    await comfy_free_memory(session, unload_models=is_video_family)
+                    if is_video_family:
+                        comfy_state["last_family"] = ""
+                elif family in ("krea2", "chroma", "illustrious"):
+                    _schedule_idle_unload(session)
             return outputs
+
+    def _cleanup_temp_comfy_input(filename: Optional[str]) -> None:
+        if not filename or "/" in filename or "\\" in filename or ".." in filename:
+            return
+        if not filename.startswith("_tmp_t2v_"):
+            return
+        try:
+            p = comfy_input_dir / filename
+            if p.is_file():
+                p.unlink()
+        except OSError:
+            pass
+
+    async def handle_loras_list(
+        request: "web.Request",
+        session: "aiohttp.ClientSession",
+        t0: int,
+    ) -> "web.StreamResponse":
+        try:
+            async with session.get(
+                f"{comfy_base}/models/loras",
+                timeout=aiohttp.ClientTimeout(total=10.0),
+            ) as resp:
+                raw = await resp.read()
+                data = json.loads(raw.decode("utf-8", "replace")) if resp.status == 200 else None
+        except Exception:  # noqa: BLE001
+            data = None
+        if not isinstance(data, list):
+            log_access(request.method, request.path, "loras_list", 502, t0)
+            return web.json_response({"error": {"message": "ComfyUI /models/loras unavailable"}}, status=502)
+        loras = sorted(str(x) for x in data if isinstance(x, str) and x.lower().endswith(".safetensors"))
+        log_access(request.method, request.path, "loras_list", 200, t0)
+        return web.json_response({"object": "list", "data": loras}, status=200)
 
     async def comfy_fetch_output_bytes(
         session: "aiohttp.ClientSession",
@@ -953,6 +1073,15 @@ def run_server(args: argparse.Namespace) -> int:
             return default
         return str(v).strip().lower() not in ("0", "false", "no", "off")
 
+    def _parse_loras_field(fields: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = fields.get("loras")
+        if isinstance(raw, str) and raw.strip().startswith("["):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                pass
+        return comfy_workflows.normalize_loras(raw)
+
     async def handle_images_gen(
         request: "web.Request",
         session: "aiohttp.ClientSession",
@@ -963,33 +1092,47 @@ def run_server(args: argparse.Namespace) -> int:
             prompt = str(fields.get("prompt") or "").strip()
             if not prompt:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
+            family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
+            default_size = (896, 1152) if family == "illustrious" else (1024, 1024)
+            step_align = 8 if family == "illustrious" else 16
             w, h = comfy_workflows.parse_size(
                 fields.get("size"),
                 width=_opt_int(fields, "width"),
                 height=_opt_int(fields, "height"),
-                default=(1024, 1024),
-                step=16,
+                default=default_size,
+                step=step_align,
             )
             n = _opt_int(fields, "n", 1) or 1
-            steps = _opt_int(fields, "steps", 8) or 8
-            cfg_val = _opt_float(fields, "cfg", 1.0)
             seed = _opt_int(fields, "seed")
             neg = str(fields.get("negative_prompt") or "")
+            loras = _parse_loras_field(fields)
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", False)
 
-            wf, used_seed = comfy_workflows.build_krea2_t2i_workflow(
-                prompt,
-                width=w,
-                height=h,
-                batch_size=n,
-                steps=steps,
-                cfg=cfg_val,
-                seed=seed,
-                negative_prompt=neg,
-            )
+            if family == "chroma":
+                steps = _opt_int(fields, "steps", 26) or 26
+                cfg_val = _opt_float(fields, "cfg", 3.5)
+                wf, used_seed = comfy_workflows.build_chroma_t2i_workflow(
+                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
+                    seed=seed, negative_prompt=neg, loras=loras,
+                )
+            elif family == "illustrious":
+                steps = _opt_int(fields, "steps", 28) or 28
+                cfg_val = _opt_float(fields, "cfg", 5.5)
+                wf, used_seed = comfy_workflows.build_illustrious_t2i_workflow(
+                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
+                    seed=seed, negative_prompt=neg, loras=loras,
+                )
+            else:
+                steps = _opt_int(fields, "steps", 8) or 8
+                cfg_val = _opt_float(fields, "cfg", 1.0)
+                wf, used_seed = comfy_workflows.build_krea2_t2i_workflow(
+                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
+                    seed=seed, negative_prompt=neg, loras=loras,
+                )
+
             outputs = await comfy_execute_workflow(
-                session, wf, family="krea2", timeout_sec=300.0, free_vram=free_vram
+                session, wf, family=family, timeout_sec=360.0, free_vram=free_vram
             )
             data_items: list[dict[str, Any]] = []
             for desc in outputs:
@@ -1003,11 +1146,11 @@ def run_server(args: argparse.Namespace) -> int:
                     img_bytes = await comfy_fetch_output_bytes(session, desc)
                     item["b64_json"] = base64.b64encode(img_bytes).decode("ascii")
                 data_items.append(item)
-            log_access(request.method, request.path, "images_gen", 200, t0)
+            log_access(request.method, request.path, f"images_gen({family})", 200, t0)
             return web.json_response(
                 {
                     "created": int(time.time()),
-                    "model": str(fields.get("model") or "krea2-turbo"),
+                    "model": model_id,
                     "width": w,
                     "height": h,
                     "seed": used_seed,
@@ -1036,6 +1179,7 @@ def run_server(args: argparse.Namespace) -> int:
             if not prompt:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
 
+            family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
             img_bytes: Optional[bytes] = None
             img_fname = "input.png"
             if "image" in files:
@@ -1074,26 +1218,36 @@ def run_server(args: argparse.Namespace) -> int:
 
             default_denoise = 0.75 if uploaded_mask else 0.60
             denoise = _opt_float(fields, "denoise", default_denoise)
-            steps = _opt_int(fields, "steps", 8) or 8
-            cfg_val = _opt_float(fields, "cfg", 1.0)
             seed = _opt_int(fields, "seed")
             neg = str(fields.get("negative_prompt") or "")
+            loras = _parse_loras_field(fields)
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", False)
 
-            wf, used_seed = comfy_workflows.build_krea2_edit_workflow(
-                prompt,
-                uploaded_img,
-                mask_filename=uploaded_mask,
-                mask_from_alpha=mask_from_alpha,
-                denoise=denoise,
-                steps=steps,
-                cfg=cfg_val,
-                seed=seed,
-                negative_prompt=neg,
-            )
+            if family == "chroma":
+                steps = _opt_int(fields, "steps", 26) or 26
+                cfg_val = _opt_float(fields, "cfg", 3.5)
+                wf, used_seed = comfy_workflows.build_chroma_edit_workflow(
+                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
+                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
+                )
+            elif family == "illustrious":
+                steps = _opt_int(fields, "steps", 28) or 28
+                cfg_val = _opt_float(fields, "cfg", 5.5)
+                wf, used_seed = comfy_workflows.build_illustrious_edit_workflow(
+                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
+                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
+                )
+            else:
+                steps = _opt_int(fields, "steps", 8) or 8
+                cfg_val = _opt_float(fields, "cfg", 1.0)
+                wf, used_seed = comfy_workflows.build_krea2_edit_workflow(
+                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
+                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
+                )
+
             outputs = await comfy_execute_workflow(
-                session, wf, family="krea2", timeout_sec=300.0, free_vram=free_vram
+                session, wf, family=family, timeout_sec=360.0, free_vram=free_vram
             )
             data_items: list[dict[str, Any]] = []
             for desc in outputs:
@@ -1108,11 +1262,11 @@ def run_server(args: argparse.Namespace) -> int:
                     out_bytes = await comfy_fetch_output_bytes(session, desc)
                     item["b64_json"] = base64.b64encode(out_bytes).decode("ascii")
                 data_items.append(item)
-            log_access(request.method, request.path, "images_edit", 200, t0)
+            log_access(request.method, request.path, f"images_edit({family})", 200, t0)
             return web.json_response(
                 {
                     "created": int(time.time()),
-                    "model": str(fields.get("model") or "krea2-turbo"),
+                    "model": model_id,
                     "seed": used_seed,
                     "denoise": denoise,
                     "data": data_items,
@@ -1129,6 +1283,106 @@ def run_server(args: argparse.Namespace) -> int:
             log_access(request.method, request.path, "images_edit", 502, t0)
             return web.json_response({"error": {"message": str(exc)}}, status=502)
 
+    async def _run_t2i_then_wan_i2v(
+        session: "aiohttp.ClientSession",
+        job_id: str,
+        *,
+        prompt: str,
+        first_frame_prompt: str,
+        ff_family: str,
+        ff_model_id: str,
+        video_family: str,
+        precision: str,
+        fast: bool,
+        w: int,
+        h: int,
+        duration: float,
+        frames: Optional[int],
+        fps: int,
+        steps: Optional[int],
+        cfg_val: Optional[float],
+        seed: Optional[int],
+        neg: str,
+        loras: list[dict[str, Any]],
+        free_vram: bool,
+        job_record: Optional[dict[str, Any]] = None,
+    ) -> tuple[list[dict[str, str]], int, dict[str, Any]]:
+        """Two-stage T2I (~1MP keyframe) -> /free unload -> Wan 2.2 14B I2V under a single semaphore hold."""
+        kw, kh = comfy_workflows.keyframe_size_for_video(w, h)
+        kf_prompt = first_frame_prompt.strip() or prompt
+        if ff_family == "illustrious":
+            kf_wf, kf_seed = comfy_workflows.build_illustrious_t2i_workflow(
+                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
+            )
+        elif ff_family == "krea2":
+            kf_wf, kf_seed = comfy_workflows.build_krea2_t2i_workflow(
+                kf_prompt, width=kw, height=kh, seed=seed
+            )
+        else:
+            kf_wf, kf_seed = comfy_workflows.build_chroma_t2i_workflow(
+                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
+            )
+
+        tmp_name: Optional[str] = None
+        async with app["comfy_sem"]:
+            try:
+                if job_record is not None:
+                    job_record["phase"] = "generating_keyframe"
+                    job_record["first_frame_model"] = ff_model_id
+                kf_pid = await comfy_submit_workflow(session, kf_wf, family=ff_family)
+                kf_outs = await comfy_wait_prompt(session, kf_pid, timeout_sec=360.0)
+                kf_bytes = await comfy_fetch_output_bytes(session, kf_outs[0])
+
+                # Explicitly evict Step-1 T2I backbone & text encoder from VRAM+RAM before loading Wan 2.2 14B.
+                await comfy_free_memory(session, unload_models=True)
+                comfy_state["last_family"] = ""
+
+                tmp_name = await comfy_upload_image(session, kf_bytes, f"_tmp_t2v_{job_id}.png", prefix="_tmp_t2v")
+                wan_wf, used_seed, meta = comfy_workflows.build_wan22_video_workflow(
+                    prompt,
+                    image_filename=tmp_name,
+                    precision=precision,
+                    fast=fast,
+                    width=w,
+                    height=h,
+                    duration_sec=duration,
+                    frames=frames,
+                    fps=fps,
+                    steps=steps,
+                    cfg=cfg_val,
+                    seed=seed,
+                    negative_prompt=neg,
+                    loras=loras,
+                )
+                meta["pipeline"] = f"t2i({ff_model_id})->wan2.2({precision})"
+                meta["first_frame_model"] = ff_model_id
+                meta["first_frame_seed"] = kf_seed
+                if job_record is not None:
+                    job_record["phase"] = "generating_video"
+                    job_record["seed"] = used_seed
+                    job_record["meta"] = meta
+
+                vid_pid = await comfy_submit_workflow(session, wan_wf, family=video_family)
+                if job_record is not None:
+                    job_record["prompt_id"] = vid_pid
+                outputs = await comfy_wait_prompt(session, vid_pid, timeout_sec=1200.0)
+                if job_record is not None:
+                    job_record["status"] = "completed"
+                    job_record["phase"] = "completed"
+                    job_record["outputs"] = outputs
+                return outputs, used_seed, meta
+            except Exception as exc:  # noqa: BLE001
+                if job_record is not None:
+                    job_record["status"] = "failed"
+                    job_record["phase"] = "failed"
+                    job_record["error"] = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                raise
+            finally:
+                _cleanup_temp_comfy_input(tmp_name)
+                if free_vram:
+                    await comfy_free_memory(session, unload_models=True)
+                    comfy_state["last_family"] = ""
+
     async def handle_videos_gen(
         request: "web.Request",
         session: "aiohttp.ClientSession",
@@ -1139,6 +1393,9 @@ def run_server(args: argparse.Namespace) -> int:
             prompt = str(fields.get("prompt") or "").strip()
             if not prompt:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
+
+            family, model_id = resolve_video_backend(str(fields.get("model") or "auto"), active_comfy_packs)
+            is_wan = family in ("wan22_hq", "wan22_fp8")
 
             img_bytes: Optional[bytes] = None
             img_fname = "start.png"
@@ -1151,54 +1408,201 @@ def run_server(args: argparse.Namespace) -> int:
             if img_bytes:
                 uploaded_img = await comfy_upload_image(session, img_bytes, img_fname)
 
-            w, h = comfy_workflows.parse_size(
-                fields.get("size"),
-                width=_opt_int(fields, "width"),
-                height=_opt_int(fields, "height"),
-                default=(1280, 704),
-                step=64,
-                minimum=512,
-                maximum=1920,
-            )
             duration = _opt_float(fields, "duration", 5.0)
             frames = _opt_int(fields, "frames")
-            fps = _opt_int(fields, "fps", 24) or 24
             seed = _opt_int(fields, "seed")
-            strength = _opt_float(fields, "strength", 0.7)
-            v_cfg = _opt_float(fields, "video_cfg", 1.0)
-            a_cfg = _opt_float(fields, "audio_cfg", 1.0)
-            neg = str(fields.get("negative_prompt") or comfy_workflows.DEFAULT_LTX25_NEGATIVE)
-            video_vae = str(fields.get("video_vae") or comfy_workflows.DEFAULT_LTX25_VIDEO_VAE).strip()
+            neg = str(fields.get("negative_prompt") or "")
+            loras = _parse_loras_field(fields)
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", True)
             async_mode = _opt_bool(fields, "async", False)
-            model_label = str(fields.get("model") or "ltx-2.5")
 
-            wf, used_seed, meta = comfy_workflows.build_ltx25_video_workflow(
-                prompt,
-                image_filename=uploaded_img,
-                width=w,
-                height=h,
-                duration_sec=duration,
-                frames=frames,
-                fps=fps,
-                seed=seed,
-                strength=strength,
-                video_cfg=v_cfg,
-                audio_cfg=a_cfg,
-                negative_prompt=neg,
-                video_vae_name=video_vae,
-            )
+            # Wan 2.2 HQ (full FP16 I2V) without an input image automatically runs 2-stage T2I -> I2V!
+            if family == "wan22_hq" and not uploaded_img:
+                if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2")):
+                    return web.json_response(
+                        {
+                            "error": {
+                                "message": (
+                                    "wan2.2-hq requires a start image (image_b64/multipart) or an installed "
+                                    "T2I model pack (COMFYUI_PACKS=adult) for automatic T2I->I2V chaining"
+                                )
+                            }
+                        },
+                        status=400,
+                    )
+                w, h = comfy_workflows.parse_size(
+                    fields.get("size"),
+                    width=_opt_int(fields, "width"),
+                    height=_opt_int(fields, "height"),
+                    default=(832, 480),
+                    step=16,
+                    minimum=320,
+                    maximum=1280,
+                )
+                fps = _opt_int(fields, "fps", 16) or 16
+                fast = _opt_bool(fields, "fast", False)
+                steps = _opt_int(fields, "steps")
+                cfg_val = float(fields["cfg"]) if fields.get("cfg") not in (None, "") else None
+                style = str(fields.get("style") or "").strip().lower()
+                ff_req = str(fields.get("first_frame_model") or ("illustrious" if style == "anime" else "auto"))
+                ff_family, ff_model_id = resolve_image_backend(ff_req, active_comfy_packs)
+                ff_prompt = str(fields.get("first_frame_prompt") or "")
+
+                job_id = f"vid_{secrets.token_hex(8)}"
+                if async_mode:
+                    jobs: dict[str, dict[str, Any]] = app["video_jobs"]
+                    if len(jobs) > 200:
+                        for old_k in list(jobs.keys())[:50]:
+                            jobs.pop(old_k, None)
+                    rec: dict[str, Any] = {
+                        "kind": "pipeline",
+                        "status": "running",
+                        "phase": "queued",
+                        "model": model_id,
+                        "first_frame_model": ff_model_id,
+                        "seed": seed,
+                        "meta": {"mode": "t2i->i2v", "width": w, "height": h, "fps": fps, "fast": fast},
+                        "response_format": resp_fmt,
+                        "free_vram": free_vram,
+                        "created": int(time.time()),
+                        "freed": True,
+                    }
+                    jobs[job_id] = rec
+                    task = asyncio.create_task(
+                        _run_t2i_then_wan_i2v(
+                            session, job_id, prompt=prompt, first_frame_prompt=ff_prompt,
+                            ff_family=ff_family, ff_model_id=ff_model_id,
+                            video_family=family, precision="fp16", fast=fast,
+                            w=w, h=h, duration=duration, frames=frames, fps=fps,
+                            steps=steps, cfg_val=cfg_val, seed=seed, neg=neg, loras=loras,
+                            free_vram=free_vram, job_record=rec,
+                        )
+                    )
+                    def _on_bg_done(t: asyncio.Task[Any]) -> None:
+                        app["bg_tasks"].discard(t)
+                        if not t.cancelled():
+                            _ = t.exception()
+
+                    app["bg_tasks"].add(task)
+                    task.add_done_callback(_on_bg_done)
+                    log_access(request.method, request.path, "videos_gen(wan22_hq_pipeline_async)", 202, t0)
+                    return web.json_response(
+                        {
+                            "id": job_id,
+                            "status": "queued",
+                            "phase": "generating_keyframe",
+                            "poll_url": f"/v1/videos/generations/{job_id}",
+                            "model": model_id,
+                            "first_frame_model": ff_model_id,
+                            "width": w,
+                            "height": h,
+                            "fps": fps,
+                            "fast": fast,
+                        },
+                        status=202,
+                    )
+
+                outputs, used_seed, meta = await _run_t2i_then_wan_i2v(
+                    session, job_id, prompt=prompt, first_frame_prompt=ff_prompt,
+                    ff_family=ff_family, ff_model_id=ff_model_id,
+                    video_family=family, precision="fp16", fast=fast,
+                    w=w, h=h, duration=duration, frames=frames, fps=fps,
+                    steps=steps, cfg_val=cfg_val, seed=seed, neg=neg, loras=loras,
+                    free_vram=free_vram,
+                )
+                data_items: list[dict[str, Any]] = []
+                for desc in outputs:
+                    item: dict[str, Any] = {
+                        "filename": desc["filename"],
+                        "subfolder": desc.get("subfolder", ""),
+                        "mime_type": "video/mp4",
+                        "url": _output_view_url(request, desc),
+                        "seed": used_seed,
+                        **meta,
+                    }
+                    if resp_fmt != "url":
+                        vid_bytes = await comfy_fetch_output_bytes(session, desc)
+                        item["b64_json"] = base64.b64encode(vid_bytes).decode("ascii")
+                    data_items.append(item)
+                log_access(request.method, request.path, "videos_gen(wan22_hq_pipeline)", 200, t0)
+                return web.json_response(
+                    {"created": int(time.time()), "model": model_id, "seed": used_seed, **meta, "data": data_items},
+                    status=200,
+                )
+
+            if is_wan:
+                w, h = comfy_workflows.parse_size(
+                    fields.get("size"),
+                    width=_opt_int(fields, "width"),
+                    height=_opt_int(fields, "height"),
+                    default=(832, 480),
+                    step=16,
+                    minimum=320,
+                    maximum=1280,
+                )
+                fps = _opt_int(fields, "fps", 16) or 16
+                fast = _opt_bool(fields, "fast", False)
+                steps = _opt_int(fields, "steps")
+                cfg_val = float(fields["cfg"]) if fields.get("cfg") not in (None, "") else None
+                precision = "fp8" if family == "wan22_fp8" else "fp16"
+                wf, used_seed, meta = comfy_workflows.build_wan22_video_workflow(
+                    prompt,
+                    image_filename=uploaded_img,
+                    precision=precision,
+                    fast=fast,
+                    width=w,
+                    height=h,
+                    duration_sec=duration,
+                    frames=frames,
+                    fps=fps,
+                    steps=steps,
+                    cfg=cfg_val,
+                    seed=seed,
+                    negative_prompt=neg,
+                    loras=loras,
+                )
+            else:
+                w, h = comfy_workflows.parse_size(
+                    fields.get("size"),
+                    width=_opt_int(fields, "width"),
+                    height=_opt_int(fields, "height"),
+                    default=(1280, 704),
+                    step=64,
+                    minimum=512,
+                    maximum=1920,
+                )
+                fps = _opt_int(fields, "fps", 24) or 24
+                strength = _opt_float(fields, "strength", 0.7)
+                v_cfg = _opt_float(fields, "video_cfg", 1.0)
+                a_cfg = _opt_float(fields, "audio_cfg", 1.0)
+                video_vae = str(fields.get("video_vae") or comfy_workflows.DEFAULT_LTX25_VIDEO_VAE).strip()
+                wf, used_seed, meta = comfy_workflows.build_ltx25_video_workflow(
+                    prompt,
+                    image_filename=uploaded_img,
+                    width=w,
+                    height=h,
+                    duration_sec=duration,
+                    frames=frames,
+                    fps=fps,
+                    seed=seed,
+                    strength=strength,
+                    video_cfg=v_cfg,
+                    audio_cfg=a_cfg,
+                    negative_prompt=neg or comfy_workflows.DEFAULT_LTX25_NEGATIVE,
+                    video_vae_name=video_vae,
+                )
+
             if async_mode:
-                # Non-blocking submit + short poll avoids Cloudflare's ~100s HTTP 524 origin timeout.
                 async with app["comfy_sem"]:
-                    prompt_id = await comfy_submit_workflow(session, wf, family="ltx25")
-                jobs: dict[str, dict[str, Any]] = app["video_jobs"]
+                    prompt_id = await comfy_submit_workflow(session, wf, family=family)
+                jobs = app["video_jobs"]
                 if len(jobs) > 200:
                     for old_k in list(jobs.keys())[:50]:
                         jobs.pop(old_k, None)
                 jobs[prompt_id] = {
-                    "model": model_label,
+                    "kind": "direct",
+                    "model": model_id,
                     "seed": used_seed,
                     "meta": meta,
                     "response_format": resp_fmt,
@@ -1206,13 +1610,13 @@ def run_server(args: argparse.Namespace) -> int:
                     "created": int(time.time()),
                     "freed": False,
                 }
-                log_access(request.method, request.path, "videos_gen(async)", 202, t0)
+                log_access(request.method, request.path, f"videos_gen({family}_async)", 202, t0)
                 return web.json_response(
                     {
                         "id": prompt_id,
                         "status": "queued",
                         "poll_url": f"/v1/videos/generations/{prompt_id}",
-                        "model": model_label,
+                        "model": model_id,
                         "seed": used_seed,
                         **meta,
                     },
@@ -1220,11 +1624,11 @@ def run_server(args: argparse.Namespace) -> int:
                 )
 
             outputs = await comfy_execute_workflow(
-                session, wf, family="ltx25", timeout_sec=900.0, free_vram=free_vram
+                session, wf, family=family, timeout_sec=1200.0, free_vram=free_vram
             )
-            data_items: list[dict[str, Any]] = []
+            data_items = []
             for desc in outputs:
-                item: dict[str, Any] = {
+                item = {
                     "filename": desc["filename"],
                     "subfolder": desc.get("subfolder", ""),
                     "mime_type": "video/mp4",
@@ -1236,11 +1640,11 @@ def run_server(args: argparse.Namespace) -> int:
                     vid_bytes = await comfy_fetch_output_bytes(session, desc)
                     item["b64_json"] = base64.b64encode(vid_bytes).decode("ascii")
                 data_items.append(item)
-            log_access(request.method, request.path, "videos_gen", 200, t0)
+            log_access(request.method, request.path, f"videos_gen({family})", 200, t0)
             return web.json_response(
                 {
                     "created": int(time.time()),
-                    "model": model_label,
+                    "model": model_id,
                     "seed": used_seed,
                     **meta,
                     "data": data_items,
@@ -1273,39 +1677,67 @@ def run_server(args: argparse.Namespace) -> int:
             or str(job_meta.get("response_format") or "b64_json")
         )
         try:
-            st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
-            if st != 200 or not isinstance(hdata, dict) or prompt_id not in hdata:
-                return web.json_response(
-                    {
-                        "id": prompt_id,
-                        "status": "running",
-                        "model": job_meta.get("model", "ltx-2.5"),
-                        "seed": job_meta.get("seed"),
-                        **(job_meta.get("meta") or {}),
-                    },
-                    status=200,
-                )
-            entry = hdata[prompt_id]
-            status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
-            if str(status_obj.get("status_str") or "").lower() == "error":
-                msgs = status_obj.get("messages") or []
-                return web.json_response(
-                    {
-                        "id": prompt_id,
-                        "status": "failed",
-                        "error": {"message": f"ComfyUI execution error: {json.dumps(msgs, ensure_ascii=False)[:500]}"},
-                    },
-                    status=200,
-                )
-            outputs = comfy_workflows.extract_history_outputs(entry)
-            if not outputs and not bool(status_obj.get("completed")):
-                return web.json_response({"id": prompt_id, "status": "running"}, status=200)
+            # Handle 2-stage pipeline jobs (T2I -> Wan 2.2 I2V FP16)
+            if job_meta.get("kind") == "pipeline":
+                pstatus = str(job_meta.get("status") or "running")
+                if pstatus == "failed":
+                    return web.json_response(
+                        {
+                            "id": prompt_id,
+                            "status": "failed",
+                            "phase": job_meta.get("phase", "failed"),
+                            "error": {"message": str(job_meta.get("error") or "pipeline failed")},
+                        },
+                        status=200,
+                    )
+                if pstatus != "completed":
+                    return web.json_response(
+                        {
+                            "id": prompt_id,
+                            "status": "running",
+                            "phase": job_meta.get("phase", "running"),
+                            "model": job_meta.get("model", "wan2.2-hq"),
+                            "first_frame_model": job_meta.get("first_frame_model"),
+                            "seed": job_meta.get("seed"),
+                            **(job_meta.get("meta") or {}),
+                        },
+                        status=200,
+                    )
+                outputs = job_meta.get("outputs") or []
+            else:
+                st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
+                if st != 200 or not isinstance(hdata, dict) or prompt_id not in hdata:
+                    return web.json_response(
+                        {
+                            "id": prompt_id,
+                            "status": "running",
+                            "model": job_meta.get("model", "ltx-2.5"),
+                            "seed": job_meta.get("seed"),
+                            **(job_meta.get("meta") or {}),
+                        },
+                        status=200,
+                    )
+                entry = hdata[prompt_id]
+                status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+                if str(status_obj.get("status_str") or "").lower() == "error":
+                    msgs = status_obj.get("messages") or []
+                    return web.json_response(
+                        {
+                            "id": prompt_id,
+                            "status": "failed",
+                            "error": {"message": f"ComfyUI execution error: {json.dumps(msgs, ensure_ascii=False)[:500]}"},
+                        },
+                        status=200,
+                    )
+                outputs = comfy_workflows.extract_history_outputs(entry)
+                if not outputs and not bool(status_obj.get("completed")):
+                    return web.json_response({"id": prompt_id, "status": "running"}, status=200)
 
-            if job_meta.get("free_vram", True) and not job_meta.get("freed"):
-                await comfy_free_memory(session, unload_models=True)
-                comfy_state["last_family"] = ""
-                if prompt_id in jobs:
-                    jobs[prompt_id]["freed"] = True
+                if job_meta.get("free_vram", True) and not job_meta.get("freed"):
+                    await comfy_free_memory(session, unload_models=True)
+                    comfy_state["last_family"] = ""
+                    if prompt_id in jobs:
+                        jobs[prompt_id]["freed"] = True
 
             data_items: list[dict[str, Any]] = []
             for desc in outputs:
@@ -1385,11 +1817,13 @@ def run_server(args: argparse.Namespace) -> int:
                 log_access(method, path, "health", status_code, t0)
             return web.json_response(payload, status=status_code)
 
-        if route in ("models", "embed", "rerank", "images_gen", "images_edit", "videos_gen", "videos_poll"):
+        if route in ("models", "loras_list", "embed", "rerank", "images_gen", "images_edit", "videos_gen", "videos_poll"):
             if not check_auth(request.headers, expected_key):
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
 
+        if route == "loras_list":
+            return await handle_loras_list(request, session, t0)
         if route == "images_gen":
             return await handle_images_gen(request, session, t0)
         if route == "images_edit":
@@ -1536,10 +1970,15 @@ def run_server(args: argparse.Namespace) -> int:
             timeout=timeout,
             auto_decompress=False,
         )
-        app["comfy_sem"] = asyncio.Semaphore(2)
+        app["comfy_sem"] = asyncio.Semaphore(1)
         app["video_jobs"] = {}
+        app["bg_tasks"] = set()
 
     async def on_cleanup(app: "web.Application") -> None:
+        _cancel_idle_unload()
+        for t in list(app.get("bg_tasks") or ()):
+            if not t.done():
+                t.cancel()
         client = app.get("http_client")
         if client is not None:
             await client.close()
@@ -1775,6 +2214,18 @@ def run_self_test() -> int:
     assert h_status2 == 200
     assert "rag" not in h_payload2
     assert h_payload2["comfyui"] == {"enabled": True, "ok": True, "packs": "krea2"}
+
+    # Plan B (Adult Max-Quality) pack expansion & backend routing checks
+    assert resolve_route("GET", "/v1/loras", rag_enabled=False, comfy_enabled=True) == ("loras_list", "/v1/loras")
+    assert _comfy_model_ids_for_packs("adult") == ["chroma1-hd", "wai-illustrious", "wan2.2-hq"]
+    assert _comfy_model_ids_for_packs("adult_fp8") == ["chroma1-hd", "wai-illustrious", "wan2.2-fp8"]
+    assert _comfy_model_ids_for_packs("adult_img") == ["chroma1-hd", "wai-illustrious"]
+    assert resolve_image_backend("auto", _expand_comfy_packs("adult")) == ("chroma", "chroma1-hd")
+    assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("illustrious", "wai-illustrious")
+    assert resolve_image_backend("auto", _expand_comfy_packs("all")) == ("krea2", "krea2-turbo")
+    assert resolve_video_backend("auto", _expand_comfy_packs("adult")) == ("wan22_hq", "wan2.2-hq")
+    assert resolve_video_backend("auto", _expand_comfy_packs("adult_fp8")) == ("wan22_fp8", "wan2.2-fp8")
+    assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25", "ltx-2.5")
 
     print("RAG_GATEWAY_SELF_TEST_OK")
     return 0

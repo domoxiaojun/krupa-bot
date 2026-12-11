@@ -134,18 +134,29 @@ docker compose logs -f g4bot
 
 ---
 
-## 5.5 方案 A（同域 ComfyUI 共卡 + OpenAI 媒体接口 + 跨 Agent Skill & MCP）
+## 5.5 方案 A（官方）与方案 B（成人无审查画质满血）+ 跨 Agent Skill & MCP
 
-单张 Colab G4（95.6 GiB VRAM）支持在 TG Bot「🎛 模型」一键在 **纯推理满血（`jesdga` MXFP8 + RAG）** 与 **方案 A 全开（`jesdga` NVFP4 34.4G + 精简 Q6_K RAG ~7.5G + ComfyUI 45G 池）** 之间在线热重启切换，无需重抢机器、无需额外域名：
+单张 Colab G4（94.97 GiB RTX PRO 6000）支持在 TG Bot「🎛 模型」一键在 **三套黄金方案** 间在线热重启切换，无需重抢机器、无需额外域名：
 
-- **显存与安全硬隔离**：Basalt 自动启用 `vram-reserve-mib: 28672`、`ram-reserve-mib: 20480`、`--vision dynamic`、`--max-running 4`；ComfyUI 启用 `--reserve-vram 6` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（严禁 `--highvram`）；Web UI（`/` 与 `/ws`）复用原域名并强制走 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`（或独立 `COMFYUI_KEY`）。
-- **免改 `.env` 配置 HuggingFace Token**：`Lightricks/LTX-2.5` 为 HF gated 仓库，在 TG 私聊发送 `/hf`（或点「🎛 模型 → 🤗 登录 HuggingFace」）即可完成 Token 校验与 LTX-2.5 权限实测；如暂不想配 Token，可在「🎛 模型」先选 `ComfyUI: 仅 Krea2` 零门槛生图/改图。
-- **同域 OpenAI 兼容媒体接口**（严格 `Bearer` / `x-api-key` 鉴权，自动合并 `krea2-turbo` / `ltx-2.5` 至 `/v1/models`）：
-  - `POST https://<域名>/v1/images/generations`（Krea-2 Turbo BF16 文生图）
-  - `POST https://<域名>/v1/images/edits`（Krea-2 图生图 / 透明 Alpha 或灰度蒙版局部重绘，支持 `multipart/form-data` 与 JSON `image_b64`）
-  - `POST https://<域名>/v1/videos/generations`（LTX-2.5 INT8 T2V/I2V + 同步音频 + `VAEDecodeTiled`，支持 `"async": true` 返回 `202` + `GET /v1/videos/generations/{id}` 短轮询绕开 Cloudflare 100s 524 超时；Krea-2 ↔ LTX-2.5 切换自动卸载旧模型族）
+1. **🔥 方案 B · 成人无审查画质满血（推荐高质量写实 / 二次元 / 视频，免 HF 授权）**
+   - `qwen4`（`jesdga` NVFP4 34.4G + `nvfp4` KV，100% 10,240 专家常驻 GPU + 1.5M+ 上下文）让步至 `vram-reserve-mib: 43008`（42 GiB 保底）+ `max-running 2` + `RAG 关`（可按需手动重开）；
+   - ComfyUI 全部生成主干采用 **100% 原生 16-bit 零量化损失满血权重**（`COMFYUI_PACKS=adult`，~90.2 GiB，整盘留 37 GiB 黄金余量）：
+     - **`chroma1-hd`**：`Comfy-Org/Chroma1-HD` 满血 BF16（写实摄影与长自然语言遵循度旗舰）；
+     - **`wai-illustrious`**：`WAI-Nsfw-Illustrious-15` 满血 FP16（二次元 / 动漫写实旗舰 + 全功能 `LoraLoader`）；
+     - **`wan2.2-hq`**：`Wan 2.2 14B MoE` 满血 FP16 High/Low 双专家 I2V（默认 20 步 CFG 3.5 满血画质，`fast=true` 切 4 步 LightX2V 极速；无输入图时网关自动两段式 `Chroma/Illustrious 1MP 首帧 → 卸载显存 → Wan 2.2 FP16 I2V`）；可选 `adult_fp8` 含原生 T2V+I2V 双全 FP8；
+     - 支持通过 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"` 预拉取自定义社区 LoRA，以及 `GET /v1/loras` 动态发现。
+2. **⚡ 方案 A · 官方音视频全开**
+   - `jesdga` NVFP4 + `nvfp4` KV + `vram-reserve-mib: 28672`（100% 10,240 专家 + 4M KV 池）+ 精简 Q6_K RAG 常驻 + ComfyUI（`krea2-turbo` BF16 + `ltx-2.5` INT8 音视频同步，最高 20 秒 / 481 帧；`Lightricks/LTX-2.5` 需 `/hf` 登录授权）。
+3. **⚡ 纯推理满血**
+   - `jesdga` MXFP8 (61.9G) + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）。
+- **显存与安全硬隔离**：ComfyUI 视频跑完立刻 `/free unload_models=true` 释放显存，图片空闲 60 秒自动卸载回 177 GiB 主机内存；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。
+- **同域 OpenAI 兼容媒体接口**（严格 `Bearer` / `x-api-key` 鉴权，自动合并当前方案模型至 `/v1/models`）：
+  - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `chroma1-hd` / `wai-illustrious` / `krea2-turbo`，支持 `loras`、`size` 比例预设）
+  - `POST https://<域名>/v1/images/edits`（支持 `multipart/form-data` 与 JSON `image_b64`，透明 Alpha / 灰度蒙版自动识别）
+  - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `wan2.2-fp8` / `ltx-2.5`，支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
+  - `GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`
 - **跨全 Agent 通用 Skill + MCP Server**（见 [comfy-media-skill/](./comfy-media-skill/)）：
-  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`（镜像在 `skill/scripts/comfy_media.py`），既是 CLI 又是标准 **MCP stdio Server**，生图/改图落盘并内联回传 `image` base64 块供视觉模型看图自检闭环。
+  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`，既是 CLI 又是标准 **MCP stdio Server**（7 个工具，新增 `comfy_list_loras` 与多段尾帧无损无缝长视频续写 `comfy_extend_video`）。
   - 安装全局 Skill 到本机（Pi / Claude Code / Codex / OpenCode 自动发现）：
     ```bash
     mkdir -p ~/.agents/skills/comfy-media

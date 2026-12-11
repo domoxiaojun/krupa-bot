@@ -1605,23 +1605,30 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 
 	compareBlock := strings.Join([]string{
 		"<b>📚 常用搭配说明（选完后点「热重启生效」即可在线切换）</b>",
-		"• <b>⚡ 方案A全开</b>：Official NVFP4 · jesdga (34.4G) + RAG Q6_K 常驻 (~7.5G) + ComfyUI (Krea2+LTX2.5, 45G池)，CF/SSH 同域复用",
-		"• <b>⚡ 纯推理满血</b>：Official MXFP8 · jesdga (61.9G) + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）",
-		"• <b>自由按需组合</b>：可切 Unbound 权重；ComfyUI 可选 <code>all / krea2 / ltx25 / none</code>；KV 可选 <code>int8 / fp16 / nvfp4</code>",
+		"• <b>🔥 方案B成人满血</b>：Official NVFP4 (34.4G, nvfp4 KV, 42G预留) + <b>Chroma1-HD 满血BF16</b>(写实) + <b>WAI-Illustrious v15 FP16</b>(二次元) + <b>Wan 2.2 14B 满血FP16</b>(视频，免HF授权)",
+		"• <b>⚡ 方案A官方全开</b>：Official NVFP4 (34.4G, nvfp4 KV) + RAG Q6_K + ComfyUI (Krea2+LTX2.5 音视频，LTX-2.5 需 /hf 授权)",
+		"• <b>⚡ 纯推理满血</b>：Official MXFP8 (61.9G) + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）",
 	}, "\n")
 	b.WriteString(tgapi.QuoteBlock(compareBlock) + "\n")
 
 	var presetRows [][]tgapi.InlineKeyboardButton
-	planABtn := tgapi.InlineKeyboardButton{Text: "⚡ 方案A全开(NVFP4+RAG+生图)", CallbackData: "combo:plan_a", Style: "primary"}
+	planBBtn := tgapi.InlineKeyboardButton{Text: "🔥 方案B成人满血(Chroma+二次元+Wan2.2)", CallbackData: "combo:plan_b_adult", Style: "primary"}
+	planABtn := tgapi.InlineKeyboardButton{Text: "⚡ 方案A官方(NVFP4+RAG+Krea2+LTX)", CallbackData: "combo:plan_a"}
 	pureBtn := tgapi.InlineKeyboardButton{Text: "⚡ 纯推理满血(MXFP8+RAG)", CallbackData: "combo:pure_mxfp8"}
-	if comfyOn && !config.IsMXFP8Model(snap.ModelName, snap.ModelHFRepo) && ragOn {
-		planABtn.Text = "✅ 方案A全开(NVFP4+RAG+生图)"
+	if comfyOn && !config.IsMXFP8Model(snap.ModelName, snap.ModelHFRepo) && (comfyPacks == "adult" || comfyPacks == "adult_fp8") {
+		planBBtn.Text = "✅ 方案B成人满血(Chroma+二次元+Wan2.2)"
+		planBBtn.Style = "success"
+	} else if comfyOn && !config.IsMXFP8Model(snap.ModelName, snap.ModelHFRepo) && ragOn && (comfyPacks == "all" || comfyPacks == "krea2" || comfyPacks == "ltx25") {
+		planABtn.Text = "✅ 方案A官方(NVFP4+RAG+Krea2+LTX)"
 		planABtn.Style = "success"
 	} else if !comfyOn && st.ModelPreset == "official-mxfp8" && ragOn {
 		pureBtn.Text = "✅ 纯推理满血(MXFP8+RAG)"
 		pureBtn.Style = "success"
 	}
-	presetRows = append(presetRows, []tgapi.InlineKeyboardButton{planABtn, pureBtn})
+	presetRows = append(presetRows,
+		[]tgapi.InlineKeyboardButton{planBBtn},
+		[]tgapi.InlineKeyboardButton{planABtn, pureBtn},
+	)
 
 	for i := 0; i < len(config.BuiltinModelPresets); i += 2 {
 		var row []tgapi.InlineKeyboardButton
@@ -1660,28 +1667,41 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	presetRows = append(presetRows, []tgapi.InlineKeyboardButton{ragOnBtn, ragOffBtn})
 
 	comfyOffBtn := tgapi.InlineKeyboardButton{Text: "ComfyUI: 关闭", CallbackData: "comfy:set:off"}
-	comfyAllBtn := tgapi.InlineKeyboardButton{Text: "ComfyUI: 全套(图+视频)", CallbackData: "comfy:set:all"}
-	comfyKreaBtn := tgapi.InlineKeyboardButton{Text: "ComfyUI: 仅 Krea2", CallbackData: "comfy:set:krea2"}
-	comfyLtxBtn := tgapi.InlineKeyboardButton{Text: "ComfyUI: 仅 LTX2.5", CallbackData: "comfy:set:ltx25"}
+	comfyAdultBtn := tgapi.InlineKeyboardButton{Text: "成人满血(Wan2.2 FP16)", CallbackData: "comfy:set:adult"}
+	comfyAdultFP8Btn := tgapi.InlineKeyboardButton{Text: "成人FP8(T2V+I2V)", CallbackData: "comfy:set:adult_fp8"}
+	comfyAdultImgBtn := tgapi.InlineKeyboardButton{Text: "仅成人双生图", CallbackData: "comfy:set:adult_img"}
+	comfyAllBtn := tgapi.InlineKeyboardButton{Text: "官方全套(Krea2+LTX)", CallbackData: "comfy:set:all"}
+	comfyKreaBtn := tgapi.InlineKeyboardButton{Text: "仅 Krea2", CallbackData: "comfy:set:krea2"}
+	comfyLtxBtn := tgapi.InlineKeyboardButton{Text: "仅 LTX2.5", CallbackData: "comfy:set:ltx25"}
 	if !comfyOn {
 		comfyOffBtn.Text = "✅ " + comfyOffBtn.Text
 		comfyOffBtn.Style = "success"
 	} else {
 		switch comfyPacks {
+		case "adult":
+			comfyAdultBtn.Text = "✅ " + comfyAdultBtn.Text
+			comfyAdultBtn.Style = "success"
+		case "adult_fp8":
+			comfyAdultFP8Btn.Text = "✅ " + comfyAdultFP8Btn.Text
+			comfyAdultFP8Btn.Style = "success"
+		case "adult_img":
+			comfyAdultImgBtn.Text = "✅ " + comfyAdultImgBtn.Text
+			comfyAdultImgBtn.Style = "success"
 		case "krea2":
 			comfyKreaBtn.Text = "✅ " + comfyKreaBtn.Text
 			comfyKreaBtn.Style = "success"
 		case "ltx25":
 			comfyLtxBtn.Text = "✅ " + comfyLtxBtn.Text
 			comfyLtxBtn.Style = "success"
-		default:
+		case "all":
 			comfyAllBtn.Text = "✅ " + comfyAllBtn.Text
 			comfyAllBtn.Style = "success"
 		}
 	}
 	presetRows = append(presetRows,
-		[]tgapi.InlineKeyboardButton{comfyOffBtn, comfyAllBtn},
-		[]tgapi.InlineKeyboardButton{comfyKreaBtn, comfyLtxBtn},
+		[]tgapi.InlineKeyboardButton{comfyAdultBtn, comfyAdultFP8Btn},
+		[]tgapi.InlineKeyboardButton{comfyAdultImgBtn, comfyOffBtn},
+		[]tgapi.InlineKeyboardButton{comfyAllBtn, comfyKreaBtn, comfyLtxBtn},
 	)
 
 	hfBtnLabel := "🤗 登录 HuggingFace (LTX-2.5)"

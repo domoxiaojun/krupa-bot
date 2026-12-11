@@ -193,7 +193,10 @@ if env_path.is_file():
             v = v[1:-1]
         vals[k] = v
 
-passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE", "AUTO_PRUNE_INACTIVE_MODELS"}
+passthrough_exact = {
+    "BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE", "AUTO_PRUNE_INACTIVE_MODELS",
+    "COMFYUI_EXTRA_LORAS", "COMFYUI_IDLE_UNLOAD_SEC",
+}
 passthrough_prefixes = ("BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
 lines = []

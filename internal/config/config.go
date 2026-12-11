@@ -158,20 +158,53 @@ func NormalizeComfyUIEnabled(raw string) (string, bool) {
 	return NormalizeRAGEnabled(raw)
 }
 
-// NormalizeComfyUIPacks validates supported ComfyUI model pack selectors.
+// NormalizeComfyUIPacks validates supported ComfyUI model pack selectors (Plan A + Plan B Adult).
 func NormalizeComfyUIPacks(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
 	case "all", "krea2,ltx25", "ltx25,krea2":
 		return "all", true
-	case "krea2":
-		return "krea2", true
-	case "ltx25":
-		return "ltx25", true
-	case "none":
-		return "none", true
-	default:
+	case "adult", "adult_fp8", "adult_img", "krea2", "ltx25", "chroma", "illustrious", "wan22_hq", "wan22_fp8", "none":
+		return norm, true
+	}
+	if !strings.Contains(norm, ",") {
 		return "", false
 	}
+	allowed := map[string]bool{
+		"all": true, "adult": true, "adult_fp8": true, "adult_img": true,
+		"krea2": true, "ltx25": true, "chroma": true, "illustrious": true,
+		"wan22_hq": true, "wan22_fp8": true, "none": true,
+	}
+	var parts []string
+	seen := map[string]bool{}
+	for _, p := range strings.Split(norm, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if !allowed[p] {
+			return "", false
+		}
+		if !seen[p] {
+			seen[p] = true
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, ","), true
+}
+
+// ComfyUIPacksHasHeavyVideo reports whether active ComfyUI packs include full FP16 Wan 2.2 14B (`adult` or `wan22_hq`).
+func ComfyUIPacksHasHeavyVideo(raw string) bool {
+	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
+		p = strings.TrimSpace(p)
+		if p == "adult" || p == "wan22_hq" {
+			return true
+		}
+	}
+	return false
 }
 
 // LookupPreset returns a preset by ID if found.
@@ -481,9 +514,12 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	if drafter == "" {
 		drafter = "dflash2"
 	}
+	heavyVideo := comfyOn && ComfyUIPacksHasHeavyVideo(e.ComfyUIPacks)
 	maxRun := strings.TrimSpace(e.BasaltMaxRunning)
 	if maxRun == "" {
-		if comfyOn {
+		if heavyVideo {
+			maxRun = "2"
+		} else if comfyOn {
 			maxRun = "4"
 		} else {
 			maxRun = "16"
@@ -492,7 +528,11 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	defConv := "65536"
 	defCkpt := "32768"
 	defVision := "0"
-	if comfyOn {
+	if heavyVideo {
+		defConv = "16384"
+		defCkpt = "12288"
+		defVision = "dynamic"
+	} else if comfyOn {
 		defConv = "24576"
 		defCkpt = "16384"
 		defVision = "dynamic"
@@ -530,13 +570,19 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	if comfyOn {
 		vramRes := strings.TrimSpace(e.BasaltVRAMReserveMiB)
 		if vramRes == "" || vramRes == "0" {
-			if ragOn {
+			if heavyVideo {
+				if ragOn {
+					vramRes = "36864"
+				} else {
+					vramRes = "43008"
+				}
+			} else if ragOn {
 				vramRes = "28672"
 			} else {
 				vramRes = "32768"
 			}
 		}
-		parts = append(parts, formatPoolMiB(vramRes, "28672", "VRAM预留"))
+		parts = append(parts, formatPoolMiB(vramRes, vramRes, "VRAM预留"))
 	}
 	parts = append(parts, ragTag)
 	if comfyOn {

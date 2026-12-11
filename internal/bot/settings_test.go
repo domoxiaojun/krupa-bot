@@ -411,3 +411,50 @@ func TestComboAndComfyUICallbackAutoSwitchGuards(t *testing.T) {
 		t.Fatalf("expected combo:pure_mxfp8 state, got %+v", st)
 	}
 }
+
+func TestPlanBAdultComboAndPacksValidation(t *testing.T) {
+	dir := t.TempDir()
+	st, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	cfg := &config.Config{
+		WorkDir:      dir,
+		AllowedUsers: map[int64]bool{1001: true},
+	}
+	b := New(cfg, st, nil, colab.NewManager(cfg, st))
+
+	// Verify NormalizeComfyUIPacks accepts Plan B packs & combinations and rejects garbage.
+	for _, valid := range []string{"adult", "adult_fp8", "adult_img", "chroma", "illustrious", "wan22_hq", "wan22_fp8", "chroma,illustrious"} {
+		if got, ok := config.NormalizeComfyUIPacks(valid); !ok || got != valid {
+			t.Fatalf("NormalizeComfyUIPacks(%q) = (%q, %v), want (%q, true)", valid, got, ok, valid)
+		}
+	}
+	if _, ok := config.NormalizeComfyUIPacks("not_a_real_pack"); ok {
+		t.Fatal("expected unknown pack to be rejected")
+	}
+
+	// Simulate combo:plan_b_adult state transition and verify EngineFeaturesSummary reflects heavy-video VRAM reserve.
+	if err := b.updateSettings(func(d *config.BotStateData) {
+		d.ModelPreset = "official-nvfp4"
+		d.ModelPresetSelected = true
+		d.KVDtype = "nvfp4"
+		d.RAGEnabled = "0"
+		d.ComfyUIEnabled = "1"
+		d.ComfyUIPacks = "adult"
+	}); err != nil {
+		t.Fatalf("updateSettings: %v", err)
+	}
+	eff := config.EffectiveEnv{
+		BasaltKVCache:   "nvfp4",
+		LlamaRAGEnabled: "0",
+		ComfyUIEnabled:  "1",
+		ComfyUIPacks:    "adult",
+	}
+	sum := eff.EngineFeaturesSummary()
+	for _, want := range []string{"nvfp4 KV", "max-running 2", "--vision dynamic", "42G VRAM预留", "RAG 关", "ComfyUI(adult)"} {
+		if !strings.Contains(sum, want) {
+			t.Fatalf("EngineFeaturesSummary() = %q, missing %q", sum, want)
+		}
+	}
+}

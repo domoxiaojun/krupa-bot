@@ -24,6 +24,8 @@ import json
 import mimetypes
 import os
 import secrets
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -34,7 +36,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 SERVER_NAME = "comfy-media"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "2.0.0"
 DEFAULT_OUTPUT_DIR = "comfy_outputs"
 
 
@@ -274,55 +276,68 @@ class ComfyMediaClient:
             "models": [m.get("id") for m in (models.get("data") or []) if isinstance(m, dict)],
         }
 
+    def list_loras(self) -> dict[str, Any]:
+        res = _http_json("GET", f"{self.base_url}/v1/loras", api_key=self.api_key, timeout=15.0)
+        return {"base_url": self.base_url, "loras": list(res.get("data") or [])}
+
     def generate_image(
         self,
         prompt: str,
         *,
-        size: str = "1024x1024",
+        model: str = "auto",
+        size: Optional[str] = None,
         width: Optional[int] = None,
         height: Optional[int] = None,
-        steps: int = 8,
-        cfg: float = 1.0,
+        steps: Optional[int] = None,
+        cfg: Optional[float] = None,
         seed: Optional[int] = None,
         n: int = 1,
         negative_prompt: str = "",
+        loras: Optional[list[Any]] = None,
         output_path: Optional[str] = None,
         free_vram: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "model": "krea2-turbo",
+            "model": model or "auto",
             "prompt": prompt,
-            "size": size,
-            "steps": steps,
-            "cfg": cfg,
             "n": n,
             "response_format": "b64_json",
             "free_vram": free_vram,
         }
+        if size:
+            payload["size"] = size
         if width is not None:
             payload["width"] = width
         if height is not None:
             payload["height"] = height
+        if steps is not None:
+            payload["steps"] = steps
+        if cfg is not None:
+            payload["cfg"] = cfg
         if seed is not None and seed >= 0:
             payload["seed"] = seed
         if negative_prompt:
             payload["negative_prompt"] = negative_prompt
+        if loras:
+            payload["loras"] = loras
 
         res = _http_json(
             "POST",
             f"{self.base_url}/v1/images/generations",
             api_key=self.api_key,
             payload=payload,
-            timeout=330.0,
+            timeout=390.0,
         )
         items = res.get("data") or []
+        used_model = str(res.get("model") or model or "image")
+        prefix = used_model.replace(".", "_").replace("-", "_")
         saved: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
             b64 = str(item.get("b64_json") or "")
             if not b64:
                 continue
             raw = base64.b64decode(b64)
-            dst = _resolve_output_path(output_path, prefix="krea2", ext="png", index=idx, total=len(items))
+            dst = _resolve_output_path(output_path, prefix=prefix, ext="png", index=idx, total=len(items))
             dst.write_bytes(raw)
             saved.append(
                 {
@@ -335,7 +350,7 @@ class ComfyMediaClient:
                 }
             )
         return {
-            "model": res.get("model", "krea2-turbo"),
+            "model": used_model,
             "width": res.get("width"),
             "height": res.get("height"),
             "seed": res.get("seed"),
@@ -348,21 +363,21 @@ class ComfyMediaClient:
         image_path: str,
         prompt: str,
         *,
+        model: str = "auto",
         mask_path: Optional[str] = None,
         denoise: Optional[float] = None,
-        steps: int = 8,
-        cfg: float = 1.0,
+        steps: Optional[int] = None,
+        cfg: Optional[float] = None,
         seed: Optional[int] = None,
         negative_prompt: str = "",
+        loras: Optional[list[Any]] = None,
         output_path: Optional[str] = None,
         free_vram: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "model": "krea2-turbo",
+            "model": model or "auto",
             "prompt": prompt,
             "image_b64": _encode_file_b64(image_path),
-            "steps": steps,
-            "cfg": cfg,
             "response_format": "b64_json",
             "free_vram": free_vram,
         }
@@ -370,26 +385,34 @@ class ComfyMediaClient:
             payload["mask_b64"] = _encode_file_b64(mask_path)
         if denoise is not None:
             payload["denoise"] = denoise
+        if steps is not None:
+            payload["steps"] = steps
+        if cfg is not None:
+            payload["cfg"] = cfg
         if seed is not None and seed >= 0:
             payload["seed"] = seed
         if negative_prompt:
             payload["negative_prompt"] = negative_prompt
+        if loras:
+            payload["loras"] = loras
 
         res = _http_json(
             "POST",
             f"{self.base_url}/v1/images/edits",
             api_key=self.api_key,
             payload=payload,
-            timeout=330.0,
+            timeout=390.0,
         )
         items = res.get("data") or []
+        used_model = str(res.get("model") or model or "edit")
+        prefix = f"{used_model.replace('.', '_').replace('-', '_')}_edit"
         saved: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
             b64 = str(item.get("b64_json") or "")
             if not b64:
                 continue
             raw = base64.b64decode(b64)
-            dst = _resolve_output_path(output_path, prefix="krea2_edit", ext="png", index=idx, total=len(items))
+            dst = _resolve_output_path(output_path, prefix=prefix, ext="png", index=idx, total=len(items))
             dst.write_bytes(raw)
             saved.append(
                 {
@@ -403,7 +426,7 @@ class ComfyMediaClient:
                 }
             )
         return {
-            "model": res.get("model", "krea2-turbo"),
+            "model": used_model,
             "seed": res.get("seed"),
             "denoise": res.get("denoise"),
             "prompt": prompt,
@@ -415,31 +438,59 @@ class ComfyMediaClient:
         self,
         prompt: str,
         *,
+        model: str = "auto",
         image_path: Optional[str] = None,
-        width: int = 1280,
-        height: int = 704,
+        size: Optional[str] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
         duration_sec: float = 5.0,
         frames: Optional[int] = None,
-        fps: int = 24,
+        fps: Optional[int] = None,
         strength: float = 0.7,
+        steps: Optional[int] = None,
+        cfg: Optional[float] = None,
+        fast: bool = False,
+        style: str = "",
+        first_frame_prompt: str = "",
+        first_frame_model: str = "",
+        loras: Optional[list[Any]] = None,
         seed: Optional[int] = None,
         negative_prompt: str = "",
         video_vae: str = "",
         output_path: Optional[str] = None,
         free_vram: bool = True,
+        timeout_sec: float = 1800.0,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "model": "ltx-2.5",
+            "model": model or "auto",
             "prompt": prompt,
-            "width": width,
-            "height": height,
             "duration": duration_sec,
-            "fps": fps,
             "strength": strength,
+            "fast": bool(fast),
             "response_format": "b64_json",
             "free_vram": free_vram,
             "async": True,
         }
+        if size:
+            payload["size"] = size
+        if width is not None:
+            payload["width"] = width
+        if height is not None:
+            payload["height"] = height
+        if fps is not None:
+            payload["fps"] = fps
+        if steps is not None:
+            payload["steps"] = steps
+        if cfg is not None:
+            payload["cfg"] = cfg
+        if style:
+            payload["style"] = style
+        if first_frame_prompt:
+            payload["first_frame_prompt"] = first_frame_prompt
+        if first_frame_model:
+            payload["first_frame_model"] = first_frame_model
+        if loras:
+            payload["loras"] = loras
         if image_path:
             payload["image_b64"] = _encode_file_b64(image_path)
         if frames is not None and frames > 0:
@@ -451,7 +502,7 @@ class ComfyMediaClient:
         if video_vae:
             payload["video_vae"] = video_vae
 
-        # Use async submit + short polling so long LTX-2.5 renders never hit Cloudflare's ~100s HTTP 524 limit.
+        # Use async submit + short polling so long Wan 2.2 / LTX-2.5 renders never hit Cloudflare's ~100s HTTP 524 limit.
         res = _http_json(
             "POST",
             f"{self.base_url}/v1/videos/generations",
@@ -462,14 +513,14 @@ class ComfyMediaClient:
         if res.get("status") in ("queued", "running") and res.get("id"):
             job_id = str(res["id"])
             poll_path = str(res.get("poll_url") or f"/v1/videos/generations/{job_id}")
-            deadline = time.monotonic() + 900.0
+            deadline = time.monotonic() + float(timeout_sec)
             while time.monotonic() < deadline:
-                time.sleep(1.5)
+                time.sleep(2.0)
                 polled = _http_json(
                     "GET",
                     f"{self.base_url}{poll_path}?response_format=b64_json",
                     api_key=self.api_key,
-                    timeout=60.0,
+                    timeout=90.0,
                 )
                 st = str(polled.get("status") or "").lower()
                 if st == "failed":
@@ -479,8 +530,10 @@ class ComfyMediaClient:
                     res = polled
                     break
             else:
-                raise TimeoutError(f"Video job {job_id} timed out after 900s")
+                raise TimeoutError(f"Video job {job_id} timed out after {int(timeout_sec)}s")
         items = res.get("data") or []
+        used_model = str(res.get("model") or model or "video")
+        prefix = used_model.replace(".", "_").replace("-", "_")
         saved: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
             b64 = str(item.get("b64_json") or "")
@@ -488,7 +541,7 @@ class ComfyMediaClient:
                 continue
             raw = base64.b64decode(b64)
             ext = Path(str(item.get("filename") or "out.mp4")).suffix.lstrip(".") or "mp4"
-            dst = _resolve_output_path(output_path, prefix="ltx25", ext=ext, index=idx, total=len(items))
+            dst = _resolve_output_path(output_path, prefix=prefix, ext=ext, index=idx, total=len(items))
             dst.write_bytes(raw)
             saved.append(
                 {
@@ -500,15 +553,136 @@ class ComfyMediaClient:
                 }
             )
         return {
-            "model": res.get("model", "ltx-2.5"),
+            "model": used_model,
             "mode": res.get("mode", "i2v" if image_path else "t2v"),
+            "pipeline": res.get("pipeline"),
             "width": res.get("width", width),
             "height": res.get("height", height),
             "frames": res.get("frames"),
             "fps": res.get("fps", fps),
             "duration_sec": res.get("duration_sec", duration_sec),
+            "fast": res.get("fast", fast),
             "seed": res.get("seed"),
             "files": saved,
+        }
+
+    def extend_video(
+        self,
+        prompts: list[str],
+        *,
+        image_path: Optional[str] = None,
+        model: str = "auto",
+        size: Optional[str] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        segment_duration: float = 5.0,
+        fps: Optional[int] = None,
+        fast: bool = False,
+        style: str = "",
+        first_frame_model: str = "",
+        loras: Optional[list[Any]] = None,
+        negative_prompt: str = "",
+        seed: Optional[int] = None,
+        output_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Generate a multi-segment long video via lossless last-frame chaining (dropping frame 0 of segments 2..N)."""
+        clean_prompts = [p.strip() for p in prompts if str(p).strip()]
+        if not clean_prompts:
+            raise ValueError("at least one segment prompt is required")
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if len(clean_prompts) > 1 and not ffmpeg_bin:
+            raise RuntimeError("ffmpeg is required locally to chain and stitch multi-segment videos")
+
+        seg_files: list[Path] = []
+        seg_meta: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="comfy_extend_") as td:
+            td_path = Path(td)
+            cur_img = image_path
+            for idx, seg_prompt in enumerate(clean_prompts):
+                seg_out = td_path / f"seg_{idx:02d}.mp4"
+                seg_seed = (seed + idx) if (seed is not None and seed >= 0) else None
+                res = self.generate_video(
+                    seg_prompt,
+                    model=model,
+                    image_path=cur_img,
+                    size=size,
+                    width=width,
+                    height=height,
+                    duration_sec=segment_duration,
+                    fps=fps,
+                    fast=fast,
+                    style=style if idx == 0 else "",
+                    first_frame_model=first_frame_model if idx == 0 else "",
+                    loras=loras,
+                    negative_prompt=negative_prompt,
+                    seed=seg_seed,
+                    output_path=str(seg_out),
+                    free_vram=(idx == len(clean_prompts) - 1),
+                )
+                if not res.get("files"):
+                    raise RuntimeError(f"segment {idx + 1} returned no video file")
+                seg_path = Path(res["files"][0]["path"])
+                seg_files.append(seg_path)
+                seg_meta.append({"segment": idx + 1, "prompt": seg_prompt, "seed": res.get("seed"), "duration_sec": res.get("duration_sec")})
+                if idx < len(clean_prompts) - 1:
+                    last_frame = td_path / f"last_{idx:02d}.png"
+                    assert ffmpeg_bin
+                    subprocess.check_call(
+                        [ffmpeg_bin, "-y", "-v", "error", "-sseof", "-0.1", "-i", str(seg_path), "-update", "1", "-frames:v", "1", str(last_frame)]
+                    )
+                    cur_img = str(last_frame)
+
+            dst = _resolve_output_path(output_path, prefix="extended", ext="mp4")
+            if len(seg_files) == 1:
+                shutil.copy2(seg_files[0], dst)
+            else:
+                assert ffmpeg_bin
+                # Drop frame 0 of segments 2..N to prevent a 1-frame freeze at every boundary seam.
+                ffprobe_bin = shutil.which("ffprobe")
+                has_audio = False
+                if ffprobe_bin:
+                    probe = subprocess.run(
+                        [ffprobe_bin, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(seg_files[0])],
+                        capture_output=True, text=True,
+                    )
+                    has_audio = bool(probe.stdout.strip())
+                inputs: list[str] = []
+                filters: list[str] = []
+                concat_refs: list[str] = []
+                for idx, sf in enumerate(seg_files):
+                    inputs += ["-i", str(sf)]
+                    if idx == 0:
+                        filters.append(f"[{idx}:v]setpts=PTS-STARTPTS[v{idx}]")
+                    else:
+                        filters.append(f"[{idx}:v]select='gte(n,1)',setpts=PTS-STARTPTS[v{idx}]")
+                    if has_audio:
+                        filters.append(f"[{idx}:a]asetpts=PTS-STARTPTS[a{idx}]")
+                        concat_refs.append(f"[v{idx}][a{idx}]")
+                    else:
+                        concat_refs.append(f"[v{idx}]")
+                n_seg = len(seg_files)
+                if has_audio:
+                    filters.append(f"{''.join(concat_refs)}concat=n={n_seg}:v=1:a=1[vout][aout]")
+                    map_args = ["-map", "[vout]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
+                else:
+                    filters.append(f"{''.join(concat_refs)}concat=n={n_seg}:v=1:a=0[vout]")
+                    map_args = ["-map", "[vout]"]
+                subprocess.check_call(
+                    [
+                        ffmpeg_bin, "-y", "-v", "error",
+                        *inputs,
+                        "-filter_complex", ";".join(filters),
+                        *map_args,
+                        "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                        str(dst),
+                    ]
+                )
+
+        return {
+            "model": model,
+            "segments": seg_meta,
+            "total_segments": len(seg_meta),
+            "files": [{"path": str(dst.resolve()), "bytes": dst.stat().st_size, "mime_type": "video/mp4"}],
         }
 
     def upload_image(self, local_path: str) -> str:
@@ -617,29 +791,39 @@ class ComfyMediaClient:
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_status",
-        "description": "Check G4 server health (Basalt LLM, RAG, ComfyUI) and available model IDs.",
+        "description": "Check G4 server health (Basalt LLM, RAG, ComfyUI) and available model IDs (e.g. chroma1-hd, wai-illustrious, wan2.2-hq, krea2-turbo, ltx-2.5).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "comfy_list_loras",
+        "description": "List all .safetensors LoRA files currently available in ComfyUI/models/loras on the server.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "comfy_generate_image",
         "description": (
-            "Generate an image using Krea-2 Turbo BF16 on the remote ComfyUI server. "
-            "Saves PNG to local disk and returns both the saved path and an inline image preview "
-            "so vision-capable models can inspect the result directly."
+            "Generate an image on ComfyUI (auto-selects installed flagship: chroma1-hd BF16 for uncensored photorealistic, "
+            "wai-illustrious FP16 for anime/illustration, or krea2-turbo BF16). Saves PNG locally and returns inline image preview."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": {"type": "string", "description": "Detailed English image generation prompt."},
-                "size": {"type": "string", "description": "WIDTHxHEIGHT (e.g. '1024x1024', '1280x768', '768x1280'). Default '1024x1024'."},
-                "steps": {"type": "integer", "description": "Sampling steps (default 8 for Krea-2 Turbo)."},
-                "cfg": {"type": "number", "description": "Guidance scale (default 1.0 for Turbo)."},
-                "seed": {"type": "integer", "description": "Optional deterministic seed (>=0). Omit for random."},
+                "prompt": {"type": "string", "description": "Detailed English image generation prompt (or booru tags for wai-illustrious)."},
+                "model": {"type": "string", "description": "Target model: 'auto' (default), 'chroma1-hd' (realistic), 'wai-illustrious' (anime), or 'krea2-turbo'."},
+                "size": {"type": "string", "description": "WIDTHxHEIGHT or preset ('1024x1024', '3:4', '9:16', '16:9', 'portrait', 'landscape')."},
+                "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum: Chroma 26, Illustrious 28, Krea-2 8)."},
+                "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum: Chroma 3.5, Illustrious 5.5, Krea-2 1.0)."},
+                "seed": {"type": "integer", "description": "Optional deterministic seed (>=0)."},
                 "n": {"type": "integer", "description": "Batch count 1..4 (default 1)."},
-                "negative_prompt": {"type": "string", "description": "Optional negative prompt (used when cfg > 1)."},
+                "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
+                "loras": {
+                    "type": "array",
+                    "description": "Optional LoRA specs (e.g. ['my_style.safetensors:0.8']).",
+                    "items": {"type": "string"},
+                },
                 "output_path": {"type": "string", "description": "Optional local file path or directory to save PNG."},
                 "return_image": {"type": "boolean", "description": "Include inline base64 image block for visual inspection (default true)."},
-                "free_vram": {"type": "boolean", "description": "Ask ComfyUI to free cached VRAM after generation (default false)."},
+                "free_vram": {"type": "boolean", "description": "Free VRAM immediately after generation (default false; auto-unloads after 60s idle)."},
             },
             "required": ["prompt"],
         },
@@ -647,7 +831,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_edit_image",
         "description": (
-            "Edit or refine an existing local image (img2img or masked inpainting) using Krea-2 Turbo on ComfyUI. "
+            "Edit or refine an existing local image (img2img or masked inpainting) using chroma1-hd, wai-illustrious, or krea2-turbo. "
             "Saves edited PNG locally and returns inline image preview for visual verification."
         ),
         "inputSchema": {
@@ -655,12 +839,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "image_path": {"type": "string", "description": "Path to the local input image (PNG/JPG/WEBP)."},
                 "prompt": {"type": "string", "description": "Detailed English prompt describing the desired edited result."},
+                "model": {"type": "string", "description": "Target model: 'auto' (default), 'chroma1-hd', 'wai-illustrious', or 'krea2-turbo'."},
                 "mask_path": {"type": "string", "description": "Optional mask PNG (transparent alpha=0 or white pixels mark edit area)."},
-                "denoise": {"type": "number", "description": "Edit strength 0.05..1.0 (default 0.60 img2img / 0.75 inpaint; lower keeps more original structure)."},
-                "steps": {"type": "integer", "description": "Sampling steps (default 8)."},
-                "cfg": {"type": "number", "description": "Guidance scale (default 1.0)."},
+                "denoise": {"type": "number", "description": "Edit strength 0.05..1.0 (default 0.60 img2img / 0.75 inpaint)."},
+                "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum)."},
+                "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum)."},
                 "seed": {"type": "integer", "description": "Optional deterministic seed."},
                 "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
+                "loras": {"type": "array", "description": "Optional LoRA specs.", "items": {"type": "string"}},
                 "output_path": {"type": "string", "description": "Optional local path to save the edited PNG."},
                 "return_image": {"type": "boolean", "description": "Include inline image preview (default true)."},
                 "free_vram": {"type": "boolean", "description": "Ask ComfyUI to free cached VRAM after edit (default false)."},
@@ -671,27 +857,60 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_generate_video",
         "description": (
-            "Generate a synchronized audio+video MP4 clip using LTX-2.5 INT8 (Text-to-Video, or Image-to-Video when image_path is given) "
-            "with built-in Tiled VAE Decode. Saves MP4 to local disk."
+            "Generate an MP4 video clip using Wan 2.2 14B FP16/FP8 (Plan B uncensored max-quality; auto T2I->I2V when image_path omitted on wan2.2-hq) "
+            "or LTX-2.5 INT8 (Plan A with synced audio up to 20s). Uses async polling (immune to Cloudflare 524)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": {"type": "string", "description": "Cinematic English description of scene, motion, camera, and audio/dialogue."},
+                "prompt": {"type": "string", "description": "Cinematic English description of subject, motion, camera, and lighting."},
+                "model": {"type": "string", "description": "Target video model: 'auto' (default), 'wan2.2-hq', 'wan2.2-fp8', or 'ltx-2.5'."},
                 "image_path": {"type": "string", "description": "Optional local first-frame image path for Image-to-Video (I2V)."},
-                "width": {"type": "integer", "description": "Output width (multiple of 64, default 1280)."},
-                "height": {"type": "integer", "description": "Output height (multiple of 64, default 704)."},
-                "duration_sec": {"type": "number", "description": "Target clip duration in seconds (default 5.0)."},
-                "frames": {"type": "integer", "description": "Optional explicit frame count (snapped to 8k+1, e.g. 97 or 121)."},
-                "fps": {"type": "integer", "description": "Frames per second (default 24)."},
-                "strength": {"type": "number", "description": "I2V first-frame conditioning strength 0..1 (default 0.7)."},
+                "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or preset ('832x480', '480x832', '768x512', '3:4', '9:16', '16:9')."},
+                "width": {"type": "integer", "description": "Optional output width."},
+                "height": {"type": "integer", "description": "Optional output height."},
+                "duration_sec": {"type": "number", "description": "Target clip duration in seconds (default 5.0; up to 10s Wan 2.2 / 20s LTX-2.5)."},
+                "frames": {"type": "integer", "description": "Optional explicit frame count (4k+1 for Wan 2.2; 8k+1 for LTX-2.5)."},
+                "fps": {"type": "integer", "description": "Optional FPS (omitted uses model native: 16 for Wan 2.2, 24 for LTX-2.5)."},
+                "fast": {"type": "boolean", "description": "Wan 2.2 fast 4-step LightX2V LoRA mode (default false = 20-step full quality)."},
+                "style": {"type": "string", "description": "For wan2.2-hq auto T2I->I2V: 'realistic' (Chroma1-HD) or 'anime' (WAI-Illustrious)."},
+                "first_frame_prompt": {"type": "string", "description": "Optional dedicated prompt for Step-1 keyframe generation."},
+                "loras": {"type": "array", "description": "Optional LoRA specs (e.g. ['motion.safetensors:0.8:both']).", "items": {"type": "string"}},
+                "strength": {"type": "number", "description": "LTX-2.5 I2V conditioning strength 0..1 (default 0.7)."},
                 "seed": {"type": "integer", "description": "Optional deterministic seed."},
                 "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
-                "video_vae": {"type": "string", "description": "Optional alternate video VAE filename (e.g. ltx-2.5-video-vae-conv-bf16.safetensors)."},
                 "output_path": {"type": "string", "description": "Optional local path to save the MP4."},
-                "free_vram": {"type": "boolean", "description": "Free ComfyUI VRAM cache after video render (default true)."},
+                "free_vram": {"type": "boolean", "description": "Unload video weights after render (default true)."},
             },
             "required": ["prompt"],
+        },
+    },
+    {
+        "name": "comfy_extend_video",
+        "description": (
+            "Generate a long seamless multi-segment video (e.g. 15s, 20s, 30s+) by chaining each segment's last frame "
+            "into the next I2V segment and stitching cleanly with ffmpeg (dropping duplicate boundary frames)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompts": {
+                    "type": "array",
+                    "description": "Ordered list of per-segment motion prompts (e.g. 3 prompts x 5s = 15s video).",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                },
+                "image_path": {"type": "string", "description": "Optional starting first-frame image for segment 1."},
+                "model": {"type": "string", "description": "Target model: 'auto' (default), 'wan2.2-hq', 'wan2.2-fp8', or 'ltx-2.5'."},
+                "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or aspect preset."},
+                "segment_duration": {"type": "number", "description": "Seconds per segment (default 5.0)."},
+                "fast": {"type": "boolean", "description": "Wan 2.2 fast 4-step mode (default false = max quality)."},
+                "style": {"type": "string", "description": "Optional 'realistic' or 'anime' for segment 1 keyframe."},
+                "loras": {"type": "array", "description": "Optional LoRA specs.", "items": {"type": "string"}},
+                "seed": {"type": "integer", "description": "Optional base seed."},
+                "output_path": {"type": "string", "description": "Optional local path for the stitched MP4."},
+            },
+            "required": ["prompts"],
         },
     },
     {
@@ -771,15 +990,20 @@ def dispatch_mcp_request(
             if name == "comfy_status":
                 res = client.status()
                 content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+            elif name == "comfy_list_loras":
+                res = client.list_loras()
+                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
             elif name == "comfy_generate_image":
                 res = client.generate_image(
                     str(args["prompt"]),
-                    size=str(args.get("size") or "1024x1024"),
-                    steps=int(args.get("steps", 8)),
-                    cfg=float(args.get("cfg", 1.0)),
+                    model=str(args.get("model") or "auto"),
+                    size=args.get("size"),
+                    steps=int(args["steps"]) if args.get("steps") is not None else None,
+                    cfg=float(args["cfg"]) if args.get("cfg") is not None else None,
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
                     n=int(args.get("n", 1)),
                     negative_prompt=str(args.get("negative_prompt") or ""),
+                    loras=args.get("loras"),
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", False)),
                 )
@@ -795,12 +1019,14 @@ def dispatch_mcp_request(
                 res = client.edit_image(
                     str(args["image_path"]),
                     str(args["prompt"]),
+                    model=str(args.get("model") or "auto"),
                     mask_path=args.get("mask_path"),
                     denoise=float(args["denoise"]) if args.get("denoise") is not None else None,
-                    steps=int(args.get("steps", 8)),
-                    cfg=float(args.get("cfg", 1.0)),
+                    steps=int(args["steps"]) if args.get("steps") is not None else None,
+                    cfg=float(args["cfg"]) if args.get("cfg") is not None else None,
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
                     negative_prompt=str(args.get("negative_prompt") or ""),
+                    loras=args.get("loras"),
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", False)),
                 )
@@ -815,18 +1041,38 @@ def dispatch_mcp_request(
             elif name == "comfy_generate_video":
                 res = client.generate_video(
                     str(args["prompt"]),
+                    model=str(args.get("model") or "auto"),
                     image_path=args.get("image_path"),
-                    width=int(args.get("width", 1280)),
-                    height=int(args.get("height", 704)),
+                    size=args.get("size"),
+                    width=int(args["width"]) if args.get("width") is not None else None,
+                    height=int(args["height"]) if args.get("height") is not None else None,
                     duration_sec=float(args.get("duration_sec", 5.0)),
                     frames=int(args["frames"]) if args.get("frames") is not None else None,
-                    fps=int(args.get("fps", 24)),
+                    fps=int(args["fps"]) if args.get("fps") is not None else None,
+                    fast=bool(args.get("fast", False)),
+                    style=str(args.get("style") or ""),
+                    first_frame_prompt=str(args.get("first_frame_prompt") or ""),
+                    loras=args.get("loras"),
                     strength=float(args.get("strength", 0.7)),
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
                     negative_prompt=str(args.get("negative_prompt") or ""),
                     video_vae=str(args.get("video_vae") or ""),
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", True)),
+                )
+                content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
+            elif name == "comfy_extend_video":
+                res = client.extend_video(
+                    list(args["prompts"]),
+                    image_path=args.get("image_path"),
+                    model=str(args.get("model") or "auto"),
+                    size=args.get("size"),
+                    segment_duration=float(args.get("segment_duration", 5.0)),
+                    fast=bool(args.get("fast", False)),
+                    style=str(args.get("style") or ""),
+                    loras=args.get("loras"),
+                    seed=int(args["seed"]) if args.get("seed") is not None else None,
+                    output_path=args.get("output_path"),
                 )
                 content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
             elif name == "comfy_run_workflow":
@@ -953,9 +1199,11 @@ def run_self_test() -> int:
         tool_names = [t["name"] for t in list_resp["result"]["tools"]]
         assert tool_names == [
             "comfy_status",
+            "comfy_list_loras",
             "comfy_generate_image",
             "comfy_edit_image",
             "comfy_generate_video",
+            "comfy_extend_video",
             "comfy_run_workflow",
         ]
 
@@ -990,55 +1238,88 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run as an MCP stdio server for Pi / Claude Code / Codex / Cursor / Cline")
     sub.add_parser("status", help="Inspect server /health and /v1/models")
+    sub.add_parser("loras", help="List available .safetensors LoRAs on ComfyUI server")
 
-    p_t2i = sub.add_parser("t2i", help="Text-to-Image via Krea-2 Turbo BF16")
+    p_t2i = sub.add_parser("t2i", help="Text-to-Image (auto / chroma1-hd / wai-illustrious / krea2-turbo)")
     p_t2i.add_argument("prompt")
     p_t2i.add_argument("-o", "--output", default=None)
-    p_t2i.add_argument("--size", default="1024x1024")
-    p_t2i.add_argument("--steps", type=int, default=8)
-    p_t2i.add_argument("--cfg", type=float, default=1.0)
+    p_t2i.add_argument("--model", default="auto", help="auto | chroma1-hd | wai-illustrious | krea2-turbo")
+    p_t2i.add_argument("--size", default=None, help="WIDTHxHEIGHT or preset (3:4, 9:16, 16:9, portrait, landscape)")
+    p_t2i.add_argument("--steps", type=int, default=None)
+    p_t2i.add_argument("--cfg", type=float, default=None)
     p_t2i.add_argument("--seed", type=int, default=-1)
     p_t2i.add_argument("--n", type=int, default=1)
     p_t2i.add_argument("--negative", default="")
+    p_t2i.add_argument("--lora", action="append", default=[], help="LoRA spec e.g. style.safetensors:0.8 (repeatable)")
     p_t2i.add_argument("--free-vram", action="store_true")
 
-    p_i2i = sub.add_parser("i2i", help="Edit / refine an image via Krea-2 Img2Img or masked Inpaint")
+    p_i2i = sub.add_parser("i2i", help="Edit / refine an image (Img2Img or masked Inpaint)")
     p_i2i.add_argument("image", help="Local input image path")
     p_i2i.add_argument("prompt")
     p_i2i.add_argument("-o", "--output", default=None)
+    p_i2i.add_argument("--model", default="auto", help="auto | chroma1-hd | wai-illustrious | krea2-turbo")
     p_i2i.add_argument("--mask", default=None, help="Optional mask PNG path")
     p_i2i.add_argument("--denoise", type=float, default=None)
-    p_i2i.add_argument("--steps", type=int, default=8)
-    p_i2i.add_argument("--cfg", type=float, default=1.0)
+    p_i2i.add_argument("--steps", type=int, default=None)
+    p_i2i.add_argument("--cfg", type=float, default=None)
     p_i2i.add_argument("--seed", type=int, default=-1)
     p_i2i.add_argument("--negative", default="")
+    p_i2i.add_argument("--lora", action="append", default=[], help="LoRA spec (repeatable)")
     p_i2i.add_argument("--free-vram", action="store_true")
 
-    p_t2v = sub.add_parser("t2v", help="Text-to-Video (+ audio) via LTX-2.5 INT8")
+    p_t2v = sub.add_parser("t2v", help="Text-to-Video (auto / wan2.2-hq / wan2.2-fp8 / ltx-2.5)")
     p_t2v.add_argument("prompt")
     p_t2v.add_argument("-o", "--output", default=None)
-    p_t2v.add_argument("--width", type=int, default=1280)
-    p_t2v.add_argument("--height", type=int, default=704)
+    p_t2v.add_argument("--model", default="auto", help="auto | wan2.2-hq | wan2.2-fp8 | ltx-2.5")
+    p_t2v.add_argument("--size", default=None, help="WIDTHxHEIGHT or preset (3:4, 9:16, 16:9, 832x480, 480x832)")
+    p_t2v.add_argument("--width", type=int, default=None)
+    p_t2v.add_argument("--height", type=int, default=None)
     p_t2v.add_argument("--duration", type=float, default=5.0)
     p_t2v.add_argument("--frames", type=int, default=None)
-    p_t2v.add_argument("--fps", type=int, default=24)
+    p_t2v.add_argument("--fps", type=int, default=None)
+    p_t2v.add_argument("--steps", type=int, default=None)
+    p_t2v.add_argument("--cfg", type=float, default=None)
+    p_t2v.add_argument("--fast", action="store_true", help="Wan 2.2 fast 4-step LightX2V LoRA mode")
+    p_t2v.add_argument("--style", default="", help="Key-frame style for wan2.2-hq T2V: realistic | anime")
+    p_t2v.add_argument("--first-frame-prompt", default="", help="Optional separate prompt for Step-1 keyframe")
+    p_t2v.add_argument("--lora", action="append", default=[], help="LoRA spec e.g. motion.safetensors:0.8:both")
     p_t2v.add_argument("--seed", type=int, default=-1)
     p_t2v.add_argument("--negative", default="")
     p_t2v.add_argument("--video-vae", default="")
 
-    p_i2v = sub.add_parser("i2v", help="Image-to-Video (+ audio) via LTX-2.5 INT8")
+    p_i2v = sub.add_parser("i2v", help="Image-to-Video (auto / wan2.2-hq / wan2.2-fp8 / ltx-2.5)")
     p_i2v.add_argument("image", help="Local first-frame image path")
     p_i2v.add_argument("prompt")
     p_i2v.add_argument("-o", "--output", default=None)
-    p_i2v.add_argument("--width", type=int, default=1280)
-    p_i2v.add_argument("--height", type=int, default=704)
+    p_i2v.add_argument("--model", default="auto", help="auto | wan2.2-hq | wan2.2-fp8 | ltx-2.5")
+    p_i2v.add_argument("--size", default=None, help="WIDTHxHEIGHT or preset")
+    p_i2v.add_argument("--width", type=int, default=None)
+    p_i2v.add_argument("--height", type=int, default=None)
     p_i2v.add_argument("--duration", type=float, default=5.0)
     p_i2v.add_argument("--frames", type=int, default=None)
-    p_i2v.add_argument("--fps", type=int, default=24)
+    p_i2v.add_argument("--fps", type=int, default=None)
+    p_i2v.add_argument("--steps", type=int, default=None)
+    p_i2v.add_argument("--cfg", type=float, default=None)
+    p_i2v.add_argument("--fast", action="store_true", help="Wan 2.2 fast 4-step LightX2V LoRA mode")
+    p_i2v.add_argument("--lora", action="append", default=[], help="LoRA spec (repeatable)")
     p_i2v.add_argument("--strength", type=float, default=0.7)
     p_i2v.add_argument("--seed", type=int, default=-1)
     p_i2v.add_argument("--negative", default="")
     p_i2v.add_argument("--video-vae", default="")
+
+    p_ext = sub.add_parser("extend", help="Multi-segment seamless long video via last-frame I2V chaining")
+    p_ext.add_argument("prompts", nargs="+", help="One or more ordered segment prompts (each segment ~5s)")
+    p_ext.add_argument("--image", default=None, help="Optional initial first-frame image for segment 1")
+    p_ext.add_argument("-o", "--output", default=None)
+    p_ext.add_argument("--model", default="auto")
+    p_ext.add_argument("--size", default=None)
+    p_ext.add_argument("--segment-duration", type=float, default=5.0)
+    p_ext.add_argument("--fps", type=int, default=None)
+    p_ext.add_argument("--fast", action="store_true")
+    p_ext.add_argument("--style", default="")
+    p_ext.add_argument("--lora", action="append", default=[])
+    p_ext.add_argument("--seed", type=int, default=-1)
+    p_ext.add_argument("--negative", default="")
 
     p_wf = sub.add_parser("workflow", help="Run a custom ComfyUI API workflow JSON file")
     p_wf.add_argument("workflow_json")
@@ -1070,16 +1351,20 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.cmd == "status":
         res = client.status()
+    elif args.cmd == "loras":
+        res = client.list_loras()
     elif args.cmd == "t2i":
         res = _strip_b64_for_text(
             client.generate_image(
                 args.prompt,
+                model=args.model,
                 size=args.size,
                 steps=args.steps,
                 cfg=args.cfg,
                 seed=args.seed if args.seed >= 0 else None,
                 n=args.n,
                 negative_prompt=args.negative,
+                loras=args.lora or None,
                 output_path=args.output,
                 free_vram=args.free_vram,
             )
@@ -1089,12 +1374,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             client.edit_image(
                 args.image,
                 args.prompt,
+                model=args.model,
                 mask_path=args.mask,
                 denoise=args.denoise,
                 steps=args.steps,
                 cfg=args.cfg,
                 seed=args.seed if args.seed >= 0 else None,
                 negative_prompt=args.negative,
+                loras=args.lora or None,
                 output_path=args.output,
                 free_vram=args.free_vram,
             )
@@ -1103,11 +1390,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = _strip_b64_for_text(
             client.generate_video(
                 args.prompt,
+                model=args.model,
+                size=args.size,
                 width=args.width,
                 height=args.height,
                 duration_sec=args.duration,
                 frames=args.frames,
                 fps=args.fps,
+                steps=args.steps,
+                cfg=args.cfg,
+                fast=args.fast,
+                style=args.style,
+                first_frame_prompt=args.first_frame_prompt,
+                loras=args.lora or None,
                 seed=args.seed if args.seed >= 0 else None,
                 negative_prompt=args.negative,
                 video_vae=args.video_vae,
@@ -1118,16 +1413,39 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = _strip_b64_for_text(
             client.generate_video(
                 args.prompt,
+                model=args.model,
                 image_path=args.image,
+                size=args.size,
                 width=args.width,
                 height=args.height,
                 duration_sec=args.duration,
                 frames=args.frames,
                 fps=args.fps,
+                steps=args.steps,
+                cfg=args.cfg,
+                fast=args.fast,
+                loras=args.lora or None,
                 strength=args.strength,
                 seed=args.seed if args.seed >= 0 else None,
                 negative_prompt=args.negative,
                 video_vae=args.video_vae,
+                output_path=args.output,
+            )
+        )
+    elif args.cmd == "extend":
+        res = _strip_b64_for_text(
+            client.extend_video(
+                args.prompts,
+                image_path=args.image,
+                model=args.model,
+                size=args.size,
+                segment_duration=args.segment_duration,
+                fps=args.fps,
+                fast=args.fast,
+                style=args.style,
+                loras=args.lora or None,
+                negative_prompt=args.negative,
+                seed=args.seed if args.seed >= 0 else None,
                 output_path=args.output,
             )
         )

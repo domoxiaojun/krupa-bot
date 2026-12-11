@@ -141,22 +141,8 @@ LLAMA_BATCH_SIZE = _parse_positive_int("LLAMA_BATCH_SIZE", 4096 if LLAMA_RAG_COM
 LLAMA_UBATCH_SIZE = _parse_positive_int("LLAMA_UBATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
 LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 2 if LLAMA_RAG_COMPACT else 4)
 
-# Empirically calibrated on RTX PRO 6000 Blackwell (94.97 GiB VRAM):
-# Basalt sizes its GPU expert pool & elastic KV ceiling ONCE at boot from (boot_free_vram - vram_reserve_mib).
-# With NVFP4 + Q6_K RAG (~7.5 GiB), boot_free_vram is ~62.5 GiB; reserving 28672 MiB (28 GiB; 32768 without RAG)
-# gives Basalt ~34.5 GiB -> all 10,240 experts resident on GPU (16.9 GiB) + ~17.6 GiB elastic KV (1.5M+ int8 / 2.5M+ nvfp4)
-# while physical VRAM free stays 40-56 GiB for ComfyUI Krea-2 / LTX-2.5 with automatic idle model unload.
-_DEFAULT_VRAM_RESERVE_MIB = (28672 if LLAMA_RAG_ENABLED else 32768) if COMFYUI_ENABLED else 0
-BASALT_VRAM_RESERVE_MIB = _parse_nonneg_int("BASALT_VRAM_RESERVE_MIB", _DEFAULT_VRAM_RESERVE_MIB)
-BASALT_RAM_RESERVE_MIB = _parse_nonneg_int("BASALT_RAM_RESERVE_MIB", 20480 if COMFYUI_ENABLED else 0)
-BASALT_CONVERSATION_CACHE_MIN_FREE_MIB = _parse_nonneg_int(
-    "BASALT_CONVERSATION_CACHE_MIN_FREE_MIB", 20480 if COMFYUI_ENABLED else 0
-)
-COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
-    "COMFYUI_RESERVE_VRAM", "6" if LLAMA_RAG_ENABLED else "8"
-)
-
-# Plan A ComfyUI model packs: (hf_repo, hf_path, relative_target_under_ComfyUI, approx_bytes)
+# Plan A & Plan B (Adult Max-Quality) ComfyUI model packs:
+# (hf_repo, hf_path, relative_target_under_ComfyUI, approx_bytes)
 COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
     "krea2": (
         (
@@ -216,33 +202,211 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             260_000_000,
         ),
     ),
+    # Plan B — Photorealistic & long-prompt uncensored image flagship (full BF16 backbone + scaled FP8 T5-XXL)
+    "chroma": (
+        (
+            "Comfy-Org/Chroma1-HD",
+            "split_files/diffusion_models/Chroma1-HD.safetensors",
+            "models/diffusion_models/Chroma1-HD.safetensors",
+            17_800_000_000,
+        ),
+        (
+            "comfyanonymous/flux_text_encoders",
+            "t5xxl_fp8_e4m3fn_scaled.safetensors",
+            "models/text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors",
+            5_150_000_000,
+        ),
+        (
+            "black-forest-labs/FLUX.1-schnell",
+            "ae.safetensors",
+            "models/vae/ae.safetensors",
+            335_000_000,
+        ),
+    ),
+    # Plan B — Anime / semi-realistic SDXL/Illustrious flagship (full FP16 checkpoint w/ CLIP+VAE)
+    "illustrious": (
+        (
+            "wiikoo/checkpoint",
+            "Illustrious/WAI-Nsfw-Illustrious-15.safetensors",
+            "models/checkpoints/WAI-Nsfw-Illustrious-15.safetensors",
+            6_940_000_000,
+        ),
+    ),
+    # Plan B — Max-quality Wan 2.2 14B MoE I2V full FP16 (+ scaled FP8 UMT5 + official LightX2V 4-step LoRAs)
+    "wan22_hq": (
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors",
+            "models/diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors",
+            28_580_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp16.safetensors",
+            "models/diffusion_models/wan2.2_i2v_low_noise_14B_fp16.safetensors",
+            28_580_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+            "models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+            6_730_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/vae/wan_2.1_vae.safetensors",
+            "models/vae/wan_2.1_vae.safetensors",
+            254_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+            "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+            1_225_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+            "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+            1_225_000_000,
+        ),
+    ),
+    # Plan B (Optional Dual T2V+I2V) — Wan 2.2 14B FP8_scaled (both I2V & native T2V pairs)
+    "wan22_fp8": (
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+            "models/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+            14_290_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+            "models/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+            14_290_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+            "models/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+            14_290_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+            "models/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+            14_290_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+            "models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+            6_730_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/vae/wan_2.1_vae.safetensors",
+            "models/vae/wan_2.1_vae.safetensors",
+            254_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+            "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+            1_225_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+            "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+            1_225_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+            "models/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+            1_225_000_000,
+        ),
+        (
+            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+            "models/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+            1_225_000_000,
+        ),
+    ),
 }
+
+COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
+    "all": ("krea2", "ltx25"),
+    "adult": ("chroma", "illustrious", "wan22_hq"),
+    "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
+    "adult_img": ("chroma", "illustrious"),
+}
+
+# Optional comma-separated HuggingFace LoRAs to stage into ComfyUI/models/loras/
+# Strict format: "owner/repo:path/to/lora.safetensors"
+COMFYUI_EXTRA_LORAS = os.environ.get("COMFYUI_EXTRA_LORAS", "").strip()
 
 
 def resolve_comfyui_packs(raw: str = COMFYUI_PACKS) -> tuple[str, ...]:
-    """Parse COMFYUI_PACKS into canonical pack names ('krea2', 'ltx25') or empty tuple for 'none'."""
+    """Parse COMFYUI_PACKS into canonical pack names or empty tuple for 'none'."""
     norm = (raw or "all").strip().lower()
     if norm == "none":
         return ()
-    if norm == "all":
-        return ("krea2", "ltx25")
+    if norm in COMFYUI_META_PACKS:
+        return COMFYUI_META_PACKS[norm]
     chosen: list[str] = []
     for part in norm.split(","):
         p = part.strip()
-        if not p:
+        if not p or p == "none":
             continue
-        if p == "all":
-            return ("krea2", "ltx25")
-        if p == "none":
+        if p in COMFYUI_META_PACKS:
+            for sub in COMFYUI_META_PACKS[p]:
+                if sub not in chosen:
+                    chosen.append(sub)
             continue
         if p not in COMFYUI_PACK_SPECS:
+            valid = sorted(list(COMFYUI_META_PACKS.keys()) + list(COMFYUI_PACK_SPECS.keys()) + ["none"])
             raise SystemExit(
-                f"[boot_g4] FATAL: invalid COMFYUI_PACKS={raw!r} "
-                "(expected 'all', 'krea2', 'ltx25', 'krea2,ltx25', or 'none')"
+                f"[boot_g4] FATAL: invalid COMFYUI_PACKS={raw!r} (expected comma-separated values from {valid})"
             )
         if p not in chosen:
             chosen.append(p)
     return tuple(chosen)
+
+
+def _is_heavy_video_pack(raw: str = COMFYUI_PACKS) -> bool:
+    """Return True when active ComfyUI packs include full FP16 Wan 2.2 14B requiring extra VRAM floor."""
+    if not COMFYUI_ENABLED:
+        return False
+    try:
+        return "wan22_hq" in resolve_comfyui_packs(raw)
+    except SystemExit:
+        return False
+
+
+COMFYUI_HEAVY_VIDEO = _is_heavy_video_pack(COMFYUI_PACKS)
+
+# Empirically calibrated on RTX PRO 6000 Blackwell (94.97 GiB VRAM):
+# - Plan A (Krea-2 + LTX-2.5): reserve 28672 MiB (28 GiB w/ RAG; 32768 w/o RAG) -> 10240/10240 GPU experts + 4M nvfp4 KV
+# - Plan B (Adult Max-Quality w/ full FP16 Wan 2.2 14B): Basalt yields extra VRAM floor -> 43008 MiB (42 GiB w/o RAG;
+#   36864 w/ RAG) + max-running 2 so FP16 14B video never OOMs even under active long-context LLM sessions.
+if not COMFYUI_ENABLED:
+    _DEFAULT_VRAM_RESERVE_MIB = 0
+elif COMFYUI_HEAVY_VIDEO:
+    _DEFAULT_VRAM_RESERVE_MIB = 36864 if LLAMA_RAG_ENABLED else 43008
+else:
+    _DEFAULT_VRAM_RESERVE_MIB = 28672 if LLAMA_RAG_ENABLED else 32768
+
+BASALT_VRAM_RESERVE_MIB = _parse_nonneg_int("BASALT_VRAM_RESERVE_MIB", _DEFAULT_VRAM_RESERVE_MIB)
+BASALT_RAM_RESERVE_MIB = _parse_nonneg_int("BASALT_RAM_RESERVE_MIB", 24576 if COMFYUI_HEAVY_VIDEO else (20480 if COMFYUI_ENABLED else 0))
+BASALT_CONVERSATION_CACHE_MIN_FREE_MIB = _parse_nonneg_int(
+    "BASALT_CONVERSATION_CACHE_MIN_FREE_MIB", 24576 if COMFYUI_HEAVY_VIDEO else (20480 if COMFYUI_ENABLED else 0)
+)
+COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
+    "COMFYUI_RESERVE_VRAM",
+    ("6" if LLAMA_RAG_ENABLED else "4") if COMFYUI_HEAVY_VIDEO else ("6" if LLAMA_RAG_ENABLED else "8"),
+)
 
 
 def gateway_enabled(
@@ -1200,11 +1364,52 @@ def download_gguf_hf(repo: str, filename: str, *, allow_skip_if_present: bool = 
     )
 
 
+def _parse_extra_lora_specs(raw: str = COMFYUI_EXTRA_LORAS) -> list[tuple[str, str, str]]:
+    """Parse COMFYUI_EXTRA_LORAS ('owner/repo:path/to/file.safetensors,...') strictly rejecting unsafe paths/extensions."""
+    out: list[tuple[str, str, str]] = []
+    if not raw.strip():
+        return out
+    seen: set[str] = set()
+    for part in raw.split(","):
+        spec = part.strip()
+        if not spec:
+            continue
+        if ":" not in spec:
+            raise SystemExit(
+                f"[boot_g4] FATAL: invalid COMFYUI_EXTRA_LORAS entry {spec!r} "
+                "(expected 'owner/repo:path/to/lora.safetensors')"
+            )
+        repo, hf_path = spec.split(":", 1)
+        repo = repo.strip()
+        hf_path = hf_path.strip().lstrip("/")
+        if not re.match(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", repo):
+            raise SystemExit(f"[boot_g4] FATAL: invalid HF repo in COMFYUI_EXTRA_LORAS: {repo!r}")
+        if not hf_path or ".." in Path(hf_path).parts or not hf_path.lower().endswith(".safetensors"):
+            raise SystemExit(
+                f"[boot_g4] FATAL: invalid LoRA path in COMFYUI_EXTRA_LORAS (must be .safetensors): {hf_path!r}"
+            )
+        basename = Path(hf_path).name
+        if basename in seen:
+            continue
+        seen.add(basename)
+        out.append((repo, hf_path, f"models/loras/{basename}"))
+    return out
+
+
 def _iter_comfyui_pack_files(comfy_dir: Path, packs_raw: str = COMFYUI_PACKS) -> list[tuple[str, str, Path, int]]:
     items: list[tuple[str, str, Path, int]] = []
+    seen_targets: set[str] = set()
     for pack_name in resolve_comfyui_packs(packs_raw):
         for repo, hf_path, rel_target, approx_bytes in COMFYUI_PACK_SPECS[pack_name]:
+            if rel_target in seen_targets:
+                continue
+            seen_targets.add(rel_target)
             items.append((repo, hf_path, comfy_dir / rel_target, approx_bytes))
+    for repo, hf_path, rel_target in _parse_extra_lora_specs():
+        if rel_target in seen_targets:
+            continue
+        seen_targets.add(rel_target)
+        items.append((repo, hf_path, comfy_dir / rel_target, 500_000_000))
     return items
 
 
@@ -1499,7 +1704,14 @@ def stage_comfyui_models(comfy_dir: Path, *, allow_skip_if_present: bool = False
     for repo, hf_path, target_path, approx_bytes in _iter_comfyui_pack_files(comfy_dir):
         min_skip = max(10 << 20, int(approx_bytes * 0.9))
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        # Note: hf_path (e.g. 'diffusion_models/krea2_turbo_bf16.safetensors') mirrors ComfyUI/models/<hf_path>.
+        # Check canonical target_path first so already-moved split_files/Illustrious weights skip in 0s on hot restarts.
+        if allow_skip_if_present and target_path.is_file() and target_path.stat().st_size >= min_skip:
+            log(
+                f"[boot_g4] ComfyUI model already staged "
+                f"({target_path.stat().st_size / (1 << 30):.2f} GiB): {target_path.name}"
+            )
+            staged.append(target_path)
+            continue
         dst = _download_from_hf(
             repo,
             hf_path,
@@ -1514,6 +1726,14 @@ def stage_comfyui_models(comfy_dir: Path, *, allow_skip_if_present: bool = False
             shutil.move(str(dst), str(target_path))
             dst = target_path
         staged.append(dst)
+    # Remove empty intermediate HF subdirectories (e.g. models/split_files, models/Illustrious) after moves.
+    for sub in ("split_files", "Illustrious"):
+        sub_dir = models_root / sub
+        if sub_dir.is_dir():
+            for root_p, dirs, files in os.walk(sub_dir, topdown=False):
+                rp = Path(root_p)
+                if not files and not any(rp.iterdir()):
+                    rp.rmdir()
     _cleanup_hf_caches(models_root)
     return staged
 
@@ -1728,24 +1948,33 @@ def write_config_and_key(
 
 
 def _effective_basalt_defaults() -> dict[str, str]:
-    """Resolve Basalt runtime flag defaults (Plan A co-resident values when COMFYUI_ENABLED=1)."""
+    """Resolve Basalt runtime flag defaults (Plan A or heavier Plan B Wan 2.2 FP16 co-residency)."""
+    if COMFYUI_HEAVY_VIDEO:
+        def_max_running = "2"
+        def_ckpt_pool = "12288"
+        def_conv_cache = "16384"
+        def_conv_slots = "12"
+    elif COMFYUI_ENABLED:
+        def_max_running = "4"
+        def_ckpt_pool = "16384"
+        def_conv_cache = "24576"
+        def_conv_slots = "16"
+    else:
+        def_max_running = "16"
+        def_ckpt_pool = "32768"
+        def_conv_cache = "65536"
+        def_conv_slots = "32"
     return {
-        "max_running": os.environ.get("BASALT_MAX_RUNNING", "4" if COMFYUI_ENABLED else "16"),
+        "max_running": os.environ.get("BASALT_MAX_RUNNING", def_max_running),
         "drafter": os.environ.get("BASALT_DRAFTER", "dflash2"),
         "answer_room": os.environ.get("BASALT_ANSWER_ROOM", "0"),
         "more_samplers": os.environ.get("BASALT_MORE_SAMPLERS", "on"),
         "prompt_cache": os.environ.get("BASALT_PROMPT_CACHE", "32"),
-        "checkpoint_pool_mib": os.environ.get(
-            "BASALT_CHECKPOINT_POOL_MIB", "16384" if COMFYUI_ENABLED else "32768"
-        ),
+        "checkpoint_pool_mib": os.environ.get("BASALT_CHECKPOINT_POOL_MIB", def_ckpt_pool),
         "prompt_cache_root": os.environ.get("BASALT_PROMPT_CACHE_ROOT", "2048"),
         "prompt_cache_every": os.environ.get("BASALT_PROMPT_CACHE_EVERY", "2048"),
-        "conversation_cache_mib": os.environ.get(
-            "BASALT_CONVERSATION_CACHE_MIB", "24576" if COMFYUI_ENABLED else "65536"
-        ),
-        "conversation_cache_slots": os.environ.get(
-            "BASALT_CONVERSATION_CACHE_SLOTS", "16" if COMFYUI_ENABLED else "32"
-        ),
+        "conversation_cache_mib": os.environ.get("BASALT_CONVERSATION_CACHE_MIB", def_conv_cache),
+        "conversation_cache_slots": os.environ.get("BASALT_CONVERSATION_CACHE_SLOTS", def_conv_slots),
         "conversation_cache_eviction": os.environ.get("BASALT_CONVERSATION_CACHE_EVICTION", "value"),
         "vram_reserve_mib": str(BASALT_VRAM_RESERVE_MIB) if BASALT_VRAM_RESERVE_MIB > 0 else "",
         "ram_reserve_mib": str(BASALT_RAM_RESERVE_MIB) if BASALT_RAM_RESERVE_MIB > 0 else "",
@@ -3020,6 +3249,22 @@ def run_dry_run() -> int:
                 f"models/vae/{_cw.DEFAULT_LTX25_VIDEO_VAE}",
                 f"models/vae/{_cw.DEFAULT_LTX25_AUDIO_VAE}",
                 f"models/latent_upscale_models/{_cw.DEFAULT_LTX25_UPSCALER}",
+                f"models/diffusion_models/{_cw.DEFAULT_CHROMA_UNET}",
+                f"models/text_encoders/{_cw.DEFAULT_CHROMA_CLIP}",
+                f"models/vae/{_cw.DEFAULT_CHROMA_VAE}",
+                f"models/checkpoints/{_cw.DEFAULT_ILLUSTRIOUS_CKPT}",
+                f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_HIGH_FP16}",
+                f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_LOW_FP16}",
+                f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_HIGH_FP8}",
+                f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_LOW_FP8}",
+                f"models/diffusion_models/{_cw.DEFAULT_WAN22_T2V_HIGH_FP8}",
+                f"models/diffusion_models/{_cw.DEFAULT_WAN22_T2V_LOW_FP8}",
+                f"models/text_encoders/{_cw.DEFAULT_WAN22_CLIP}",
+                f"models/vae/{_cw.DEFAULT_WAN22_VAE}",
+                f"models/loras/{_cw.DEFAULT_WAN22_I2V_LORA_HIGH}",
+                f"models/loras/{_cw.DEFAULT_WAN22_I2V_LORA_LOW}",
+                f"models/loras/{_cw.DEFAULT_WAN22_T2V_LORA_HIGH}",
+                f"models/loras/{_cw.DEFAULT_WAN22_T2V_LORA_LOW}",
             ):
                 assert expected_rel in all_targets, f"workflow default missing from COMFYUI_PACK_SPECS: {expected_rel}"
         if gateway_enabled():

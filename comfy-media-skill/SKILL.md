@@ -1,29 +1,32 @@
 ---
 name: comfy-media
 description: >-
-  通过同域统一网关（Krea-2 Turbo BF16 生图/改图 + LTX-2.5 INT8 带音频视频）为任意 Agent（Pi、Claude Code、Codex、Cursor、OpenCode 等）提供图像生成、图像编辑/重绘、文/图生视频与自定义 ComfyUI 工作流执行能力；内置零依赖 CLI 与标准 MCP stdio Server，支持“生成 → 视觉看图自检 → 迭代改图 → 图生视频”完整闭环。当用户要求生成图片、修改/重绘图片、把图片转成视频或直接生成视频时使用。
+  通过同域统一网关为任意 Agent（Pi、Claude Code、Codex、Cursor、OpenCode 等）提供多模型高质量图像生成、图像编辑/重绘、视频生成、多段尾帧长视频无缝续写与自定义 ComfyUI 工作流能力。支持方案 B 成人无审查满血套件（Chroma1-HD BF16 写实生图 + WAI-NSFW-Illustrious v15 FP16 二次元生图 + Wan 2.2 14B 满血 FP16 视频 + 自定义 LoRA）以及方案 A 官方套件（Krea-2 Turbo BF16 + LTX-2.5 INT8 带音频视频）。内置零依赖 CLI 与标准 MCP stdio Server。当用户要求生成图片、修改/重绘图片、生成视频或长视频续写时使用。
 ---
 
-# ComfyUI 跨 Agent 多模态生成 Skill（生图 / 改图 / 视频）
+# ComfyUI 跨 Agent 多模态生成 Skill（方案 A + 方案 B 成人满血）
 
-本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)，直接对接方案 A 同域部署的 G4 统一网关（`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations` 与原生 ComfyUI `/prompt` + `/view`）：
+本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)，直接对接同域 G4 统一网关（`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/loras` 与原生 ComfyUI `/prompt` + `/view`）。
 
-- **文生图（T2I）**：Krea-2 Turbo BF16（8 步快速出图，支持 `1024x1024` / `1280x768` / `768x1280` 等 16 的倍数分辨率）
-- **改图 / 重绘（I2I / Inpaint）**：Krea-2 图生图微调（`denoise=0.4~0.75`）或带蒙版局部重绘（透明 alpha=0 或白色区域重绘；网关自动用 `zlib` 实解 PNG 像素 Alpha 防全不透明 RGBA 蒙版误判）
-- **视频 + 同步音频（T2V / I2V）**：LTX-2.5 INT8 两阶段空间超分 + 同步音频 + 内置 `VAEDecodeTiled` 防 OOM；默认走 `async: true` + `GET /v1/videos/generations/{id}` 短轮询彻底免疫 Cloudflare 100s HTTP 524 超时，且网关在 Krea-2 ↔ LTX-2.5 切换时自动发 `/free unload_models=true` 保护 45 GiB 共享显存池
-- **视觉自检闭环**：生成或编辑图片后，Agent 应使用视觉读取能力（MCP 直接返回 `image` base64 块；CLI 模式可用 `read` 打开生成的 PNG 文件）亲自检查构图、细节与文字，若与用户意图有偏差则调整 Prompt / `denoise` 自动迭代修复，满意后再交付或衔接 `i2v` 生成视频。
+## 模型能力矩阵（网关自动按已安装套餐暴露并智能选默认）
+
+| 模型 ID | 适用方案 / 强项 | 关键参数与特性 |
+| :--- | :--- | :--- |
+| **`chroma1-hd`** | **方案 B · 无审查写实摄影 & 复杂自然语言**（满血 BF16） | 26 步 `euler/beta` CFG 3.5（真实负向提示词生效），自然语言长 Prompt 遵循度极强，支持 `--lora` 与蒙版重绘 |
+| **`wai-illustrious`** | **方案 B · 无审查二次元 / 动漫写实**（满血 FP16 SDXL） | 28 步 `euler_ancestral` CFG 5.5 + `CLIPSetLastLayer -2`，支持 Danbooru 标签 + 全功能 `LoraLoader`（同时 patch UNet+CLIP），默认 `896x1152` 竖图 |
+| **`wan2.2-hq`** | **方案 B · 无审查影视级视频**（Wan 2.2 14B 满血 FP16 MoE） | 默认 20 步 CFG 3.5 最高画质（`--fast` 可切 4 步 LightX2V LoRA `cfg=1.0` 极速预览），16fps `4k+1` 帧，内置 `VAEDecodeTiled`；无输入图时网关自动两段式 **T2I(Chroma/Illustrious ~1MP) → 卸载显存 → Wan 2.2 FP16 I2V** |
+| **`wan2.2-fp8`** | **方案 B 可选 · 原生 T2V + I2V 双全 FP8_scaled** | 原生支持文生视频与图生视频 + 4 步 LightX2V LoRA |
+| **`krea2-turbo`** | **方案 A · 官方极速写实生图/改图**（BF16 8 步） | 5–6 秒极速出图，适合常规 SFW 摄影/平面设计 |
+| **`ltx-2.5`** | **方案 A · 官方音视频同步**（INT8，最高 20 秒 / 481 帧） | 同步生成 H.264 视频 + 48kHz 音频，适合常规 SFW 有声短视频 |
 
 ---
 
 ## 1. 凭据配置（一次配置，全部 Agent 通用）
 
 工具按以下优先级自动读取连接信息（无需硬编码进脚本或仓库）：
-
 1. 命令行 `--base-url` / `--api-key` / `--env-file`
 2. 环境变量：`COMFY_API_BASE`（兼容 `PUBLIC_URL` / `PUBLIC_HOST`）与 `COMFY_API_KEY`（兼容 `BASALT_KEY`）
 3. 配置文件：`$COMFY_ENV_FILE` → `./.env` → `~/.config/comfy-media/.env`
-
-建议一次性写入全局私有配置（权限 `0600`）：
 
 ```bash
 mkdir -p ~/.config/comfy-media
@@ -44,30 +47,44 @@ chmod 600 ~/.config/comfy-media/.env
 ```bash
 SCRIPT=~/.agents/skills/comfy-media/scripts/comfy_media.py
 
-# 1) 检查网关与 ComfyUI 状态 + 可用模型列表
+# 1) 检查网关、当前激活方案与已安装模型 / 可用 LoRA
 python3 "$SCRIPT" status
+python3 "$SCRIPT" loras
 
-# 2) 文生图（Krea-2 Turbo BF16）
-python3 "$SCRIPT" t2i "cinematic cyberpunk ramen stall in rain at night, neon reflections on wet asphalt, shallow depth of field, 35mm film" \
-  --size 1280x768 -o ./ramen.png
+# 2) 写实生图（方案 B 默认自动用 chroma1-hd 满血 BF16；支持 3:4 / 9:16 / 16:9 等预设）
+python3 "$SCRIPT" t2i "photorealistic cinematic portrait in warm candlelit room, natural skin texture, shallow depth of field, 50mm lens" \
+  --model chroma1-hd --size 3:4 -o ./realistic.png
 
-# 3) 改图 / 图生图（denoise 越小越保原图，推荐 0.45~0.65）
-python3 "$SCRIPT" i2i ./ramen.png "same cyberpunk ramen stall at night, glowing red and cyan Chinese neon sign reading 拉面, steaming bowls on wooden counter" \
-  --denoise 0.55 -o ./ramen_v2.png
+# 3) 二次元 / 动漫写实生图（wai-illustrious 满血 FP16，推荐 Danbooru 标签 + 英文描述）
+python3 "$SCRIPT" t2i "1girl, solo, mature face, detailed eyes, moonlit bedroom, soft lighting, anime-realistic shading" \
+  --model wai-illustrious --size 3:4 -o ./anime.png
 
-# 4) 带蒙版局部重绘（透明 alpha=0 或白色像素标记重绘区）
-python3 "$SCRIPT" i2i ./ramen.png "glowing Japanese lantern hanging above entrance" \
-  --mask ./mask.png --denoise 0.78 -o ./ramen_inpaint.png
+# 4) 改图 / 蒙版局部重绘（可指定任意图片模型与 --lora）
+python3 "$SCRIPT" i2i ./realistic.png "same woman, now wearing a red silk evening gown, warm candlelight" \
+  --model chroma1-hd --denoise 0.55 -o ./realistic_v2.png
 
-# 5) 文生视频 + 同步音频（LTX-2.5 INT8）
-python3 "$SCRIPT" t2v "slow dolly-in shot of rain falling onto a steaming neon-lit ramen stall at night, distant city traffic and gentle rain sizzle audio" \
-  --width 1280 --height 704 --duration 5 -o ./ramen.mp4
+# 5) 最高画质图生视频（Wan 2.2 14B 满血 FP16；20 步 CFG 3.5；加 --fast 可切 4 步极速预览）
+python3 "$SCRIPT" i2v ./realistic.png "slow cinematic camera push-in, gentle natural hair and fabric movement, warm breathing motion, smooth realistic physics" \
+  --model wan2.2-hq --size 480x832 --duration 5 -o ./clip.mp4
 
-# 6) 图生视频 + 同步音频（直接衔接 Krea-2 刚画好的首帧图）
-python3 "$SCRIPT" i2v ./ramen_v2.png "Use the provided start image as the first frame. Gentle camera push-in, steam rises from the ramen bowls, neon signs flicker softly in the rain, ambient rain and street sounds." \
-  --strength 0.7 --duration 5 -o ./ramen_i2v.mp4
+# 6) 文生视频（wan2.2-hq 自动执行两段式：先 Chroma/Illustrious 画 ~1MP 首帧，再 Wan 2.2 FP16 生成视频）
+python3 "$SCRIPT" t2v "slow dolly shot, warm sunset light moving across a sunlit studio portrait, natural subtle motion" \
+  --model wan2.2-hq --style realistic --size 832x480 --duration 5 -o ./t2v.mp4
+# 二次元风格自动用 wai-illustrious 画首帧再喂 Wan 2.2：
+python3 "$SCRIPT" t2v "gentle breeze blowing long silver hair on a moonlit balcony, anime cinema motion" \
+  --model wan2.2-hq --style anime --size 480x832 --duration 5 -o ./anime_vid.mp4
 
-# 7) 运行任意自定义 ComfyUI API 工作流 JSON
+# 7) 多段尾帧无缝续写长视频（15s / 20s / 30s+；自动抽尾帧串接 I2V 并去重复边界帧，需本机有 ffmpeg）
+python3 "$SCRIPT" extend \
+  "camera slowly pushes in as the subject looks up toward the warm light" \
+  "camera gently orbits right while soft breeze moves hair and silk fabric" \
+  "camera pulls back to a medium wide shot under glowing candlelight" \
+  --image ./realistic.png --model wan2.2-hq --size 480x832 --segment-duration 5 -o ./long_15s.mp4
+
+# 8) 挂载服务器上已放置的 LoRA（格式 name.safetensors:strength[:both|high|low]，可重复传多个）
+python3 "$SCRIPT" t2i "1girl, cinematic lighting" --model wai-illustrious --lora my_style.safetensors:0.8 -o ./lora.png
+
+# 9) 运行任意自定义 ComfyUI API 工作流 JSON
 python3 "$SCRIPT" workflow ./my_api_workflow.json --upload __INPUT_IMG__=./ref.png -o ./out/
 ```
 
@@ -75,15 +92,28 @@ python3 "$SCRIPT" workflow ./my_api_workflow.json --upload __INPUT_IMG__=./ref.p
 
 ## 3. MCP Server 接入（Pi / Claude Code / Codex / Cursor / Windsurf / Cline 通吃）
 
-同一份脚本加 `mcp` 子命令即启动标准 **MCP stdio Server**（同时兼容 NDJSON 与 `Content-Length` 帧协议），暴露 5 个原生工具：
+同一份脚本加 `mcp` 子命令即启动标准 **MCP stdio Server**（同时兼容 NDJSON 与 `Content-Length` 帧协议），暴露 **7 个原生工具**：
 - `comfy_status`
-- `comfy_generate_image`（自动落盘 + 直接回传 `image` base64 视觉块）
-- `comfy_edit_image`（自动落盘 + 直接回传 `image` base64 视觉块）
-- `comfy_generate_video`（支持 T2V / I2V，自动走 `async` 短轮询防 CF 524，落盘 MP4）
+- `comfy_list_loras`
+- `comfy_generate_image`（自动落盘 + 内联回传 `image` base64 视觉块）
+- `comfy_edit_image`（自动落盘 + 内联回传 `image` base64 视觉块）
+- `comfy_generate_video`（自动走 `async` 轮询防 CF 524；`wan2.2-hq` 无图自动两段式 T2I→I2V）
+- `comfy_extend_video`（多段尾帧无缝长视频续写，15s–30s+）
 - `comfy_run_workflow`（任意自定义 ComfyUI API JSON）
 
-**通用 MCP JSON 配置**（Cursor / Windsurf / Cline / Claude Desktop / 支持 `mcpServers` 的宿主，将 `<HOME>` 替换为实际家目录路径）：
+**Claude Code 一行注册**：
+```bash
+claude mcp add comfy-media -- python3 ~/.agents/skills/comfy-media/scripts/comfy_media.py mcp
+```
 
+**Codex CLI (`~/.codex/config.toml`)**：
+```toml
+[mcp_servers.comfy-media]
+command = "python3"
+args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
+```
+
+**通用 MCP JSON（Cursor / Windsurf / Cline / Claude Desktop）**：
 ```json
 {
   "mcpServers": {
@@ -95,35 +125,14 @@ python3 "$SCRIPT" workflow ./my_api_workflow.json --upload __INPUT_IMG__=./ref.p
 }
 ```
 
-**Claude Code 一行注册**：
-
-```bash
-claude mcp add comfy-media -- python3 ~/.agents/skills/comfy-media/scripts/comfy_media.py mcp
-```
-
-**Codex CLI (`~/.codex/config.toml`)**：
-
-```toml
-[mcp_servers.comfy-media]
-command = "python3"
-args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
-```
-
 ---
 
-## 4. OpenAI 协议直连（OpenWebUI / Cherry Studio / LobeChat / 任意 OpenAI SDK）
+## 4. Agent 最佳实践（如何把画质拉满）
 
-网关同域直接暴露标准协议（使用同一把 `BASALT_KEY`，严格 Bearer / x-api-key 鉴权）：
-- `POST https://<你的域名>/v1/images/generations`（`model: "krea2-turbo"`）
-- `POST https://<你的域名>/v1/images/edits`（支持标准 `multipart/form-data` 或 JSON `image_b64` / `mask_b64`）
-- `POST https://<你的域名>/v1/videos/generations`（`model: "ltx-2.5"`，可选 `image_b64` 切 I2V，支持 `"async": true` 返回 `202` + `GET /v1/videos/generations/{id}` 轮询防 CF 524）
-
----
-
-## 5. Agent 执行最佳实践（给调用本 Skill 的模型）
-
-1. **先扩写英文 Prompt**：用户用中文口语提需求时，先补全主体、构图、光线、镜头语言、材质风格（视频再补充镜头运动与环境音/对白），再调用生成接口。
-2. **先看图再交付**：CLI 生成图片后务必调用 `read` 查看本地 PNG；MCP 模式会直接收到内联图片（超 2 MB 原图可设 `COMFY_MCP_MAX_IMAGE_BYTES` 或按路径读取）。检查无明显畸变或违背要求后再向用户汇报路径与结果。
-3. **修改图片合理选 `denoise`**：小幅微调/改光影 `0.35–0.50`；换元素/改材质 `0.55–0.70`；局部重绘带蒙版 `0.70–0.85`。
-4. **LTX-2.5 图生视频提示词**：以 `"Use the provided start image as the first frame."` 开头，重点写**接下来发生的动作、运镜与声音**，不要重复堆砌首帧里已经存在的静态细节。
-5. **显存异常回退**：如高分辨率视频解码提示显存紧张，可降低分辨率（如 `1024x576`）或传入 `--video-vae ltx-2.5-video-vae-conv-bf16.safetensors`（若已下载卷积版 VAE）。
+1. **先查 `status` 再选模型**：确认当前服务器运行的是方案 B（`chroma1-hd` / `wai-illustrious` / `wan2.2-hq`）还是方案 A（`krea2-turbo` / `ltx-2.5`）。
+2. **画幅务必显式匹配 Prompt**：竖屏人物务必传 `--size 3:4`（图）或 `--size 480x832` / `--size 576x768`（视频）；横屏传 `--size 16:9` 或 `--size 832x480`——切忌写着 `vertical` 却用横屏画布！
+3. **写实与二次元分别选对提示词风格**：
+   - `chroma1-hd`：使用完整自然的英文摄影描述（主体、姿势、服装/皮肤质感、光影、镜头焦段、构图），无需堆砌 `masterpiece` 咒语；
+   - `wai-illustrious`：采用精准 Danbooru 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。
+4. **先图后视频永远画质最高**：先用 `chroma1-hd` 或 `wai-illustrious` 画出满意且经视觉自检通过的 ~1MP 首帧图，再调用 `i2v` / `extend` 用 `wan2.2-hq` 生成 5s–20s 流畅动作视频（不加 `--fast` 为满血 20 步最高画质，加 `--fast` 可 25 秒快速验构图与动作）。
+5. **自定义 LoRA**：可在部署 `.env` 中设置 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"`，热重启自动拉取到 `ComfyUI/models/loras/`，再通过 `loras` 查询并传给 `--lora`。
