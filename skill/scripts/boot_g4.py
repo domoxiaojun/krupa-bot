@@ -63,9 +63,70 @@ def _parse_positive_int(env_name: str, default_val: int, max_val: int = 0) -> in
 
 
 MAX_CONTEXT = _parse_positive_int("BASALT_MAX_CONTEXT", 1048576)
-KV_DTYPE = os.environ.get("BASALT_KV_DTYPE", "int8")
-VISION_MODE = os.environ.get("BASALT_VISION", "dynamic")
+KV_DTYPE = os.environ.get("BASALT_KV_DTYPE", "int8").strip().lower() or "int8"
+VISION_MODE = os.environ.get("BASALT_VISION", "0").strip() or "0"
 PORT = _parse_positive_int("BASALT_PORT", 18060, max_val=65535)
+
+LLAMA_RAG_ENABLED = os.environ.get("LLAMA_RAG_ENABLED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+BASALT_INTERNAL_PORT = _parse_positive_int("BASALT_INTERNAL_PORT", 18069, max_val=65535)
+LLAMA_EMBED_PORT = _parse_positive_int("LLAMA_EMBED_PORT", 18061, max_val=65535)
+LLAMA_RERANK_PORT = _parse_positive_int("LLAMA_RERANK_PORT", 18062, max_val=65535)
+LLAMA_CPP_REPO = os.environ.get("LLAMA_CPP_REPO", "https://github.com/ggml-org/llama.cpp").strip()
+LLAMA_EMBED_HF_REPO = os.environ.get(
+    "LLAMA_EMBED_HF_REPO", "Qwen/Qwen3-Embedding-4B-GGUF"
+).strip()
+LLAMA_EMBED_MODEL = os.environ.get(
+    "LLAMA_EMBED_MODEL", "Qwen3-Embedding-4B-Q8_0.gguf"
+).strip()
+LLAMA_EMBED_ALIAS = os.environ.get("LLAMA_EMBED_ALIAS", "qwen3-embed").strip() or "qwen3-embed"
+LLAMA_RERANK_HF_REPO = os.environ.get(
+    "LLAMA_RERANK_HF_REPO", "Voodisss/Qwen3-Reranker-4B-GGUF-llama_cpp"
+).strip()
+LLAMA_RERANK_MODEL = os.environ.get(
+    "LLAMA_RERANK_MODEL", "Qwen3-Reranker-4B-Q8_0.gguf"
+).strip()
+LLAMA_RERANK_ALIAS = os.environ.get("LLAMA_RERANK_ALIAS", "qwen3-rerank").strip() or "qwen3-rerank"
+LLAMA_CTX_SIZE = _parse_positive_int("LLAMA_CTX_SIZE", 32768)
+LLAMA_BATCH_SIZE = _parse_positive_int("LLAMA_BATCH_SIZE", 8192)
+LLAMA_UBATCH_SIZE = _parse_positive_int("LLAMA_UBATCH_SIZE", 8192)
+LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 4)
+
+
+def basalt_listen_port(rag_enabled: bool = LLAMA_RAG_ENABLED) -> int:
+    """Return the local loopback port where Basalt itself should listen."""
+    return BASALT_INTERNAL_PORT if rag_enabled else PORT
+
+
+def validate_rag_ports(rag_enabled: bool = LLAMA_RAG_ENABLED) -> None:
+    """Reject duplicate loopback port bindings when the unified RAG gateway is enabled."""
+    if not rag_enabled:
+        return
+    ports = {
+        "BASALT_PORT (gateway)": PORT,
+        "BASALT_INTERNAL_PORT": BASALT_INTERNAL_PORT,
+        "LLAMA_EMBED_PORT": LLAMA_EMBED_PORT,
+        "LLAMA_RERANK_PORT": LLAMA_RERANK_PORT,
+    }
+    seen: dict[int, str] = {}
+    for label, port_num in ports.items():
+        if port_num in seen:
+            raise SystemExit(
+                f"[boot_g4] FATAL: port conflict on {port_num} between {seen[port_num]} and {label}"
+            )
+        seen[port_num] = label
+
+
+def _vision_json_value(mode: str) -> object:
+    """Convert numeric GPU indices to JSON ints while keeping string modes ('dynamic', 'cpu', 'off')."""
+    norm = (mode or "0").strip()
+    if norm.isdigit():
+        return int(norm)
+    return norm
 
 PUBLIC_HOST = os.environ.get("PUBLIC_HOST", "your-domain.example.com")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", f"https://{PUBLIC_HOST}")
@@ -76,6 +137,7 @@ ALLOWED_HOSTS_RAW = (
 )
 
 _APT_LOCK = threading.Lock()
+_HF_TOOL_LOCK = threading.Lock()
 _RE_SSH_HOST = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 _RE_SSH_USER = re.compile(r"^[A-Za-z0-9._-]+$")
 _RE_SSH_BIND = re.compile(r"^[A-Za-z0-9._:\[\]*-]+$")
@@ -317,6 +379,14 @@ def _find_basalt_bin_in_pkg(pkg_dir: Path) -> Optional[Path]:
     return None
 
 
+def _chmod_basalt_bins(basalt_bin: Path) -> None:
+    """Ensure bin/basalt and sibling bin/basalt-vision sidecar (if present) are executable."""
+    basalt_bin.chmod(0o755)
+    vision_bin = basalt_bin.parent / "basalt-vision"
+    if vision_bin.is_file():
+        vision_bin.chmod(0o755)
+
+
 def _basalt_pkg_complete(pkg_root: Path) -> bool:
     """Verify staged Basalt package contains serve/ and tools/ (model_file.py + tokenizer.py)."""
     if not (pkg_root / "serve").is_dir():
@@ -410,7 +480,7 @@ def _build_basalt_from_source(pkg_dir: Path) -> Path:
         raise SystemExit(
             "[boot_g4] FATAL: staged Basalt package missing serve/ or tools/model_file.py"
         )
-    built_bin.chmod(0o755)
+    _chmod_basalt_bins(built_bin)
 
     try:
         _atomic_write_targz_to_drive(pkg_dir, f"basalt-main-{sha}-sm120.tar.gz")
@@ -447,7 +517,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                 log(f"[boot_g4] backfilling missing tools/ from {src_tools} -> {pkg_root / 'tools'}")
                 shutil.copytree(src_tools, pkg_root / "tools")
             if _basalt_pkg_complete(pkg_root):
-                existing.chmod(0o755)
+                _chmod_basalt_bins(existing)
                 log(f"[boot_g4] reusing staged Basalt main ({commit_val}): {existing}")
                 return existing, pkg_root
             log(
@@ -467,7 +537,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
             if b:
                 pkg_root = b.parent.parent
                 if _basalt_pkg_complete(pkg_root):
-                    b.chmod(0o755)
+                    _chmod_basalt_bins(b)
                     cached_commit = commit_marker.read_text(encoding="utf-8").strip() if commit_marker.is_file() else ""
                     if cached_commit and (WORK / "basalt-src" / ".git").is_dir():
                         rc = subprocess.call(
@@ -501,13 +571,92 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
         b = _find_basalt_bin_in_pkg(pkg)
         if not b:
             raise SystemExit("[boot_g4] bin/basalt missing in v0.7.1 archive")
-        b.chmod(0o755)
+        _chmod_basalt_bins(b)
         return b, b.parent.parent
 
     raise SystemExit(
         "[boot_g4] No Basalt main archive on Drive and BASALT_BUILD_MODE=drive-only "
         "(refusing unsafe v0.7.1 unless BASALT_ALLOW_V071_FALLBACK=1)"
     )
+
+
+def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
+    """Return (llama_server_bin, llama_pkg_bin_dir). Builds sm_120 CUDA binary if absent."""
+    llama_pkg = WORK / "llama_pkg"
+    llama_bin_dir = llama_pkg / "bin"
+    llama_bin = llama_bin_dir / "llama-server"
+    commit_marker = llama_pkg / ".llama_commit"
+
+    if (not rebuild) and commit_marker.is_file() and llama_bin.is_file():
+        llama_bin.chmod(0o755)
+        commit_val = commit_marker.read_text(encoding="utf-8").strip() or "cached"
+        log(f"[boot_g4] reusing staged llama-server ({commit_val}): {llama_bin}")
+        return llama_bin, llama_bin_dir
+
+    if not rebuild:
+        drive_tgz = locate_drive_file("llama-server-main-*-sm120.tar.gz", required=False)
+        if drive_tgz:
+            if llama_pkg.exists():
+                shutil.rmtree(llama_pkg)
+            llama_pkg.mkdir(parents=True, exist_ok=True)
+            log(f"[boot_g4] extracting cached llama-server {drive_tgz} -> {llama_pkg}")
+            subprocess.check_call(["tar", "-xzf", str(drive_tgz), "-C", str(llama_pkg)])
+            if llama_bin.is_file():
+                llama_bin.chmod(0o755)
+                if not commit_marker.is_file():
+                    commit_marker.write_text("drive-cached\n", encoding="utf-8")
+                return llama_bin, llama_bin_dir
+
+    if not _ensure_apt_packages(["git", "cmake", "ninja-build"]):
+        raise SystemExit("[boot_g4] git/cmake/ninja-build required to compile llama-server")
+
+    src_dir = WORK / "llama.cpp-src"
+    if (src_dir / ".git").is_dir():
+        log(f"[boot_g4] updating llama.cpp source at {src_dir}")
+        subprocess.check_call(["git", "-C", str(src_dir), "fetch", "--depth", "1", "origin"])
+        subprocess.check_call(["git", "-C", str(src_dir), "reset", "--hard", "FETCH_HEAD"])
+    else:
+        if src_dir.exists():
+            shutil.rmtree(src_dir)
+        log(f"[boot_g4] shallow-cloning {LLAMA_CPP_REPO} -> {src_dir}")
+        subprocess.check_call(["git", "clone", "--depth", "1", LLAMA_CPP_REPO, str(src_dir)])
+
+    sha = subprocess.check_output(
+        ["git", "-C", str(src_dir), "rev-parse", "--short", "HEAD"], text=True
+    ).strip()
+    log(f"[boot_g4] building llama-server@{sha} (CUDA sm_120)...")
+    t0 = time.time()
+    subprocess.check_call(
+        [
+            "cmake", "-S", str(src_dir), "-B", str(src_dir / "build"), "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DGGML_CUDA=ON",
+            "-DCMAKE_CUDA_ARCHITECTURES=120",
+            "-DLLAMA_BUILD_TESTS=OFF",
+            "-DLLAMA_BUILD_EXAMPLES=OFF",
+            "-DLLAMA_BUILD_TOOLS=ON",
+            "-DLLAMA_CURL=OFF",
+        ]
+    )
+    subprocess.check_call(["cmake", "--build", str(src_dir / "build"), "--target", "llama-server"])
+    log(f"[boot_g4] llama-server build finished in {time.time() - t0:.1f}s")
+
+    src_bin_dir = src_dir / "build" / "bin"
+    if not (src_bin_dir / "llama-server").is_file():
+        raise SystemExit("[boot_g4] built build/bin/llama-server missing after cmake --build")
+
+    if llama_pkg.exists():
+        shutil.rmtree(llama_pkg)
+    llama_pkg.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src_bin_dir, llama_bin_dir, symlinks=True)
+    llama_bin.chmod(0o755)
+    commit_marker.write_text(f"{sha}\n", encoding="utf-8")
+
+    try:
+        _atomic_write_targz_to_drive(llama_pkg, f"llama-server-main-{sha}-sm120.tar.gz")
+    except Exception as exc:  # noqa: BLE001
+        log(f"[boot_g4] WARNING: Drive cache write-back for llama-server failed (non-fatal): {exc}")
+    return llama_bin, llama_bin_dir
 
 
 def ensure_basalt_python(pkg_root: Path) -> str:
@@ -550,6 +699,32 @@ def ensure_basalt_python(pkg_root: Path) -> str:
     return sys.executable
 
 
+def ensure_gateway_python(preferred_python: str) -> str:
+    """Return a Python interpreter with aiohttp installed for rag_gateway.py."""
+    seen: list[str] = []
+    for cand in (preferred_python, "/opt/envs/basalt/bin/python", "/opt/envs/vllm-qwen4/bin/python", sys.executable):
+        if cand and cand not in seen and Path(cand).is_file():
+            seen.append(cand)
+    for cand in seen:
+        rc = subprocess.call(
+            [cand, "-c", "import aiohttp"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if rc == 0:
+            log(f"[boot_g4] gateway python ready (aiohttp): {cand}")
+            return cand
+
+    target = seen[0] if seen else sys.executable
+    uv_bin = shutil.which("uv")
+    log(f"[boot_g4] installing aiohttp into gateway python: {target}")
+    if uv_bin:
+        subprocess.check_call([uv_bin, "pip", "install", "--python", target, "aiohttp"])
+    else:
+        subprocess.check_call([target, "-m", "pip", "install", "-q", "aiohttp"])
+    return target
+
+
 def _hf_expected_size(repo: str, filename: str, token: str = "") -> Optional[int]:
     """Query expected byte length from HuggingFace resolve HEAD (X-Linked-Size / Content-Length)."""
     url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
@@ -578,49 +753,50 @@ def _hf_expected_size(repo: str, filename: str, token: str = "") -> Optional[int
 
 def _ensure_hf_tooling() -> tuple[Optional[str], str]:
     """Return (hf_cli_path_or_None, python_with_huggingface_hub)."""
-    for cand in ("/opt/envs/basalt/bin/hf", "/opt/envs/vllm-qwen4/bin/hf", shutil.which("hf") or ""):
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-            py_cand = str(Path(cand).parent / "python")
-            if Path(py_cand).is_file():
-                return cand, py_cand
+    with _HF_TOOL_LOCK:
+        for cand in ("/opt/envs/basalt/bin/hf", "/opt/envs/vllm-qwen4/bin/hf", shutil.which("hf") or ""):
+            if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+                py_cand = str(Path(cand).parent / "python")
+                if Path(py_cand).is_file():
+                    return cand, py_cand
 
-    for py_cand in (
-        os.environ.get("BASALT_PYTHON", "").strip(),
-        "/opt/envs/basalt/bin/python",
-        "/opt/envs/vllm-qwen4/bin/python",
-        sys.executable,
-    ):
-        if not py_cand or not Path(py_cand).is_file():
-            continue
-        rc = subprocess.call(
-            [py_cand, "-c", "import huggingface_hub, hf_xet"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if rc == 0:
-            hf_sib = Path(py_cand).parent / "hf"
-            return (str(hf_sib) if hf_sib.is_file() else None), py_cand
+        for py_cand in (
+            os.environ.get("BASALT_PYTHON", "").strip(),
+            "/opt/envs/basalt/bin/python",
+            "/opt/envs/vllm-qwen4/bin/python",
+            sys.executable,
+        ):
+            if not py_cand or not Path(py_cand).is_file():
+                continue
+            rc = subprocess.call(
+                [py_cand, "-c", "import huggingface_hub, hf_xet"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if rc == 0:
+                hf_sib = Path(py_cand).parent / "hf"
+                return (str(hf_sib) if hf_sib.is_file() else None), py_cand
 
-    venv_dir = Path("/opt/envs/basalt")
-    venv_py = venv_dir / "bin" / "python"
-    uv_bin = shutil.which("uv")
-    log("[boot_g4] installing huggingface_hub[hf_xet] into /opt/envs/basalt")
-    if uv_bin:
-        if not venv_py.is_file():
-            subprocess.run([uv_bin, "venv", str(venv_dir), "--python", "3.12"], check=False)
+        venv_dir = Path("/opt/envs/basalt")
+        venv_py = venv_dir / "bin" / "python"
+        uv_bin = shutil.which("uv")
+        log("[boot_g4] installing huggingface_hub[hf_xet] into /opt/envs/basalt")
+        if uv_bin:
             if not venv_py.is_file():
-                subprocess.check_call([uv_bin, "venv", str(venv_dir)])
-        subprocess.check_call(
-            [uv_bin, "pip", "install", "--python", str(venv_py), "huggingface_hub[hf_xet]"]
-        )
-    else:
-        if not venv_py.is_file():
-            subprocess.check_call([sys.executable, "-m", "venv", str(venv_dir)])
-        subprocess.check_call(
-            [str(venv_py), "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]"]
-        )
-    hf_sib = venv_dir / "bin" / "hf"
-    return (str(hf_sib) if hf_sib.is_file() else None), str(venv_py)
+                subprocess.run([uv_bin, "venv", str(venv_dir), "--python", "3.12"], check=False)
+                if not venv_py.is_file():
+                    subprocess.check_call([uv_bin, "venv", str(venv_dir)])
+            subprocess.check_call(
+                [uv_bin, "pip", "install", "--python", str(venv_py), "huggingface_hub[hf_xet]"]
+            )
+        else:
+            if not venv_py.is_file():
+                subprocess.check_call([sys.executable, "-m", "venv", str(venv_dir)])
+            subprocess.check_call(
+                [str(venv_py), "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]"]
+            )
+        hf_sib = venv_dir / "bin" / "hf"
+        return (str(hf_sib) if hf_sib.is_file() else None), str(venv_py)
 
 
 def _has_incomplete_hf_downloads(work_dir: Path) -> bool:
@@ -630,30 +806,99 @@ def _has_incomplete_hf_downloads(work_dir: Path) -> bool:
     return any(cache_dir.rglob("*.incomplete"))
 
 
-def download_model_hf() -> Path:
+def _norm_gguf_name(name: str) -> str:
+    return re.sub(r"[-_.]", "", Path(name).name).lower()
+
+
+def _resolve_hf_gguf_filename(repo: str, filename: str, token: str = "") -> Optional[str]:
+    """Query HF repo file listing and find exact or case/punctuation-insensitive GGUF match."""
+    url = f"https://huggingface.co/api/models/{repo}/tree/main"
+    headers = {"User-Agent": "colab-g4-basalt/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
+            entries = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(entries, list):
+        return None
+
+    ggufs = [
+        str(item["path"])
+        for item in entries
+        if isinstance(item, dict) and str(item.get("path", "")).lower().endswith(".gguf")
+    ]
+    target_low = filename.lower()
+    for cand in ggufs:
+        if Path(cand).name.lower() == target_low or cand.lower() == target_low:
+            return cand
+    target_norm = _norm_gguf_name(filename)
+    for cand in ggufs:
+        if _norm_gguf_name(cand) == target_norm:
+            return cand
+    return None
+
+
+def _download_from_hf(
+    repo: str,
+    filename: str,
+    *,
+    min_skip_bytes: int,
+    allow_skip_if_present: bool = False,
+    case_insensitive_fallback: bool = False,
+) -> Path:
     WORK.mkdir(parents=True, exist_ok=True)
-    dst = WORK / MODEL_NAME
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     force = os.environ.get("MODEL_FORCE_REDOWNLOAD", "0") == "1"
 
-    expected_size = _hf_expected_size(MODEL_HF_REPO, MODEL_NAME, token=hf_token)
+    effective_name = filename
+    dst = WORK / effective_name
+
+    if allow_skip_if_present and not force:
+        if dst.is_file() and dst.stat().st_size > min_skip_bytes:
+            log(
+                f"[boot_g4] reusing staged asset for fast restart: {dst} "
+                f"({dst.stat().st_size / (1024**3):.2f} GiB)"
+            )
+            return dst
+        if case_insensitive_fallback:
+            want_norm = _norm_gguf_name(filename)
+            for cand in sorted(WORK.glob("*.gguf")):
+                if cand.is_file() and _norm_gguf_name(cand.name) == want_norm and cand.stat().st_size > min_skip_bytes:
+                    log(
+                        f"[boot_g4] reusing staged GGUF for fast restart: {cand} "
+                        f"({cand.stat().st_size / (1024**3):.2f} GiB)"
+                    )
+                    return cand
+
+    expected_size = _hf_expected_size(repo, effective_name, token=hf_token)
+    if expected_size is None and case_insensitive_fallback:
+        resolved = _resolve_hf_gguf_filename(repo, effective_name, token=hf_token)
+        if resolved and resolved != effective_name:
+            log(f"[boot_g4] resolved HF GGUF path: {repo}/{effective_name} -> {resolved}")
+            effective_name = resolved
+            dst = WORK / effective_name
+            expected_size = _hf_expected_size(repo, effective_name, token=hf_token)
+
     if dst.is_file() and not force:
         local_sz = dst.stat().st_size
         if expected_size is not None and local_sz == expected_size:
             log(
-                f"[boot_g4] HF model already staged ({local_sz / (1024**3):.2f} GiB, "
-                "size matches), skipping download"
+                f"[boot_g4] HF asset already staged ({local_sz / (1024**3):.2f} GiB, "
+                f"size matches), skipping download: {dst.name}"
             )
             return dst
         if (
             expected_size is None
-            and local_sz > (1 << 30)
-            and not (WORK / f".{MODEL_NAME}.tmp").exists()
+            and local_sz > min_skip_bytes
+            and not (WORK / f".{dst.name}.tmp").exists()
             and not _has_incomplete_hf_downloads(WORK)
         ):
             log(
-                f"[boot_g4] HF model already staged ({local_sz / (1024**3):.2f} GiB), "
-                "skipping download"
+                f"[boot_g4] HF asset already staged ({local_sz / (1024**3):.2f} GiB), "
+                f"skipping download: {dst.name}"
             )
             return dst
 
@@ -663,11 +908,11 @@ def download_model_hf() -> Path:
         dl_env["HF_TOKEN"] = hf_token
 
     size_hint = f"{expected_size / (1024**3):.2f} GiB" if expected_size else "unknown size"
-    log(f"[boot_g4] downloading {MODEL_HF_REPO}/{MODEL_NAME} ({size_hint}) via HuggingFace hf_xet...")
+    log(f"[boot_g4] downloading {repo}/{effective_name} ({size_hint}) via HuggingFace hf_xet...")
     t0 = time.time()
     if hf_cli:
         subprocess.check_call(
-            [hf_cli, "download", MODEL_HF_REPO, MODEL_NAME, "--local-dir", str(WORK)],
+            [hf_cli, "download", repo, effective_name, "--local-dir", str(WORK)],
             env=dl_env,
         )
     else:
@@ -682,7 +927,7 @@ def download_model_hf() -> Path:
                     "print('downloaded:', p)"
                 ),
             ],
-            env={**dl_env, "_HF_REPO": MODEL_HF_REPO, "_HF_FILE": MODEL_NAME, "_HF_DIR": str(WORK)},
+            env={**dl_env, "_HF_REPO": repo, "_HF_FILE": effective_name, "_HF_DIR": str(WORK)},
         )
 
     if not dst.is_file() or dst.stat().st_size <= 0:
@@ -695,10 +940,30 @@ def download_model_hf() -> Path:
             f"[boot_g4] HF download size mismatch for {dst}: got {final_sz}, expected {expected_size}"
         )
     log(
-        f"[boot_g4] HF model download done in {dt:.1f}s "
+        f"[boot_g4] HF download done in {dt:.1f}s "
         f"({(final_sz / (1024 * 1024)) / dt:.1f} MiB/s) -> {dst}"
     )
     return dst
+
+
+def download_model_hf() -> Path:
+    return _download_from_hf(
+        MODEL_HF_REPO,
+        MODEL_NAME,
+        min_skip_bytes=1 << 30,
+        allow_skip_if_present=False,
+        case_insensitive_fallback=False,
+    )
+
+
+def download_gguf_hf(repo: str, filename: str, *, allow_skip_if_present: bool = False) -> Path:
+    return _download_from_hf(
+        repo,
+        filename,
+        min_skip_bytes=100 << 20,
+        allow_skip_if_present=allow_skip_if_present,
+        case_insensitive_fallback=True,
+    )
 
 
 def stage_model_drive() -> Path:
@@ -872,13 +1137,13 @@ def write_config_and_key(
                 "max-context": MAX_CONTEXT,
                 "kv": KV_DTYPE,
                 "fit-max-tokens": True,
-                "vision": VISION_MODE,
+                "vision": _vision_json_value(VISION_MODE),
             }
         ],
         "engine": {"resident-experts": True, "ple-io": "ram"},
         "server": {
             "host": "127.0.0.1",
-            "port": PORT,
+            "port": basalt_listen_port(),
             "allowed-host": parse_allowed_hosts(allowed_raw, tunnel_mode=tunnel_mode),
         },
     }
@@ -937,16 +1202,16 @@ def discover_basalt_cmd(
         cmd += ["--api-key", key_path.read_text(encoding="utf-8").strip()]
 
     flag_values = [
-        ("--max-running", os.environ.get("BASALT_MAX_RUNNING", "8")),
+        ("--max-running", os.environ.get("BASALT_MAX_RUNNING", "16")),
         ("--drafter", os.environ.get("BASALT_DRAFTER", "dflash2")),
         ("--answer-room", os.environ.get("BASALT_ANSWER_ROOM", "0")),
         ("--more-samplers", os.environ.get("BASALT_MORE_SAMPLERS", "on")),
-        ("--prompt-cache", os.environ.get("BASALT_PROMPT_CACHE", "16")),
-        ("--checkpoint-pool-mib", os.environ.get("BASALT_CHECKPOINT_POOL_MIB", "16384")),
-        ("--prompt-cache-root", os.environ.get("BASALT_PROMPT_CACHE_ROOT", "512")),
-        ("--prompt-cache-every", os.environ.get("BASALT_PROMPT_CACHE_EVERY", "4096")),
-        ("--conversation-cache-mib", os.environ.get("BASALT_CONVERSATION_CACHE_MIB", "32768")),
-        ("--conversation-cache-slots", os.environ.get("BASALT_CONVERSATION_CACHE_SLOTS", "16")),
+        ("--prompt-cache", os.environ.get("BASALT_PROMPT_CACHE", "32")),
+        ("--checkpoint-pool-mib", os.environ.get("BASALT_CHECKPOINT_POOL_MIB", "32768")),
+        ("--prompt-cache-root", os.environ.get("BASALT_PROMPT_CACHE_ROOT", "2048")),
+        ("--prompt-cache-every", os.environ.get("BASALT_PROMPT_CACHE_EVERY", "2048")),
+        ("--conversation-cache-mib", os.environ.get("BASALT_CONVERSATION_CACHE_MIB", "65536")),
+        ("--conversation-cache-slots", os.environ.get("BASALT_CONVERSATION_CACHE_SLOTS", "32")),
         ("--conversation-cache-eviction", os.environ.get("BASALT_CONVERSATION_CACHE_EVICTION", "value")),
         ("--vision", VISION_MODE),
     ]
@@ -985,6 +1250,75 @@ def discover_basalt_cmd(
     return cmd
 
 
+def discover_llama_cmd(
+    llama_bin: Path,
+    model_path: Path,
+    alias: str,
+    port: int,
+    key_path: Path,
+    mode: str,
+    *,
+    dry_run: bool = False,
+) -> list[str]:
+    """Build llama-server command line for 'embed' or 'rerank' mode."""
+    help_txt = ""
+    if dry_run:
+        help_txt = (
+            "--api-key-file --alias --embedding --reranking --pooling "
+            "--flash-attn [on|off|auto] --parallel -ngl -c -b -ub --host --port"
+        )
+    else:
+        try:
+            help_txt = subprocess.check_output(
+                [str(llama_bin), "--help"],
+                text=True,
+                stderr=subprocess.STDOUT,
+                timeout=20,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"[boot_g4] llama-server --help probe note: {exc}")
+
+    cmd = [
+        str(llama_bin),
+        "-m", str(model_path),
+        "--alias", alias,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "-ngl", "999",
+        "-c", str(LLAMA_CTX_SIZE),
+        "-b", str(LLAMA_BATCH_SIZE),
+        "-ub", str(LLAMA_UBATCH_SIZE),
+        "--parallel", str(LLAMA_PARALLEL),
+    ]
+    if mode == "embed":
+        cmd += ["--embedding", "--pooling", "last"]
+    elif mode == "rerank":
+        cmd += ["--reranking", "--pooling", "rank", "--embedding"]
+    else:
+        raise SystemExit(f"[boot_g4] FATAL: invalid llama mode={mode!r}")
+
+    if "--api-key-file" in help_txt or not help_txt:
+        cmd += ["--api-key-file", str(key_path)]
+    elif "--api-key" in help_txt:
+        cmd += ["--api-key", key_path.read_text(encoding="utf-8").strip()]
+
+    if re.search(r"--flash-attn\s+(?:\[?on|<|\{on)", help_txt):
+        cmd += ["--flash-attn", "on"]
+
+    masked: list[str] = []
+    hide_next = False
+    for tok in cmd:
+        if hide_next:
+            masked.append("<redacted>")
+            hide_next = False
+            continue
+        masked.append(tok)
+        if tok == "--api-key":
+            hide_next = True
+    log(f"[boot_g4] llama-{mode} cmd: {' '.join(masked)}")
+    return cmd
+
+
 def _write_if_changed(path: Path, content: str, mode: int = 0o755) -> bool:
     changed = True
     if path.is_file():
@@ -998,22 +1332,100 @@ def _write_if_changed(path: Path, content: str, mode: int = 0o755) -> bool:
     return changed
 
 
+def _write_timestamped_runner(
+    runner_path: Path,
+    workdir: Optional[Path],
+    cmd: list[str],
+    log_file: Path,
+    *,
+    env_lines: tuple[str, ...] = (),
+    mode: int = 0o700,
+) -> tuple[Path, bool]:
+    quoted_cmd = " ".join(shlex.quote(c) for c in cmd)
+    log_path = shlex.quote(str(log_file))
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "export PYTHONUNBUFFERED=1",
+        *env_lines,
+    ]
+    if workdir is not None:
+        lines.append(f"cd {shlex.quote(str(workdir))}")
+    lines += [
+        "if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then",
+        f"  exec > >(while IFS= read -r line || [[ -n \"$line\" ]]; do TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; done >> {log_path}) 2>&1",
+        f"  exec {quoted_cmd}",
+        "fi",
+        f"exec {quoted_cmd} >> {log_path} 2>&1",
+    ]
+    changed = _write_if_changed(runner_path, "\n".join(lines) + "\n", mode=mode)
+    return runner_path, changed
+
+
 def write_basalt_runner(
     work_dir: Path,
     log_dir: Path,
     pkg_root: Path,
     basalt_cmd: list[str],
 ) -> Path:
-    basalt_runner = work_dir / "run_basalt.sh"
-    quoted_cmd = " ".join(shlex.quote(c) for c in basalt_cmd)
-    content = (
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f"cd {shlex.quote(str(pkg_root))}\n"
-        f"exec {quoted_cmd} >> {shlex.quote(str(log_dir / 'basalt_server.log'))} 2>&1\n"
+    runner, _ = _write_timestamped_runner(
+        work_dir / "run_basalt.sh",
+        pkg_root,
+        basalt_cmd,
+        log_dir / "basalt_server.log",
+        mode=0o700,
     )
-    _write_if_changed(basalt_runner, content, mode=0o700)
-    return basalt_runner
+    return runner
+
+
+def write_llama_runner(
+    work_dir: Path,
+    log_dir: Path,
+    llama_pkg_bin: Path,
+    role: str,
+    llama_cmd: list[str],
+) -> tuple[Path, bool]:
+    ld_line = f'export LD_LIBRARY_PATH={shlex.quote(str(llama_pkg_bin))}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"'
+    return _write_timestamped_runner(
+        work_dir / f"run_llama_{role}.sh",
+        work_dir,
+        llama_cmd,
+        log_dir / f"llama_{role}.log",
+        env_lines=(ld_line,),
+        mode=0o700,
+    )
+
+
+def write_gateway_runner(
+    work_dir: Path,
+    log_dir: Path,
+    python_bin: str,
+    gateway_script: Path,
+    key_path: Path,
+    allowed_hosts: list[str],
+) -> tuple[Path, bool]:
+    basalt_port = basalt_listen_port(True)
+    cmd = [
+        python_bin,
+        "-u",
+        str(gateway_script),
+        "--host", "127.0.0.1",
+        "--port", str(PORT),
+        "--basalt-url", f"http://127.0.0.1:{basalt_port}",
+        "--embed-url", f"http://127.0.0.1:{LLAMA_EMBED_PORT}",
+        "--rerank-url", f"http://127.0.0.1:{LLAMA_RERANK_PORT}",
+        "--embed-alias", LLAMA_EMBED_ALIAS,
+        "--rerank-alias", LLAMA_RERANK_ALIAS,
+        "--api-key-file", str(key_path),
+        "--allowed-hosts", ",".join(allowed_hosts),
+    ]
+    return _write_timestamped_runner(
+        work_dir / "run_rag_gateway.sh",
+        work_dir,
+        cmd,
+        log_dir / "rag_gateway.log",
+        mode=0o700,
+    )
 
 
 def write_cf_tunnel_runner(
@@ -1200,7 +1612,56 @@ def _kill_tunnel_session(tunnel_mode: str) -> bool:
     return had
 
 
-def _stop_old_basalt() -> None:
+def _kill_named_service(session: str, pats: tuple[str, ...], pid_name: str, wait_port: int = 0) -> bool:
+    had = False
+    if shutil.which("tmux") and _tmux_has(session):
+        log(f"[boot_g4] stopping tmux session {session}")
+        subprocess.run(["tmux", "kill-session", "-t", session], check=False)
+        had = True
+    for pat in pats:
+        if subprocess.run(["pkill", "-TERM", "-f", pat], check=False).returncode == 0:
+            had = True
+    pid_file = LOG_DIR / pid_name
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.kill(pid, 15)
+            had = True
+        except Exception:  # noqa: BLE001
+            pass
+        pid_file.unlink(missing_ok=True)
+    if had or (wait_port > 0 and _port_open(wait_port)):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            alive = any(
+                subprocess.call(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+                for pat in pats
+            )
+            port_busy = wait_port > 0 and _port_open(wait_port)
+            if not alive and not port_busy:
+                break
+            time.sleep(0.3)
+        for pat in pats:
+            if subprocess.call(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+                subprocess.run(["pkill", "-KILL", "-f", pat], check=False)
+    return had
+
+
+def _service_healthy(session: str, proc_pat: str, port: int, use_tmux: bool) -> bool:
+    if use_tmux and not _tmux_has(session):
+        return False
+    proc_up = (
+        subprocess.call(
+            ["pgrep", "-f", proc_pat],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        == 0
+    )
+    return proc_up and _port_open(port)
+
+
+def _stop_old_basalt(wait_ports: tuple[int, ...]) -> None:
     if shutil.which("tmux") and _tmux_has("basalt-server"):
         log("[boot_g4] stopping existing tmux session basalt-server")
         subprocess.run(["tmux", "kill-session", "-t", "basalt-server"], check=False)
@@ -1211,20 +1672,31 @@ def _stop_old_basalt() -> None:
             os.kill(pid, 15)
         except Exception:  # noqa: BLE001
             pass
+        pid_file.unlink(missing_ok=True)
     # Also terminate stray serve.server instances so port frees cleanly
     subprocess.run(["pkill", "-TERM", "-f", "serve\\.server"], check=False)
     deadline = time.time() + 45
-    while _port_open(PORT) and time.time() < deadline:
+    while time.time() < deadline:
+        serve_up = (
+            subprocess.call(
+                ["pgrep", "-f", "serve\\.server"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            == 0
+        )
+        ports_busy = any(_port_open(p) for p in wait_ports)
+        if not serve_up and not ports_busy:
+            return
         time.sleep(1)
-    if _port_open(PORT):
-        subprocess.run(["pkill", "-KILL", "-f", "serve\\.server"], check=False)
-        time.sleep(1)
+    subprocess.run(["pkill", "-KILL", "-f", "serve\\.server"], check=False)
+    time.sleep(1)
 
 
-def wait_for_handover(use_tmux: bool) -> None:
+def wait_for_handover(use_tmux: bool, check_rag: bool = LLAMA_RAG_ENABLED) -> None:
     if os.environ.get("BASALT_HANDOVER_NONCE") != BOOT_NONCE:
         return
-    wait_for_health(use_tmux, int(os.environ.get("BASALT_READY_TIMEOUT", "300")))
+    wait_for_health(use_tmux, int(os.environ.get("BASALT_READY_TIMEOUT", "300")), check_rag=check_rag)
     # The controller pauses the old tunnel only after this specific candidate is healthy.
     _ = (WORK / ".handover_ready").write_text(BOOT_NONCE, encoding="utf-8")
     activation = WORK / ".handover_activate"
@@ -1256,13 +1728,141 @@ def ensure_tunnel_runner(kind: str, runner: Path, changed: bool, use_tmux: bool)
                  "cloudflared.pid" if kind == "cf" else "ssh_tunnel.pid", use_tmux)
 
 
-def _launch_decoupled_services(basalt_runner: Path, runners: dict[str, tuple[Path, bool]],
-                               restart_basalt_only: bool) -> bool:
+def _wait_local_http_ok(
+    port: int,
+    session: str,
+    log_name: str,
+    use_tmux: bool,
+    timeout_sec: int = 180,
+) -> None:
+    deadline = time.time() + timeout_sec
+    url = f"http://127.0.0.1:{port}/health"
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                body = resp.read().decode("utf-8", "replace")
+                if resp.status == 200:
+                    try:
+                        data = json.loads(body)
+                        st = str(data.get("status", "")).lower()
+                        if st not in ("loading model", "error", "unavailable"):
+                            log(f"[boot_g4] {session} ready on :{port}: {body.strip()}")
+                            return
+                    except json.JSONDecodeError:
+                        log(f"[boot_g4] {session} ready 200 on :{port}")
+                        return
+        except (urllib.error.URLError, OSError):
+            pass
+
+        if use_tmux and (not _tmux_has(session)):
+            tail = ""
+            srv_log = LOG_DIR / log_name
+            if srv_log.is_file():
+                tail = "\n".join(srv_log.read_text(errors="replace").splitlines()[-30:])
+            raise SystemExit(f"[boot_g4] {session} tmux exited early:\n{tail}")
+        time.sleep(1.5)
+    raise SystemExit(f"[boot_g4] timed out after {timeout_sec}s waiting for {url}")
+
+
+def _ensure_named_service(
+    session: str,
+    proc_pat: str,
+    pats: tuple[str, ...],
+    port: int,
+    runner: Path,
+    changed: bool,
+    pid_name: str,
+    log_name: str,
+    use_tmux: bool,
+    *,
+    wait_ready: bool = True,
+) -> None:
+    healthy = _service_healthy(session, proc_pat, port, use_tmux)
+    if healthy and not changed:
+        log(f"[boot_g4] keeping active {session} on :{port} unchanged")
+        return
+    if _kill_named_service(session, pats, pid_name, wait_port=port):
+        time.sleep(0.5)
+    start_runner(session, runner, pid_name, use_tmux)
+    if wait_ready:
+        _wait_local_http_ok(port, session, log_name, use_tmux, timeout_sec=180)
+
+
+def _launch_decoupled_services(
+    basalt_runner: Path,
+    runners: dict[str, tuple[Path, bool]],
+    restart_basalt_only: bool,
+    *,
+    rag_services: Optional[dict[str, tuple[Path, bool]]] = None,
+) -> bool:
     use_tmux = shutil.which("tmux") is not None or _ensure_apt_packages(["tmux"])
-    _stop_old_basalt()
-    start_runner("basalt-server", basalt_runner, "basalt_server.pid", use_tmux)
+    if rag_services:
+        # Leave an already-running rag-gateway alive on PORT during Basalt hot restarts.
+        gw_up = _service_healthy("rag-gateway", r"rag_gateway\.py", PORT, use_tmux)
+        stop_ports = (BASALT_INTERNAL_PORT,) if gw_up else (BASALT_INTERNAL_PORT, PORT)
+        _stop_old_basalt(stop_ports)
+
+        # Start embed & rerank llama-servers first so they lock ~10.5 GiB VRAM before Basalt sizes KV pools.
+        embed_runner, embed_changed = rag_services["embed"]
+        rerank_runner, rerank_changed = rag_services["rerank"]
+        gw_runner, gw_changed = rag_services["gateway"]
+        _ensure_named_service(
+            "llama-embed",
+            rf"llama-server.*--port[[:space:]]+{LLAMA_EMBED_PORT}\b",
+            (rf"llama-server.*--port[[:space:]]+{LLAMA_EMBED_PORT}\b",),
+            LLAMA_EMBED_PORT,
+            embed_runner,
+            embed_changed,
+            "llama_embed.pid",
+            "llama_embed.log",
+            use_tmux,
+            wait_ready=True,
+        )
+        _ensure_named_service(
+            "llama-rerank",
+            rf"llama-server.*--port[[:space:]]+{LLAMA_RERANK_PORT}\b",
+            (rf"llama-server.*--port[[:space:]]+{LLAMA_RERANK_PORT}\b",),
+            LLAMA_RERANK_PORT,
+            rerank_runner,
+            rerank_changed,
+            "llama_rerank.pid",
+            "llama_rerank.log",
+            use_tmux,
+            wait_ready=True,
+        )
+        start_runner("basalt-server", basalt_runner, "basalt_server.pid", use_tmux)
+        _ensure_named_service(
+            "rag-gateway",
+            r"rag_gateway\.py",
+            (r"rag_gateway\.py",),
+            PORT,
+            gw_runner,
+            gw_changed,
+            "rag_gateway.pid",
+            "rag_gateway.log",
+            use_tmux,
+            wait_ready=False,
+        )
+    else:
+        # Stop any residual RAG gateway/sidecars cleanly when RAG is disabled.
+        _kill_named_service("rag-gateway", (r"rag_gateway\.py",), "rag_gateway.pid", wait_port=PORT)
+        _kill_named_service(
+            "llama-embed",
+            (rf"llama-server.*--port[[:space:]]+{LLAMA_EMBED_PORT}\b",),
+            "llama_embed.pid",
+            wait_port=LLAMA_EMBED_PORT,
+        )
+        _kill_named_service(
+            "llama-rerank",
+            (rf"llama-server.*--port[[:space:]]+{LLAMA_RERANK_PORT}\b",),
+            "llama_rerank.pid",
+            wait_port=LLAMA_RERANK_PORT,
+        )
+        _stop_old_basalt((PORT, BASALT_INTERNAL_PORT))
+        start_runner("basalt-server", basalt_runner, "basalt_server.pid", use_tmux)
+
     if not restart_basalt_only:
-        wait_for_handover(use_tmux)
+        wait_for_handover(use_tmux, check_rag=bool(rag_services))
         for kind in ("cf", "ssh"):
             if kind not in runners:
                 _kill_tunnel_session(kind)
@@ -1271,9 +1871,21 @@ def _launch_decoupled_services(basalt_runner: Path, runners: dict[str, tuple[Pat
     return use_tmux
 
 
-def wait_for_health(use_tmux: bool, timeout_sec: int = 300) -> None:
+def wait_for_health(
+    use_tmux: bool,
+    timeout_sec: int = 300,
+    *,
+    check_rag: bool = LLAMA_RAG_ENABLED,
+) -> None:
     deadline = time.time() + timeout_sec
     url = f"http://127.0.0.1:{PORT}/health"
+    watch_sessions = [("basalt-server", "basalt_server.log")]
+    if check_rag:
+        watch_sessions += [
+            ("rag-gateway", "rag_gateway.log"),
+            ("llama-embed", "llama_embed.log"),
+            ("llama-rerank", "llama_rerank.log"),
+        ]
     while time.time() < deadline:
         try:
             with urllib.request.urlopen(url, timeout=3) as resp:
@@ -1281,21 +1893,34 @@ def wait_for_health(use_tmux: bool, timeout_sec: int = 300) -> None:
                 if resp.status == 200:
                     try:
                         data = json.loads(body)
-                        if data.get("loaded", True):
+                        loaded_ok = bool(data.get("loaded", True))
+                        rag_info = data.get("rag") if isinstance(data.get("rag"), dict) else None
+                        rag_ok = (
+                            not check_rag
+                            or (
+                                rag_info is not None
+                                and bool((rag_info.get("embed") or {}).get("ok"))
+                                and bool((rag_info.get("rerank") or {}).get("ok"))
+                            )
+                        )
+                        if loaded_ok and rag_ok:
                             log(f"[boot_g4] local health ready: {body.strip()}")
                             return
                     except json.JSONDecodeError:
-                        log(f"[boot_g4] local health 200: {body.strip()}")
-                        return
+                        if not check_rag:
+                            log(f"[boot_g4] local health 200: {body.strip()}")
+                            return
         except (urllib.error.URLError, OSError):
             pass
 
-        if use_tmux and (not _tmux_has("basalt-server")):
-            tail = ""
-            srv_log = LOG_DIR / "basalt_server.log"
-            if srv_log.is_file():
-                tail = "\n".join(srv_log.read_text(errors="replace").splitlines()[-30:])
-            raise SystemExit(f"[boot_g4] basalt-server tmux exited early:\n{tail}")
+        if use_tmux:
+            for sess, log_name in watch_sessions:
+                if not _tmux_has(sess):
+                    tail = ""
+                    srv_log = LOG_DIR / log_name
+                    if srv_log.is_file():
+                        tail = "\n".join(srv_log.read_text(errors="replace").splitlines()[-30:])
+                    raise SystemExit(f"[boot_g4] {sess} tmux exited early:\n{tail}")
         time.sleep(2)
 
     raise SystemExit(f"[boot_g4] timed out after {timeout_sec}s waiting for {url}")
@@ -1387,6 +2012,10 @@ def write_boot_ready(
         "model": MODEL_NAME,
         "model_source": MODEL_SOURCE,
         "port": PORT,
+        "basalt_port": basalt_listen_port(),
+        "rag_enabled": LLAMA_RAG_ENABLED,
+        "embed_alias": LLAMA_EMBED_ALIAS if LLAMA_RAG_ENABLED else "",
+        "rerank_alias": LLAMA_RERANK_ALIAS if LLAMA_RAG_ENABLED else "",
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if ssh_cfg:
@@ -1408,11 +2037,19 @@ def print_access_block(
     ssh_cfg: Optional[dict[str, object]] = None,
 ) -> None:
     tunnel_sess = " + ".join(_tunnel_session_name(k) for k in tunnel_kinds(tunnel_mode))
+    svc_label = (
+        f"rag-gateway + basalt-server + llama-embed + llama-rerank + {tunnel_sess}"
+        if LLAMA_RAG_ENABLED
+        else f"decoupled basalt-server + {tunnel_sess}"
+    )
     log("=" * 60)
-    log(f"[boot_g4] READY — decoupled basalt-server + {tunnel_sess}")
+    log(f"[boot_g4] READY — {svc_label}")
     log(f"  Tunnel mode:        {tunnel_mode}")
     log(f"  OpenAI Base URL:    {endpoint_url}/v1")
     log(f"  Anthropic Base URL: {endpoint_url}")
+    if LLAMA_RAG_ENABLED:
+        log(f"  Embeddings URL:     {endpoint_url}/v1/embeddings ({LLAMA_EMBED_ALIAS})")
+        log(f"  Rerank URL:         {endpoint_url}/v1/rerank ({LLAMA_RERANK_ALIAS})")
     if ssh_cfg:
         log(
             f"  SSH Reverse Tunnel: {ssh_cfg['user']}@{ssh_cfg['host']}:{ssh_cfg['port']} "
@@ -1422,11 +2059,12 @@ def print_access_block(
     log(f"  Model source:       {MODEL_SOURCE} ({MODEL_HF_REPO}/{MODEL_NAME})")
     log(f"  Boot nonce:         {BOOT_NONCE}")
     log("  API key:            (from .api_key / local .env)")
-    log(f"  Local listen:       127.0.0.1:{PORT}")
+    log(f"  Local listen:       127.0.0.1:{PORT} (basalt=127.0.0.1:{basalt_listen_port()})")
     log("=" * 60)
 
 
 def run_dry_run() -> int:
+    validate_rag_ports()
     mode = validate_tunnel_mode(TUNNEL_MODE)
     ssh_cfg = resolve_ssh_config(dry_run=True) if "ssh" in tunnel_kinds(mode) else None
     endpoint_url = resolve_endpoint_url(mode, ssh_cfg)
@@ -1446,6 +2084,47 @@ def run_dry_run() -> int:
         basalt_runner = write_basalt_runner(
             work_dir, log_dir, work_dir / "basalt_pkg", cmd
         )
+        rag_runners: list[tuple[str, Path]] = []
+        if LLAMA_RAG_ENABLED:
+            cfg_obj_tmp = json.loads(cfg_path.read_text(encoding="utf-8"))
+            allowed_hosts_list = [str(x) for x in cfg_obj_tmp["server"]["allowed-host"]]
+            embed_cmd = discover_llama_cmd(
+                work_dir / "llama_pkg/bin/llama-server",
+                work_dir / LLAMA_EMBED_MODEL,
+                LLAMA_EMBED_ALIAS,
+                LLAMA_EMBED_PORT,
+                key_path,
+                "embed",
+                dry_run=True,
+            )
+            rerank_cmd = discover_llama_cmd(
+                work_dir / "llama_pkg/bin/llama-server",
+                work_dir / LLAMA_RERANK_MODEL,
+                LLAMA_RERANK_ALIAS,
+                LLAMA_RERANK_PORT,
+                key_path,
+                "rerank",
+                dry_run=True,
+            )
+            embed_runner, _ = write_llama_runner(
+                work_dir, log_dir, work_dir / "llama_pkg/bin", "embed", embed_cmd
+            )
+            rerank_runner, _ = write_llama_runner(
+                work_dir, log_dir, work_dir / "llama_pkg/bin", "rerank", rerank_cmd
+            )
+            gw_runner, _ = write_gateway_runner(
+                work_dir,
+                log_dir,
+                sys.executable,
+                Path(__file__).resolve().parent / "rag_gateway.py",
+                key_path,
+                allowed_hosts_list,
+            )
+            rag_runners = [
+                ("run_llama_embed.sh", embed_runner),
+                ("run_llama_rerank.sh", rerank_runner),
+                ("run_rag_gateway.sh", gw_runner),
+            ]
         kh_path: Optional[Path] = None
         tunnel_runners: list[tuple[str, Path]] = []
         if "cf" in tunnel_kinds(mode):
@@ -1486,6 +2165,10 @@ def run_dry_run() -> int:
             "model": MODEL_NAME,
             "model_source": MODEL_SOURCE,
             "port": PORT,
+            "basalt_port": basalt_listen_port(),
+            "rag_enabled": LLAMA_RAG_ENABLED,
+            "embed_alias": LLAMA_EMBED_ALIAS if LLAMA_RAG_ENABLED else "",
+            "rerank_alias": LLAMA_RERANK_ALIAS if LLAMA_RAG_ENABLED else "",
         }
         if ssh_cfg:
             ready_payload["ssh_target"] = f"{ssh_cfg['user']}@{ssh_cfg['host']}:{ssh_cfg['port']}"
@@ -1514,22 +2197,42 @@ def run_dry_run() -> int:
         assert "--answer-room 0" in cmd_str
         assert "--more-samplers on" in cmd_str
         expected_flags = [
-            ("--max-running", os.environ.get("BASALT_MAX_RUNNING", "8")),
+            ("--max-running", os.environ.get("BASALT_MAX_RUNNING", "16")),
             ("--drafter", os.environ.get("BASALT_DRAFTER", "dflash2")),
-            ("--prompt-cache", os.environ.get("BASALT_PROMPT_CACHE", "16")),
-            ("--checkpoint-pool-mib", os.environ.get("BASALT_CHECKPOINT_POOL_MIB", "16384")),
-            ("--prompt-cache-root", os.environ.get("BASALT_PROMPT_CACHE_ROOT", "512")),
-            ("--prompt-cache-every", os.environ.get("BASALT_PROMPT_CACHE_EVERY", "4096")),
-            ("--conversation-cache-mib", os.environ.get("BASALT_CONVERSATION_CACHE_MIB", "32768")),
-            ("--conversation-cache-slots", os.environ.get("BASALT_CONVERSATION_CACHE_SLOTS", "16")),
+            ("--prompt-cache", os.environ.get("BASALT_PROMPT_CACHE", "32")),
+            ("--checkpoint-pool-mib", os.environ.get("BASALT_CHECKPOINT_POOL_MIB", "32768")),
+            ("--prompt-cache-root", os.environ.get("BASALT_PROMPT_CACHE_ROOT", "2048")),
+            ("--prompt-cache-every", os.environ.get("BASALT_PROMPT_CACHE_EVERY", "2048")),
+            ("--conversation-cache-mib", os.environ.get("BASALT_CONVERSATION_CACHE_MIB", "65536")),
+            ("--conversation-cache-slots", os.environ.get("BASALT_CONVERSATION_CACHE_SLOTS", "32")),
             ("--conversation-cache-eviction", os.environ.get("BASALT_CONVERSATION_CACHE_EVICTION", "value")),
             ("--vision", VISION_MODE),
         ]
         for flag, val in expected_flags:
             if val:
                 assert f"{flag} {val}" in cmd_str, f"missing {flag} {val} in {cmd_str}"
+        assert cfg_obj["models"][0]["vision"] == _vision_json_value(VISION_MODE), (
+            f"unexpected JSON vision: {cfg_obj['models'][0]['vision']!r}"
+        )
         assert BOOT_NONCE in ready_text
         assert f'"tunnel_mode": "{mode}"' in ready_text
+        assert cfg_obj["server"]["port"] == basalt_listen_port(), (
+            f"unexpected basalt port: {cfg_obj['server']['port']}"
+        )
+        if LLAMA_RAG_ENABLED:
+            assert len(rag_runners) == 3
+            e_txt = rag_runners[0][1].read_text(encoding="utf-8")
+            r_txt = rag_runners[1][1].read_text(encoding="utf-8")
+            g_txt = rag_runners[2][1].read_text(encoding="utf-8")
+            assert "--embedding --pooling last" in e_txt
+            assert "--reranking --pooling rank --embedding" in r_txt
+            assert "--api-key-file" in e_txt and "--api-key-file" in r_txt
+            assert "dry-run-placeholder-key" not in e_txt and "dry-run-placeholder-key" not in r_txt
+            assert f"--port {PORT}" in g_txt and f"127.0.0.1:{BASALT_INTERNAL_PORT}" in g_txt
+            assert f"--embed-alias {LLAMA_EMBED_ALIAS}" in g_txt
+            assert f"--rerank-alias {LLAMA_RERANK_ALIAS}" in g_txt
+        else:
+            assert not rag_runners
         for t_label, t_path in tunnel_runners:
             t_text = t_path.read_text(encoding="utf-8")
             if t_label == "run_cloudflared.sh":
@@ -1564,6 +2267,9 @@ def run_dry_run() -> int:
         print(cfg_text)
         print("=== DRY-RUN run_basalt.sh ===")
         print(basalt_runner.read_text(encoding="utf-8"))
+        for r_label, r_path in rag_runners:
+            print(f"=== DRY-RUN {r_label} ===")
+            print(r_path.read_text(encoding="utf-8"))
         for t_label, t_path in tunnel_runners:
             print(f"=== DRY-RUN {t_label} ===")
             print(t_path.read_text(encoding="utf-8"))
@@ -1582,6 +2288,7 @@ def main() -> int:
     if args.dry_run:
         return run_dry_run()
 
+    validate_rag_ports()
     mode = validate_tunnel_mode(TUNNEL_MODE)
     ssh_cfg = resolve_ssh_config(dry_run=False) if "ssh" in tunnel_kinds(mode) else None
     endpoint_url = resolve_endpoint_url(mode, ssh_cfg)
@@ -1606,7 +2313,7 @@ def main() -> int:
                         "attach-ssh: running basalt_config.json allowed-host lacks 127.0.0.1/localhost; "
                         "run ctl_g4.sh restart-basalt first"
                     )
-            wait_for_health(use_tmux=False, timeout_sec=6)
+            wait_for_health(use_tmux=False, timeout_sec=6, check_rag=False)
             wait_for_tunnel_ready("cf")
             runner, changed = write_ssh_tunnel_runner(WORK, LOG_DIR, ensure_ssh_client(), find_ssh_key(),
                                                       find_ssh_known_hosts(), ssh_cfg)
@@ -1626,6 +2333,7 @@ def main() -> int:
             raise SystemExit(f"[boot_g4] MODEL_SOURCE=drive but Drive not mounted at {DRIVE_ROOT}")
 
         rebuild = args.rebuild_basalt or (os.environ.get("BASALT_REBUILD", "0") == "1")
+        rebuild_llama = os.environ.get("LLAMA_REBUILD", "0") == "1"
 
         def _prepare_tunnel_tools() -> dict[str, Path]:
             return {kind: ensure_cloudflared() if kind == "cf" else ensure_ssh_client()
@@ -1635,11 +2343,31 @@ def main() -> int:
             stage_model(allow_skip_if_present=allow_skip)
             return _prepare_tunnel_tools()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        def _fetch_rag_models(allow_skip: bool) -> tuple[Path, Path]:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as mpool:
+                f_e = mpool.submit(
+                    download_gguf_hf,
+                    LLAMA_EMBED_HF_REPO,
+                    LLAMA_EMBED_MODEL,
+                    allow_skip_if_present=allow_skip,
+                )
+                f_r = mpool.submit(
+                    download_gguf_hf,
+                    LLAMA_RERANK_HF_REPO,
+                    LLAMA_RERANK_MODEL,
+                    allow_skip_if_present=allow_skip,
+                )
+                return f_e.result(), f_r.result()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4 if LLAMA_RAG_ENABLED else 2) as pool:
             f_bin = pool.submit(ensure_basalt_binary, rebuild)
             f_assets = pool.submit(_fetch_assets, args.restart_basalt_only)
+            f_llama_bin = pool.submit(ensure_llama_server_binary, rebuild_llama) if LLAMA_RAG_ENABLED else None
+            f_rag_models = pool.submit(_fetch_rag_models, args.restart_basalt_only) if LLAMA_RAG_ENABLED else None
             basalt_bin, pkg_root = f_bin.result()
             tunnel_bin = f_assets.result()
+            llama_bin_pair = f_llama_bin.result() if f_llama_bin is not None else None
+            rag_model_pair = f_rag_models.result() if f_rag_models is not None else None
 
         python_bin = ensure_basalt_python(pkg_root)
         cfg_path, key_path = write_config_and_key(WORK, dry_run=False, tunnel_mode=mode)
@@ -1648,15 +2376,59 @@ def main() -> int:
         )
         basalt_runner = write_basalt_runner(WORK, LOG_DIR, pkg_root, basalt_cmd)
 
+        rag_services: Optional[dict[str, tuple[Path, bool]]] = None
+        if LLAMA_RAG_ENABLED:
+            assert llama_bin_pair is not None and rag_model_pair is not None
+            llama_bin, llama_pkg_bin = llama_bin_pair
+            embed_model_path, rerank_model_path = rag_model_pair
+            gw_script = DEPLOY_DIR / "rag_gateway.py"
+            if not gw_script.is_file():
+                gw_script = Path(__file__).resolve().parent / "rag_gateway.py"
+            if not gw_script.is_file():
+                raise SystemExit(f"[boot_g4] FATAL: missing rag_gateway.py (checked {DEPLOY_DIR})")
+            gw_py = ensure_gateway_python(python_bin)
+            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+            allowed_hosts_list = [str(x) for x in cfg_obj["server"]["allowed-host"]]
+            embed_cmd = discover_llama_cmd(
+                llama_bin,
+                embed_model_path,
+                LLAMA_EMBED_ALIAS,
+                LLAMA_EMBED_PORT,
+                key_path,
+                "embed",
+                dry_run=False,
+            )
+            rerank_cmd = discover_llama_cmd(
+                llama_bin,
+                rerank_model_path,
+                LLAMA_RERANK_ALIAS,
+                LLAMA_RERANK_PORT,
+                key_path,
+                "rerank",
+                dry_run=False,
+            )
+            rag_services = {
+                "embed": write_llama_runner(WORK, LOG_DIR, llama_pkg_bin, "embed", embed_cmd),
+                "rerank": write_llama_runner(WORK, LOG_DIR, llama_pkg_bin, "rerank", rerank_cmd),
+                "gateway": write_gateway_runner(
+                    WORK, LOG_DIR, gw_py, gw_script, key_path, allowed_hosts_list
+                ),
+            }
+
         runners: dict[str, tuple[Path, bool]] = {}
         if "cf" in tunnel_bin:
             runners["cf"] = write_cf_tunnel_runner(WORK, LOG_DIR, tunnel_bin["cf"], find_token())
         if ssh_cfg:
             runners["ssh"] = write_ssh_tunnel_runner(WORK, LOG_DIR, tunnel_bin["ssh"], find_ssh_key(),
                                                     find_ssh_known_hosts(), ssh_cfg)
-        use_tmux = _launch_decoupled_services(basalt_runner, runners, args.restart_basalt_only)
+        use_tmux = _launch_decoupled_services(
+            basalt_runner,
+            runners,
+            args.restart_basalt_only,
+            rag_services=rag_services,
+        )
         ready_timeout = int(os.environ.get("BASALT_READY_TIMEOUT", "300"))
-        wait_for_health(use_tmux=use_tmux, timeout_sec=ready_timeout)
+        wait_for_health(use_tmux=use_tmux, timeout_sec=ready_timeout, check_rag=LLAMA_RAG_ENABLED)
         write_boot_ready(WORK, BOOT_NONCE, mode, endpoint_url, ssh_cfg)
         print_access_block(mode, endpoint_url, ssh_cfg)
         return 0

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf16"
 )
 
@@ -164,6 +165,91 @@ func SafeExpandableText(headerHTML, rawText, footerHTML string, maxUTF16 int) st
 	return build(string(runes[:best]), true)
 }
 
+var (
+	reLogISOTime  = regexp.MustCompile(`^\[?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\]?\s+(.*)$`)
+	reLogClockHMS = regexp.MustCompile(`^\[?(\d{2}:\d{2}:\d{2})\]?\s+(.*)$`)
+)
+
+func parseISOTimestamp(raw string, loc *time.Location) (string, bool) {
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	if loc != nil {
+		t = t.In(loc)
+	}
+	return t.Format("15:04:05"), true
+}
+
+func extractLineTimestamp(line string, loc *time.Location) (ts, rest string) {
+	if m := reLogISOTime.FindStringSubmatch(line); m != nil {
+		if formatted, ok := parseISOTimestamp(m[1], loc); ok {
+			return formatted, strings.TrimSpace(m[2])
+		}
+	}
+	if m := reLogClockHMS.FindStringSubmatch(line); m != nil {
+		return m[1], strings.TrimSpace(m[2])
+	}
+	return "", line
+}
+
+// LocalizeLogTimestamps converts leading UTC/ISO-8601 timestamps on log lines into loc HH:MM:SS.
+func LocalizeLogTimestamps(raw string, loc *time.Location) string {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if m := reLogISOTime.FindStringSubmatch(trimmed); m != nil {
+			if formatted, ok := parseISOTimestamp(m[1], loc); ok {
+				lines[i] = formatted + " " + strings.TrimSpace(m[2])
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SafeExpandableHTML wraps pre-formatted HTML lines inside <blockquote expandable>...</blockquote>
+// while guaranteeing total UTF-16 code units <= maxUTF16 without breaking HTML tags.
+func SafeExpandableHTML(headerHTML string, bodyLines []string, footerHTML string, maxUTF16 int) string {
+	if maxUTF16 <= 0 || maxUTF16 > MaxMessageUTF16 {
+		maxUTF16 = 3900
+	}
+	build := func(lines []string, truncated bool) string {
+		var inner strings.Builder
+		if truncated {
+			inner.WriteString("<i>… 更早条目已折叠</i>")
+			if len(lines) > 0 {
+				inner.WriteByte('\n')
+			}
+		}
+		if len(lines) == 0 && !truncated {
+			inner.WriteString("<i>(暂无日志)</i>")
+		} else {
+			inner.WriteString(strings.Join(lines, "\n"))
+		}
+		quote := "<blockquote expandable>" + inner.String() + "</blockquote>"
+		var parts []string
+		if headerHTML != "" {
+			parts = append(parts, headerHTML)
+		}
+		parts = append(parts, quote)
+		if footerHTML != "" {
+			parts = append(parts, footerHTML)
+		}
+		return strings.Join(parts, "\n")
+	}
+
+	if full := build(bodyLines, false); UTF16Len(full) <= maxUTF16 {
+		return full
+	}
+	idx := sort.Search(len(bodyLines), func(start int) bool {
+		return UTF16Len(build(bodyLines[start:], true)) <= maxUTF16
+	})
+	if idx >= len(bodyLines) {
+		return build(nil, true)
+	}
+	return build(bodyLines[idx:], true)
+}
+
 // SafeCopyButton builds a Bot API CopyTextButton respecting the 1..256 character limit.
 func SafeCopyButton(label, copyVal string) InlineKeyboardButton {
 	if copyVal == "" {
@@ -269,6 +355,20 @@ func CleanLogOutput(raw, workDir string) string {
 	return strings.Join(out, "\n")
 }
 
+func httpStatusRegex(code, reason string) *regexp.Regexp {
+	return regexp.MustCompile(fmt.Sprintf(
+		`(?i)(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:_code)?|error(?:_code)?|code|httperror|returned)\s*[:=]?\s*%s\b|->\s*(?:http\s+)?%s\b|\b%s\s+%s\b)`,
+		code, code, code, reason,
+	))
+}
+
+var (
+	reHTTP503 = httpStatusRegex("503", `service\s+unavailable`)
+	reHTTP403 = httpStatusRegex("403", "forbidden")
+	reHTTP401 = httpStatusRegex("401", "unauthorized")
+	reCF1010  = regexp.MustCompile(`(?i)\b1010\b`)
+)
+
 // DiagnoseLogError translates common Colab CLI, keepalive, tunnel, and task errors
 // into concise, actionable Chinese explanations. Returns "" if no pattern matches.
 func DiagnoseLogError(rawLog string, err error) string {
@@ -297,15 +397,15 @@ func DiagnoseLogError(rawLog string, err error) string {
 		strings.Contains(lower, "not found (configured:") ||
 		strings.Contains(lower, "colab account add"):
 		return "Colab 账号尚未注册或登录（无有效 OAuth 凭据），请先点击 💳 账号 → 🔑 登录/续签（或发送 /login acc1）完成授权后再试。"
-	case strings.Contains(lower, "503") ||
+	case reHTTP503.MatchString(combined) ||
 		strings.Contains(lower, "service unavailable") ||
 		strings.Contains(lower, "connection refused"):
 		return "推理服务暂不可达（503），模型权重或 Basalt 可能仍在冷启动，请通过日志查看 boot 进度。"
-	case strings.Contains(lower, "1010") && (strings.Contains(lower, "cloudflare") || strings.Contains(lower, "error code: 1010")):
+	case reCF1010.MatchString(combined) && (strings.Contains(lower, "cloudflare") || strings.Contains(lower, "error code: 1010")):
 		return "Cloudflare 1010 拒绝了客户端，可在域名安全事件中查看原因。"
-	case strings.Contains(lower, "403") || strings.Contains(lower, "forbidden"):
+	case reHTTP403.MatchString(combined) || strings.Contains(lower, "forbidden"):
 		return "入口拒绝访问（403），请检查返回的错误信息和入口访问策略。"
-	case strings.Contains(lower, "401") ||
+	case reHTTP401.MatchString(combined) ||
 		strings.Contains(lower, "unauthorized"):
 		return "接口或 Colab 鉴权失败（401），请核对登录态、BASALT_KEY 或隧道 Token。"
 	case strings.Contains(lower, "timeout") ||

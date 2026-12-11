@@ -2,7 +2,7 @@
 
 基于 **Go（纯标准库、零第三方依赖、静态单二进制常驻 ~10 MB 内存）** 与 **Docker Compose** 部署的高性能、低占用 Colab G4 Basalt 运维与交互 Telegram Bot。
 
-完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= fc721dec2 (v0.7.3+)` + 1M 上下文 + `--vision dynamic` + Named Cloudflare Tunnel，明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互特性。
+完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= fc721dec2 (v0.7.3+)` + 1M 上下文 + `--vision 0`（GPU 0 视觉常驻）+ `llama.cpp` RAG (`Qwen3-Embedding-4B` / `Qwen3-Reranker-4B` 统一 `18060` 入口) + Named Cloudflare Tunnel，明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互特性。
 
 ---
 

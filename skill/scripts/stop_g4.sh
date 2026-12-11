@@ -113,12 +113,12 @@ if [[ -z "$endpoint" ]]; then
   exit 1
 fi
 
-echo "[stop_g4] stopping remote tunnels & basalt-server on $ACCOUNT/$SESSION"
+echo "[stop_g4] stopping remote tunnels, rag-gateway, llama sidecars & basalt-server on $ACCOUNT/$SESSION"
 noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 30 <<'PY' >/dev/null 2>&1 || true
 import subprocess
-for sess in ('cf-tunnel', 'ssh-tunnel', 'basalt-server'):
+for sess in ('cf-tunnel', 'ssh-tunnel', 'rag-gateway', 'basalt-server', 'llama-embed', 'llama-rerank'):
     subprocess.run(['tmux', 'kill-session', '-t', sess], check=False)
-for pat in ('cloudflared tunnel', 'run_ssh_tunnel\\.sh', 'ssh-tunnel\\.key', 'serve\\.server'):
+for pat in ('cloudflared tunnel', 'run_ssh_tunnel\\.sh', 'ssh-tunnel\\.key', 'rag_gateway\\.py', 'serve\\.server', 'llama-server'):
     subprocess.run(['pkill', '-TERM', '-f', pat], check=False)
 PY
 

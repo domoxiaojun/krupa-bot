@@ -1,6 +1,7 @@
-"""Check that a non-streaming model probe returned a visible answer."""
+"""Check that a non-streaming model/RAG probe returned a valid answer, embedding, or rerank score."""
 
 import json
+import math
 import sys
 from pathlib import Path
 from typing import TypeAlias, cast
@@ -8,9 +9,42 @@ from typing import TypeAlias, cast
 Json: TypeAlias = 'None | bool | int | float | str | list[Json] | dict[str, Json]'
 
 
+def _is_real_number(val: Json) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
 def has_answer(protocol: str, payload: Json) -> bool:
     if not isinstance(payload, dict) or payload.get("error") is not None:
         return False
+    if protocol == "embeddings":
+        data = payload.get("data")
+        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            return False
+        emb = data[0].get("embedding")
+        if not isinstance(emb, list) or not emb:
+            return False
+        return all(_is_real_number(v) for v in emb) and any(abs(float(cast(float, v))) > 0.0 for v in emb)
+    if protocol == "rerank":
+        raw_items = payload.get("results")
+        if not isinstance(raw_items, list):
+            raw_items = payload.get("data")
+        if not isinstance(raw_items, list) or len(raw_items) < 2:
+            return False
+        scores: dict[int, float] = {}
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            idx = item.get("index")
+            score = item.get("relevance_score")
+            if isinstance(idx, int) and not isinstance(idx, bool) and _is_real_number(score):
+                scores[idx] = float(cast(float, score))
+        return (
+            0 in scores
+            and 1 in scores
+            and scores[0] > 1e-6
+            and scores[1] > 1e-6
+            and scores[0] > scores[1]
+        )
     content = payload.get("content")
     if protocol == "openai":
         choices = payload.get("choices")
@@ -41,4 +75,8 @@ if __name__ == "__main__":
     except (OSError, ValueError):
         valid = False
     if not valid:
+        if protocol == "embeddings":
+            sys.exit("ERROR: embeddings 返回 HTTP 200，但响应中没有有效非零向量")
+        if protocol == "rerank":
+            sys.exit("ERROR: rerank 返回 HTTP 200，但相关性分数异常或排序结果无效")
         sys.exit(f"ERROR: {protocol} 对话返回 HTTP 200，但响应中没有有效回答正文")

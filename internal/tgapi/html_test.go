@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSafeExpandableLogUTF16AndClosing(t *testing.T) {
@@ -157,8 +159,12 @@ func TestCleanLogOutputAndDiagnoseLogError(t *testing.T) {
 		{"ERROR: Colab accounts (acc1, acc2) are not logged in / registered yet.", errors.New("exit status 11"), "登录"},
 		{"Account 'acc1' not found (configured: default).", errors.New("exit status 1"), "登录"},
 		{"HTTP 503 Service Unavailable", nil, "503"},
+		{"Backend returned HTTP 503", nil, "503"},
 		{"HTTP 401 Unauthorized", nil, "鉴权失败"},
+		{"/v1/models -> HTTP 401", nil, "鉴权失败"},
+		{"401 Unauthorized", nil, "鉴权失败"},
 		{"HTTP 403 Forbidden", nil, "拒绝访问"},
+		{"status=403", nil, "拒绝访问"},
 		{"HTTP 403 error code: 1010", nil, "Cloudflare 1010"},
 		{"request timeout after 30s", nil, "超时"},
 		{"", context.Canceled, "取消"},
@@ -169,8 +175,17 @@ func TestCleanLogOutputAndDiagnoseLogError(t *testing.T) {
 			t.Fatalf("DiagnoseLogError(%q, %v)=%q, want substring %q", tc.log, tc.err, diag, tc.want)
 		}
 	}
-	if got := DiagnoseLogError("all normal", nil); got != "" {
-		t.Fatalf("expected empty diagnostic for unknown/clean log, got %q", got)
+	for _, cleanLog := range []string{
+		"all normal",
+		"[server] s1 done pp=140125/140100c 0.1s tg=401 401.2t/s acc=82% dl=5.9 ttft=0.1s end=stop",
+		"[server] s1 done pp=168725/167622c 0.1s tg=503 503.4t/s acc=80% dl=4.1 ttft=0.1s end=stop",
+		"[server] s1 done pp=168725/167622c 0.1s tg=403 403.8t/s acc=80% dl=4.1 ttft=0.1s end=stop",
+		"14:01:22 pid=40123 model loaded",
+		"auth_gate: unauth=401 wrong_key=401 (expected 401/401)",
+	} {
+		if got := DiagnoseLogError(cleanLog, nil); got != "" {
+			t.Fatalf("expected empty diagnostic for clean log %q, got %q", cleanLog, got)
+		}
 	}
 }
 
@@ -361,6 +376,106 @@ func TestSmokeResultIncludesLastTunnelCheck(t *testing.T) {
 		}
 		if !tc.ok && TaskFailure(lines, errors.New("exit status 1")) != tc.summary {
 			t.Fatal("missing failure cause", tc.line)
+		}
+	}
+}
+
+func TestFormatLogSummaryAndExpandableHTML(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*3600)
+	var lines []string
+	// Historical untimed line + no-cache case
+	lines = append(lines,
+		"[server] request prompt 174 cached 0 output 0",
+		"[server] s1 done pp=174/0c 0.1s tg=48 466.0t/s acc=79% dl=4.0 ttft=0.1s end=stop",
+		`{"ts":"2026-12-11T08:05:12Z","ok":true,"tfe":"200","kernel":"ok","run_ms":850}`,
+	)
+	for i := 0; i < 14; i++ {
+		pp := 145743 + i
+		cached := 145188 + i
+		sec := 10 + i
+		lines = append(lines,
+			fmt.Sprintf("2026-12-11T08:05:%02dZ [server] request prompt %d cached %d output 0", sec, pp, cached),
+			fmt.Sprintf("2026-12-11T08:05:%02dZ [server] s1 done pp=%d/%dc 0.1s 6719t/s tg=91 557.9t/s acc=70%% dl=4.5 ttft=0.1s end=stop", sec, pp, cached),
+		)
+	}
+	raw := strings.Join(lines, "\n")
+
+	summary := FormatLogSummary(raw, loc, 12)
+	if len(summary) != 12 {
+		t.Fatalf("expected 12 events retained, got %d: %v", len(summary), summary)
+	}
+	joined := strings.Join(summary, "\n")
+	if strings.Contains(joined, "输出 0 tokens") {
+		t.Fatalf("expected output 0 placeholders merged/deduped, got: %s", joined)
+	}
+	if !strings.Contains(joined, "<code>16:05:23</code> [s1] 输入 145.8K (缓存 99.6%) → 输出 91 · 557.9t/s · 首字 0.1s · 投机 70%×4.5") {
+		t.Fatalf("unexpected formatted server done line: %s", joined)
+	}
+
+	// Verify keepalive JSON formatting & UTC->+08 localization when within window.
+	kaSummary := FormatLogSummary(`{"ts":"2026-12-11T08:05:12Z","ok":true,"tfe":"200","kernel":"ok","run_ms":850}`, loc, 12)
+	if len(kaSummary) != 1 || !strings.Contains(kaSummary[0], "<code>16:05:12</code> 保活正常 · TFE 200 · Kernel ok · 850ms") {
+		t.Fatalf("unexpected keepalive summary: %v", kaSummary)
+	}
+
+	// Verify no-cache untimed request formatting and non-stop finish reason.
+	noCache := FormatLogSummary("[server] s2 done pp=174/0c 0.1s tg=48 466.0t/s acc=79% dl=4.0 ttft=0.1s end=length", loc, 12)
+	if len(noCache) != 1 || !strings.Contains(noCache[0], "[s2] 输入 174 (无缓存) → 输出 48 · 466.0t/s · 首字 0.1s · 投机 79%×4.0 · length") {
+		t.Fatalf("unexpected no-cache summary: %v", noCache)
+	}
+
+	// Verify LocalizeLogTimestamps converts UTC ISO timestamps and leaves untimed lines intact.
+	locText := LocalizeLogTimestamps("2026-12-11T08:05:12Z [server] ready\nplain untimed line", loc)
+	if locText != "16:05:12 [server] ready\nplain untimed line" {
+		t.Fatalf("unexpected LocalizeLogTimestamps output: %q", locText)
+	}
+
+	// Verify SafeExpandableHTML truncates cleanly by lines with balanced tags and <= maxUTF16.
+	var longLines []string
+	for i := 0; i < 150; i++ {
+		longLines = append(longLines, fmt.Sprintf("• <code>16:05:%02d</code> [s1] 输入 145.7K (缓存 99.6%%) → 输出 91 · 557.9t/s · 首字 0.1s · 投机 70%%×4.5", i%60))
+	}
+	card := SafeExpandableHTML("<b>日志</b>", longLines, "<i>🕒 采集于 16:10:00 CST</i>", 3850)
+	if UTF16Len(card) > 3850 {
+		t.Fatalf("SafeExpandableHTML exceeded budget: %d", UTF16Len(card))
+	}
+	if !strings.Contains(card, "<blockquote expandable><i>… 更早条目已折叠</i>\n") || !strings.Contains(card, "</blockquote>\n<i>🕒 采集于 16:10:00 CST</i>") {
+		t.Fatalf("unexpected SafeExpandableHTML structure: %s", card)
+	}
+	if strings.Count(card, "<code>") != strings.Count(card, "</code>") {
+		t.Fatalf("unbalanced <code> tags after truncation: %s", card)
+	}
+
+	ragRaw := strings.Join([]string{
+		"=== /content/colab-g4-basalt/logs/rag_gateway.log ===",
+		"2026-12-11T08:05:12Z [rag-gateway] POST /v1/embeddings -> embed status=200 12.4ms",
+		"2026-12-11T08:05:13Z [rag-gateway] POST /v1/rerank -> rerank status=200 18.2ms",
+		"=== /content/colab-g4-basalt/logs/llama_embed.log ===",
+		"2026-12-11T08:04:59Z main: server is listening on http://127.0.0.1:18061",
+		"............",
+	}, "\n")
+	ragSummary := strings.Join(FormatLogSummary(ragRaw, loc, 12), "\n")
+	for _, want := range []string{"📄 rag_gateway.log", "[网关] POST /v1/embeddings → embed · 200 (12.4ms)", "[网关] POST /v1/rerank → rerank · 200 (18.2ms)", "[llama] 监听就绪 · http://127.0.0.1:18061"} {
+		if !strings.Contains(ragSummary, want) {
+			t.Fatalf("expected %q in RAG summary, got: %s", want, ragSummary)
+		}
+	}
+	if strings.Contains(ragSummary, "............") {
+		t.Fatalf("expected progress dots stripped in RAG summary: %s", ragSummary)
+	}
+
+	smokeOut := SmokeResult([]string{
+		"auth_gate: unauth=401 wrong_key=401",
+		"/v1/models: HTTP 200",
+		"OpenAI /v1/chat/completions: HTTP 200",
+		"Anthropic /v1/messages: HTTP 200",
+		"/v1/embeddings: HTTP 200",
+		"/v1/rerank: HTTP 200",
+		"/health: HTTP 200",
+	})
+	for _, want := range []string{"模型列表 · HTTP 200", "向量编码 · HTTP 200", "语义重排 · HTTP 200"} {
+		if !strings.Contains(smokeOut, want) {
+			t.Fatalf("SmokeResult missing %q in %q", want, smokeOut)
 		}
 	}
 }

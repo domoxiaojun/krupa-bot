@@ -253,6 +253,9 @@ PY
   MODEL_NAME="${MODEL_NAME:-nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt}"
   MODEL_ALIAS="${MODEL_ALIAS:-qwen4}"
   BASALT_PORT="${BASALT_PORT:-18060}"
+  LLAMA_RAG_ENABLED="${LLAMA_RAG_ENABLED:-1}"
+  LLAMA_EMBED_ALIAS="${LLAMA_EMBED_ALIAS:-qwen3-embed}"
+  LLAMA_RERANK_ALIAS="${LLAMA_RERANK_ALIAS:-qwen3-rerank}"
   TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
   if [[ "$TUNNEL_MODE" != "cf" && "$TUNNEL_MODE" != "ssh" && "$TUNNEL_MODE" != "both" ]]; then
     log "ERROR: invalid TUNNEL_MODE='$TUNNEL_MODE' (expected cf, ssh or both)"
@@ -613,7 +616,7 @@ if env_path.is_file():
         vals[k] = v
 
 passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE"}
-passthrough_prefixes = ("BASALT_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
+passthrough_prefixes = ("BASALT_", "LLAMA_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
 re_key = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 lines = []
@@ -651,6 +654,7 @@ print("remote.env ready (keys:", len(lines), ")")
 PY
 
 noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$BOOT_PY" /content/colab-g4-basalt/boot_g4.py
+noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
 if [[ "$TUNNEL_MODE" != "ssh" ]]; then
   noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/work/cf-tunnel.token
   noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/colab-g4-basalt/cf-tunnel.token
@@ -695,6 +699,7 @@ source /content/colab-g4-basalt/.env
 set +a
 mkdir -p /content/work /content/colab-g4-basalt/logs
 chmod 600 /content/colab-g4-basalt/.env /content/work/cf-tunnel.token /content/work/ssh-tunnel.key /content/work/ssh-tunnel.known_hosts 2>/dev/null || true
+chmod 755 /content/colab-g4-basalt/rag_gateway.py 2>/dev/null || true
 exec python3 -u /content/colab-g4-basalt/boot_g4.py \
   >>/content/colab-g4-basalt/logs/boot_g4.log 2>&1
 '''), encoding='utf-8')
@@ -765,7 +770,7 @@ if rp.is_file():
 PY
   tail -n 45 "$LOG_DIR/boot_tail.txt" || true
 
-  if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|basalt-server tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
+  if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank) tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
     log "ERROR: boot reported fatal — aborting"
     exit 4
   fi
@@ -801,7 +806,10 @@ while (( SECONDS < EDGE_DEADLINE )); do
   if curl_endpoint -fsS -H "$AUTH_HEADER" --connect-timeout 10 --max-time 30 \
       "${ENDPOINT_URL}/v1/models" -o "$LOG_DIR/models.json"; then
     log "ENDPOINT ${ENDPOINT_URL}/v1/models OK (mode=${TUNNEL_MODE})"
-    MODELS_JSON="$LOG_DIR/models.json" EXPECTED_ALIAS="$MODEL_ALIAS" python3 - <<'PY'
+    MODELS_JSON="$LOG_DIR/models.json" EXPECTED_ALIAS="$MODEL_ALIAS" \
+      EXPECTED_EMBED="${LLAMA_EMBED_ALIAS:-qwen3-embed}" \
+      EXPECTED_RERANK="${LLAMA_RERANK_ALIAS:-qwen3-rerank}" \
+      RAG_ENABLED="${LLAMA_RAG_ENABLED:-1}" python3 - <<'PY'
 import json, os
 from pathlib import Path
 d = json.loads(Path(os.environ["MODELS_JSON"]).read_text())
@@ -809,6 +817,9 @@ ids = [m.get("id") for m in d.get("data", [])]
 print("models:", ids)
 exp = os.environ["EXPECTED_ALIAS"]
 assert exp in ids, f"expected alias {exp!r} in {ids!r}"
+if os.environ.get("RAG_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
+    for rag_alias in (os.environ["EXPECTED_EMBED"], os.environ["EXPECTED_RERANK"]):
+        assert rag_alias in ids, f"expected RAG alias {rag_alias!r} in {ids!r}"
 PY
     READY=1
     break
@@ -877,6 +888,47 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
   c_health="$(curl_endpoint -s -o "$LOG_DIR/smoke_health.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || true)"
   log "Health /health status=$c_health"
   [[ "$c_health" == 200 ]] || { log "ERROR: health check returned HTTP $c_health"; exit 9; }
+
+  rag_smoke=0
+  case "$(printf '%s' "${LLAMA_RAG_ENABLED:-1}" | tr '[:upper:]' '[:lower:]')" in
+    0|false|no|off) ;;
+    *) rag_smoke=1 ;;
+  esac
+  if [[ "$rag_smoke" == "1" ]]; then
+    c_emb_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/embeddings" -H "Content-Type: application/json" -d '{}')"
+    log "RAG auth gate /v1/embeddings unauth=$c_emb_unauth (expected 401)"
+    [[ "$c_emb_unauth" == "401" ]] || { log "ERROR: /v1/embeddings expected HTTP 401 without key, got $c_emb_unauth"; exit 9; }
+
+    emb_req="$(EMBED_ALIAS="${LLAMA_EMBED_ALIAS:-qwen3-embed}" python3 -c 'import json,os; print(json.dumps({"model":os.environ["EMBED_ALIAS"],"input":"employment termination notice period"}))')"
+    emb_tmp="$LOG_DIR/smoke_embeddings.json"
+    c_emb="$(curl_endpoint -s -o "$emb_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+      "${ENDPOINT_URL}/v1/embeddings" \
+      -H "$AUTH_HEADER" -H "Content-Type: application/json" \
+      -d "$emb_req")"
+    log "RAG /v1/embeddings status=$c_emb"
+    if [[ "$c_emb" != "200" ]]; then
+      log "ERROR: /v1/embeddings smoke failed: $(head -c 300 "$emb_tmp" 2>/dev/null || true)"
+      exit 9
+    fi
+    uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" embeddings "$emb_tmp" || exit 9
+
+    c_rr_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/rerank" -H "Content-Type: application/json" -d '{}')"
+    log "RAG auth gate /v1/rerank unauth=$c_rr_unauth (expected 401)"
+    [[ "$c_rr_unauth" == "401" ]] || { log "ERROR: /v1/rerank expected HTTP 401 without key, got $c_rr_unauth"; exit 9; }
+
+    rr_req="$(RERANK_ALIAS="${LLAMA_RERANK_ALIAS:-qwen3-rerank}" python3 -c 'import json,os; print(json.dumps({"model":os.environ["RERANK_ALIAS"],"query":"employment termination notice period","documents":["The Labour Code requires 30 calendar days written notice.","Banana smoothie recipes for hot summer afternoons."]}))')"
+    rr_tmp="$LOG_DIR/smoke_rerank.json"
+    c_rr="$(curl_endpoint -s -o "$rr_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+      "${ENDPOINT_URL}/v1/rerank" \
+      -H "$AUTH_HEADER" -H "Content-Type: application/json" \
+      -d "$rr_req")"
+    log "RAG /v1/rerank status=$c_rr"
+    if [[ "$c_rr" != "200" ]]; then
+      log "ERROR: /v1/rerank smoke failed: $(head -c 300 "$rr_tmp" 2>/dev/null || true)"
+      exit 9
+    fi
+    uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" rerank "$rr_tmp" || exit 9
+  fi
 fi
 
 rm -f "$LOG_DIR/manual_stop"

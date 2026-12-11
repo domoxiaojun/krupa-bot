@@ -68,6 +68,9 @@ PEERS="${COLAB_KEEPALIVE_PEERS:-$DEFAULT_ACCOUNT}"
 MODEL_ALIAS="${MODEL_ALIAS:-qwen4}"
 BASALT_KEY="${BASALT_KEY:-}"
 BASALT_PORT="${BASALT_PORT:-18060}"
+LLAMA_RAG_ENABLED="${LLAMA_RAG_ENABLED:-1}"
+LLAMA_EMBED_ALIAS="${LLAMA_EMBED_ALIAS:-qwen3-embed}"
+LLAMA_RERANK_ALIAS="${LLAMA_RERANK_ALIAS:-qwen3-rerank}"
 TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
 if [[ "$TUNNEL_MODE" != "cf" && "$TUNNEL_MODE" != "ssh" && "$TUNNEL_MODE" != "both" ]]; then
   echo "ERROR: invalid TUNNEL_MODE='$TUNNEL_MODE' (expected cf, ssh or both)" >&2
@@ -138,7 +141,7 @@ Commands:
   restart-basalt [account] [session]          Upload updated .env + boot_g4.py and hot-restart basalt-server (keeps active tunnel up)
   rebuild-basalt [account] [session]          Rebuild Basalt main from source and hot-restart basalt-server
   prune-models [--dry-run] [account] [sess]   Remove unused *.basalt model weights on Colab while keeping active/running weights
-  logs <basalt|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive> [N] [account] [session]
+  logs <basalt|rag|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive> [N] [account] [session]
                                               Print last N lines (default 50, >= 1) from remote/local logs
   attach-ssh [account] [session]              Attach the container SSH route to an existing Cloudflare deployment
   verify-ssh                                  Check the reverse tunnel and model authentication
@@ -189,7 +192,7 @@ if env_path.is_file():
         vals[k] = v
 
 passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE"}
-passthrough_prefixes = ("BASALT_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
+passthrough_prefixes = ("BASALT_", "LLAMA_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
 lines = []
 seen = {}
@@ -311,7 +314,7 @@ print(subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,u
 print("--- tmux ls ---")
 print(subprocess.run(["tmux", "ls"], capture_output=True, text=True).stdout.strip() or "(no tmux sessions)")
 print("--- service procs ---")
-print(subprocess.run(r"ps -eo pid,stat,args | grep -E 'basalt|cloudflared|run_ssh_tunnel|ssh-tunnel\.key|serve\.server|boot_g4' | grep -v grep", shell=True, capture_output=True, text=True).stdout.strip() or "(none)")
+print(subprocess.run(r"ps -eo pid,stat,args | grep -E 'basalt|cloudflared|run_ssh_tunnel|ssh-tunnel\.key|serve\.server|boot_g4|llama-server|rag_gateway' | grep -v grep", shell=True, capture_output=True, text=True).stdout.strip() or "(none)")
 print("--- .boot_ready ---")
 rp = Path("/content/work/.boot_ready")
 print(rp.read_text(encoding="utf-8").strip() if rp.is_file() else "(missing)")
@@ -375,8 +378,9 @@ cmd_restart_basalt() {
   nonce="hot-${rebuild_flag}-$(date +%s)-$$"
   build_remote_env "$nonce"
 
-  echo "[ctl_g4] uploading remote.env + boot_g4.py to $acc/$sess (nonce=$nonce)"
+  echo "[ctl_g4] uploading remote.env + boot_g4.py + rag_gateway.py to $acc/$sess (nonce=$nonce)"
   noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/boot_g4.py
+  noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
   noproxy_colab -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
 
   local -a extra_args=("--restart-basalt-only")
@@ -421,6 +425,10 @@ cmd_logs() {
   local -a rpaths=()
   case "$target" in
     basalt) rpaths=("/content/colab-g4-basalt/logs/basalt_server.log") ;;
+    rag) rpaths=("/content/colab-g4-basalt/logs/rag_gateway.log" "/content/colab-g4-basalt/logs/llama_embed.log" "/content/colab-g4-basalt/logs/llama_rerank.log") ;;
+    rag-gateway) rpaths=("/content/colab-g4-basalt/logs/rag_gateway.log") ;;
+    llama-embed) rpaths=("/content/colab-g4-basalt/logs/llama_embed.log") ;;
+    llama-rerank) rpaths=("/content/colab-g4-basalt/logs/llama_rerank.log") ;;
     cf-tunnel) rpaths=("/content/colab-g4-basalt/logs/cloudflared.log") ;;
     ssh-tunnel) rpaths=("/content/colab-g4-basalt/logs/ssh_tunnel.log") ;;
     tunnel)
@@ -433,7 +441,7 @@ cmd_logs() {
       fi
       ;;
     boot) rpaths=("/content/colab-g4-basalt/logs/boot_g4.log") ;;
-    *) echo "Unknown log target: $target (expected basalt|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
+    *) echo "Unknown log target: $target (expected basalt|rag|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
   esac
 
   {
@@ -468,13 +476,19 @@ cmd_smoke() {
   c_models="$(curl_endpoint -s -o "$LOG_DIR/smoke_models.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 -H "$auth_hdr" "${ENDPOINT_URL}/v1/models")"
   echo "/v1/models: HTTP $c_models"
   [[ "$c_models" == "200" ]]
-  MODELS_JSON="$LOG_DIR/smoke_models.json" EXPECTED_ALIAS="$MODEL_ALIAS" python3 -B - <<'PY'
+  MODELS_JSON="$LOG_DIR/smoke_models.json" EXPECTED_ALIAS="$MODEL_ALIAS" \
+    EXPECTED_EMBED="${LLAMA_EMBED_ALIAS:-qwen3-embed}" \
+    EXPECTED_RERANK="${LLAMA_RERANK_ALIAS:-qwen3-rerank}" \
+    RAG_ENABLED="${LLAMA_RAG_ENABLED:-1}" python3 -B - <<'PY'
 import json, os
 from pathlib import Path
 d = json.loads(Path(os.environ["MODELS_JSON"]).read_text())
 ids = [m.get("id") for m in d.get("data", [])]
 print("models:", ids)
 assert os.environ["EXPECTED_ALIAS"] in ids
+if os.environ.get("RAG_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
+    for rag_alias in (os.environ["EXPECTED_EMBED"], os.environ["EXPECTED_RERANK"]):
+        assert rag_alias in ids, f"expected RAG alias {rag_alias!r} in {ids!r}"
 PY
 
   oai_body="$(python3 -B -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "messages": [{"role": "user", "content": "Reply with OK only."}], "temperature": 1.0, "top_p": 0.95, "top_k": 20, "max_tokens": 256}))' "$MODEL_ALIAS")"
@@ -504,6 +518,51 @@ PY
   c_health="$(curl_endpoint -s -o "$LOG_DIR/smoke_health.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || true)"
   echo "/health: HTTP $c_health"
   [[ "$c_health" == "200" ]]
+
+  local rag_smoke=0
+  case "$(printf '%s' "${LLAMA_RAG_ENABLED:-1}" | tr '[:upper:]' '[:lower:]')" in
+    0|false|no|off) ;;
+    *) rag_smoke=1 ;;
+  esac
+  if [[ "$rag_smoke" == "0" && -s "$LOG_DIR/smoke_health.json" ]]; then
+    if python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d.get("rag"), dict) and d["rag"].get("enabled") else 1)' "$LOG_DIR/smoke_health.json" 2>/dev/null; then
+      rag_smoke=1
+    fi
+  fi
+  if [[ "$rag_smoke" == "1" ]]; then
+    local c_emb_unauth c_emb emb_req c_rr_unauth c_rr rr_req
+    c_emb_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/embeddings" -H "Content-Type: application/json" -d '{}')"
+    echo "/v1/embeddings unauth: HTTP $c_emb_unauth (expected 401)"
+    [[ "$c_emb_unauth" == "401" ]]
+
+    emb_req="$(EMBED_ALIAS="${LLAMA_EMBED_ALIAS:-qwen3-embed}" python3 -B -c 'import json, os; print(json.dumps({"model": os.environ["EMBED_ALIAS"], "input": "employment termination notice period"}))')"
+    c_emb="$(curl_endpoint -s -o "$LOG_DIR/smoke_embeddings.json" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+      "${ENDPOINT_URL}/v1/embeddings" \
+      -H "$auth_hdr" -H "Content-Type: application/json" \
+      -d "$emb_req")"
+    if [[ "$c_emb" != "200" ]]; then
+      echo "/v1/embeddings: HTTP $c_emb"
+      return 1
+    fi
+    uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" embeddings "$LOG_DIR/smoke_embeddings.json" || return 1
+    echo "/v1/embeddings: HTTP $c_emb"
+
+    c_rr_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/rerank" -H "Content-Type: application/json" -d '{}')"
+    echo "/v1/rerank unauth: HTTP $c_rr_unauth (expected 401)"
+    [[ "$c_rr_unauth" == "401" ]]
+
+    rr_req="$(RERANK_ALIAS="${LLAMA_RERANK_ALIAS:-qwen3-rerank}" python3 -B -c 'import json, os; print(json.dumps({"model": os.environ["RERANK_ALIAS"], "query": "employment termination notice period", "documents": ["The Labour Code requires 30 calendar days written notice.", "Banana smoothie recipes for hot summer afternoons."]}))')"
+    c_rr="$(curl_endpoint -s -o "$LOG_DIR/smoke_rerank.json" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+      "${ENDPOINT_URL}/v1/rerank" \
+      -H "$auth_hdr" -H "Content-Type: application/json" \
+      -d "$rr_req")"
+    if [[ "$c_rr" != "200" ]]; then
+      echo "/v1/rerank: HTTP $c_rr"
+      return 1
+    fi
+    uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" rerank "$LOG_DIR/smoke_rerank.json" || return 1
+    echo "/v1/rerank: HTTP $c_rr"
+  fi
   if [[ "$TUNNEL_MODE" == both ]]; then verify_ssh_endpoint; fi
 }
 
@@ -644,6 +703,7 @@ disk_used = max(0, (stv.f_blocks - stv.f_bfree) * stv.f_frsize)
 disk_pct = round(disk_used * 100.0 / disk_total, 1) if disk_total > 0 else 0.0
 
 model_bytes = 0
+rag_model_bytes = 0
 model_files = []
 work_dir = Path("/content/work")
 if work_dir.is_dir():
@@ -652,6 +712,9 @@ if work_dir.is_dir():
             sz = p.stat().st_size
             model_bytes += sz
             model_files.append({"name": p.name, "bytes": sz})
+    for p in work_dir.glob("*.gguf"):
+        if p.is_file():
+            rag_model_bytes += p.stat().st_size
 model_files.sort(key=lambda item: (-item["bytes"], item["name"]))
 
 load1, load5, load15 = (0.0, 0.0, 0.0)
@@ -682,6 +745,7 @@ host = {
     "disk_free_bytes": disk_free,
     "disk_used_pct": disk_pct,
     "model_bytes": model_bytes,
+    "rag_model_bytes": rag_model_bytes,
     "model_files": model_files,
 }
 
@@ -699,6 +763,9 @@ if br_path.is_file():
             "alias": br.get("alias", ""),
             "model": br.get("model", ""),
             "tunnel_mode": br.get("tunnel_mode", ""),
+            "rag_enabled": bool(br.get("rag_enabled", False)),
+            "embed_alias": br.get("embed_alias", ""),
+            "rerank_alias": br.get("rerank_alias", ""),
             "ts": br.get("ts", ""),
             "nonce": br.get("nonce", ""),
         }
@@ -737,6 +804,12 @@ for line in (ps_res.stdout or "").splitlines()[1:]:
         name = "basalt"
     elif "serve.server" in low:
         name = "serve.server"
+    elif "llama-server" in low and "--reranking" in low:
+        name = "llama-rerank"
+    elif "llama-server" in low:
+        name = "llama-embed"
+    elif "rag_gateway" in low:
+        name = "rag-gateway"
     elif "cloudflared" in low:
         name = "cloudflared"
     elif "run_ssh_tunnel" in low or "ssh-tunnel.key" in low:
@@ -760,7 +833,7 @@ services = {
     "port": basalt_port,
     "port_open": port_open,
     "boot_ready": boot_ready,
-    "processes": procs[:6],
+    "processes": procs[:10],
 }
 
 print(json.dumps({"ok": True, "status": "online", "gpu": gpu, "host": host, "services": services}))

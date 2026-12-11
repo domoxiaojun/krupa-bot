@@ -1,7 +1,7 @@
 ---
 name: colab-g4-basalt
 description: >-
-  在 Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell, sm_120) 上通过 HuggingFace hf_xet 并行拉取模型与 Basalt main (>= fc721dec2, v0.7.3+) 源码编译（零 Drive 依赖）、独立实例部署、1M 原生上下文、--vision dynamic 与双模式隧道（TUNNEL_MODE=cf Named Cloudflare Tunnel 或 TUNNEL_MODE=ssh 反向打洞直连 VPS 127.0.0.1:18060）部署并长期运维 Qwen4-35B-A3B 服务，同时提供 ctl_g4.sh 统一运维入口、.boot_ready 防假就绪校验、三层无干扰保活与 Agent 基准测试。用于需要在 Colab G4 上抢占、部署、保活、热重启、巡检或验收 Basalt G4 服务（明确不加 --image-remote-only）的任务。
+  在 Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell, sm_120) 上通过 HuggingFace hf_xet 并行拉取模型与 Basalt main (>= fc721dec2, v0.7.3+) 源码编译（零 Drive 依赖）、独立实例部署、1M 原生上下文、--vision 0（GPU 0 视觉常驻）与双模式隧道（TUNNEL_MODE=cf Named Cloudflare Tunnel 或 TUNNEL_MODE=ssh 反向打洞直连 VPS 127.0.0.1:18060）部署并长期运维 Qwen4-35B-A3B 服务，同时提供 ctl_g4.sh 统一运维入口、.boot_ready 防假就绪校验、三层无干扰保活与 Agent 基准测试。用于需要在 Colab G4 上抢占、部署、保活、热重启、巡检或验收 Basalt G4 服务（明确不加 --image-remote-only）的任务。
 ---
 
 # Colab G4 Basalt 部署与运维 Skill
@@ -9,7 +9,8 @@ description: >-
 本 Skill 固化了 Google Colab G4（`sm_120`，`95.6 GiB` VRAM）上 `Qwen4-35B-A3B` 1M 原生上下文服务的全链路自动化部署与运维规范：
 
 - **默认 HF `hf_xet` + 并行编译（零 Drive 依赖）**：默认从 HuggingFace（`geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt` / `nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt`，`Unbound v1.2` 全 8-bit MXFP8 + `Q8_0` PLE，`61.87 GB`）下载模型，同时并行编译 `Basalt main >= fc721dec2`（`v0.7.3+`，`qwen4exp`, `sm_120`），无需挂载 Google Drive（可选 `MODEL_SOURCE=drive|auto` 回落）。
-- **推理配置（不加 `--image-remote-only`）**：`1,048,576` 原生上下文、`int8` 弹性 KV、`dflash2` 投机解码、`--vision dynamic`、`--answer-room 0 --more-samplers on --max-running 8` 与 `32 GiB / 16 槽 / value 淘汰` 会话缓存 + `16 GiB` 检查点池 + `every=4096` 前缀缓存全套调优，**明确不启用 `--image-remote-only`**。
+- **推理配置（不加 `--image-remote-only`）**：`1,048,576` 原生上下文、弹性 KV（支持 `int8` 默认 / `fp16` 切换）、`dflash2` 投机解码、`--vision 0`（GPU 0 视觉常驻，支持回切 `dynamic`）、`--answer-room 0 --more-samplers on --max-running 16` 与 `64 GiB / 32 槽 / value 淘汰` 会话缓存 + `32 GiB` 检查点池 + `prompt-cache=32` / `root=2048` / `every=2048` 前缀缓存全套调优，**明确不启用 `--image-remote-only`**。
+- **统一单入口 RAG 伴生服务（`LLAMA_RAG_ENABLED=1` 默认开启）**：同一 `18060` 入口下由 `rag_gateway.py` 统一分流——对外部继续保持单端口 + 单 `BASALT_KEY` 鉴权与 `allowed-host` 校验，对话走后端 `Basalt`（`18069`），`/v1/embeddings` 与 `/v1/rerank` 自动分流给先占稳显存的 `llama-server` (`Qwen3-Embedding-4B-Q8_0` 别名 `qwen3-embed` + `Qwen3-Reranker-4B-Q8_0` 别名 `qwen3-rerank`)，支持 `--dry-run` / TG Bot 一键热开关。
 - **双隧道模式（`TUNNEL_MODE=cf | ssh | both`）与两阶段防假就绪**：
   - `TUNNEL_MODE=cf`（默认）：Named Cloudflare Tunnel 固定公网域名入口，收紧 `allowed-host`；
   - `TUNNEL_MODE=ssh`：从 Colab 发起反向 SSH 隧道（`ssh -N -R` + 自动重连），直接将推理服务映射到 VPS 本机 `http://127.0.0.1:18060`，无需暴露公网或经过 Cloudflare；
@@ -95,8 +96,9 @@ COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh status
 # 2) 修改 .env 后不断隧道热重启 Basalt（保留 cf-tunnel 或 ssh-tunnel 在线）
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh restart-basalt
 
-# 3) 拉取远端或本地日志（支持 basalt | tunnel | cf-tunnel | ssh-tunnel | boot | keepalive；tunnel 自动匹配当前 TUNNEL_MODE）
+# 3) 拉取远端或本地日志（支持 basalt | rag | rag-gateway | llama-embed | llama-rerank | tunnel | cf-tunnel | ssh-tunnel | boot | keepalive；tunnel 自动匹配当前 TUNNEL_MODE）
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs basalt 60
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs rag 60
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs tunnel 60
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs keepalive 30
 

@@ -6,3 +6,9 @@ if [[ -n "${COLAB_BOT_PRESET_HF_REPO:-}" ]]; then
   export MODEL_NAME="${COLAB_BOT_PRESET_FILE:?missing selected model filename}"
   export MODEL_ALIAS="${COLAB_BOT_PRESET_ALIAS:?missing selected model alias}"
 fi
+if [[ -n "${COLAB_BOT_KV_DTYPE:-}" ]]; then
+  export BASALT_KV_DTYPE="$COLAB_BOT_KV_DTYPE"
+fi
+if [[ -n "${COLAB_BOT_RAG_ENABLED:-}" ]]; then
+  export LLAMA_RAG_ENABLED="$COLAB_BOT_RAG_ENABLED"
+fi

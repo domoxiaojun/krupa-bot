@@ -273,6 +273,14 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	st := m.state.Snapshot()
 	eff := m.cfg.EffectiveDeployment()
 	preset, modelSource, modelHFRepo, modelName, modelAlias := m.resolveModelDeployment(st, eff)
+	kvDtype := m.resolveKVDtype(st, eff)
+	eff.BasaltKVCache = kvDtype
+	ragEnabled := m.resolveRAGEnabled(st, eff)
+	if ragEnabled {
+		eff.LlamaRAGEnabled = "1"
+	} else {
+		eff.LlamaRAGEnabled = "0"
+	}
 
 	if snap.CollectedAt.IsZero() {
 		snap.CollectedAt = time.Now().In(m.loc())
@@ -284,6 +292,10 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	snap.ModelHFRepo = modelHFRepo
 	snap.ModelName = modelName
 	snap.ModelAlias = modelAlias
+	snap.KVDtype = kvDtype
+	snap.RAGEnabled = ragEnabled
+	snap.EmbedAlias = eff.LlamaEmbedAlias
+	snap.RerankAlias = eff.LlamaRerankAlias
 	snap.EngineFeatures = eff.EngineFeaturesSummary()
 	snap.Task = m.TaskState()
 	snap.Keepalive = m.LastKeepalive()
@@ -625,6 +637,14 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 	st := m.state.Snapshot()
 	eff := m.cfg.EffectiveDeployment()
 	preset, modelSource, modelHFRepo, modelName, modelAlias := m.resolveModelDeployment(st, eff)
+	kvDtype := m.resolveKVDtype(st, eff)
+	eff.BasaltKVCache = kvDtype
+	ragEnabled := m.resolveRAGEnabled(st, eff)
+	if ragEnabled {
+		eff.LlamaRAGEnabled = "1"
+	} else {
+		eff.LlamaRAGEnabled = "0"
+	}
 
 	_, dockerErr := os.Stat("/.dockerenv")
 	inDocker := dockerErr == nil
@@ -668,6 +688,10 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		ModelHFRepo:    modelHFRepo,
 		ModelName:      modelName,
 		ModelAlias:     modelAlias,
+		KVDtype:        kvDtype,
+		RAGEnabled:     ragEnabled,
+		EmbedAlias:     eff.LlamaEmbedAlias,
+		RerankAlias:    eff.LlamaRerankAlias,
 		EngineFeatures: eff.EngineFeaturesSummary(),
 		Env: EnvStatus{
 			InDocker:         inDocker,
@@ -699,8 +723,9 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		}
 		snap.HealthBody = strings.TrimSpace(string(body))
 		var health struct {
-			Status     string `json:"status"`
-			MaxContext int    `json:"max_context"`
+			Status     string         `json:"status"`
+			MaxContext int            `json:"max_context"`
+			RAG        *RAGHealthInfo `json:"rag"`
 		}
 		if json.Unmarshal(body, &health) != nil || health.Status == "" {
 			snap.HealthErr = "HTTP 200，健康响应格式异常"
@@ -709,6 +734,9 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		snap.HealthOK = health.Status == "ok"
 		if snap.HealthOK && health.MaxContext > 0 {
 			snap.MaxContextTokens = health.MaxContext
+		}
+		if health.RAG != nil {
+			snap.RAG = health.RAG
 		}
 		if !snap.HealthOK {
 			snap.HealthErr = "HTTP 200，健康状态异常"

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -263,4 +264,102 @@ func TestUpdateWorkEnvQuotingConcurrencyAndSSHBind(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestKVDtypeNormalizationStateAndEngineDefaults(t *testing.T) {
+	if got, ok := NormalizeKVDtype(" FP16 "); !ok || got != "fp16" {
+		t.Fatalf("expected fp16 normalization, got %q ok=%v", got, ok)
+	}
+	if got, ok := NormalizeKVDtype("int8"); !ok || got != "int8" {
+		t.Fatalf("expected int8 normalization, got %q ok=%v", got, ok)
+	}
+	if _, ok := NormalizeKVDtype("fp8"); ok {
+		t.Fatal("expected unsupported kv dtype fp8 to fail")
+	}
+
+	tmp := t.TempDir()
+	raw := `{
+  "active_account": "acc1",
+  "session_name": "g4_unbound",
+  "kv_dtype": "FP16"
+}`
+	if err := os.WriteFile(filepath.Join(tmp, "bot_state.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadState(tmp)
+	if err != nil {
+		t.Fatalf("LoadState valid kv_dtype: %v", err)
+	}
+	if st.Snapshot().KVDtype != "fp16" {
+		t.Fatalf("expected canonical kv_dtype=fp16, got %q", st.Snapshot().KVDtype)
+	}
+
+	if err := os.WriteFile(filepath.Join(tmp, "bot_state.json"), []byte(`{"kv_dtype":"bogus"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stBad, err := LoadState(tmp)
+	if err != nil {
+		t.Fatalf("LoadState invalid kv_dtype: %v", err)
+	}
+	if stBad.Snapshot().KVDtype != "" {
+		t.Fatalf("expected invalid kv_dtype sanitized to empty, got %q", stBad.Snapshot().KVDtype)
+	}
+
+	t.Setenv("BASALT_KV_DTYPE", "")
+	t.Setenv("BASALT_KV_CACHE", "")
+	t.Setenv("BASALT_MAX_RUNNING", "")
+	t.Setenv("BASALT_CONVERSATION_CACHE_MIB", "")
+	t.Setenv("BASALT_CONV_CACHE_MIB", "")
+	t.Setenv("BASALT_CHECKPOINT_POOL_MIB", "")
+	t.Setenv("BASALT_VISION", "")
+	t.Setenv("LLAMA_RAG_ENABLED", "")
+	t.Setenv("LLAMA_EMBED_ALIAS", "")
+	t.Setenv("LLAMA_RERANK_ALIAS", "")
+
+	eff := (&Config{WorkDir: t.TempDir()}).EffectiveDeployment()
+	summary := eff.EngineFeaturesSummary()
+	for _, want := range []string{"int8 KV", "max-running 16", "64G 会话缓存", "32G 检查点池", "--vision 0", "RAG (qwen3-embed+qwen3-rerank)"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("expected default EngineFeaturesSummary to contain %q, got %q", want, summary)
+		}
+	}
+
+	if got, ok := NormalizeRAGEnabled("TRUE"); !ok || got != "1" {
+		t.Fatalf("expected NormalizeRAGEnabled(TRUE)=1, got %q ok=%v", got, ok)
+	}
+	if got, ok := NormalizeRAGEnabled("off"); !ok || got != "0" {
+		t.Fatalf("expected NormalizeRAGEnabled(off)=0, got %q ok=%v", got, ok)
+	}
+	if _, ok := NormalizeRAGEnabled("maybe"); ok {
+		t.Fatal("expected unsupported NormalizeRAGEnabled(maybe) to fail")
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "bot_state.json"), []byte(`{"rag_enabled":"0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stRAG, err := LoadState(tmp)
+	if err != nil {
+		t.Fatalf("LoadState valid rag_enabled: %v", err)
+	}
+	if stRAG.Snapshot().RAGEnabled != "0" {
+		t.Fatalf("expected canonical rag_enabled=0, got %q", stRAG.Snapshot().RAGEnabled)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "bot_state.json"), []byte(`{"rag_enabled":"bogus"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stRAGBad, err := LoadState(tmp)
+	if err != nil {
+		t.Fatalf("LoadState invalid rag_enabled: %v", err)
+	}
+	if stRAGBad.Snapshot().RAGEnabled != "" {
+		t.Fatalf("expected invalid rag_enabled sanitized to empty, got %q", stRAGBad.Snapshot().RAGEnabled)
+	}
+
+	t.Setenv("BASALT_KV_CACHE", "int8")
+	t.Setenv("BASALT_KV_DTYPE", "fp16")
+	t.Setenv("BASALT_CONV_CACHE_MIB", "16384")
+	t.Setenv("BASALT_CONVERSATION_CACHE_MIB", "49152")
+	effPref := (&Config{WorkDir: t.TempDir()}).EffectiveDeployment()
+	if effPref.BasaltKVCache != "fp16" || effPref.BasaltConvCacheMiB != "49152" {
+		t.Fatalf("expected canonical BASALT_KV_DTYPE & BASALT_CONVERSATION_CACHE_MIB precedence, got %+v", effPref)
+	}
 }

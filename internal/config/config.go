@@ -75,6 +75,41 @@ var BuiltinModelPresets = []ModelPreset{
 	},
 }
 
+// KVDtypeOption defines a selectable KV cache precision for Basalt.
+type KVDtypeOption struct {
+	ID    string
+	Label string
+}
+
+var BuiltinKVDtypes = []KVDtypeOption{
+	{ID: "int8", Label: "KV: int8 (高并发)"},
+	{ID: "fp16", Label: "KV: fp16 (无损)"},
+}
+
+// NormalizeKVDtype validates and canonicalizes supported KV cache precision options.
+func NormalizeKVDtype(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "int8":
+		return "int8", true
+	case "fp16":
+		return "fp16", true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeRAGEnabled validates and canonicalizes companion RAG toggle options ('1' or '0').
+func NormalizeRAGEnabled(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "on", "yes":
+		return "1", true
+	case "0", "false", "off", "no":
+		return "0", true
+	default:
+		return "", false
+	}
+}
+
 // LookupPreset returns a preset by ID if found.
 func LookupPreset(id string) (ModelPreset, bool) {
 	for _, p := range BuiltinModelPresets {
@@ -181,6 +216,8 @@ type BotStateData struct {
 	SessionName          string  `json:"session_name"`
 	ModelPreset          string  `json:"model_preset"`
 	ModelPresetSelected  bool    `json:"model_preset_selected,omitempty"`
+	KVDtype              string  `json:"kv_dtype,omitempty"`
+	RAGEnabled           string  `json:"rag_enabled,omitempty"`
 	KeepaliveEnabled     bool    `json:"keepalive_enabled"`
 	KeepaliveIntervalSec int     `json:"keepalive_interval_sec"`
 	AutoRegrab           bool    `json:"auto_regrab"`
@@ -254,6 +291,16 @@ func LoadState(workDir string) (*BotState, error) {
 	if _, ok := LookupPreset(st.data.ModelPreset); !ok {
 		st.data.ModelPreset = BuiltinModelPresets[0].ID
 	}
+	if kv, ok := NormalizeKVDtype(st.data.KVDtype); ok {
+		st.data.KVDtype = kv
+	} else {
+		st.data.KVDtype = ""
+	}
+	if rag, ok := NormalizeRAGEnabled(st.data.RAGEnabled); ok {
+		st.data.RAGEnabled = rag
+	} else {
+		st.data.RAGEnabled = ""
+	}
 	return st, nil
 }
 
@@ -309,13 +356,28 @@ type EffectiveEnv struct {
 	TunnelMode     string
 	HasHFToken     bool
 	AllowedHosts   string
-	SSHTunnelHost      string
-	SSHTunnelURL       string
-	BasaltKVCache      string
-	BasaltDrafter      string
-	BasaltMaxRunning   string
-	BasaltConvCacheMiB string
-	BasaltVision       string
+	SSHTunnelHost           string
+	SSHTunnelURL            string
+	BasaltKVCache           string
+	BasaltDrafter           string
+	BasaltMaxRunning        string
+	BasaltConvCacheMiB      string
+	BasaltCheckpointPoolMiB string
+	BasaltVision            string
+	LlamaRAGEnabled         string
+	LlamaEmbedAlias         string
+	LlamaRerankAlias        string
+}
+
+func formatPoolMiB(raw, defRaw, suffix string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		val = defRaw
+	}
+	if mib, err := strconv.Atoi(val); err == nil && mib > 0 && mib%1024 == 0 {
+		return fmt.Sprintf("%dG %s", mib/1024, suffix)
+	}
+	return val + " MiB " + suffix
 }
 
 // EngineFeaturesSummary formats active Basalt engine tuning flags concisely for UI cards.
@@ -330,21 +392,27 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	}
 	maxRun := strings.TrimSpace(e.BasaltMaxRunning)
 	if maxRun == "" {
-		maxRun = "8"
+		maxRun = "16"
 	}
-	convRaw := strings.TrimSpace(e.BasaltConvCacheMiB)
-	if convRaw == "" {
-		convRaw = "32768"
-	}
-	convLabel := convRaw + " MiB 会话缓存"
-	if mib, err := strconv.Atoi(convRaw); err == nil && mib > 0 && mib%1024 == 0 {
-		convLabel = fmt.Sprintf("%dG 会话缓存", mib/1024)
-	}
+	convLabel := formatPoolMiB(e.BasaltConvCacheMiB, "65536", "会话缓存")
+	ckptLabel := formatPoolMiB(e.BasaltCheckpointPoolMiB, "32768", "检查点池")
 	vision := strings.TrimSpace(e.BasaltVision)
 	if vision == "" {
-		vision = "dynamic"
+		vision = "0"
 	}
-	return fmt.Sprintf("%s KV · %s · max-running %s · %s · --vision %s", kv, drafter, maxRun, convLabel, vision)
+	ragTag := "RAG 关"
+	if ragVal, ok := NormalizeRAGEnabled(e.LlamaRAGEnabled); !ok || ragVal == "1" {
+		embedAlias := strings.TrimSpace(e.LlamaEmbedAlias)
+		if embedAlias == "" {
+			embedAlias = "qwen3-embed"
+		}
+		rerankAlias := strings.TrimSpace(e.LlamaRerankAlias)
+		if rerankAlias == "" {
+			rerankAlias = "qwen3-rerank"
+		}
+		ragTag = fmt.Sprintf("RAG (%s+%s)", embedAlias, rerankAlias)
+	}
+	return fmt.Sprintf("%s KV · %s · max-running %s · %s · %s · --vision %s · %s", kv, drafter, maxRun, convLabel, ckptLabel, vision, ragTag)
 }
 
 // LoadFromEnv constructs Config from process environment variables (auto-loading ./.env when unset).
@@ -608,6 +676,14 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		}
 		return def
 	}
+	getFirst := func(def string, keys ...string) string {
+		for _, k := range keys {
+			if v := get(k, ""); v != "" {
+				return v
+			}
+		}
+		return def
+	}
 
 	host := get("PUBLIC_HOST", "your-domain.example.com")
 	url := get("PUBLIC_URL", "https://"+host)
@@ -665,13 +741,17 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		TunnelMode:     tunnelMode,
 		HasHFToken:     get("HF_TOKEN", "") != "",
 		AllowedHosts:   get("ALLOWED_HOSTS", ""),
-		SSHTunnelHost:      get("SSH_TUNNEL_HOST", ""),
-		SSHTunnelURL:       sshURL,
-		BasaltKVCache:      get("BASALT_KV_CACHE", "int8"),
-		BasaltDrafter:      get("BASALT_DRAFTER", "dflash2"),
-		BasaltMaxRunning:   get("BASALT_MAX_RUNNING", "8"),
-		BasaltConvCacheMiB: get("BASALT_CONV_CACHE_MIB", "32768"),
-		BasaltVision:       get("BASALT_VISION", "dynamic"),
+		SSHTunnelHost:           get("SSH_TUNNEL_HOST", ""),
+		SSHTunnelURL:            sshURL,
+		BasaltKVCache:           getFirst("int8", "BASALT_KV_DTYPE", "BASALT_KV_CACHE"),
+		BasaltDrafter:           get("BASALT_DRAFTER", "dflash2"),
+		BasaltMaxRunning:        get("BASALT_MAX_RUNNING", "16"),
+		BasaltConvCacheMiB:      getFirst("65536", "BASALT_CONVERSATION_CACHE_MIB", "BASALT_CONV_CACHE_MIB"),
+		BasaltCheckpointPoolMiB: get("BASALT_CHECKPOINT_POOL_MIB", "32768"),
+		BasaltVision:            get("BASALT_VISION", "0"),
+		LlamaRAGEnabled:         get("LLAMA_RAG_ENABLED", "1"),
+		LlamaEmbedAlias:         get("LLAMA_EMBED_ALIAS", "qwen3-embed"),
+		LlamaRerankAlias:        get("LLAMA_RERANK_ALIAS", "qwen3-rerank"),
 	}
 }
 

@@ -644,3 +644,87 @@ func TestQuickSnapshotAndSWRDecoupledFromHardware(t *testing.T) {
 		t.Fatalf("stale SWR unexpected: stale=%v ok=%v calls=%d", stale2, s2.HealthOK, calls.Load())
 	}
 }
+
+func TestKVDtypeOverridesDotEnvAndQuickSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	for _, k := range []string{
+		"BASALT_KV_DTYPE", "BASALT_KV_CACHE", "BASALT_MAX_RUNNING",
+		"BASALT_CONVERSATION_CACHE_MIB", "BASALT_CONV_CACHE_MIB", "BASALT_CHECKPOINT_POOL_MIB",
+	} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".env"), []byte("BASALT_KEY=k\nBASALT_KV_DTYPE=int8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC, TZ: "UTC"}
+	st, err := config.LoadState(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, st)
+	q0 := mgr.QuickSnapshot()
+	if q0.KVDtype != "int8" {
+		t.Fatalf("expected initial KVDtype=int8, got %q", q0.KVDtype)
+	}
+	for _, want := range []string{"int8 KV", "max-running 16", "64G 会话缓存", "32G 检查点池"} {
+		if !strings.Contains(q0.EngineFeatures, want) {
+			t.Fatalf("expected %q in EngineFeatures, got %q", want, q0.EngineFeatures)
+		}
+	}
+
+	if err := st.Update(func(s *config.BotStateData) { s.KVDtype = "fp16" }); err != nil {
+		t.Fatal(err)
+	}
+	envMap := make(map[string]string)
+	for _, kv := range mgr.buildSubprocessEnv(true, nil) {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["BASALT_KV_DTYPE"] != "fp16" || envMap["COLAB_BOT_KV_DTYPE"] != "fp16" {
+		t.Fatalf("expected fp16 env override, got BASALT_KV_DTYPE=%q COLAB_BOT_KV_DTYPE=%q", envMap["BASALT_KV_DTYPE"], envMap["COLAB_BOT_KV_DTYPE"])
+	}
+	q1 := mgr.QuickSnapshot()
+	if q1.KVDtype != "fp16" || !strings.Contains(q1.EngineFeatures, "fp16 KV") {
+		t.Fatalf("expected fp16 reflected in QuickSnapshot, got KVDtype=%q features=%q", q1.KVDtype, q1.EngineFeatures)
+	}
+}
+
+func TestRAGEnabledOverridesDotEnvAndQuickSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	for _, k := range []string{"LLAMA_RAG_ENABLED", "LLAMA_EMBED_ALIAS", "LLAMA_RERANK_ALIAS"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".env"), []byte("BASALT_KEY=k\nLLAMA_RAG_ENABLED=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC, TZ: "UTC"}
+	st, err := config.LoadState(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, st)
+	q0 := mgr.QuickSnapshot()
+	if !q0.RAGEnabled || !strings.Contains(q0.EngineFeatures, "RAG (qwen3-embed+qwen3-rerank)") {
+		t.Fatalf("expected initial RAGEnabled=true, got %+v features=%q", q0.RAGEnabled, q0.EngineFeatures)
+	}
+
+	if err := st.Update(func(s *config.BotStateData) { s.RAGEnabled = "0" }); err != nil {
+		t.Fatal(err)
+	}
+	envMap := make(map[string]string)
+	for _, kv := range mgr.buildSubprocessEnv(true, nil) {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["LLAMA_RAG_ENABLED"] != "0" || envMap["COLAB_BOT_RAG_ENABLED"] != "0" {
+		t.Fatalf("expected RAG=0 env override, got LLAMA_RAG_ENABLED=%q COLAB_BOT_RAG_ENABLED=%q", envMap["LLAMA_RAG_ENABLED"], envMap["COLAB_BOT_RAG_ENABLED"])
+	}
+	q1 := mgr.QuickSnapshot()
+	if q1.RAGEnabled || !strings.Contains(q1.EngineFeatures, "RAG 关") {
+		t.Fatalf("expected RAG=false in QuickSnapshot, got RAGEnabled=%v features=%q", q1.RAGEnabled, q1.EngineFeatures)
+	}
+}

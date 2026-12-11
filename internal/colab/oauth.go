@@ -183,6 +183,22 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 		envMap["COLAB_BOT_PRESET_FILE"] = mName
 		envMap["COLAB_BOT_PRESET_ALIAS"] = mAlias
 	}
+	if kv, ok := config.NormalizeKVDtype(st.KVDtype); ok {
+		envMap["BASALT_KV_DTYPE"] = kv
+		envMap["COLAB_BOT_KV_DTYPE"] = kv
+	} else if strings.TrimSpace(envMap["BASALT_KV_DTYPE"]) == "" {
+		if kv, ok := config.NormalizeKVDtype(eff.BasaltKVCache); ok {
+			envMap["BASALT_KV_DTYPE"] = kv
+		}
+	}
+	if rag, ok := config.NormalizeRAGEnabled(st.RAGEnabled); ok {
+		envMap["LLAMA_RAG_ENABLED"] = rag
+		envMap["COLAB_BOT_RAG_ENABLED"] = rag
+	} else if strings.TrimSpace(envMap["LLAMA_RAG_ENABLED"]) == "" {
+		if rag, ok := config.NormalizeRAGEnabled(eff.LlamaRAGEnabled); ok {
+			envMap["LLAMA_RAG_ENABLED"] = rag
+		}
+	}
 	for k, v := range extra {
 		envMap[k] = v
 	}
@@ -213,4 +229,37 @@ func (m *Manager) resolveModelDeployment(st config.BotStateData, eff config.Effe
 // ModelDeployment returns the resolved preset and active model deployment details.
 func (m *Manager) ModelDeployment() (config.ModelPreset, string, string, string, string) {
 	return m.resolveModelDeployment(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}
+
+func (m *Manager) resolveKVDtype(st config.BotStateData, eff config.EffectiveEnv) string {
+	if kv, ok := config.NormalizeKVDtype(st.KVDtype); ok {
+		return kv
+	}
+	if raw := strings.TrimSpace(eff.BasaltKVCache); raw != "" {
+		if kv, ok := config.NormalizeKVDtype(raw); ok {
+			return kv
+		}
+		return raw
+	}
+	return "int8"
+}
+
+// KVDtype returns the effective KV cache dtype resolved from bot state and deployment env.
+func (m *Manager) KVDtype() string {
+	return m.resolveKVDtype(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}
+
+func (m *Manager) resolveRAGEnabled(st config.BotStateData, eff config.EffectiveEnv) bool {
+	if rag, ok := config.NormalizeRAGEnabled(st.RAGEnabled); ok {
+		return rag == "1"
+	}
+	if rag, ok := config.NormalizeRAGEnabled(eff.LlamaRAGEnabled); ok {
+		return rag == "1"
+	}
+	return true
+}
+
+// RAGEnabled reports whether the companion llama.cpp Embedding+Reranker gateway is enabled.
+func (m *Manager) RAGEnabled() bool {
+	return m.resolveRAGEnabled(m.state.Snapshot(), m.cfg.EffectiveDeployment())
 }

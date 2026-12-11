@@ -278,6 +278,7 @@ type HostMetrics struct {
 	DiskFreeBytes  int64           `json:"disk_free_bytes"`
 	DiskUsedPct    float64         `json:"disk_used_pct"`
 	ModelBytes     int64           `json:"model_bytes"`
+	RAGModelBytes  int64           `json:"rag_model_bytes,omitempty"`
 	ModelFiles     []ModelFileInfo `json:"model_files,omitempty"`
 }
 
@@ -290,13 +291,29 @@ type ProcInfo struct {
 	Elapsed string  `json:"etime"`
 }
 
+// RAGServiceStatus captures individual companion llama-server health reported by rag_gateway.
+type RAGServiceStatus struct {
+	OK    bool   `json:"ok"`
+	Alias string `json:"alias"`
+}
+
+// RAGHealthInfo mirrors the `rag` object emitted by /health when unified gateway is active.
+type RAGHealthInfo struct {
+	Enabled bool             `json:"enabled"`
+	Embed   RAGServiceStatus `json:"embed"`
+	Rerank  RAGServiceStatus `json:"rerank"`
+}
+
 // BootReadyInfo mirrors remote /content/work/.boot_ready summary fields.
 type BootReadyInfo struct {
-	Alias      string `json:"alias"`
-	Model      string `json:"model"`
-	TunnelMode string `json:"tunnel_mode"`
-	Timestamp  string `json:"ts"`
-	Nonce      string `json:"nonce"`
+	Alias       string `json:"alias"`
+	Model       string `json:"model"`
+	TunnelMode  string `json:"tunnel_mode"`
+	RAGEnabled  bool   `json:"rag_enabled,omitempty"`
+	EmbedAlias  string `json:"embed_alias,omitempty"`
+	RerankAlias string `json:"rerank_alias,omitempty"`
+	Timestamp   string `json:"ts"`
+	Nonce       string `json:"nonce"`
 }
 
 // ServiceMetrics captures remote tmux, local listening port, .boot_ready, and processes.
@@ -352,7 +369,12 @@ type Snapshot struct {
 	ModelHFRepo      string
 	ModelName        string
 	ModelAlias       string
-	EngineFeatures   string `json:"engine_features,omitempty"`
+	KVDtype          string         `json:"kv_dtype,omitempty"`
+	EngineFeatures   string         `json:"engine_features,omitempty"`
+	RAGEnabled       bool           `json:"rag_enabled,omitempty"`
+	EmbedAlias       string         `json:"embed_alias,omitempty"`
+	RerankAlias      string         `json:"rerank_alias,omitempty"`
+	RAG              *RAGHealthInfo `json:"rag,omitempty"`
 	Env              EnvStatus
 	Bench            *BenchSummary
 	Hardware         *HardwareTelemetry

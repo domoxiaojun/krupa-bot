@@ -570,13 +570,17 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 }
 
 func (b *Bot) logsCard(ctx context.Context, target string, lines int, expanded bool) (string, *tgapi.InlineKeyboardMarkup) {
+	loc := b.cfg.Location
+	if loc == nil {
+		loc = time.UTC
+	}
 	for _, src := range logSources {
 		if src.id == target {
 			logText, err := b.mgr.FetchLogs(ctx, target, lines)
 			if b.cfg.WorkDir != "" {
 				logText = strings.ReplaceAll(logText, b.cfg.WorkDir, "$WORKDIR")
 			}
-			return renderLogsView(target, lines, logText, expanded, err)
+			return renderLogsView(target, lines, logText, expanded, err, time.Now().In(loc))
 		}
 	}
 	return "请选择日志来源。", appendNav([][]tgapi.InlineKeyboardButton{{{Text: "查看日志", CallbackData: "tab:logs:basalt:50"}}})
@@ -917,6 +921,42 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsCard(snap, b.state.Snapshot())
 		editCard("已切换预设，热重启 Basalt 后生效", body, kb)
+
+	case strings.HasPrefix(data, "kv:set:"):
+		kv, ok := config.NormalizeKVDtype(strings.TrimPrefix(data, "kv:set:"))
+		if !ok {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的 KV 精度（仅支持 int8 / fp16）", true)
+			return
+		}
+		if err := b.updateSettings(func(st *config.BotStateData) {
+			st.KVDtype = kv
+		}); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存 KV 精度失败: "+err.Error(), true)
+			return
+		}
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsCard(snap, b.state.Snapshot())
+		editCard("已切换 KV 精度为 "+kv+"，热重启 Basalt 后生效", body, kb)
+
+	case strings.HasPrefix(data, "rag:set:"):
+		rag, ok := config.NormalizeRAGEnabled(strings.TrimPrefix(data, "rag:set:"))
+		if !ok {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的 RAG 开关值", true)
+			return
+		}
+		if err := b.updateSettings(func(st *config.BotStateData) {
+			st.RAGEnabled = rag
+		}); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存 RAG 开关失败: "+err.Error(), true)
+			return
+		}
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsCard(snap, b.state.Snapshot())
+		label := "开启"
+		if rag == "0" {
+			label = "关闭"
+		}
+		editCard("已切换 RAG 为"+label+"，热重启后生效", body, kb)
 
 	case strings.HasPrefix(data, "duty:"), strings.HasPrefix(data, "setting:"):
 		b.handleSchedulerSetting(ctx, cq, data, editCard)

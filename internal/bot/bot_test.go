@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -953,5 +954,179 @@ func TestModelsCardDynamicEngineFeaturesAndPruneButton(t *testing.T) {
 	}
 	if !foundPrune {
 		t.Fatalf("missing act:prune_models button in RenderModelsCard: %+v", kb.InlineKeyboard)
+	}
+}
+
+func TestModelsCardKVDtypeButtonsAndLength(t *testing.T) {
+	snap := colab.Snapshot{
+		CollectedAt: time.Now(),
+		ModelHFRepo: config.BuiltinModelPresets[0].HFRepo,
+		ModelName:   config.BuiltinModelPresets[0].FileName,
+		ModelAlias:  config.BuiltinModelPresets[0].Alias,
+		Preset:      config.BuiltinModelPresets[0],
+		KVDtype:     "fp16",
+		Env:         colab.EnvStatus{TunnelMode: "cf", HasBasaltKey: true, HasTunnelToken: true},
+	}
+	st := config.BotStateData{ActiveAccount: "acc1", SessionName: "g4_unbound", ModelPreset: "unbound-mxfp8", KVDtype: "fp16"}
+	body, kb := RenderModelsCard(snap, st)
+	if tgapi.UTF16Len(body) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("RenderModelsCard exceeds 4096 UTF-16 units: %d", tgapi.UTF16Len(body))
+	}
+	if !strings.Contains(body, "fp16 KV") {
+		t.Fatalf("expected fp16 KV in RenderModelsCard, got %s", body)
+	}
+	var gotInt8, gotFP16, gotRestart bool
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			switch btn.CallbackData {
+			case "kv:set:int8":
+				gotInt8 = true
+				if strings.HasPrefix(btn.Text, "✅") {
+					t.Fatalf("did not expect int8 checked when fp16 is active: %+v", btn)
+				}
+			case "kv:set:fp16":
+				gotFP16 = true
+				if !strings.HasPrefix(btn.Text, "✅") || btn.Style != "success" {
+					t.Fatalf("expected fp16 active checked button, got %+v", btn)
+				}
+			case "act:restart_basalt":
+				gotRestart = true
+			}
+		}
+	}
+	if !gotInt8 || !gotFP16 || !gotRestart {
+		t.Fatalf("missing expected KV/restart buttons: int8=%v fp16=%v restart=%v", gotInt8, gotFP16, gotRestart)
+	}
+
+	homeTxt, _ := RenderHomeCard(snap, st)
+	if tgapi.UTF16Len(homeTxt) > tgapi.MaxMessageUTF16 || !strings.Contains(homeTxt, "fp16 KV") {
+		t.Fatalf("expected valid RenderHomeCard with fp16 KV, len=%d body=%s", tgapi.UTF16Len(homeTxt), homeTxt)
+	}
+}
+
+func TestRenderLogsCardExpandableFormattedAndTimestamp(t *testing.T) {
+	var rawLines []string
+	for i := 0; i < 10; i++ {
+		pp := 145743 + i
+		cached := 145188 + i
+		rawLines = append(rawLines,
+			fmt.Sprintf("2026-12-11T08:05:%02dZ [server] request prompt %d cached %d output 0", i, pp, cached),
+			fmt.Sprintf("2026-12-11T08:05:%02dZ [server] s1 done pp=%d/%dc 0.1s 6719t/s tg=91 557.9t/s acc=70%% dl=4.5 ttft=0.1s end=stop", i, pp, cached),
+		)
+	}
+	raw := strings.Join(rawLines, "\n")
+
+	sumBody, sumKB := RenderLogsCard("basalt", 50, raw)
+	if tgapi.UTF16Len(sumBody) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("summary logs card exceeded 4096 UTF-16: %d", tgapi.UTF16Len(sumBody))
+	}
+	for _, want := range []string{"<blockquote expandable>", "</blockquote>", "🕒 采集于 ", "[s1] 输入 145.7K (缓存 99.6%) → 输出 91"} {
+		if !strings.Contains(sumBody, want) {
+			t.Fatalf("summary logs card missing %q:\n%s", want, sumBody)
+		}
+	}
+	if strings.Contains(sumBody, "输出 0 tokens") {
+		t.Fatalf("expected redundant output 0 lines merged in summary card:\n%s", sumBody)
+	}
+	if strings.Count(sumBody, "• ") != 10 {
+		t.Fatalf("expected 10 formatted request lines (>4), got %d:\n%s", strings.Count(sumBody, "• "), sumBody)
+	}
+	if sumKB.InlineKeyboard[1][1].Text != "最近 100 行" {
+		t.Fatalf("expected toggle to 100 lines from 50, got %+v", sumKB.InlineKeyboard[1])
+	}
+
+	cst := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 11, 16, 10, 30, 0, cst)
+	rawBody, rawKB := renderLogsView("basalt", 100, raw, true, nil, now)
+	if tgapi.UTF16Len(rawBody) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("expanded logs card exceeded 4096 UTF-16: %d", tgapi.UTF16Len(rawBody))
+	}
+	for _, want := range []string{"<blockquote expandable><pre>", "</pre></blockquote>", "16:05:09 [server] s1 done", "<i>🕒 采集于 16:10:30 CST</i>"} {
+		if !strings.Contains(rawBody, want) {
+			t.Fatalf("expanded logs card missing %q:\n%s", want, rawBody)
+		}
+	}
+	if rawKB.InlineKeyboard[1][1].Text != "最近 50 行" {
+		t.Fatalf("expected toggle to 50 lines from 100, got %+v", rawKB.InlineKeyboard[1])
+	}
+}
+
+func TestModelsCardRAGButtonsHomeAndLogs(t *testing.T) {
+	snap := colab.Snapshot{
+		CollectedAt: time.Now(),
+		PublicURL:   "https://gpu.example.com",
+		ModelHFRepo: config.BuiltinModelPresets[0].HFRepo,
+		ModelName:   config.BuiltinModelPresets[0].FileName,
+		ModelAlias:  config.BuiltinModelPresets[0].Alias,
+		Preset:      config.BuiltinModelPresets[0],
+		KVDtype:     "int8",
+		RAGEnabled:  true,
+		EmbedAlias:  "qwen3-embed",
+		RerankAlias: "qwen3-rerank",
+		RAG: &colab.RAGHealthInfo{
+			Enabled: true,
+			Embed:   colab.RAGServiceStatus{OK: true, Alias: "qwen3-embed"},
+			Rerank:  colab.RAGServiceStatus{OK: true, Alias: "qwen3-rerank"},
+		},
+		Env: colab.EnvStatus{TunnelMode: "cf", HasBasaltKey: true, HasTunnelToken: true},
+	}
+	st := config.BotStateData{ActiveAccount: "acc1", SessionName: "g4_unbound", ModelPreset: "unbound-mxfp8"}
+	body, kb := RenderModelsCard(snap, st)
+	if tgapi.UTF16Len(body) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("RenderModelsCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(body))
+	}
+	if !strings.Contains(body, "🟢 开启 (qwen3-embed + qwen3-rerank)") {
+		t.Fatalf("expected active RAG status in RenderModelsCard, got %s", body)
+	}
+	var gotOn, gotOff bool
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			switch btn.CallbackData {
+			case "rag:set:1":
+				gotOn = true
+				if !strings.HasPrefix(btn.Text, "✅") || btn.Style != "success" {
+					t.Fatalf("expected rag:set:1 active success button, got %+v", btn)
+				}
+			case "rag:set:0":
+				gotOff = true
+				if strings.HasPrefix(btn.Text, "✅") {
+					t.Fatalf("did not expect rag:set:0 checked when enabled: %+v", btn)
+				}
+			}
+		}
+	}
+	if !gotOn || !gotOff {
+		t.Fatalf("missing RAG toggle buttons in RenderModelsCard: on=%v off=%v", gotOn, gotOff)
+	}
+
+	homeBody, _ := RenderHomeCard(snap, st)
+	if tgapi.UTF16Len(homeBody) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("RenderHomeCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(homeBody))
+	}
+	for _, want := range []string{"🟢 <code>qwen3-embed</code>", "🟢 <code>qwen3-rerank</code>"} {
+		if !strings.Contains(homeBody, want) {
+			t.Fatalf("expected %q in RenderHomeCard, got %s", want, homeBody)
+		}
+	}
+
+	manageBody, _ := renderManageCard(snap, "qwen4", st)
+	for _, want := range []string{"/v1/embeddings", "/v1/rerank"} {
+		if !strings.Contains(manageBody, want) {
+			t.Fatalf("expected %q in renderManageCard, got %s", want, manageBody)
+		}
+	}
+
+	ragLogBody, ragLogKB := RenderLogsCard("rag", 50, "2026-12-11T08:05:12Z [rag-gateway] POST /v1/rerank -> rerank status=200 18.2ms")
+	if !strings.Contains(ragLogBody, "RAG日志") || !strings.Contains(ragLogBody, "[网关] POST /v1/rerank → rerank · 200 (18.2ms)") {
+		t.Fatalf("unexpected RAG logs card body: %s", ragLogBody)
+	}
+	var gotRAGTab bool
+	for _, btn := range ragLogKB.InlineKeyboard[0] {
+		if btn.CallbackData == "tab:logs:rag:50" && btn.Style == "primary" {
+			gotRAGTab = true
+		}
+	}
+	if !gotRAGTab {
+		t.Fatalf("expected active RAG log source button, got %+v", ragLogKB.InlineKeyboard[0])
 	}
 }

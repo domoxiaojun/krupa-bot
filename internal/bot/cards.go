@@ -967,7 +967,8 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 		instanceOutputInfo(snap),
 		fmt.Sprintf("入口: <code>%s</code> (<code>%s</code>)", tgapi.Escape(snap.PublicURL), tgapi.Escape(tunnelMode)),
 		fmt.Sprintf("健康: <code>%s</code> · 模型接口: <code>%s</code>", hTag, mTag),
-		fmt.Sprintf("预设: <code>%s</code> · <code>%s</code>", tgapi.Escape(alias), tgapi.Escape(modelLabel)),
+		fmt.Sprintf("预设: <code>%s</code> · <code>%s</code> · <code>%s KV</code>", tgapi.Escape(alias), tgapi.Escape(modelLabel), tgapi.Escape(activeKVDtype(snap, st))),
+		ragSummaryLine(snap, st),
 	}
 	if ssh := snap.SSHRoute; ssh != nil {
 		svcLines = append(svcLines, "SSH 回源: <code>"+tgapi.Escape(ssh.URL)+"</code> · "+probeLabel(ssh.Status, ssh.Err))
@@ -1133,6 +1134,12 @@ func renderManageCard(snap colab.Snapshot, alias string, st config.BotStateData)
 		"Anthropic 兼容: <code>" + tgapi.Escape(base) + "</code>",
 		"健康检查: <code>" + tgapi.Escape(base+"/health") + "</code>",
 	}
+	if activeRAGEnabled(snap, st) {
+		epLines = append(epLines,
+			"Embeddings: <code>"+tgapi.Escape(base+"/v1/embeddings")+"</code>",
+			"Rerank: <code>"+tgapi.Escape(base+"/v1/rerank")+"</code>",
+		)
+	}
 	if ssh := snap.SSHRoute; ssh != nil {
 		epLines = append(epLines, dualRouteSummary(snap), "SSH 回源: <code>"+tgapi.Escape(ssh.URL+"/v1")+"</code> · "+probeLabel(ssh.Status, ssh.Err))
 	}
@@ -1290,8 +1297,12 @@ func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *t
 			fmt.Sprintf("• tmux: <code>%s</code> · 端口: %s", tgapi.Escape(tmuxTxt), portBadge),
 		}
 		if sv.BootReady != nil {
-			svcLines = append(svcLines, fmt.Sprintf("• 就绪信息: <code>%s</code> · <code>%s</code> (<code>%s</code>)",
-				tgapi.Escape(sv.BootReady.Alias), tgapi.Escape(sv.BootReady.Model), tgapi.Escape(sv.BootReady.TunnelMode)))
+			readySuffix := ""
+			if sv.BootReady.RAGEnabled {
+				readySuffix = " + RAG"
+			}
+			svcLines = append(svcLines, fmt.Sprintf("• 就绪信息: <code>%s</code> · <code>%s</code> (<code>%s%s</code>)",
+				tgapi.Escape(sv.BootReady.Alias), tgapi.Escape(sv.BootReady.Model), tgapi.Escape(sv.BootReady.TunnelMode), readySuffix))
 		}
 		for _, pr := range sv.Processes {
 			svcLines = append(svcLines, fmt.Sprintf("• <code>%s</code> (pid <code>%d</code>): RSS <code>%.0f MiB</code> · CPU <code>%.1f%%</code> · <code>%s</code>",
@@ -1413,14 +1424,96 @@ func instanceOutputInfo(snap colab.Snapshot) string {
 	return fmt.Sprintf("实例最高输出：本次请求的剩余上下文\n引擎窗口：<code>%d tokens</code>（输入和引擎预留占用同一窗口）", snap.MaxContextTokens)
 }
 
+func activeKVDtype(snap colab.Snapshot, st config.BotStateData) string {
+	if kv, ok := config.NormalizeKVDtype(st.KVDtype); ok {
+		return kv
+	}
+	if kv, ok := config.NormalizeKVDtype(snap.KVDtype); ok {
+		return kv
+	}
+	return "int8"
+}
+
+func displayRAGAliases(snap colab.Snapshot) (string, string) {
+	embedAlias := strings.TrimSpace(snap.EmbedAlias)
+	if embedAlias == "" && snap.RAG != nil {
+		embedAlias = strings.TrimSpace(snap.RAG.Embed.Alias)
+	}
+	if embedAlias == "" {
+		embedAlias = "qwen3-embed"
+	}
+	rerankAlias := strings.TrimSpace(snap.RerankAlias)
+	if rerankAlias == "" && snap.RAG != nil {
+		rerankAlias = strings.TrimSpace(snap.RAG.Rerank.Alias)
+	}
+	if rerankAlias == "" {
+		rerankAlias = "qwen3-rerank"
+	}
+	return embedAlias, rerankAlias
+}
+
+func activeRAGEnabled(snap colab.Snapshot, st config.BotStateData) bool {
+	if rag, ok := config.NormalizeRAGEnabled(st.RAGEnabled); ok {
+		return rag == "1"
+	}
+	if snap.RAG != nil {
+		return snap.RAG.Enabled
+	}
+	if snap.EmbedAlias != "" || snap.RerankAlias != "" {
+		return snap.RAGEnabled
+	}
+	if strings.Contains(snap.EngineFeatures, "RAG 关") {
+		return false
+	}
+	return true
+}
+
+func ragStatusDot(ok bool) string {
+	if ok {
+		return "🟢"
+	}
+	return "🔴"
+}
+
+func ragSummaryLine(snap colab.Snapshot, st config.BotStateData) string {
+	embedAlias, rerankAlias := displayRAGAliases(snap)
+	if snap.RAG != nil && snap.RAG.Enabled {
+		if snap.RAG.Embed.Alias != "" {
+			embedAlias = snap.RAG.Embed.Alias
+		}
+		if snap.RAG.Rerank.Alias != "" {
+			rerankAlias = snap.RAG.Rerank.Alias
+		}
+		return fmt.Sprintf("RAG: %s <code>%s</code> · %s <code>%s</code>",
+			ragStatusDot(snap.RAG.Embed.OK), tgapi.Escape(embedAlias),
+			ragStatusDot(snap.RAG.Rerank.OK), tgapi.Escape(rerankAlias))
+	}
+	if activeRAGEnabled(snap, st) {
+		return fmt.Sprintf("RAG: ⚪ 已启用 (<code>%s</code> · <code>%s</code>)",
+			tgapi.Escape(embedAlias), tgapi.Escape(rerankAlias))
+	}
+	return "RAG: ⚪ 关闭"
+}
+
 // RenderModelsCard builds the HuggingFace model preset & hot-restart panel.
 func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
 	var b strings.Builder
 	b.WriteString("<b>‹ 实例总览 › 🎛 模型预设与热重启配置</b>\n\n")
 
+	activeKV := activeKVDtype(snap, st)
+	ragOn := activeRAGEnabled(snap, st)
+	embedAlias, rerankAlias := displayRAGAliases(snap)
+	ragText := "⚪ 关闭"
+	if ragOn {
+		ragText = fmt.Sprintf("🟢 开启 (%s + %s)", embedAlias, rerankAlias)
+	}
 	features := strings.TrimSpace(snap.EngineFeatures)
 	if features == "" {
-		features = "int8 KV · dflash2 · max-running 8 · 32G 会话缓存 · --vision dynamic"
+		ragFeat := "RAG 关"
+		if ragOn {
+			ragFeat = fmt.Sprintf("RAG (%s+%s)", embedAlias, rerankAlias)
+		}
+		features = activeKV + " KV · dflash2 · max-running 16 · 64G 会话缓存 · 32G 检查点池 · --vision 0 · " + ragFeat
 	}
 	infoLines := []string{
 		fmt.Sprintf("当前 HF 源: <code>%s</code>", tgapi.Escape(snap.ModelHFRepo)),
@@ -1428,6 +1521,7 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		fmt.Sprintf("模型别名: <code>%s</code>", tgapi.Escape(displayModelAlias(snap))),
 		instanceOutputInfo(snap),
 		fmt.Sprintf("引擎特性: <code>%s</code>", tgapi.Escape(features)),
+		fmt.Sprintf("RAG 组件: <code>%s</code>", tgapi.Escape(ragText)),
 		"安全策略: <code>allowed-host 收紧 · 不开启 --image-remote-only</code>",
 	}
 	if snap.Hardware != nil && snap.Hardware.Host != nil && len(snap.Hardware.Host.ModelFiles) > 1 {
@@ -1438,9 +1532,11 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	b.WriteString(tgapi.QuoteBlock(infoBlock) + "\n\n")
 
 	compareBlock := strings.Join([]string{
-		"<b>📚 预设档位参考</b>",
+		"<b>📚 预设与 KV 精度参考</b>",
 		"• <b>Unbound-v1.2-MXFP8 (默认)</b>：Unbound v1.2 全 8-bit MXFP8 + Q8_0 PLE（61.9 GB）",
 		"• <b>Official MXFP8 (jesdga)</b>：官方原版全 8-bit MXFP8 + Q8_0 PLE（61.9 GB）",
+		"• <b>KV int8 (默认)</b>：更高并发容量（~5–6× @ 1M）与更快解码",
+		"• <b>KV fp16 (无损)</b>：零 KV 量化误差，长文/代码更精准（~2.5–3× @ 1M）",
 	}, "\n")
 	b.WriteString(tgapi.QuoteBlock(compareBlock) + "\n")
 
@@ -1454,6 +1550,28 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		}
 		presetRows = append(presetRows, []tgapi.InlineKeyboardButton{btn})
 	}
+
+	var kvRow []tgapi.InlineKeyboardButton
+	for _, opt := range config.BuiltinKVDtypes {
+		btn := tgapi.InlineKeyboardButton{Text: opt.Label, CallbackData: "kv:set:" + opt.ID}
+		if opt.ID == activeKV {
+			btn.Text = "✅ " + opt.Label
+			btn.Style = "success"
+		}
+		kvRow = append(kvRow, btn)
+	}
+	presetRows = append(presetRows, kvRow)
+
+	ragOnBtn := tgapi.InlineKeyboardButton{Text: "RAG: 开启 (Embed+Rerank)", CallbackData: "rag:set:1"}
+	ragOffBtn := tgapi.InlineKeyboardButton{Text: "RAG: 关闭 (纯对话)", CallbackData: "rag:set:0"}
+	if ragOn {
+		ragOnBtn.Text = "✅ " + ragOnBtn.Text
+		ragOnBtn.Style = "success"
+	} else {
+		ragOffBtn.Text = "✅ " + ragOffBtn.Text
+		ragOffBtn.Style = "success"
+	}
+	presetRows = append(presetRows, []tgapi.InlineKeyboardButton{ragOnBtn, ragOffBtn})
 
 	presetRows = append(presetRows,
 		[]tgapi.InlineKeyboardButton{
@@ -1470,13 +1588,17 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	return b.String(), appendNav(presetRows)
 }
 
-var logSources = []struct{ id, label string }{{"basalt", "推理"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"}}
+var logSources = []struct{ id, label string }{{"basalt", "推理"}, {"rag", "RAG"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"}}
 
 func RenderLogsCard(target string, lines int, logBody string) (string, *tgapi.InlineKeyboardMarkup) {
-	return renderLogsView(target, lines, logBody, false, nil)
+	return renderLogsView(target, lines, logBody, false, nil, time.Now())
 }
 
-func renderLogsView(target string, lines int, raw string, expanded bool, fetchErr error) (string, *tgapi.InlineKeyboardMarkup) {
+func renderLogsView(target string, lines int, raw string, expanded bool, fetchErr error, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	loc := now.Location()
 	var sources []tgapi.InlineKeyboardButton
 	label := target
 	callback := func(src string, n int, details bool) string {
@@ -1500,15 +1622,24 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 	} else if diag := tgapi.DiagnoseLogError(raw, nil); diag != "" {
 		header += "\n" + tgapi.QuoteBlock("💡 <b>原因定位</b>\n"+tgapi.Escape(diag))
 	}
-	body := header + "\n" + tgapi.DiagnosticLines(raw)
+	footer := fmt.Sprintf("<i>🕒 采集于 %s</i>", now.Format("15:04:05 MST"))
+	var body string
 	toggle := "查看明细"
 	if expanded {
-		body = tgapi.SafeExpandableLog(header, tgapi.CleanLogOutput(raw, ""), "", 3700)
+		cleaned := tgapi.LocalizeLogTimestamps(tgapi.CleanLogOutput(raw, ""), loc)
+		body = tgapi.SafeExpandableLog(header, cleaned, footer, 3850)
 		toggle = "查看摘要"
+	} else {
+		maxEvents := 12
+		if lines >= 100 {
+			maxEvents = 20
+		}
+		summaryLines := tgapi.FormatLogSummary(raw, loc, maxEvents)
+		body = tgapi.SafeExpandableHTML(header, summaryLines, footer, 3850)
 	}
 	window := 100
 	if lines == 100 {
-		window = 40
+		window = 50
 	}
 	return body, appendNav([][]tgapi.InlineKeyboardButton{sources, {
 		{Text: toggle, CallbackData: callback(target, lines, !expanded)},

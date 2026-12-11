@@ -194,6 +194,7 @@ type settingsCardsFixture struct {
 	mu     sync.Mutex
 	nextID int
 	prompt int
+	text   string
 	markup tgapi.InlineKeyboardMarkup
 }
 
@@ -203,6 +204,7 @@ func settingsFixture(t *testing.T, dir string) (*Fleet, *settingsCardsFixture) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/sendMessage") || strings.HasSuffix(r.URL.Path, "/editMessageText") {
 			var req struct {
+				Text   string `json:"text"`
 				Markup struct {
 					tgapi.InlineKeyboardMarkup
 					ForceReply bool `json:"force_reply"`
@@ -212,6 +214,9 @@ func settingsFixture(t *testing.T, dir string) (*Fleet, *settingsCardsFixture) {
 			cards.mu.Lock()
 			defer cards.mu.Unlock()
 			cards.nextID++
+			if req.Text != "" {
+				cards.text = req.Text
+			}
 			if req.Markup.ForceReply {
 				cards.prompt = cards.nextID
 			}
@@ -290,4 +295,81 @@ func (c *settingsCardsFixture) findButton(match func(string) bool) string {
 	}
 	c.t.Fatalf("button not found in %+v", c.markup)
 	return ""
+}
+
+func (c *settingsCardsFixture) lastText() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.text
+}
+
+func TestKVDtypeSwitchPersistsPerInstance(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TUNNEL_MODE", "cf")
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+	f, cards := settingsFixture(t, dir)
+	if err := f.add([]string{"beta", "acc2", "official-mxfp8", "cf:b.example.invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	const scope = "i:beta:"
+	cards.click(10, 7, scope+"tab:models")
+	cards.click(10, 7, scope+"kv:set:fp16")
+
+	beta := f.get("beta")
+	st, err := config.LoadState(beta.cfg.WorkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Snapshot().KVDtype != "fp16" {
+		t.Fatalf("expected beta persisted KVDtype=fp16, got %q", st.Snapshot().KVDtype)
+	}
+	if mainKV := f.get("main").state.Snapshot().KVDtype; mainKV != "" {
+		t.Fatalf("expected main KVDtype untouched, got %q", mainKV)
+	}
+	if !strings.Contains(cards.lastText(), "fp16 KV") {
+		t.Fatalf("expected models card text to reflect fp16 KV immediately, got %q", cards.lastText())
+	}
+	if cb := cards.buttonContaining("KV: fp16"); cb != scope+"kv:set:fp16" {
+		t.Fatalf("unexpected fp16 button callback: %q", cb)
+	}
+	if cb := cards.button("🔄 热重启生效"); cb != scope+"act:restart_basalt" {
+		t.Fatalf("expected scoped restart button, got %q", cb)
+	}
+}
+
+func TestRAGSwitchPersistsPerInstance(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TUNNEL_MODE", "cf")
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+	f, cards := settingsFixture(t, dir)
+	if err := f.add([]string{"beta", "acc2", "official-mxfp8", "cf:b.example.invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	const scope = "i:beta:"
+	cards.click(10, 7, scope+"tab:models")
+	cards.click(10, 7, scope+"rag:set:0")
+
+	beta := f.get("beta")
+	st, err := config.LoadState(beta.cfg.WorkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Snapshot().RAGEnabled != "0" {
+		t.Fatalf("expected beta persisted RAGEnabled=0, got %q", st.Snapshot().RAGEnabled)
+	}
+	if mainRAG := f.get("main").state.Snapshot().RAGEnabled; mainRAG != "" {
+		t.Fatalf("expected main RAGEnabled untouched, got %q", mainRAG)
+	}
+	if !strings.Contains(cards.lastText(), "RAG 关") {
+		t.Fatalf("expected models card text to reflect RAG 关 immediately, got %q", cards.lastText())
+	}
+	if cb := cards.buttonContaining("RAG: 关闭"); cb != scope+"rag:set:0" {
+		t.Fatalf("unexpected RAG off button callback: %q", cb)
+	}
 }

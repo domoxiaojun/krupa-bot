@@ -48,7 +48,12 @@ while [[ $# -gt 0 ]]; do
           if [[ -n "${FIXTURE_OPENAI_REPLY:-}" ]]; then printf '%s\n' "$FIXTURE_OPENAI_REPLY"
           else echo '{"choices":[{"message":{"content":"OK"}}]}'; fi >"$2" ;;
         *'/v1/messages'*) echo '{"content":[{"type":"text","text":"OK"}]}' >"$2" ;;
-        *) echo '{"data":[{"id":"qwen4"}]}' >"$2" ;;
+        *'/v1/embeddings'*) echo '{"data":[{"object":"embedding","index":0,"embedding":[0.12,-0.34,0.56]}]}' >"$2" ;;
+        *'/v1/rerank'*)
+          if [[ -n "${FIXTURE_RERANK_REPLY:-}" ]]; then printf '%s\n' "$FIXTURE_RERANK_REPLY"
+          else echo '{"results":[{"index":0,"relevance_score":0.92},{"index":1,"relevance_score":0.03}]}'; fi >"$2" ;;
+        *'/health'*) echo '{"status":"ok","loaded":true,"rag":{"enabled":true,"embed":{"ok":true,"alias":"qwen3-embed"},"rerank":{"ok":true,"alias":"qwen3-rerank"}}}' >"$2" ;;
+        *) echo '{"data":[{"id":"qwen4"},{"id":"qwen3-embed"},{"id":"qwen3-rerank"}]}' >"$2" ;;
       esac
     fi
     shift
@@ -56,11 +61,11 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 if [[ "$args" == *' --fail '* && "$args" == *'/v1/models'* ]]; then
-  if [[ "$args" == *'http://127.0.0.1:18090/'* ]]; then printf '{"data":[{"id":"%s"}]}\n' "${FIXTURE_SSH_ALIAS:-qwen4}"
-  else echo '{"data":[{"id":"qwen4"}]}'; fi
+  if [[ "$args" == *'http://127.0.0.1:18090/'* ]]; then printf '{"data":[{"id":"%s"},{"id":"qwen3-embed"},{"id":"qwen3-rerank"}]}\n' "${FIXTURE_SSH_ALIAS:-qwen4}"
+  else echo '{"data":[{"id":"qwen4"},{"id":"qwen3-embed"},{"id":"qwen3-rerank"}]}'; fi
 fi
 if [[ "$args" == *' -w '* ]]; then
- if [[ "$args" == *'/v1/models'* && "$args" != *'Authorization: Bearer fixture '* ]]; then echo 401
+ if [[ ( "$args" == *'/v1/models'* || "$args" == *'/v1/embeddings'* || "$args" == *'/v1/rerank'* ) && "$args" != *'Authorization: Bearer fixture '* ]]; then echo 401
  else echo 200; fi
 fi
 SH
@@ -110,6 +115,7 @@ if FIXTURE_SSH_ALIAS=wrong COLAB_WORKDIR="$fixture/acc3" TUNNEL_MODE=both "$scri
 grep -q 'Cloudflare endpoint: authenticated model qwen4 available' "$fixture/attach-failed.log"
 grep -q 'SSH endpoint: authenticated model qwen4 unavailable' "$fixture/attach-failed.log"
 grep -Fxq /content/colab-g4-basalt/attach_boot.py "$fixture/acc3/uploads"
+grep -Fxq /content/colab-g4-basalt/rag_gateway.py "$fixture/acc3/uploads"
 [[ $(cat "$FIXTURE_CLOUD/acc3.gpu") == g4_acc3 ]]
 # A foreign session must survive a managed deployment attempt on its account.
 echo foreign >"$FIXTURE_CLOUD/acc2.gpu"
@@ -119,6 +125,8 @@ export COLAB_WORKDIR="$fixture/acc1" COLAB_ACCOUNT=acc1 COLAB_SESSION=g4_acc1 TU
 "$scripts/ctl_g4.sh" smoke >"$fixture/smoke.log"
 if FIXTURE_OPENAI_REPLY='{"data":[]}' "$scripts/ctl_g4.sh" smoke >"$fixture/smoke.log" 2>&1; then exit 1; fi
 grep -q '没有有效回答正文' "$fixture/smoke.log"
+if FIXTURE_RERANK_REPLY='{"results":[{"index":0,"relevance_score":4.5e-23},{"index":1,"relevance_score":4.5e-23}]}' "$scripts/ctl_g4.sh" smoke >"$fixture/smoke_rag.log" 2>&1; then exit 1; fi
+grep -q '相关性分数异常' "$fixture/smoke_rag.log"
 export COLAB_WORKDIR="$fixture/late" COLAB_ACCOUNT=late COLAB_SESSION=g4_late
 mkdir "$COLAB_WORKDIR"; echo fixture >"$COLAB_WORKDIR/cf-tunnel.token"; touch "$COLAB_WORKDIR/attempted"
 if FIXTURE_ALLOC_SLEEP=4 COLAB_ALLOC_MAX_WALL_SEC=1 "$scripts/start_g4.sh" >"$fixture/late.log" 2>&1; then exit 1; fi
@@ -131,4 +139,21 @@ grep -q '"status": "online"' <<<"$hw_json"
 prune_out="$("$scripts/ctl_g4.sh" prune-models --dry-run acc1 g4_acc1)"
 grep -q '受保护保留权重' <<<"$prune_out"
 unset FIXTURE_EXEC_LOG
+# Verify TG Bot KV override (COLAB_BOT_KV_DTYPE) beats .env BASALT_KV_DTYPE across deploy and hot restart.
+(
+  export COLAB_WORKDIR="$fixture/kv_override" COLAB_ACCOUNT=acc4 COLAB_SESSION=g4_acc4 TUNNEL_MODE=cf
+  export PUBLIC_URL="https://kv.example.invalid" COLAB_BOT_PRESET_FILE="Qwen4-35B-A3B-MXFP8.basalt"
+  export COLAB_BOT_KV_DTYPE=fp16
+  export COLAB_BOT_RAG_ENABLED=0
+  mkdir -p "$COLAB_WORKDIR"
+  echo fixture >"$COLAB_WORKDIR/cf-tunnel.token"
+  printf 'MODEL_SOURCE=drive\nBASALT_KV_DTYPE=int8\nLLAMA_RAG_ENABLED=1\n' >"$COLAB_WORKDIR/.env"
+  "$scripts/start_g4.sh" >"$COLAB_WORKDIR/log" 2>&1 || { cat "$COLAB_WORKDIR/log"; exit 1; }
+  grep -Fxq "BASALT_KV_DTYPE=fp16" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "LLAMA_RAG_ENABLED=0" "$COLAB_WORKDIR/logs/remote.env"
+  "$scripts/ctl_g4.sh" restart-basalt "$COLAB_ACCOUNT" "$COLAB_SESSION" >>"$COLAB_WORKDIR/log" 2>&1
+  grep -Fxq "BASALT_KV_DTYPE=fp16" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "LLAMA_RAG_ENABLED=0" "$COLAB_WORKDIR/logs/remote.env"
+  "$scripts/stop_g4.sh" "$COLAB_ACCOUNT" "$COLAB_SESSION" >/dev/null
+)
 echo 'CF/NVFP4 and SSH/MXFP8 deployed concurrently; restart, targeted stop and foreign-session protection passed.'
