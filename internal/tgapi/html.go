@@ -381,6 +381,18 @@ func DiagnoseLogError(rawLog string, err error) string {
 	switch {
 	case strings.Contains(lower, "gpu 释放未确认") || strings.Contains(lower, "切换回滚未确认"):
 		return "请检查账号会话与服务入口，确认 GPU 释放及当前在线账号。"
+	case strings.Contains(lower, "gated model") || (strings.Contains(lower, "ltx-2.5") && (strings.Contains(lower, "hf_token") || strings.Contains(lower, "401") || strings.Contains(lower, "403"))):
+		return "Lightricks/LTX-2.5 为 HuggingFace 授权仓库：请先在 HF 页面同意协议并配置 HF_TOKEN，或在「🎛 模型」先选「ComfyUI: 仅 Krea2」。"
+	case strings.Contains(lower, "insufficient disk space"):
+		return "Colab NVMe 磁盘空间不足：请先点「🧹 清理旧权重」或将 ComfyUI 切换为「仅 Krea2」/「仅 LTX2.5」。"
+	case strings.Contains(lower, "comfyui_enabled=1 is incompatible with mxfp8"):
+		return "MXFP8 权重与 ComfyUI 不能同时开启，请先点「⚡ 方案A全开」或切换至 NVFP4 权重。"
+	case strings.Contains(lower, "comfyui tmux exited early"):
+		return "ComfyUI 进程异常退出，请查看「📜 日志 → 生图」定位具体报错。"
+	case strings.Contains(lower, "basalt-server tmux exited early"):
+		return "Basalt 推理进程异常退出，请查看「📜 日志 → 推理」定位显存/参数报错。"
+	case strings.Contains(lower, "no solution found when resolving dependencies"):
+		return "Python 依赖解析冲突（通常由 +cuXXX 约束或旧缓存引起），请升级到最新版脚本后重试热重启。"
 	case strings.Contains(lower, "dual race exit result=timeout"):
 		return "已达到本次抢卡时限。"
 	case strings.Contains(lower, "context canceled") || strings.Contains(lower, "signal: killed"):

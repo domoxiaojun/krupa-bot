@@ -1139,6 +1139,20 @@ def _download_from_hf(
                 ],
                 env={**dl_env, "_HF_REPO": repo, "_HF_FILE": effective_name, "_HF_DIR": str(target_root)},
             )
+    except subprocess.CalledProcessError as exc:
+        if "ltx-2.5" in repo.lower() or "lightricks/" in repo.lower():
+            hint = (
+                "HF_TOKEN is not set"
+                if not hf_token
+                else "check HF_TOKEN permissions and accept the repo license on HuggingFace"
+            )
+            raise SystemExit(
+                f"[boot_g4] FATAL: failed to download gated model {repo}/{effective_name} "
+                f"(exit={exc.returncode}; {hint}). You can also switch COMFYUI_PACKS=krea2 for image-only."
+            ) from exc
+        raise SystemExit(
+            f"[boot_g4] FATAL: HuggingFace download failed for {repo}/{effective_name} (exit={exc.returncode})"
+        ) from exc
     finally:
         if clear_cache_after:
             _cleanup_hf_caches(target_root)
@@ -1268,6 +1282,14 @@ def _prune_inactive_models_for_space(comfy_dir: Path) -> int:
     comfy_temp = comfy_dir / "temp"
     if comfy_temp.is_dir():
         shutil.rmtree(comfy_temp, ignore_errors=True)
+    # Reclaim intermediate CMake/source build directories once packaged binaries already exist.
+    for pkg_marker, build_dir in (
+        (WORK / "basalt_pkg" / "bin" / "basalt", WORK / "basalt_src" / "build"),
+        (WORK / "llama_pkg" / "bin" / "llama-server", WORK / "llama_src" / "build"),
+    ):
+        if pkg_marker.is_file() and build_dir.is_dir():
+            shutil.rmtree(build_dir, ignore_errors=True)
+            log(f"[boot_g4] cleaned intermediate build dir: {build_dir}")
     return freed
 
 
@@ -1360,15 +1382,39 @@ def ensure_comfyui_install() -> tuple[Path, str]:
 
     venv_dir = Path("/opt/envs/comfyui")
     venv_py = venv_dir / "bin" / "python"
-    uv_bin = shutil.which("uv")
     marker = venv_dir / ".comfy_deps_ok"
 
-    # Prefer --system-site-packages so Colab's preinstalled CUDA 13 / sm_120 PyTorch is reused (~3.5 GB saved).
-    if not venv_py.is_file():
-        if uv_bin:
-            subprocess.check_call([uv_bin, "venv", "--system-site-packages", str(venv_dir)])
-        else:
-            subprocess.check_call([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)])
+    # Always create venv from sys.executable (Colab's system Python) with --system-site-packages
+    # so Colab's preinstalled CUDA 13 / sm_120 PyTorch is inherited intact (~3.5 GB saved) and pip works.
+    need_venv = not venv_py.is_file()
+    if not need_venv:
+        has_pip = (
+            subprocess.call(
+                [str(venv_py), "-m", "pip", "--version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            == 0
+        )
+        same_py = (
+            subprocess.call(
+                [
+                    str(venv_py),
+                    "-c",
+                    f"import sys; assert sys.version_info[:2] == ({sys.version_info.major}, {sys.version_info.minor})",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            == 0
+        )
+        if not has_pip or not same_py:
+            log("[boot_g4] recreating /opt/envs/comfyui venv to match Colab system Python + pip")
+            shutil.rmtree(venv_dir, ignore_errors=True)
+            need_venv = True
+
+    if need_venv:
+        subprocess.check_call([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)])
 
     probe_py = (
         "import importlib.metadata, importlib.util, json, torch; "
@@ -1396,7 +1442,6 @@ def ensure_comfyui_install() -> tuple[Path, str]:
     if not marker.is_file() or os.environ.get("COMFYUI_REINSTALL_DEPS", "0") == "1":
         req_file = comfy_dir / "requirements.txt"
         filtered_req = WORK / ".comfyui_requirements.txt"
-        constraints_file = WORK / ".comfyui_torch_constraints.txt"
         req_lines: list[str] = []
         if req_file.is_file():
             for raw_line in req_file.read_text(encoding="utf-8").splitlines():
@@ -1404,7 +1449,7 @@ def ensure_comfyui_install() -> tuple[Path, str]:
                 if not s or s.startswith("#"):
                     continue
                 low = re.split(r"[<>=!~;\[\s]", s, maxsplit=1)[0].lower()
-                # Only skip torch packages that are genuinely present in system site-packages (never blindly skip torchsde).
+                # Skip torch packages already satisfied in Colab system site-packages (never blindly skip torchsde).
                 if has_cuda_torch and low in present_torch_pkgs:
                     continue
                 req_lines.append(s)
@@ -1413,22 +1458,29 @@ def ensure_comfyui_install() -> tuple[Path, str]:
                 req_lines.append(extra_pkg)
         filtered_req.write_text("\n".join(req_lines) + "\n", encoding="utf-8")
 
-        constraint_lines = [f"{pkg}=={ver}" for pkg, ver in sorted(present_torch_pkgs.items()) if ver]
-        c_args: list[str] = []
-        if constraint_lines:
-            constraints_file.write_text("\n".join(constraint_lines) + "\n", encoding="utf-8")
-            c_args = ["-c", str(constraints_file)]
-
         log(
-            f"[boot_g4] installing ComfyUI dependencies "
-            f"(reuse_system_cuda_torch={has_cuda_torch}, pinned={sorted(present_torch_pkgs.keys())})"
+            f"[boot_g4] installing ComfyUI dependencies via pip "
+            f"(reuse_system_cuda_torch={has_cuda_torch}, inherited={sorted(present_torch_pkgs.keys())})"
         )
-        if uv_bin:
-            subprocess.check_call(
-                [uv_bin, "pip", "install", "--python", str(venv_py), *c_args, "-r", str(filtered_req)]
-            )
-        else:
-            subprocess.check_call([str(venv_py), "-m", "pip", "install", "-q", *c_args, "-r", str(filtered_req)])
+        # Use pip (NOT uv pip with -c torch==x.y+cu130) because pip respects --system-site-packages
+        # local-version CUDA wheels without trying to fetch +cu128/+cu130 from PyPI.
+        subprocess.check_call(
+            [
+                str(venv_py),
+                "-m",
+                "pip",
+                "install",
+                "--no-input",
+                "--disable-pip-version-check",
+                "--upgrade-strategy",
+                "only-if-needed",
+                "-r",
+                str(filtered_req),
+            ]
+        )
+        subprocess.check_call(
+            [str(venv_py), "-c", "import torch, av, soundfile; assert torch.cuda.is_available()"]
+        )
         marker.write_text(f"{sha}\n", encoding="utf-8")
 
     return comfy_dir, str(venv_py)

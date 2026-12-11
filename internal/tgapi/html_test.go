@@ -479,3 +479,40 @@ func TestFormatLogSummaryAndExpandableHTML(t *testing.T) {
 		}
 	}
 }
+
+func TestDiagnosePlanAAndComfyUIErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "gated_ltx25",
+			raw:  "[boot_g4] FATAL: failed to download gated model Lightricks/LTX-2.5/diffusion_models/x.safetensors (exit=1; HF_TOKEN is not set)",
+			want: "HF_TOKEN",
+		},
+		{
+			name: "disk_full",
+			raw:  "[boot_g4] FATAL: insufficient disk space in /content/work: free=80.0 GiB < required≈110.0 GiB",
+			want: "磁盘空间不足",
+		},
+		{
+			name: "comfyui_exit",
+			raw:  "[boot_g4] comfyui tmux exited early:\nModuleNotFoundError: No module named 'foo'",
+			want: "ComfyUI 进程异常退出",
+		},
+		{
+			name: "uv_resolve_conflict",
+			raw:  "error: No solution found when resolving dependencies for torch==2.10.0+cu130",
+			want: "依赖解析冲突",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DiagnoseLogError(tc.raw, nil)
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("DiagnoseLogError(%q) = %q, want substring %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

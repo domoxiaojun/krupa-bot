@@ -393,9 +393,17 @@ cmd_restart_basalt() {
   {
     python3 -B -c 'import json, sys; print(f"extra_args = {json.dumps(sys.argv[1:])}")' "${extra_args[@]}"
     cat <<'PY'
-import shlex, subprocess
-cmd = "chmod 600 /content/colab-g4-basalt/.env && set -a && source /content/colab-g4-basalt/.env && set +a && exec python3 -u /content/colab-g4-basalt/boot_g4.py " + " ".join(shlex.quote(a) for a in extra_args)
-subprocess.check_call(["bash", "-lc", cmd])
+import shlex, subprocess, sys
+boot_args = " ".join(shlex.quote(a) for a in extra_args)
+cmd = (
+    "mkdir -p /content/colab-g4-basalt/logs && chmod 600 /content/colab-g4-basalt/.env && "
+    "set -a && source /content/colab-g4-basalt/.env && set +a && "
+    "set -o pipefail && "
+    f"python3 -u /content/colab-g4-basalt/boot_g4.py {boot_args} 2>&1 | tee -a /content/colab-g4-basalt/logs/boot_g4.log"
+)
+rc = subprocess.call(["bash", "-lc", cmd])
+if rc != 0:
+    raise SystemExit(rc)
 PY
   } | noproxy_colab -a "$acc" exec -s "$sess" --timeout 1800
   if [[ "$TUNNEL_MODE" == both ]]; then
