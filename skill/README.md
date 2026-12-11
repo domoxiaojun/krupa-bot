@@ -49,8 +49,12 @@ colab-g4-basalt/
 # 1. 本地零依赖自检
 uv run --no-project python -B scripts/keepalive_3layer.py --self-test
 uv run --no-project python -B scripts/colab_probe.py --self-test
+uv run --no-project python -B scripts/comfy_workflows.py --self-test
 uv run --no-project python -B scripts/rag_gateway.py --self-test
+uv run --no-project python -B scripts/comfy_media.py --self-test
 uv run --no-project python -B scripts/boot_g4.py --dry-run
+COMFYUI_ENABLED=1 MODEL_HF_REPO=jesdga/Qwen4-35B-A3B-Basalt MODEL_NAME=Qwen4-35B-A3B-NVFP4.basalt \
+  uv run --no-project python -B scripts/boot_g4.py --dry-run
 TUNNEL_MODE=ssh SSH_TUNNEL_HOST=your-vps.example.com SSH_TUNNEL_USER=colab-tunnel uv run --no-project python -B scripts/boot_g4.py --dry-run
 TUNNEL_MODE=both SSH_TUNNEL_HOST=your-vps.example.com SSH_TUNNEL_USER=colab-tunnel uv run --no-project python -B scripts/boot_g4.py --dry-run
 
