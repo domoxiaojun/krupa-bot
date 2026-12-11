@@ -199,6 +199,22 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 			envMap["LLAMA_RAG_ENABLED"] = rag
 		}
 	}
+	if comfy, ok := config.NormalizeComfyUIEnabled(st.ComfyUIEnabled); ok {
+		envMap["COMFYUI_ENABLED"] = comfy
+		envMap["COLAB_BOT_COMFYUI_ENABLED"] = comfy
+	} else if strings.TrimSpace(envMap["COMFYUI_ENABLED"]) == "" {
+		if comfy, ok := config.NormalizeComfyUIEnabled(eff.ComfyUIEnabled); ok {
+			envMap["COMFYUI_ENABLED"] = comfy
+		}
+	}
+	if packs, ok := config.NormalizeComfyUIPacks(st.ComfyUIPacks); ok {
+		envMap["COMFYUI_PACKS"] = packs
+		envMap["COLAB_BOT_COMFYUI_PACKS"] = packs
+	} else if strings.TrimSpace(envMap["COMFYUI_PACKS"]) == "" {
+		if packs, ok := config.NormalizeComfyUIPacks(eff.ComfyUIPacks); ok {
+			envMap["COMFYUI_PACKS"] = packs
+		}
+	}
 	for k, v := range extra {
 		envMap[k] = v
 	}
@@ -262,4 +278,34 @@ func (m *Manager) resolveRAGEnabled(st config.BotStateData, eff config.Effective
 // RAGEnabled reports whether the companion llama.cpp Embedding+Reranker gateway is enabled.
 func (m *Manager) RAGEnabled() bool {
 	return m.resolveRAGEnabled(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}
+
+func (m *Manager) resolveComfyUIEnabled(st config.BotStateData, eff config.EffectiveEnv) bool {
+	if v, ok := config.NormalizeComfyUIEnabled(st.ComfyUIEnabled); ok {
+		return v == "1"
+	}
+	if v, ok := config.NormalizeComfyUIEnabled(eff.ComfyUIEnabled); ok {
+		return v == "1"
+	}
+	return false
+}
+
+// ComfyUIEnabled reports whether the companion ComfyUI co-resident service is enabled.
+func (m *Manager) ComfyUIEnabled() bool {
+	return m.resolveComfyUIEnabled(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}
+
+func (m *Manager) resolveComfyUIPacks(st config.BotStateData, eff config.EffectiveEnv) string {
+	if packs, ok := config.NormalizeComfyUIPacks(st.ComfyUIPacks); ok {
+		return packs
+	}
+	if packs, ok := config.NormalizeComfyUIPacks(eff.ComfyUIPacks); ok {
+		return packs
+	}
+	return "all"
+}
+
+// ComfyUIPacks returns the effective ComfyUI model bundle selection ('all'|'krea2'|'ltx25'|'none').
+func (m *Manager) ComfyUIPacks() string {
+	return m.resolveComfyUIPacks(m.state.Snapshot(), m.cfg.EffectiveDeployment())
 }

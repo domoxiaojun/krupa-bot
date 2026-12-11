@@ -4,10 +4,10 @@
 
 ## 核心特点
 
-- **零 Google Drive 依赖（默认 HF 并行冷启动）**：默认直接从 HuggingFace（`geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt` / `nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt`）用 `hf_xet` 拉取 `61.87 GB` 模型，并与 `Basalt main`（仅编 `qwen4exp` + `sm_120`）并行编译，整体冷启动约 `4.5–5` 分钟；保留 `MODEL_SOURCE=drive|auto` 开关。
+- **零 Google Drive 依赖（默认 HF 并行冷启动）**：默认直接从 HuggingFace（`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-MXFP8.basalt`）用 `hf_xet` 拉取 `61.87 GB` 模型，并与 `Basalt main`（仅编 `qwen4exp` + `sm_120`）并行编译，整体冷启动约 `4.5–5` 分钟；保留 `MODEL_SOURCE=drive|auto` 开关。
 - **三模式隧道（`TUNNEL_MODE=cf | ssh | both`）**：默认 `cf` 模式走 Named Cloudflare Tunnel；切换 `ssh` 模式后由 Colab 主动反向 `ssh -N -R` 映射到指定端（默认 `http://127.0.0.1:18060`），免公网暴露且绕开 Cloudflare 100s 超时；设为 `both` 可在同一实例并发运行 `cf-tunnel` 与 `ssh-tunnel`。
 - **统一运维入口 `ctl_g4.sh`**：专为无人值守 bot 与 CLI 操作提供 `status` / `hw` / `restart-basalt` / `rebuild-basalt` / `logs`（含 `rag`/`rag-gateway`/`llama-embed`/`llama-rerank`/`tunnel`/`cf-tunnel`/`ssh-tunnel`） / `attach-ssh` / `verify-ssh` / `smoke` 单命令入口（自动感知当前 `TUNNEL_MODE` 与 `LLAMA_RAG_ENABLED`）。
-- **RAG 单入口复用（Embedding + Reranker）**：默认并行编译 `llama-server`（CUDA `sm_120`）并拉取 `Qwen3-Embedding-4B-Q8_0` (`qwen3-embed`) 与 `Qwen3-Reranker-4B-Q8_0` (`qwen3-rerank`)，通过 `rag_gateway.py` 复用到同一个 `18060` 入口及 `BASALT_KEY` 鉴权下（`/v1/embeddings` 与 `/v1/rerank` 自动分流，对话真流式透传 Basalt）。
+- **RAG + ComfyUI 单入口同域复用（方案 A 按需热切换）**：同一 `18060` 入口及同一 CF/SSH 隧道域名下由 `rag_gateway.py` 统一分流——`/v1/*` 走 `Basalt`（`18069`）与 `llama-server`（`/v1/embeddings`、`qwen3-embed` + `/v1/rerank`、`qwen3-rerank`），开启 `COMFYUI_ENABLED=1` 时自动套用方案 A 资源隔离（Basalt NVFP4 `vram-reserve-mib: 46080` + `ram-reserve-mib: 20480` + `--vision dynamic`、RAG 精简 `Q6_K` `~7.5 GiB`、ComfyUI `--reserve-vram 16` 串行拉取 Krea 2 Turbo BF16 / LTX-2.5 INT8），并通过内置 Cookie 登录页 + 同源 Origin 防 CSRF 暴露 `/` 与 `/ws` WebSocket，支持 `ctl_g4.sh restart-basalt` / TG Bot 一键热切换。
 - **防假就绪两阶段门禁**：通过 `/content/work/.boot_ready` + `BOOT_NONCE` 验证新机确实就绪后再验收端点（`both` 模式同时验收 `cf` 与 `ssh`），彻底杜绝账号切换时打到旧隧道的竞态误判。
 - **三层无干扰保活 + 沙盒冻结监测**：`keepalive_3layer.py` 同时维护 TFE `/keep-alive/`、Proxy Token 续期与静默 Kernel 心跳（兼容 `colab-ext` 多账号）；守护进程记录 `run_ms` 与 `wall_gap_sec`，支持 `COLAB_KEEPALIVE_AUTO_REGRAB=1` 20h 硬回收自动重抢。
 - **独立实例**：每个实例独占账号、会话、模型与隧道入口。

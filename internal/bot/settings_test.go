@@ -373,3 +373,41 @@ func TestRAGSwitchPersistsPerInstance(t *testing.T) {
 		t.Fatalf("unexpected RAG off button callback: %q", cb)
 	}
 }
+
+func TestComboAndComfyUICallbackAutoSwitchGuards(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+	f, cards := settingsFixture(t, dir)
+	b := f.get("main")
+	const scope = "i:main:"
+
+	// 1. Clicking comfy:set:krea2 while on default MXFP8 must auto-switch preset to official-nvfp4.
+	cards.click(10, 7, scope+"comfy:set:krea2")
+	st := b.state.Snapshot()
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "krea2" || st.ModelPreset != "official-nvfp4" {
+		t.Fatalf("expected auto-switch to official-nvfp4+ComfyUI(krea2), got %+v", st)
+	}
+
+	// 2. Switching model back to official-mxfp8 must auto-disable ComfyUI.
+	cards.click(10, 7, scope+"model:set:official-mxfp8")
+	st = b.state.Snapshot()
+	if st.ModelPreset != "official-mxfp8" || st.ComfyUIEnabled != "0" {
+		t.Fatalf("expected MXFP8 switch to auto-disable ComfyUI, got %+v", st)
+	}
+
+	// 3. Clicking combo:plan_a atomically applies full Plan A (jesdga official-nvfp4).
+	cards.click(10, 7, scope+"combo:plan_a")
+	st = b.state.Snapshot()
+	if st.ModelPreset != "official-nvfp4" || st.KVDtype != "int8" || st.RAGEnabled != "1" || st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "all" {
+		t.Fatalf("expected combo:plan_a full Plan A state, got %+v", st)
+	}
+
+	// 4. Clicking combo:pure_mxfp8 atomically restores pure MXFP8 (jesdga official-mxfp8) + RAG with ComfyUI off.
+	cards.click(10, 7, scope+"combo:pure_mxfp8")
+	st = b.state.Snapshot()
+	if st.ModelPreset != "official-mxfp8" || st.KVDtype != "int8" || st.RAGEnabled != "1" || st.ComfyUIEnabled != "0" {
+		t.Fatalf("expected combo:pure_mxfp8 state, got %+v", st)
+	}
+}

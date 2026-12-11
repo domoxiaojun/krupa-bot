@@ -904,6 +904,43 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "正在生成 OAuth2 链接...", false)
 		go b.startLoginFlow(ctx, chatID, cq.Message.MessageThreadID, cq.From.ID, acc)
 
+	case strings.HasPrefix(data, "combo:"):
+		combo := strings.TrimPrefix(data, "combo:")
+		var toast string
+		switch combo {
+		case "plan_a":
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.ModelPreset = "official-nvfp4"
+				st.ModelPresetSelected = true
+				st.KVDtype = "int8"
+				st.RAGEnabled = "1"
+				st.ComfyUIEnabled = "1"
+				st.ComfyUIPacks = "all"
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存方案A配置失败: "+err.Error(), true)
+				return
+			}
+			toast = "已切到方案A（jesdga NVFP4+RAG Q6+ComfyUI全套），点「热重启生效」"
+		case "pure_mxfp8":
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.ModelPreset = "official-mxfp8"
+				st.ModelPresetSelected = true
+				st.KVDtype = "int8"
+				st.RAGEnabled = "1"
+				st.ComfyUIEnabled = "0"
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存纯推理配置失败: "+err.Error(), true)
+				return
+			}
+			toast = "已切到纯推理满血（jesdga MXFP8+RAG），点「热重启生效」"
+		default:
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "未知组合模式", true)
+			return
+		}
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsCard(snap, b.state.Snapshot())
+		editCard(toast, body, kb)
+
 	case strings.HasPrefix(data, "model:set:"):
 		presetID := strings.TrimPrefix(data, "model:set:")
 		preset, ok := config.LookupPreset(presetID)
@@ -911,21 +948,30 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "未知模型预设", true)
 			return
 		}
+		autoDisabledComfy := false
 		if err := b.updateSettings(func(st *config.BotStateData) {
 			st.ModelPreset = preset.ID
 			st.ModelPresetSelected = true
+			if config.IsMXFP8Model(preset.FileName, preset.HFRepo) && (st.ComfyUIEnabled == "1" || (st.ComfyUIEnabled == "" && b.mgr.ComfyUIEnabled())) {
+				st.ComfyUIEnabled = "0"
+				autoDisabledComfy = true
+			}
 		}); err != nil {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存预设失败: "+err.Error(), true)
 			return
 		}
 		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsCard(snap, b.state.Snapshot())
-		editCard("已切换预设，热重启 Basalt 后生效", body, kb)
+		msg := "已切换预设，热重启 Basalt 后生效"
+		if autoDisabledComfy {
+			msg = "MXFP8 需独享显存，已自动关闭 ComfyUI，热重启后生效"
+		}
+		editCard(msg, body, kb)
 
 	case strings.HasPrefix(data, "kv:set:"):
 		kv, ok := config.NormalizeKVDtype(strings.TrimPrefix(data, "kv:set:"))
 		if !ok {
-			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的 KV 精度（仅支持 int8 / fp16）", true)
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的 KV 精度（仅支持 int8 / fp16 / nvfp4）", true)
 			return
 		}
 		if err := b.updateSettings(func(st *config.BotStateData) {
@@ -957,6 +1003,47 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			label = "关闭"
 		}
 		editCard("已切换 RAG 为"+label+"，热重启后生效", body, kb)
+
+	case strings.HasPrefix(data, "comfy:set:"):
+		val := strings.TrimPrefix(data, "comfy:set:")
+		var toast string
+		if val == "off" || val == "0" {
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.ComfyUIEnabled = "0"
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存 ComfyUI 开关失败: "+err.Error(), true)
+				return
+			}
+			toast = "已关闭 ComfyUI，热重启后生效"
+		} else {
+			packs, ok := config.NormalizeComfyUIPacks(val)
+			if !ok {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的 ComfyUI 套餐", true)
+				return
+			}
+			autoSwitchedNVFP4 := false
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.ComfyUIEnabled = "1"
+				st.ComfyUIPacks = packs
+				curPreset, found := config.LookupPreset(st.ModelPreset)
+				if !found || config.IsMXFP8Model(curPreset.FileName, curPreset.HFRepo) {
+					st.ModelPreset = "official-nvfp4"
+					st.ModelPresetSelected = true
+					autoSwitchedNVFP4 = true
+				}
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存 ComfyUI 设置失败: "+err.Error(), true)
+				return
+			}
+			if autoSwitchedNVFP4 {
+				toast = "已启用 ComfyUI(" + packs + ") 并自动切至 jesdga NVFP4，热重启生效"
+			} else {
+				toast = "已启用 ComfyUI(" + packs + ")，热重启后生效"
+			}
+		}
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsCard(snap, b.state.Snapshot())
+		editCard(toast, body, kb)
 
 	case strings.HasPrefix(data, "duty:"), strings.HasPrefix(data, "setting:"):
 		b.handleSchedulerSetting(ctx, cq, data, editCard)
@@ -1079,11 +1166,19 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		st := b.state.Snapshot()
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "接入 SSH 副入口", "ctl_g4.sh", []string{"attach-ssh", st.ActiveAccount, st.SessionName})
 	case data == "act:restart_basalt":
-		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "开始热重启 Basalt...", false)
+		if _, _, mRepo, mName, _ := b.mgr.ModelDeployment(); b.mgr.ComfyUIEnabled() && config.IsMXFP8Model(mName, mRepo) {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "MXFP8 与 ComfyUI 不能同时开启，请先点「方案A全开」或切换至 NVFP4 预设", true)
+			return
+		}
+		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "开始热重启服务...", false)
 		st := b.state.Snapshot()
-		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "热重启 Basalt", "ctl_g4.sh", []string{"restart-basalt", st.ActiveAccount, st.SessionName})
+		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "热重启服务", "ctl_g4.sh", []string{"restart-basalt", st.ActiveAccount, st.SessionName})
 
 	case data == "act:rebuild_basalt":
+		if _, _, mRepo, mName, _ := b.mgr.ModelDeployment(); b.mgr.ComfyUIEnabled() && config.IsMXFP8Model(mName, mRepo) {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "MXFP8 与 ComfyUI 不能同时开启，请先点「方案A全开」或切换至 NVFP4 预设", true)
+			return
+		}
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "开始重编 Basalt main...", false)
 		st := b.state.Snapshot()
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "重编 Basalt main", "ctl_g4.sh", []string{"rebuild-basalt", st.ActiveAccount, st.SessionName})

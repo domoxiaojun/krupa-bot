@@ -211,8 +211,8 @@ mode = os.environ["GEN_MODE"]
 rows = [
     ("BASALT_KEY", os.environ["GEN_KEY"]),
     ("MODEL_SOURCE", os.environ.get("MODEL_SOURCE", "hf") or "hf"),
-    ("MODEL_HF_REPO", os.environ.get("MODEL_HF_REPO", "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt") or "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt"),
-    ("MODEL_NAME", os.environ.get("MODEL_NAME", "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt") or "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt"),
+    ("MODEL_HF_REPO", os.environ.get("MODEL_HF_REPO", "jesdga/Qwen4-35B-A3B-Basalt") or "jesdga/Qwen4-35B-A3B-Basalt"),
+    ("MODEL_NAME", os.environ.get("MODEL_NAME", "Qwen4-35B-A3B-MXFP8.basalt") or "Qwen4-35B-A3B-MXFP8.basalt"),
     ("MODEL_ALIAS", os.environ.get("MODEL_ALIAS", "qwen4") or "qwen4"),
     ("TUNNEL_MODE", mode),
 ]
@@ -248,14 +248,16 @@ PY
   ACCOUNT="${REQUESTED_ACCOUNT:-${COLAB_ACCOUNT:-acc1}}"
   SESSION="${REQUESTED_SESSION:-${COLAB_SESSION:-g4_unbound}}"
   MODEL_SOURCE="${MODEL_SOURCE:-hf}"
-  MODEL_HF_REPO="${MODEL_HF_REPO:-geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt}"
+  MODEL_HF_REPO="${MODEL_HF_REPO:-jesdga/Qwen4-35B-A3B-Basalt}"
   COLAB_MOUNT_DRIVE="${COLAB_MOUNT_DRIVE:-0}"
-  MODEL_NAME="${MODEL_NAME:-nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt}"
+  MODEL_NAME="${MODEL_NAME:-Qwen4-35B-A3B-MXFP8.basalt}"
   MODEL_ALIAS="${MODEL_ALIAS:-qwen4}"
   BASALT_PORT="${BASALT_PORT:-18060}"
   LLAMA_RAG_ENABLED="${LLAMA_RAG_ENABLED:-1}"
   LLAMA_EMBED_ALIAS="${LLAMA_EMBED_ALIAS:-qwen3-embed}"
   LLAMA_RERANK_ALIAS="${LLAMA_RERANK_ALIAS:-qwen3-rerank}"
+  COMFYUI_ENABLED="${COMFYUI_ENABLED:-0}"
+  COMFYUI_PACKS="${COMFYUI_PACKS:-all}"
   TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
   if [[ "$TUNNEL_MODE" != "cf" && "$TUNNEL_MODE" != "ssh" && "$TUNNEL_MODE" != "both" ]]; then
     log "ERROR: invalid TUNNEL_MODE='$TUNNEL_MODE' (expected cf, ssh or both)"
@@ -615,8 +617,8 @@ if env_path.is_file():
             v = v[1:-1]
         vals[k] = v
 
-passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE"}
-passthrough_prefixes = ("BASALT_", "LLAMA_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
+passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE", "AUTO_PRUNE_INACTIVE_MODELS"}
+passthrough_prefixes = ("BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
 re_key = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 lines = []
@@ -770,7 +772,7 @@ if rp.is_file():
 PY
   tail -n 45 "$LOG_DIR/boot_tail.txt" || true
 
-  if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank) tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
+  if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank|comfyui) tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
     log "ERROR: boot reported fatal — aborting"
     exit 4
   fi
@@ -928,6 +930,34 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
       exit 9
     fi
     uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" rerank "$rr_tmp" || exit 9
+  fi
+
+  comfy_smoke=0
+  case "$(printf '%s' "${COMFYUI_ENABLED:-0}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) comfy_smoke=1 ;;
+  esac
+  if [[ "$comfy_smoke" == "1" ]]; then
+    comfy_auth_key="${COMFYUI_KEY:-$BASALT_KEY}"
+    c_comfy_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/system_stats")"
+    log "ComfyUI auth gate /system_stats unauth=$c_comfy_unauth (expected 401)"
+    [[ "$c_comfy_unauth" == "401" ]] || { log "ERROR: /system_stats expected HTTP 401 without key, got $c_comfy_unauth"; exit 9; }
+
+    comfy_tmp="$LOG_DIR/smoke_comfyui.json"
+    c_comfy="$(curl_endpoint -s -o "$comfy_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 30 \
+      "${ENDPOINT_URL}/system_stats" \
+      -H "Authorization: Bearer ${comfy_auth_key}")"
+    log "ComfyUI /system_stats status=$c_comfy"
+    if [[ "$c_comfy" != "200" ]]; then
+      log "ERROR: ComfyUI /system_stats smoke failed: $(head -c 300 "$comfy_tmp" 2>/dev/null || true)"
+      exit 9
+    fi
+    COMFY_TMP="$comfy_tmp" python3 -B - <<'PY'
+import json, os
+from pathlib import Path
+d = json.loads(Path(os.environ["COMFY_TMP"]).read_text(encoding="utf-8"))
+assert isinstance(d, dict) and ("system" in d or "devices" in d), f"unexpected ComfyUI stats: {list(d.keys())}"
+print("comfyui system_stats OK:", d.get("system", {}).get("comfyui_version", "ok"))
+PY
   fi
 fi
 

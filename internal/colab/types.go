@@ -277,9 +277,10 @@ type HostMetrics struct {
 	DiskUsedBytes  int64           `json:"disk_used_bytes"`
 	DiskFreeBytes  int64           `json:"disk_free_bytes"`
 	DiskUsedPct    float64         `json:"disk_used_pct"`
-	ModelBytes     int64           `json:"model_bytes"`
-	RAGModelBytes  int64           `json:"rag_model_bytes,omitempty"`
-	ModelFiles     []ModelFileInfo `json:"model_files,omitempty"`
+	ModelBytes      int64           `json:"model_bytes"`
+	RAGModelBytes   int64           `json:"rag_model_bytes,omitempty"`
+	ComfyModelBytes int64           `json:"comfy_model_bytes,omitempty"`
+	ModelFiles      []ModelFileInfo `json:"model_files,omitempty"`
 }
 
 // ProcInfo describes one active remote inference or tunnel process.
@@ -304,16 +305,26 @@ type RAGHealthInfo struct {
 	Rerank  RAGServiceStatus `json:"rerank"`
 }
 
+// ComfyUIHealthInfo mirrors the `comfyui` object emitted by /health when unified gateway serves ComfyUI.
+type ComfyUIHealthInfo struct {
+	Enabled bool   `json:"enabled"`
+	OK      bool   `json:"ok"`
+	Packs   string `json:"packs,omitempty"`
+}
+
 // BootReadyInfo mirrors remote /content/work/.boot_ready summary fields.
 type BootReadyInfo struct {
-	Alias       string `json:"alias"`
-	Model       string `json:"model"`
-	TunnelMode  string `json:"tunnel_mode"`
-	RAGEnabled  bool   `json:"rag_enabled,omitempty"`
-	EmbedAlias  string `json:"embed_alias,omitempty"`
-	RerankAlias string `json:"rerank_alias,omitempty"`
-	Timestamp   string `json:"ts"`
-	Nonce       string `json:"nonce"`
+	Alias          string `json:"alias"`
+	Model          string `json:"model"`
+	TunnelMode     string `json:"tunnel_mode"`
+	RAGEnabled     bool   `json:"rag_enabled,omitempty"`
+	RAGProfile     string `json:"rag_profile,omitempty"`
+	EmbedAlias     string `json:"embed_alias,omitempty"`
+	RerankAlias    string `json:"rerank_alias,omitempty"`
+	ComfyUIEnabled bool   `json:"comfyui_enabled,omitempty"`
+	ComfyUIPacks   string `json:"comfyui_packs,omitempty"`
+	Timestamp      string `json:"ts"`
+	Nonce          string `json:"nonce"`
 }
 
 // ServiceMetrics captures remote tmux, local listening port, .boot_ready, and processes.
@@ -371,11 +382,14 @@ type Snapshot struct {
 	ModelAlias       string
 	KVDtype          string         `json:"kv_dtype,omitempty"`
 	EngineFeatures   string         `json:"engine_features,omitempty"`
-	RAGEnabled       bool           `json:"rag_enabled,omitempty"`
-	EmbedAlias       string         `json:"embed_alias,omitempty"`
-	RerankAlias      string         `json:"rerank_alias,omitempty"`
-	RAG              *RAGHealthInfo `json:"rag,omitempty"`
-	Env              EnvStatus
+	RAGEnabled     bool               `json:"rag_enabled,omitempty"`
+	EmbedAlias     string             `json:"embed_alias,omitempty"`
+	RerankAlias    string             `json:"rerank_alias,omitempty"`
+	RAG            *RAGHealthInfo     `json:"rag,omitempty"`
+	ComfyUIEnabled bool               `json:"comfyui_enabled,omitempty"`
+	ComfyUIPacks   string             `json:"comfyui_packs,omitempty"`
+	ComfyUI        *ComfyUIHealthInfo `json:"comfyui,omitempty"`
+	Env            EnvStatus
 	Bench            *BenchSummary
 	Hardware         *HardwareTelemetry
 }

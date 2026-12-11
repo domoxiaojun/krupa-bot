@@ -60,17 +60,38 @@ type ModelPreset struct {
 
 var BuiltinModelPresets = []ModelPreset{
 	{
+		ID:       "official-mxfp8",
+		Label:    "Official MXFP8 · jesdga (默认)",
+		HFRepo:   "jesdga/Qwen4-35B-A3B-Basalt",
+		FileName: "Qwen4-35B-A3B-MXFP8.basalt",
+		Alias:    "qwen4",
+	},
+	{
+		ID:       "official-nvfp4",
+		Label:    "Official NVFP4 · jesdga (方案A)",
+		HFRepo:   "jesdga/Qwen4-35B-A3B-Basalt",
+		FileName: "Qwen4-35B-A3B-NVFP4.basalt",
+		Alias:    "qwen4",
+	},
+	{
 		ID:       "unbound-mxfp8",
-		Label:    "Unbound-v1.2-MXFP8 (默认)",
+		Label:    "Unbound-v1.2-MXFP8 (61.9G)",
 		HFRepo:   "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt",
 		FileName: "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt",
 		Alias:    "qwen4",
 	},
 	{
-		ID:       "official-mxfp8",
-		Label:    "Official MXFP8 (jesdga)",
-		HFRepo:   "jesdga/Qwen4-35B-A3B-Basalt",
-		FileName: "Qwen4-35B-A3B-MXFP8.basalt",
+		ID:       "unbound-nvfp4-q8ple",
+		Label:    "Unbound NVFP4+Q8 (44.6G)",
+		HFRepo:   "nokeepai/Qwen4-35B-A3B-Unbound-Basalt",
+		FileName: "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+		Alias:    "qwen4",
+	},
+	{
+		ID:       "unbound-nvfp4",
+		Label:    "Unbound NVFP4 (34.4G)",
+		HFRepo:   "nokeepai/Qwen4-35B-A3B-Unbound-Basalt",
+		FileName: "Qwen4-35B-A3B-Unbound-NVFP4.basalt",
 		Alias:    "qwen4",
 	},
 }
@@ -82,8 +103,28 @@ type KVDtypeOption struct {
 }
 
 var BuiltinKVDtypes = []KVDtypeOption{
-	{ID: "int8", Label: "KV: int8 (高并发)"},
-	{ID: "fp16", Label: "KV: fp16 (无损)"},
+	{ID: "int8", Label: "KV: int8"},
+	{ID: "fp16", Label: "KV: fp16"},
+	{ID: "nvfp4", Label: "KV: nvfp4"},
+}
+
+// ComfyUIPackOption defines a selectable ComfyUI model bundle.
+type ComfyUIPackOption struct {
+	ID    string
+	Label string
+}
+
+var BuiltinComfyUIPacks = []ComfyUIPackOption{
+	{ID: "all", Label: "全套(Krea2+LTX2.5)"},
+	{ID: "krea2", Label: "仅 Krea2 生图"},
+	{ID: "ltx25", Label: "仅 LTX2.5 视频"},
+	{ID: "none", Label: "仅空壳"},
+}
+
+// IsMXFP8Model reports whether the configured model weight/repo uses full 8-bit MXFP8.
+func IsMXFP8Model(modelName, hfRepo string) bool {
+	return strings.Contains(strings.ToLower(modelName), "mxfp8") ||
+		strings.Contains(strings.ToLower(hfRepo), "mxfp8")
 }
 
 // NormalizeKVDtype validates and canonicalizes supported KV cache precision options.
@@ -93,6 +134,8 @@ func NormalizeKVDtype(raw string) (string, bool) {
 		return "int8", true
 	case "fp16":
 		return "fp16", true
+	case "nvfp4":
+		return "nvfp4", true
 	default:
 		return "", false
 	}
@@ -105,6 +148,27 @@ func NormalizeRAGEnabled(raw string) (string, bool) {
 		return "1", true
 	case "0", "false", "off", "no":
 		return "0", true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeComfyUIEnabled validates and canonicalizes companion ComfyUI toggle options ('1' or '0').
+func NormalizeComfyUIEnabled(raw string) (string, bool) {
+	return NormalizeRAGEnabled(raw)
+}
+
+// NormalizeComfyUIPacks validates supported ComfyUI model pack selectors.
+func NormalizeComfyUIPacks(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "all", "krea2,ltx25", "ltx25,krea2":
+		return "all", true
+	case "krea2":
+		return "krea2", true
+	case "ltx25":
+		return "ltx25", true
+	case "none":
+		return "none", true
 	default:
 		return "", false
 	}
@@ -218,6 +282,8 @@ type BotStateData struct {
 	ModelPresetSelected  bool    `json:"model_preset_selected,omitempty"`
 	KVDtype              string  `json:"kv_dtype,omitempty"`
 	RAGEnabled           string  `json:"rag_enabled,omitempty"`
+	ComfyUIEnabled       string  `json:"comfyui_enabled,omitempty"`
+	ComfyUIPacks         string  `json:"comfyui_packs,omitempty"`
 	KeepaliveEnabled     bool    `json:"keepalive_enabled"`
 	KeepaliveIntervalSec int     `json:"keepalive_interval_sec"`
 	AutoRegrab           bool    `json:"auto_regrab"`
@@ -247,7 +313,7 @@ func DefaultState(path string) *BotState {
 		data: BotStateData{
 			ActiveAccount:        active,
 			SessionName:          envOrDefault("COLAB_SESSION", "g4_unbound"),
-			ModelPreset:          "unbound-mxfp8",
+			ModelPreset:          "official-mxfp8",
 			KeepaliveEnabled:     true,
 			KeepaliveIntervalSec: envIntOrDefault("COLAB_KEEPALIVE_INTERVAL", 240),
 			AutoRegrab:           envOrDefault("COLAB_KEEPALIVE_AUTO_REGRAB", "1") == "1",
@@ -300,6 +366,16 @@ func LoadState(workDir string) (*BotState, error) {
 		st.data.RAGEnabled = rag
 	} else {
 		st.data.RAGEnabled = ""
+	}
+	if comfy, ok := NormalizeComfyUIEnabled(st.data.ComfyUIEnabled); ok {
+		st.data.ComfyUIEnabled = comfy
+	} else {
+		st.data.ComfyUIEnabled = ""
+	}
+	if packs, ok := NormalizeComfyUIPacks(st.data.ComfyUIPacks); ok {
+		st.data.ComfyUIPacks = packs
+	} else {
+		st.data.ComfyUIPacks = ""
 	}
 	return st, nil
 }
@@ -364,9 +440,13 @@ type EffectiveEnv struct {
 	BasaltConvCacheMiB      string
 	BasaltCheckpointPoolMiB string
 	BasaltVision            string
+	BasaltVRAMReserveMiB    string
+	BasaltRAMReserveMiB     string
 	LlamaRAGEnabled         string
 	LlamaEmbedAlias         string
 	LlamaRerankAlias        string
+	ComfyUIEnabled          string
+	ComfyUIPacks            string
 }
 
 func formatPoolMiB(raw, defRaw, suffix string) string {
@@ -382,6 +462,15 @@ func formatPoolMiB(raw, defRaw, suffix string) string {
 
 // EngineFeaturesSummary formats active Basalt engine tuning flags concisely for UI cards.
 func (e EffectiveEnv) EngineFeaturesSummary() string {
+	comfyOn := false
+	if v, ok := NormalizeComfyUIEnabled(e.ComfyUIEnabled); ok && v == "1" {
+		comfyOn = true
+	}
+	ragOn := true
+	if ragVal, ok := NormalizeRAGEnabled(e.LlamaRAGEnabled); ok && ragVal == "0" {
+		ragOn = false
+	}
+
 	kv := strings.TrimSpace(e.BasaltKVCache)
 	if kv == "" {
 		kv = "int8"
@@ -392,16 +481,28 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	}
 	maxRun := strings.TrimSpace(e.BasaltMaxRunning)
 	if maxRun == "" {
-		maxRun = "16"
+		if comfyOn {
+			maxRun = "4"
+		} else {
+			maxRun = "16"
+		}
 	}
-	convLabel := formatPoolMiB(e.BasaltConvCacheMiB, "65536", "会话缓存")
-	ckptLabel := formatPoolMiB(e.BasaltCheckpointPoolMiB, "32768", "检查点池")
+	defConv := "65536"
+	defCkpt := "32768"
+	defVision := "0"
+	if comfyOn {
+		defConv = "24576"
+		defCkpt = "16384"
+		defVision = "dynamic"
+	}
+	convLabel := formatPoolMiB(e.BasaltConvCacheMiB, defConv, "会话缓存")
+	ckptLabel := formatPoolMiB(e.BasaltCheckpointPoolMiB, defCkpt, "检查点池")
 	vision := strings.TrimSpace(e.BasaltVision)
 	if vision == "" {
-		vision = "0"
+		vision = defVision
 	}
 	ragTag := "RAG 关"
-	if ragVal, ok := NormalizeRAGEnabled(e.LlamaRAGEnabled); !ok || ragVal == "1" {
+	if ragOn {
 		embedAlias := strings.TrimSpace(e.LlamaEmbedAlias)
 		if embedAlias == "" {
 			embedAlias = "qwen3-embed"
@@ -410,9 +511,40 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 		if rerankAlias == "" {
 			rerankAlias = "qwen3-rerank"
 		}
-		ragTag = fmt.Sprintf("RAG (%s+%s)", embedAlias, rerankAlias)
+		if comfyOn {
+			ragTag = fmt.Sprintf("RAG 精简Q6 (%s+%s)", embedAlias, rerankAlias)
+		} else {
+			ragTag = fmt.Sprintf("RAG (%s+%s)", embedAlias, rerankAlias)
+		}
 	}
-	return fmt.Sprintf("%s KV · %s · max-running %s · %s · %s · --vision %s · %s", kv, drafter, maxRun, convLabel, ckptLabel, vision, ragTag)
+	parts := []string{
+		kv + " KV",
+		drafter,
+		"max-running " + maxRun,
+		convLabel,
+		ckptLabel,
+		"--vision " + vision,
+	}
+	if comfyOn {
+		vramRes := strings.TrimSpace(e.BasaltVRAMReserveMiB)
+		if vramRes == "" || vramRes == "0" {
+			if ragOn {
+				vramRes = "46080"
+			} else {
+				vramRes = "49152"
+			}
+		}
+		parts = append(parts, formatPoolMiB(vramRes, "46080", "VRAM预留"))
+	}
+	parts = append(parts, ragTag)
+	if comfyOn {
+		packs := strings.TrimSpace(e.ComfyUIPacks)
+		if packs == "" {
+			packs = "all"
+		}
+		parts = append(parts, fmt.Sprintf("ComfyUI(%s)", packs))
+	}
+	return strings.Join(parts, " · ")
 }
 
 // LoadFromEnv constructs Config from process environment variables (auto-loading ./.env when unset).
@@ -734,8 +866,8 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		PublicURL:      strings.TrimRight(url, "/"),
 		BasaltKey:      get("BASALT_KEY", ""),
 		ModelSource:    get("MODEL_SOURCE", "hf"),
-		ModelHFRepo:    get("MODEL_HF_REPO", "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt"),
-		ModelName:      get("MODEL_NAME", "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt"),
+		ModelHFRepo:    get("MODEL_HF_REPO", "jesdga/Qwen4-35B-A3B-Basalt"),
+		ModelName:      get("MODEL_NAME", "Qwen4-35B-A3B-MXFP8.basalt"),
 		ModelAlias:     get("MODEL_ALIAS", "qwen4"),
 		KeepalivePeers: peers,
 		TunnelMode:     tunnelMode,
@@ -745,13 +877,17 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		SSHTunnelURL:            sshURL,
 		BasaltKVCache:           getFirst("int8", "BASALT_KV_DTYPE", "BASALT_KV_CACHE"),
 		BasaltDrafter:           get("BASALT_DRAFTER", "dflash2"),
-		BasaltMaxRunning:        get("BASALT_MAX_RUNNING", "16"),
-		BasaltConvCacheMiB:      getFirst("65536", "BASALT_CONVERSATION_CACHE_MIB", "BASALT_CONV_CACHE_MIB"),
-		BasaltCheckpointPoolMiB: get("BASALT_CHECKPOINT_POOL_MIB", "32768"),
-		BasaltVision:            get("BASALT_VISION", "0"),
+		BasaltMaxRunning:        get("BASALT_MAX_RUNNING", ""),
+		BasaltConvCacheMiB:      getFirst("", "BASALT_CONVERSATION_CACHE_MIB", "BASALT_CONV_CACHE_MIB"),
+		BasaltCheckpointPoolMiB: get("BASALT_CHECKPOINT_POOL_MIB", ""),
+		BasaltVision:            get("BASALT_VISION", ""),
+		BasaltVRAMReserveMiB:    get("BASALT_VRAM_RESERVE_MIB", ""),
+		BasaltRAMReserveMiB:     get("BASALT_RAM_RESERVE_MIB", ""),
 		LlamaRAGEnabled:         get("LLAMA_RAG_ENABLED", "1"),
 		LlamaEmbedAlias:         get("LLAMA_EMBED_ALIAS", "qwen3-embed"),
 		LlamaRerankAlias:        get("LLAMA_RERANK_ALIAS", "qwen3-rerank"),
+		ComfyUIEnabled:          get("COMFYUI_ENABLED", "0"),
+		ComfyUIPacks:            get("COMFYUI_PACKS", "all"),
 	}
 }
 

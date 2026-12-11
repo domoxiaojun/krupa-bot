@@ -12,3 +12,9 @@ fi
 if [[ -n "${COLAB_BOT_RAG_ENABLED:-}" ]]; then
   export LLAMA_RAG_ENABLED="$COLAB_BOT_RAG_ENABLED"
 fi
+if [[ -n "${COLAB_BOT_COMFYUI_ENABLED:-}" ]]; then
+  export COMFYUI_ENABLED="$COLAB_BOT_COMFYUI_ENABLED"
+fi
+if [[ -n "${COLAB_BOT_COMFYUI_PACKS:-}" ]]; then
+  export COMFYUI_PACKS="$COLAB_BOT_COMFYUI_PACKS"
+fi

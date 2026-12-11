@@ -281,6 +281,14 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	} else {
 		eff.LlamaRAGEnabled = "0"
 	}
+	comfyEnabled := m.resolveComfyUIEnabled(st, eff)
+	comfyPacks := m.resolveComfyUIPacks(st, eff)
+	if comfyEnabled {
+		eff.ComfyUIEnabled = "1"
+	} else {
+		eff.ComfyUIEnabled = "0"
+	}
+	eff.ComfyUIPacks = comfyPacks
 
 	if snap.CollectedAt.IsZero() {
 		snap.CollectedAt = time.Now().In(m.loc())
@@ -296,6 +304,8 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	snap.RAGEnabled = ragEnabled
 	snap.EmbedAlias = eff.LlamaEmbedAlias
 	snap.RerankAlias = eff.LlamaRerankAlias
+	snap.ComfyUIEnabled = comfyEnabled
+	snap.ComfyUIPacks = comfyPacks
 	snap.EngineFeatures = eff.EngineFeaturesSummary()
 	snap.Task = m.TaskState()
 	snap.Keepalive = m.LastKeepalive()
@@ -645,6 +655,14 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 	} else {
 		eff.LlamaRAGEnabled = "0"
 	}
+	comfyEnabled := m.resolveComfyUIEnabled(st, eff)
+	comfyPacks := m.resolveComfyUIPacks(st, eff)
+	if comfyEnabled {
+		eff.ComfyUIEnabled = "1"
+	} else {
+		eff.ComfyUIEnabled = "0"
+	}
+	eff.ComfyUIPacks = comfyPacks
 
 	_, dockerErr := os.Stat("/.dockerenv")
 	inDocker := dockerErr == nil
@@ -692,6 +710,8 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		RAGEnabled:     ragEnabled,
 		EmbedAlias:     eff.LlamaEmbedAlias,
 		RerankAlias:    eff.LlamaRerankAlias,
+		ComfyUIEnabled: comfyEnabled,
+		ComfyUIPacks:   comfyPacks,
 		EngineFeatures: eff.EngineFeaturesSummary(),
 		Env: EnvStatus{
 			InDocker:         inDocker,
@@ -723,9 +743,10 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		}
 		snap.HealthBody = strings.TrimSpace(string(body))
 		var health struct {
-			Status     string         `json:"status"`
-			MaxContext int            `json:"max_context"`
-			RAG        *RAGHealthInfo `json:"rag"`
+			Status     string             `json:"status"`
+			MaxContext int                `json:"max_context"`
+			RAG        *RAGHealthInfo     `json:"rag"`
+			ComfyUI    *ComfyUIHealthInfo `json:"comfyui"`
 		}
 		if json.Unmarshal(body, &health) != nil || health.Status == "" {
 			snap.HealthErr = "HTTP 200，健康响应格式异常"
@@ -737,6 +758,9 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		}
 		if health.RAG != nil {
 			snap.RAG = health.RAG
+		}
+		if health.ComfyUI != nil {
+			snap.ComfyUI = health.ComfyUI
 		}
 		if !snap.HealthOK {
 			snap.HealthErr = "HTTP 200，健康状态异常"

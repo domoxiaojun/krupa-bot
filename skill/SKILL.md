@@ -8,9 +8,9 @@ description: >-
 
 本 Skill 固化了 Google Colab G4（`sm_120`，`95.6 GiB` VRAM）上 `Qwen4-35B-A3B` 1M 原生上下文服务的全链路自动化部署与运维规范：
 
-- **默认 HF `hf_xet` + 并行编译（零 Drive 依赖）**：默认从 HuggingFace（`geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt` / `nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt`，`Unbound v1.2` 全 8-bit MXFP8 + `Q8_0` PLE，`61.87 GB`）下载模型，同时并行编译 `Basalt main >= fc721dec2`（`v0.7.3+`，`qwen4exp`, `sm_120`），无需挂载 Google Drive（可选 `MODEL_SOURCE=drive|auto` 回落）。
+- **默认 HF `hf_xet` + 并行编译（零 Drive 依赖）**：默认从 HuggingFace（`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-MXFP8.basalt`，官方原版全 8-bit MXFP8 + `Q8_0` PLE，`61.87 GB`）下载模型，同时并行编译 `Basalt main >= fc721dec2`（`v0.7.3+`，`qwen4exp`, `sm_120`），无需挂载 Google Drive（可选 `MODEL_SOURCE=drive|auto` 回落）。
 - **推理配置（不加 `--image-remote-only`）**：`1,048,576` 原生上下文、弹性 KV（支持 `int8` 默认 / `fp16` 切换）、`dflash2` 投机解码、`--vision 0`（GPU 0 视觉常驻，支持回切 `dynamic`）、`--answer-room 0 --more-samplers on --max-running 16` 与 `64 GiB / 32 槽 / value 淘汰` 会话缓存 + `32 GiB` 检查点池 + `prompt-cache=32` / `root=2048` / `every=2048` 前缀缓存全套调优，**明确不启用 `--image-remote-only`**。
-- **统一单入口 RAG 伴生服务（`LLAMA_RAG_ENABLED=1` 默认开启）**：同一 `18060` 入口下由 `rag_gateway.py` 统一分流——对外部继续保持单端口 + 单 `BASALT_KEY` 鉴权与 `allowed-host` 校验，对话走后端 `Basalt`（`18069`），`/v1/embeddings` 与 `/v1/rerank` 自动分流给先占稳显存的 `llama-server` (`Qwen3-Embedding-4B-Q8_0` 别名 `qwen3-embed` + `Qwen3-Reranker-4B-Q8_0` 别名 `qwen3-rerank`)，支持 `--dry-run` / TG Bot 一键热开关。
+- **统一单入口 RAG + 可选 ComfyUI 共卡方案 A（同域共用 CF/SSH 隧道，按需热重启切换）**：同一 `18060` 入口下由 `rag_gateway.py` 统一分流——对外部保持单端口与 `allowed-host` 校验，`/v1/*` 走后端 `Basalt`（`18069`）与 `llama-server`（`/v1/embeddings`、`qwen3-embed` + `/v1/rerank`、`qwen3-rerank`）；当设置 `COMFYUI_ENABLED=1`（搭配 NVFP4 预设如 `jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-NVFP4.basalt`）时自动启用方案 A：RAG 切精简 `Q6_K`（`ctx 8192 / parallel 2`, `~7.5 GiB`），Basalt 自动加 `vram-reserve-mib: 46080`、`ram-reserve-mib: 20480`、`--vision dynamic`、`--max-running 4`，ComfyUI 以 `--reserve-vram 16`（严禁 `--highvram`）在 `127.0.0.1:8188` 运行并通过 `/` 与 `/ws` WebSocket 同域对外提供服务（内置 `/_comfy_auth/login` Cookie 鉴权 + 同源 Origin 防 CSRF，默认复用 `BASALT_KEY` 或独立 `COMFYUI_KEY`），且模型串行拉取后自动清理 HF 缓存防爆 180 GB NVMe 盘。
 - **双隧道模式（`TUNNEL_MODE=cf | ssh | both`）与两阶段防假就绪**：
   - `TUNNEL_MODE=cf`（默认）：Named Cloudflare Tunnel 固定公网域名入口，收紧 `allowed-host`；
   - `TUNNEL_MODE=ssh`：从 Colab 发起反向 SSH 隧道（`ssh -N -R` + 自动重连），直接将推理服务映射到 VPS 本机 `http://127.0.0.1:18060`，无需暴露公网或经过 Cloudflare；
@@ -26,7 +26,7 @@ description: >-
 
 1. **`.env`**：参考 [resources/env.example](./resources/env.example) 创建（若不存在，`start_g4.sh` 会自动生成随机 `BASALT_KEY` 并写入默认 `MODEL_SOURCE=hf`）：
    - `BASALT_KEY`：API 鉴权密钥
-   - `MODEL_SOURCE` / `MODEL_HF_REPO` / `MODEL_NAME` / `MODEL_ALIAS`：默认 `hf` + `geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt` + `nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt` + `qwen4`（若使用私有 HF 仓库可额外设置 `HF_TOKEN`）
+   - `MODEL_SOURCE` / `MODEL_HF_REPO` / `MODEL_NAME` / `MODEL_ALIAS`：默认 `hf` + `jesdga/Qwen4-35B-A3B-Basalt` + `Qwen4-35B-A3B-MXFP8.basalt` + `qwen4`（若使用私有 HF 仓库可额外设置 `HF_TOKEN`）
    - `TUNNEL_MODE`：`cf`（默认，Named Cloudflare Tunnel）、`ssh`（反向 SSH 隧道直连）或 `both`（双隧道同时开启）
 2. **模式 A（`TUNNEL_MODE=cf`，默认）**：
    - `.env` 配置 `PUBLIC_HOST` / `PUBLIC_URL` / `ALLOWED_HOSTS`；

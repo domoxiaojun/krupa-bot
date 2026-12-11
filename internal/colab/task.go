@@ -45,9 +45,9 @@ func defaultTaskTimeout(scriptRel string, args []string) time.Duration {
 			case "prune-models":
 				return 3 * time.Minute
 			case "restart-basalt":
-				return 15 * time.Minute
+				return 35 * time.Minute
 			case "rebuild-basalt":
-				return 20 * time.Minute
+				return 40 * time.Minute
 			}
 		}
 		return 10 * time.Minute

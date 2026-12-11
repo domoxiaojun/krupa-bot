@@ -728,3 +728,60 @@ func TestRAGEnabledOverridesDotEnvAndQuickSnapshot(t *testing.T) {
 		t.Fatalf("expected RAG=false in QuickSnapshot, got RAGEnabled=%v features=%q", q1.RAGEnabled, q1.EngineFeatures)
 	}
 }
+
+func TestPlanAComfyUIComboEnvAndQuickSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	for _, k := range []string{"COMFYUI_ENABLED", "COMFYUI_PACKS", "LLAMA_RAG_ENABLED", "BASALT_KV_DTYPE", "MODEL_HF_REPO", "MODEL_NAME"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".env"), []byte("BASALT_KEY=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC, TZ: "UTC"}
+	st, err := config.LoadState(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, st)
+	if mgr.ComfyUIEnabled() {
+		t.Fatalf("expected ComfyUIEnabled=false by default")
+	}
+
+	if err := st.Update(func(s *config.BotStateData) {
+		s.ModelPreset = "unbound-nvfp4-q8ple"
+		s.ModelPresetSelected = true
+		s.KVDtype = "nvfp4"
+		s.RAGEnabled = "1"
+		s.ComfyUIEnabled = "1"
+		s.ComfyUIPacks = "krea2"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	envMap := make(map[string]string)
+	for _, kv := range mgr.buildSubprocessEnv(true, nil) {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["COMFYUI_ENABLED"] != "1" || envMap["COLAB_BOT_COMFYUI_ENABLED"] != "1" {
+		t.Fatalf("expected ComfyUI enabled env override, got %q / %q", envMap["COMFYUI_ENABLED"], envMap["COLAB_BOT_COMFYUI_ENABLED"])
+	}
+	if envMap["COMFYUI_PACKS"] != "krea2" || envMap["COLAB_BOT_COMFYUI_PACKS"] != "krea2" {
+		t.Fatalf("expected COMFYUI_PACKS=krea2, got %q / %q", envMap["COMFYUI_PACKS"], envMap["COLAB_BOT_COMFYUI_PACKS"])
+	}
+	if envMap["BASALT_KV_DTYPE"] != "nvfp4" || envMap["MODEL_NAME"] != "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt" {
+		t.Fatalf("unexpected model/kv env: kv=%q model=%q", envMap["BASALT_KV_DTYPE"], envMap["MODEL_NAME"])
+	}
+
+	q := mgr.QuickSnapshot()
+	if !q.ComfyUIEnabled || q.ComfyUIPacks != "krea2" {
+		t.Fatalf("expected QuickSnapshot ComfyUI(krea2), got enabled=%v packs=%q", q.ComfyUIEnabled, q.ComfyUIPacks)
+	}
+	for _, want := range []string{"nvfp4 KV", "max-running 4", "--vision dynamic", "45G VRAM预留", "RAG 精简Q6", "ComfyUI(krea2)"} {
+		if !strings.Contains(q.EngineFeatures, want) {
+			t.Fatalf("expected %q in Plan A EngineFeatures, got %q", want, q.EngineFeatures)
+		}
+	}
+}

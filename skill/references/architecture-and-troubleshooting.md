@@ -6,7 +6,7 @@
   - `start_g4.sh` 默认跳过 `colab drivemount`，新账号仅需 `colab account add --no-drive` 即可直接抢 G4；
   - `boot_g4.py` 使用 `ThreadPoolExecutor(max_workers=2)` **并行运行**两路任务：
     1. 源码编译 `jesdga95/basalt` `main >= fc721dec2`（`v0.7.3+`，仅编 `qwen4exp` 与 `sm_120`，约 `71s`）；
-    2. 通过 `huggingface_hub[hf_xet]` 下载 `57.62 GiB`（`61.87 GB`）模型（默认 `geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt` / `nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt`，并发直连约 `215 MB/s`）并拉取静态 `cloudflared`（约 `3s`）。
+    2. 通过 `huggingface_hub[hf_xet]` 下载 `57.62 GiB`（`61.87 GB`）模型（默认 `jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-MXFP8.basalt`，并发直连约 `215 MB/s`）并拉取静态 `cloudflared`（约 `3s`）。
   - 下载前会通过 HEAD 检查 `X-Linked-Size` / `Content-Length`，本地已存在同大小模型时直接跳过重复下载；若开启 `COLAB_MOUNT_DRIVE=1`，编译后的 `basalt-main-<sha>-sm120.tar.gz` 还会通过 `.tmp -> fsync -> os.replace -> sync` 原子回存 Drive。
 - **回退 Drive（`MODEL_SOURCE=drive` 或 `auto`）**：若需使用未上传 HuggingFace 的私有 Drive 模型，可设 `MODEL_SOURCE=drive`；拷贝过程每 25% 输出进度日志，防止长时间静默被误判卡死。
 

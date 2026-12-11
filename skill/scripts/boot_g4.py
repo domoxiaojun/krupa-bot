@@ -40,14 +40,35 @@ DRIVE_ROOT = Path("/content/drive/MyDrive")
 
 MODEL_SOURCE = os.environ.get("MODEL_SOURCE", "hf").strip().lower()
 MODEL_HF_REPO = os.environ.get(
-    "MODEL_HF_REPO", "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt"
+    "MODEL_HF_REPO", "jesdga/Qwen4-35B-A3B-Basalt"
 ).strip()
-MODEL_NAME = os.environ.get("MODEL_NAME", "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt").strip()
+MODEL_NAME = os.environ.get("MODEL_NAME", "Qwen4-35B-A3B-MXFP8.basalt").strip()
 MODEL_ALIAS = os.environ.get("MODEL_ALIAS", "qwen4")
 BOOT_NONCE = (
     os.environ.get("BOOT_NONCE", "").strip()
     or f"boot-{int(time.time())}-{os.getpid()}"
 )
+def _parse_bool_env(env_name: str, default_val: bool) -> bool:
+    raw = os.environ.get(env_name, "").strip().lower()
+    if not raw:
+        return default_val
+    return raw not in ("0", "false", "no", "off")
+
+
+def _parse_nonneg_int(env_name: str, default_val: int, max_val: int = 0) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default_val
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise SystemExit(f"[boot_g4] FATAL: {env_name}={raw!r} must be an integer") from exc
+    if val < 0 or (max_val > 0 and val > max_val):
+        bound = f"0..{max_val}" if max_val > 0 else ">= 0"
+        raise SystemExit(f"[boot_g4] FATAL: {env_name}={val} out of range ({bound})")
+    return val
+
+
 def _parse_positive_int(env_name: str, default_val: int, max_val: int = 0) -> int:
     raw = os.environ.get(env_name, "").strip()
     if not raw:
@@ -62,17 +83,39 @@ def _parse_positive_int(env_name: str, default_val: int, max_val: int = 0) -> in
     return val
 
 
+def _parse_nonneg_float_str(env_name: str, default_val: str) -> str:
+    raw = os.environ.get(env_name, "").strip() or default_val
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise SystemExit(f"[boot_g4] FATAL: {env_name}={raw!r} must be a number") from exc
+    if val < 0:
+        raise SystemExit(f"[boot_g4] FATAL: {env_name}={raw!r} must be >= 0")
+    return f"{int(val)}" if val.is_integer() else f"{val:g}"
+
+
+COMFYUI_ENABLED = _parse_bool_env("COMFYUI_ENABLED", False)
+COMFYUI_PORT = _parse_positive_int("COMFYUI_PORT", 8188, max_val=65535)
+COMFYUI_REPO = os.environ.get("COMFYUI_REPO", "https://github.com/Comfy-Org/ComfyUI").strip()
+COMFYUI_REF = os.environ.get("COMFYUI_REF", "").strip()
+COMFYUI_DIR = Path(os.environ.get("COMFYUI_DIR", str(WORK / "ComfyUI")))
+COMFYUI_PACKS = os.environ.get("COMFYUI_PACKS", "all").strip().lower() or "all"
+COMFYUI_ALLOW_MXFP8 = _parse_bool_env("COMFYUI_ALLOW_MXFP8", False)
+COMFYUI_ALLOW_HIGHVRAM = _parse_bool_env("COMFYUI_ALLOW_HIGHVRAM", False)
+COMFYUI_EXTRA_ARGS = os.environ.get("COMFYUI_EXTRA_ARGS", "").strip()
+AUTO_PRUNE_INACTIVE_MODELS = _parse_bool_env("AUTO_PRUNE_INACTIVE_MODELS", True)
+
 MAX_CONTEXT = _parse_positive_int("BASALT_MAX_CONTEXT", 1048576)
 KV_DTYPE = os.environ.get("BASALT_KV_DTYPE", "int8").strip().lower() or "int8"
-VISION_MODE = os.environ.get("BASALT_VISION", "0").strip() or "0"
+VISION_MODE = os.environ.get("BASALT_VISION", "").strip() or ("dynamic" if COMFYUI_ENABLED else "0")
 PORT = _parse_positive_int("BASALT_PORT", 18060, max_val=65535)
 
-LLAMA_RAG_ENABLED = os.environ.get("LLAMA_RAG_ENABLED", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
+LLAMA_RAG_ENABLED = _parse_bool_env("LLAMA_RAG_ENABLED", True)
+LLAMA_RAG_PROFILE_RAW = os.environ.get("LLAMA_RAG_PROFILE", "auto").strip().lower() or "auto"
+LLAMA_RAG_COMPACT = (LLAMA_RAG_PROFILE_RAW == "compact") or (
+    LLAMA_RAG_PROFILE_RAW == "auto" and COMFYUI_ENABLED
 )
+
 BASALT_INTERNAL_PORT = _parse_positive_int("BASALT_INTERNAL_PORT", 18069, max_val=65535)
 LLAMA_EMBED_PORT = _parse_positive_int("LLAMA_EMBED_PORT", 18061, max_val=65535)
 LLAMA_RERANK_PORT = _parse_positive_int("LLAMA_RERANK_PORT", 18062, max_val=65535)
@@ -81,37 +124,154 @@ LLAMA_EMBED_HF_REPO = os.environ.get(
     "LLAMA_EMBED_HF_REPO", "Qwen/Qwen3-Embedding-4B-GGUF"
 ).strip()
 LLAMA_EMBED_MODEL = os.environ.get(
-    "LLAMA_EMBED_MODEL", "Qwen3-Embedding-4B-Q8_0.gguf"
+    "LLAMA_EMBED_MODEL",
+    "Qwen3-Embedding-4B-Q6_K.gguf" if LLAMA_RAG_COMPACT else "Qwen3-Embedding-4B-Q8_0.gguf",
 ).strip()
 LLAMA_EMBED_ALIAS = os.environ.get("LLAMA_EMBED_ALIAS", "qwen3-embed").strip() or "qwen3-embed"
 LLAMA_RERANK_HF_REPO = os.environ.get(
     "LLAMA_RERANK_HF_REPO", "Voodisss/Qwen3-Reranker-4B-GGUF-llama_cpp"
 ).strip()
 LLAMA_RERANK_MODEL = os.environ.get(
-    "LLAMA_RERANK_MODEL", "Qwen3-Reranker-4B-Q8_0.gguf"
+    "LLAMA_RERANK_MODEL",
+    "Qwen3-Reranker-4B-Q6_K.gguf" if LLAMA_RAG_COMPACT else "Qwen3-Reranker-4B-Q8_0.gguf",
 ).strip()
 LLAMA_RERANK_ALIAS = os.environ.get("LLAMA_RERANK_ALIAS", "qwen3-rerank").strip() or "qwen3-rerank"
-LLAMA_CTX_SIZE = _parse_positive_int("LLAMA_CTX_SIZE", 32768)
-LLAMA_BATCH_SIZE = _parse_positive_int("LLAMA_BATCH_SIZE", 8192)
-LLAMA_UBATCH_SIZE = _parse_positive_int("LLAMA_UBATCH_SIZE", 8192)
-LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 4)
+LLAMA_CTX_SIZE = _parse_positive_int("LLAMA_CTX_SIZE", 8192 if LLAMA_RAG_COMPACT else 32768)
+LLAMA_BATCH_SIZE = _parse_positive_int("LLAMA_BATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
+LLAMA_UBATCH_SIZE = _parse_positive_int("LLAMA_UBATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
+LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 2 if LLAMA_RAG_COMPACT else 4)
+
+_DEFAULT_VRAM_RESERVE_MIB = (46080 if LLAMA_RAG_ENABLED else 49152) if COMFYUI_ENABLED else 0
+BASALT_VRAM_RESERVE_MIB = _parse_nonneg_int("BASALT_VRAM_RESERVE_MIB", _DEFAULT_VRAM_RESERVE_MIB)
+BASALT_RAM_RESERVE_MIB = _parse_nonneg_int("BASALT_RAM_RESERVE_MIB", 20480 if COMFYUI_ENABLED else 0)
+BASALT_CONVERSATION_CACHE_MIN_FREE_MIB = _parse_nonneg_int(
+    "BASALT_CONVERSATION_CACHE_MIN_FREE_MIB", 20480 if COMFYUI_ENABLED else 0
+)
+COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
+    "COMFYUI_RESERVE_VRAM", "16" if LLAMA_RAG_ENABLED else "18"
+)
+
+# Plan A ComfyUI model packs: (hf_repo, hf_path, relative_target_under_ComfyUI, approx_bytes)
+COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
+    "krea2": (
+        (
+            "Comfy-Org/Krea-2",
+            "diffusion_models/krea2_turbo_bf16.safetensors",
+            "models/diffusion_models/krea2_turbo_bf16.safetensors",
+            26_280_000_000,
+        ),
+        (
+            "Comfy-Org/Krea-2",
+            "text_encoders/qwen3vl_4b_bf16.safetensors",
+            "models/text_encoders/qwen3vl_4b_bf16.safetensors",
+            8_880_000_000,
+        ),
+        (
+            "Comfy-Org/Krea-2",
+            "vae/qwen_image_vae.safetensors",
+            "models/vae/qwen_image_vae.safetensors",
+            250_000_000,
+        ),
+    ),
+    "ltx25": (
+        (
+            "Lightricks/LTX-2.5",
+            "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+            "models/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+            21_500_000_000,
+        ),
+        (
+            "Lightricks/LTX-2.5",
+            "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+            "models/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+            15_370_000_000,
+        ),
+        (
+            "Lightricks/LTX-2.5",
+            "vae/ltx-2.5-video-vae-bf16.safetensors",
+            "models/vae/ltx-2.5-video-vae-bf16.safetensors",
+            1_470_000_000,
+        ),
+        (
+            "Lightricks/LTX-2.5",
+            "vae/ltx-2.5-audio-vae-bf16.safetensors",
+            "models/vae/ltx-2.5-audio-vae-bf16.safetensors",
+            360_000_000,
+        ),
+        (
+            "Lightricks/LTX-2.5",
+            "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+            "models/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+            1_000_000_000,
+        ),
+        (
+            "Lightricks/LTX-2.5",
+            "latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
+            "models/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
+            260_000_000,
+        ),
+    ),
+}
 
 
-def basalt_listen_port(rag_enabled: bool = LLAMA_RAG_ENABLED) -> int:
+def resolve_comfyui_packs(raw: str = COMFYUI_PACKS) -> tuple[str, ...]:
+    """Parse COMFYUI_PACKS into canonical pack names ('krea2', 'ltx25') or empty tuple for 'none'."""
+    norm = (raw or "all").strip().lower()
+    if norm == "none":
+        return ()
+    if norm == "all":
+        return ("krea2", "ltx25")
+    chosen: list[str] = []
+    for part in norm.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if p == "all":
+            return ("krea2", "ltx25")
+        if p == "none":
+            continue
+        if p not in COMFYUI_PACK_SPECS:
+            raise SystemExit(
+                f"[boot_g4] FATAL: invalid COMFYUI_PACKS={raw!r} "
+                "(expected 'all', 'krea2', 'ltx25', 'krea2,ltx25', or 'none')"
+            )
+        if p not in chosen:
+            chosen.append(p)
+    return tuple(chosen)
+
+
+def gateway_enabled(
+    rag_enabled: bool = LLAMA_RAG_ENABLED,
+    comfy_enabled: bool = COMFYUI_ENABLED,
+) -> bool:
+    """Return True when the unified single-port gateway must front Basalt on PORT."""
+    return bool(rag_enabled or comfy_enabled)
+
+
+def basalt_listen_port(
+    rag_enabled: bool = LLAMA_RAG_ENABLED,
+    comfy_enabled: bool = COMFYUI_ENABLED,
+) -> int:
     """Return the local loopback port where Basalt itself should listen."""
-    return BASALT_INTERNAL_PORT if rag_enabled else PORT
+    return BASALT_INTERNAL_PORT if gateway_enabled(rag_enabled, comfy_enabled) else PORT
 
 
-def validate_rag_ports(rag_enabled: bool = LLAMA_RAG_ENABLED) -> None:
-    """Reject duplicate loopback port bindings when the unified RAG gateway is enabled."""
-    if not rag_enabled:
+def validate_rag_ports(
+    rag_enabled: bool = LLAMA_RAG_ENABLED,
+    comfy_enabled: bool = COMFYUI_ENABLED,
+) -> None:
+    """Reject duplicate loopback port bindings across gateway, Basalt, RAG, and ComfyUI."""
+    if not gateway_enabled(rag_enabled, comfy_enabled):
         return
-    ports = {
+    ports: dict[str, int] = {
         "BASALT_PORT (gateway)": PORT,
         "BASALT_INTERNAL_PORT": BASALT_INTERNAL_PORT,
-        "LLAMA_EMBED_PORT": LLAMA_EMBED_PORT,
-        "LLAMA_RERANK_PORT": LLAMA_RERANK_PORT,
     }
+    if rag_enabled:
+        ports["LLAMA_EMBED_PORT"] = LLAMA_EMBED_PORT
+        ports["LLAMA_RERANK_PORT"] = LLAMA_RERANK_PORT
+    if comfy_enabled:
+        ports["COMFYUI_PORT"] = COMFYUI_PORT
     seen: dict[int, str] = {}
     for label, port_num in ports.items():
         if port_num in seen:
@@ -119,6 +279,24 @@ def validate_rag_ports(rag_enabled: bool = LLAMA_RAG_ENABLED) -> None:
                 f"[boot_g4] FATAL: port conflict on {port_num} between {seen[port_num]} and {label}"
             )
         seen[port_num] = label
+
+
+def validate_comfyui_config() -> None:
+    """Validate ComfyUI pack names, RAG profile, and co-residency VRAM safety guard."""
+    if LLAMA_RAG_PROFILE_RAW not in ("auto", "full", "compact"):
+        raise SystemExit(
+            f"[boot_g4] FATAL: invalid LLAMA_RAG_PROFILE={LLAMA_RAG_PROFILE_RAW!r} "
+            "(expected 'auto', 'full', or 'compact')"
+        )
+    if not COMFYUI_ENABLED:
+        return
+    resolve_comfyui_packs(COMFYUI_PACKS)
+    if (not COMFYUI_ALLOW_MXFP8) and ("mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()):
+        raise SystemExit(
+            "[boot_g4] FATAL: COMFYUI_ENABLED=1 is incompatible with MXFP8 weights (~40+ GiB VRAM). "
+            "Switch to NVFP4 (e.g. jesdga/Qwen4-35B-A3B-Basalt / "
+            "Qwen4-35B-A3B-NVFP4.basalt) or set COMFYUI_ALLOW_MXFP8=1 to override."
+        )
 
 
 def _vision_json_value(mode: str) -> object:
@@ -841,6 +1019,27 @@ def _resolve_hf_gguf_filename(repo: str, filename: str, token: str = "") -> Opti
     return None
 
 
+def _cleanup_hf_caches(extra_dir: Optional[Path] = None) -> None:
+    """Remove HuggingFace xet/download staging caches to prevent 2x disk usage on 180 GB NVMe."""
+    candidates: list[Path] = [
+        WORK / ".cache",
+        Path.home() / ".cache" / "huggingface" / "xet",
+        Path.home() / ".cache" / "huggingface" / "hub",
+    ]
+    if extra_dir is not None:
+        candidates.append(extra_dir / ".cache")
+    seen: set[Path] = set()
+    for p in candidates:
+        if p in seen:
+            continue
+        seen.add(p)
+        if p.is_dir():
+            try:
+                shutil.rmtree(p, ignore_errors=True)
+            except OSError:
+                pass
+
+
 def _download_from_hf(
     repo: str,
     filename: str,
@@ -848,13 +1047,16 @@ def _download_from_hf(
     min_skip_bytes: int,
     allow_skip_if_present: bool = False,
     case_insensitive_fallback: bool = False,
+    dest_dir: Optional[Path] = None,
+    clear_cache_after: bool = False,
 ) -> Path:
-    WORK.mkdir(parents=True, exist_ok=True)
+    target_root = dest_dir or WORK
+    target_root.mkdir(parents=True, exist_ok=True)
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     force = os.environ.get("MODEL_FORCE_REDOWNLOAD", "0") == "1"
 
     effective_name = filename
-    dst = WORK / effective_name
+    dst = target_root / effective_name
 
     if allow_skip_if_present and not force:
         if dst.is_file() and dst.stat().st_size > min_skip_bytes:
@@ -865,7 +1067,7 @@ def _download_from_hf(
             return dst
         if case_insensitive_fallback:
             want_norm = _norm_gguf_name(filename)
-            for cand in sorted(WORK.glob("*.gguf")):
+            for cand in sorted(target_root.glob("*.gguf")):
                 if cand.is_file() and _norm_gguf_name(cand.name) == want_norm and cand.stat().st_size > min_skip_bytes:
                     log(
                         f"[boot_g4] reusing staged GGUF for fast restart: {cand} "
@@ -879,7 +1081,7 @@ def _download_from_hf(
         if resolved and resolved != effective_name:
             log(f"[boot_g4] resolved HF GGUF path: {repo}/{effective_name} -> {resolved}")
             effective_name = resolved
-            dst = WORK / effective_name
+            dst = target_root / effective_name
             expected_size = _hf_expected_size(repo, effective_name, token=hf_token)
 
     if dst.is_file() and not force:
@@ -893,8 +1095,8 @@ def _download_from_hf(
         if (
             expected_size is None
             and local_sz > min_skip_bytes
-            and not (WORK / f".{dst.name}.tmp").exists()
-            and not _has_incomplete_hf_downloads(WORK)
+            and not (dst.parent / f".{dst.name}.tmp").exists()
+            and not _has_incomplete_hf_downloads(target_root)
         ):
             log(
                 f"[boot_g4] HF asset already staged ({local_sz / (1024**3):.2f} GiB), "
@@ -904,31 +1106,37 @@ def _download_from_hf(
 
     hf_cli, hf_py = _ensure_hf_tooling()
     dl_env = os.environ.copy()
+    # Cap hf_xet chunk cache to 2 GiB so large model pulls never double-fill 180 GB NVMe.
+    dl_env.setdefault("HF_XET_CHUNK_CACHE_SIZE_BYTES", "2147483648")
     if hf_token:
         dl_env["HF_TOKEN"] = hf_token
 
     size_hint = f"{expected_size / (1024**3):.2f} GiB" if expected_size else "unknown size"
     log(f"[boot_g4] downloading {repo}/{effective_name} ({size_hint}) via HuggingFace hf_xet...")
     t0 = time.time()
-    if hf_cli:
-        subprocess.check_call(
-            [hf_cli, "download", repo, effective_name, "--local-dir", str(WORK)],
-            env=dl_env,
-        )
-    else:
-        subprocess.check_call(
-            [
-                hf_py,
-                "-c",
-                (
-                    "import os; from huggingface_hub import hf_hub_download; "
-                    "p = hf_hub_download(repo_id=os.environ['_HF_REPO'], "
-                    "filename=os.environ['_HF_FILE'], local_dir=os.environ['_HF_DIR']); "
-                    "print('downloaded:', p)"
-                ),
-            ],
-            env={**dl_env, "_HF_REPO": repo, "_HF_FILE": effective_name, "_HF_DIR": str(WORK)},
-        )
+    try:
+        if hf_cli:
+            subprocess.check_call(
+                [hf_cli, "download", repo, effective_name, "--local-dir", str(target_root)],
+                env=dl_env,
+            )
+        else:
+            subprocess.check_call(
+                [
+                    hf_py,
+                    "-c",
+                    (
+                        "import os; from huggingface_hub import hf_hub_download; "
+                        "p = hf_hub_download(repo_id=os.environ['_HF_REPO'], "
+                        "filename=os.environ['_HF_FILE'], local_dir=os.environ['_HF_DIR']); "
+                        "print('downloaded:', p)"
+                    ),
+                ],
+                env={**dl_env, "_HF_REPO": repo, "_HF_FILE": effective_name, "_HF_DIR": str(target_root)},
+            )
+    finally:
+        if clear_cache_after:
+            _cleanup_hf_caches(target_root)
 
     if not dst.is_file() or dst.stat().st_size <= 0:
         raise SystemExit(f"[boot_g4] HF download completed but missing output file: {dst}")
@@ -953,6 +1161,7 @@ def download_model_hf() -> Path:
         min_skip_bytes=1 << 30,
         allow_skip_if_present=False,
         case_insensitive_fallback=False,
+        clear_cache_after=COMFYUI_ENABLED,
     )
 
 
@@ -963,7 +1172,288 @@ def download_gguf_hf(repo: str, filename: str, *, allow_skip_if_present: bool = 
         min_skip_bytes=100 << 20,
         allow_skip_if_present=allow_skip_if_present,
         case_insensitive_fallback=True,
+        clear_cache_after=COMFYUI_ENABLED,
     )
+
+
+def _iter_comfyui_pack_files(comfy_dir: Path, packs_raw: str = COMFYUI_PACKS) -> list[tuple[str, str, Path, int]]:
+    items: list[tuple[str, str, Path, int]] = []
+    for pack_name in resolve_comfyui_packs(packs_raw):
+        for repo, hf_path, rel_target, approx_bytes in COMFYUI_PACK_SPECS[pack_name]:
+            items.append((repo, hf_path, comfy_dir / rel_target, approx_bytes))
+    return items
+
+
+def _estimate_missing_model_bytes(comfy_dir: Path) -> int:
+    """Estimate bytes still missing on disk for Basalt + RAG + selected ComfyUI model packs."""
+    need = 0
+    basalt_dst = WORK / MODEL_NAME
+    if not (basalt_dst.is_file() and basalt_dst.stat().st_size > (1 << 30)):
+        low = MODEL_NAME.lower()
+        if "mxfp8" in low:
+            need += 62_000_000_000
+        elif "q8_0" in low or "q8ple" in low:
+            need += 45_000_000_000
+        else:
+            need += 35_000_000_000
+
+    if LLAMA_RAG_ENABLED:
+        for fname in (LLAMA_EMBED_MODEL, LLAMA_RERANK_MODEL):
+            want_norm = _norm_gguf_name(fname)
+            present = any(
+                c.is_file() and _norm_gguf_name(c.name) == want_norm and c.stat().st_size > (100 << 20)
+                for c in WORK.glob("*.gguf")
+            )
+            if not present:
+                need += 3_400_000_000 if "q6" in fname.lower() else 4_350_000_000
+
+    if COMFYUI_ENABLED:
+        for _repo, _hf_path, target_path, approx_bytes in _iter_comfyui_pack_files(comfy_dir):
+            if not (target_path.is_file() and target_path.stat().st_size >= int(approx_bytes * 0.9)):
+                need += approx_bytes
+    return need
+
+
+def _prune_inactive_models_for_space(comfy_dir: Path) -> int:
+    """Stop active model servers and delete inactive .basalt/.gguf weights + caches to reclaim disk."""
+    _stop_old_comfyui()
+    _stop_old_basalt((PORT, BASALT_INTERNAL_PORT))
+    _kill_named_service(
+        "llama-embed",
+        (rf"llama-server.*--port[[:space:]]+{LLAMA_EMBED_PORT}\b",),
+        "llama_embed.pid",
+        wait_port=LLAMA_EMBED_PORT,
+    )
+    _kill_named_service(
+        "llama-rerank",
+        (rf"llama-server.*--port[[:space:]]+{LLAMA_RERANK_PORT}\b",),
+        "llama_rerank.pid",
+        wait_port=LLAMA_RERANK_PORT,
+    )
+
+    freed = 0
+    keep_basalt = {MODEL_NAME}
+    keep_gguf_norm = (
+        {_norm_gguf_name(LLAMA_EMBED_MODEL), _norm_gguf_name(LLAMA_RERANK_MODEL)}
+        if LLAMA_RAG_ENABLED
+        else set()
+    )
+    if WORK.is_dir():
+        for p in WORK.iterdir():
+            if not p.is_file():
+                continue
+            name = p.name
+            drop = False
+            if name.endswith((".basalt", ".basalt.tmp", ".basalt.part")):
+                stem = re.sub(r"\.(tmp|part)$", "", name)
+                drop = stem not in keep_basalt and name not in keep_basalt
+            elif name.endswith((".gguf", ".gguf.tmp", ".gguf.part")):
+                stem = re.sub(r"\.(tmp|part)$", "", name)
+                drop = _norm_gguf_name(stem) not in keep_gguf_norm
+            if drop:
+                try:
+                    sz = p.stat().st_size
+                    p.unlink()
+                    freed += sz
+                    log(f"[boot_g4] auto-pruned inactive weight {p.name} (freed {sz / (1024**3):.2f} GiB)")
+                except OSError as exc:
+                    log(f"[boot_g4] WARNING: failed to prune {p.name}: {exc}")
+
+    _cleanup_hf_caches(comfy_dir / "models")
+    comfy_temp = comfy_dir / "temp"
+    if comfy_temp.is_dir():
+        shutil.rmtree(comfy_temp, ignore_errors=True)
+    return freed
+
+
+def _prune_inactive_comfy_packs_for_space(comfy_dir: Path) -> int:
+    """Second-tier disk reclamation: delete managed ComfyUI pack weights that are no longer selected."""
+    keep_rel = {
+        rel_target
+        for pack_name in (resolve_comfyui_packs(COMFYUI_PACKS) if COMFYUI_ENABLED else ())
+        for _repo, _hf_path, rel_target, _approx in COMFYUI_PACK_SPECS[pack_name]
+    }
+    freed = 0
+    for pack_files in COMFYUI_PACK_SPECS.values():
+        for _repo, _hf_path, rel_target, _approx in pack_files:
+            if rel_target in keep_rel:
+                continue
+            p = comfy_dir / rel_target
+            if p.is_file():
+                try:
+                    sz = p.stat().st_size
+                    p.unlink()
+                    freed += sz
+                    log(f"[boot_g4] auto-pruned inactive ComfyUI asset {rel_target} (freed {sz / (1024**3):.2f} GiB)")
+                except OSError as exc:
+                    log(f"[boot_g4] WARNING: failed to prune {rel_target}: {exc}")
+    _cleanup_hf_caches(comfy_dir / "models")
+    return freed
+
+
+def ensure_disk_headroom_for_models(comfy_dir: Path) -> None:
+    """Verify NVMe has sufficient free space before pulling large weights; auto-prune stale weights if tight."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    missing_bytes = _estimate_missing_model_bytes(comfy_dir)
+    if missing_bytes <= 0:
+        return
+    safety_margin = 10 * (1024**3)
+    required = missing_bytes + safety_margin
+    free_before = shutil.disk_usage(WORK).free
+    if free_before >= required:
+        log(
+            f"[boot_g4] disk headroom OK: free={free_before / (1024**3):.1f} GiB >= "
+            f"est_need={missing_bytes / (1024**3):.1f} GiB + 10 GiB margin"
+        )
+        return
+
+    log(
+        f"[boot_g4] disk headroom tight (free={free_before / (1024**3):.1f} GiB, "
+        f"need≈{required / (1024**3):.1f} GiB); cleaning caches"
+        + (" and inactive weights" if AUTO_PRUNE_INACTIVE_MODELS else "")
+    )
+    _cleanup_hf_caches(comfy_dir / "models")
+    if AUTO_PRUNE_INACTIVE_MODELS:
+        _prune_inactive_models_for_space(comfy_dir)
+        if shutil.disk_usage(WORK).free < required:
+            _prune_inactive_comfy_packs_for_space(comfy_dir)
+    free_after = shutil.disk_usage(WORK).free
+    if free_after < required:
+        raise SystemExit(
+            f"[boot_g4] FATAL: insufficient disk space in {WORK}: "
+            f"free={free_after / (1024**3):.1f} GiB < required≈{required / (1024**3):.1f} GiB "
+            f"(missing models≈{missing_bytes / (1024**3):.1f} GiB + 10 GiB margin). "
+            "Prune unused weights or switch COMFYUI_PACKS=krea2|ltx25|none."
+        )
+    log(f"[boot_g4] disk headroom recovered: free={free_after / (1024**3):.1f} GiB")
+
+
+def ensure_comfyui_install() -> tuple[Path, str]:
+    """Install/update ComfyUI and return (comfy_dir, python_bin), reusing Colab's CUDA 13 PyTorch."""
+    _ensure_apt_packages(["git", "ffmpeg"])
+    comfy_dir = COMFYUI_DIR
+    if (comfy_dir / ".git").is_dir():
+        if COMFYUI_REF:
+            log(f"[boot_g4] checking out ComfyUI ref={COMFYUI_REF} in {comfy_dir}")
+            subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF])
+            subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"])
+        else:
+            log(f"[boot_g4] reusing existing ComfyUI checkout at {comfy_dir}")
+    else:
+        if comfy_dir.exists():
+            shutil.rmtree(comfy_dir)
+        log(f"[boot_g4] shallow-cloning {COMFYUI_REPO} -> {comfy_dir}")
+        subprocess.check_call(["git", "clone", "--depth", "1", COMFYUI_REPO, str(comfy_dir)])
+        if COMFYUI_REF:
+            subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF])
+            subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"])
+
+    sha = subprocess.check_output(
+        ["git", "-C", str(comfy_dir), "rev-parse", "--short", "HEAD"], text=True
+    ).strip()
+    log(f"[boot_g4] ComfyUI@{sha} ready at {comfy_dir}")
+
+    venv_dir = Path("/opt/envs/comfyui")
+    venv_py = venv_dir / "bin" / "python"
+    uv_bin = shutil.which("uv")
+    marker = venv_dir / ".comfy_deps_ok"
+
+    # Prefer --system-site-packages so Colab's preinstalled CUDA 13 / sm_120 PyTorch is reused (~3.5 GB saved).
+    if not venv_py.is_file():
+        if uv_bin:
+            subprocess.check_call([uv_bin, "venv", "--system-site-packages", str(venv_dir)])
+        else:
+            subprocess.check_call([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)])
+
+    probe_py = (
+        "import importlib.metadata, importlib.util, json, torch; "
+        "assert torch.cuda.is_available(); "
+        "present = {}; "
+        "for pkg in ('torch', 'torchvision', 'torchaudio', 'torchsde'):\n"
+        "    if importlib.util.find_spec(pkg) is not None:\n"
+        "        try:\n"
+        "            present[pkg] = importlib.metadata.version(pkg)\n"
+        "        except Exception:\n"
+        "            present[pkg] = ''\n"
+        "print(json.dumps(present))"
+    )
+    present_torch_pkgs: dict[str, str] = {}
+    probe_proc = subprocess.run([str(venv_py), "-c", probe_py], capture_output=True, text=True)
+    has_cuda_torch = probe_proc.returncode == 0
+    if has_cuda_torch:
+        try:
+            parsed = json.loads((probe_proc.stdout or "").strip().splitlines()[-1])
+            if isinstance(parsed, dict):
+                present_torch_pkgs = {str(k).lower(): str(v) for k, v in parsed.items()}
+        except Exception:  # noqa: BLE001
+            present_torch_pkgs = {"torch": ""}
+
+    if not marker.is_file() or os.environ.get("COMFYUI_REINSTALL_DEPS", "0") == "1":
+        req_file = comfy_dir / "requirements.txt"
+        filtered_req = WORK / ".comfyui_requirements.txt"
+        constraints_file = WORK / ".comfyui_torch_constraints.txt"
+        req_lines: list[str] = []
+        if req_file.is_file():
+            for raw_line in req_file.read_text(encoding="utf-8").splitlines():
+                s = raw_line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                low = re.split(r"[<>=!~;\[\s]", s, maxsplit=1)[0].lower()
+                # Only skip torch packages that are genuinely present in system site-packages (never blindly skip torchsde).
+                if has_cuda_torch and low in present_torch_pkgs:
+                    continue
+                req_lines.append(s)
+        for extra_pkg in ("av", "soundfile"):
+            if not any(re.split(r"[<>=!~;\[\s]", l, maxsplit=1)[0].lower() == extra_pkg for l in req_lines):
+                req_lines.append(extra_pkg)
+        filtered_req.write_text("\n".join(req_lines) + "\n", encoding="utf-8")
+
+        constraint_lines = [f"{pkg}=={ver}" for pkg, ver in sorted(present_torch_pkgs.items()) if ver]
+        c_args: list[str] = []
+        if constraint_lines:
+            constraints_file.write_text("\n".join(constraint_lines) + "\n", encoding="utf-8")
+            c_args = ["-c", str(constraints_file)]
+
+        log(
+            f"[boot_g4] installing ComfyUI dependencies "
+            f"(reuse_system_cuda_torch={has_cuda_torch}, pinned={sorted(present_torch_pkgs.keys())})"
+        )
+        if uv_bin:
+            subprocess.check_call(
+                [uv_bin, "pip", "install", "--python", str(venv_py), *c_args, "-r", str(filtered_req)]
+            )
+        else:
+            subprocess.check_call([str(venv_py), "-m", "pip", "install", "-q", *c_args, "-r", str(filtered_req)])
+        marker.write_text(f"{sha}\n", encoding="utf-8")
+
+    return comfy_dir, str(venv_py)
+
+
+def stage_comfyui_models(comfy_dir: Path, *, allow_skip_if_present: bool = False) -> list[Path]:
+    """Download selected ComfyUI model packs serially, clearing HF cache after every file to prevent disk spikes."""
+    staged: list[Path] = []
+    models_root = comfy_dir / "models"
+    models_root.mkdir(parents=True, exist_ok=True)
+    for repo, hf_path, target_path, approx_bytes in _iter_comfyui_pack_files(comfy_dir):
+        min_skip = max(10 << 20, int(approx_bytes * 0.9))
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        # Note: hf_path (e.g. 'diffusion_models/krea2_turbo_bf16.safetensors') mirrors ComfyUI/models/<hf_path>.
+        dst = _download_from_hf(
+            repo,
+            hf_path,
+            min_skip_bytes=min_skip,
+            allow_skip_if_present=allow_skip_if_present,
+            case_insensitive_fallback=False,
+            dest_dir=models_root,
+            clear_cache_after=True,
+        )
+        if dst.resolve() != target_path.resolve():
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(target_path))
+            dst = target_path
+        staged.append(dst)
+    _cleanup_hf_caches(models_root)
+    return staged
 
 
 def stage_model_drive() -> Path:
@@ -1110,6 +1600,20 @@ def find_ssh_known_hosts() -> Optional[Path]:
     return _stage_secret_file("ssh-tunnel.known_hosts", required=False)
 
 
+def write_comfy_key_file(work_dir: Path) -> Optional[Path]:
+    """Write optional dedicated COMFYUI_KEY to 0600 file; return None when reusing BASALT_KEY."""
+    comfy_key = os.environ.get("COMFYUI_KEY", "").strip()
+    key_path = work_dir / ".comfy_key"
+    if not comfy_key:
+        key_path.unlink(missing_ok=True)
+        return None
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as kf:
+        kf.write(comfy_key + "\n")
+    key_path.chmod(0o600)
+    return key_path
+
+
 def write_config_and_key(
     work_dir: Path, dry_run: bool = False, tunnel_mode: str = "cf"
 ) -> tuple[Path, Path]:
@@ -1127,6 +1631,14 @@ def write_config_and_key(
     key_path.chmod(0o600)
 
     allowed_raw = os.environ.get("ALLOWED_HOSTS", "").strip()
+    engine_cfg: dict[str, object] = {"resident-experts": True, "ple-io": "ram"}
+    if BASALT_VRAM_RESERVE_MIB > 0:
+        engine_cfg["vram-reserve-mib"] = BASALT_VRAM_RESERVE_MIB
+    if BASALT_RAM_RESERVE_MIB > 0:
+        engine_cfg["ram-reserve-mib"] = BASALT_RAM_RESERVE_MIB
+    if BASALT_CONVERSATION_CACHE_MIN_FREE_MIB > 0:
+        engine_cfg["conversation-cache-min-free-mib"] = BASALT_CONVERSATION_CACHE_MIN_FREE_MIB
+
     cfg = {
         "version": 2,
         "models": [
@@ -1140,7 +1652,7 @@ def write_config_and_key(
                 "vision": _vision_json_value(VISION_MODE),
             }
         ],
-        "engine": {"resident-experts": True, "ple-io": "ram"},
+        "engine": engine_cfg,
         "server": {
             "host": "127.0.0.1",
             "port": basalt_listen_port(),
@@ -1151,6 +1663,36 @@ def write_config_and_key(
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     log(f"[boot_g4] wrote {cfg_path} (API key NOT in JSON; allowed-host={cfg['server']['allowed-host']})")
     return cfg_path, key_path
+
+
+def _effective_basalt_defaults() -> dict[str, str]:
+    """Resolve Basalt runtime flag defaults (Plan A co-resident values when COMFYUI_ENABLED=1)."""
+    return {
+        "max_running": os.environ.get("BASALT_MAX_RUNNING", "4" if COMFYUI_ENABLED else "16"),
+        "drafter": os.environ.get("BASALT_DRAFTER", "dflash2"),
+        "answer_room": os.environ.get("BASALT_ANSWER_ROOM", "0"),
+        "more_samplers": os.environ.get("BASALT_MORE_SAMPLERS", "on"),
+        "prompt_cache": os.environ.get("BASALT_PROMPT_CACHE", "32"),
+        "checkpoint_pool_mib": os.environ.get(
+            "BASALT_CHECKPOINT_POOL_MIB", "16384" if COMFYUI_ENABLED else "32768"
+        ),
+        "prompt_cache_root": os.environ.get("BASALT_PROMPT_CACHE_ROOT", "2048"),
+        "prompt_cache_every": os.environ.get("BASALT_PROMPT_CACHE_EVERY", "2048"),
+        "conversation_cache_mib": os.environ.get(
+            "BASALT_CONVERSATION_CACHE_MIB", "24576" if COMFYUI_ENABLED else "65536"
+        ),
+        "conversation_cache_slots": os.environ.get(
+            "BASALT_CONVERSATION_CACHE_SLOTS", "16" if COMFYUI_ENABLED else "32"
+        ),
+        "conversation_cache_eviction": os.environ.get("BASALT_CONVERSATION_CACHE_EVICTION", "value"),
+        "vram_reserve_mib": str(BASALT_VRAM_RESERVE_MIB) if BASALT_VRAM_RESERVE_MIB > 0 else "",
+        "ram_reserve_mib": str(BASALT_RAM_RESERVE_MIB) if BASALT_RAM_RESERVE_MIB > 0 else "",
+        "conversation_cache_min_free_mib": (
+            str(BASALT_CONVERSATION_CACHE_MIN_FREE_MIB)
+            if BASALT_CONVERSATION_CACHE_MIN_FREE_MIB > 0
+            else ""
+        ),
+    }
 
 
 def discover_basalt_cmd(
@@ -1168,6 +1710,7 @@ def discover_basalt_cmd(
             "--more-samplers --prompt-cache --checkpoint-pool-mib "
             "--prompt-cache-root --prompt-cache-every --conversation-cache-mib "
             "--conversation-cache-slots --conversation-cache-eviction "
+            "--conversation-cache-min-free-mib --vram-reserve-mib --ram-reserve-mib "
             "--request-lines --vision"
         )
     else:
@@ -1201,18 +1744,22 @@ def discover_basalt_cmd(
     elif "--api-key" in help_txt:
         cmd += ["--api-key", key_path.read_text(encoding="utf-8").strip()]
 
+    eff = _effective_basalt_defaults()
     flag_values = [
-        ("--max-running", os.environ.get("BASALT_MAX_RUNNING", "16")),
-        ("--drafter", os.environ.get("BASALT_DRAFTER", "dflash2")),
-        ("--answer-room", os.environ.get("BASALT_ANSWER_ROOM", "0")),
-        ("--more-samplers", os.environ.get("BASALT_MORE_SAMPLERS", "on")),
-        ("--prompt-cache", os.environ.get("BASALT_PROMPT_CACHE", "32")),
-        ("--checkpoint-pool-mib", os.environ.get("BASALT_CHECKPOINT_POOL_MIB", "32768")),
-        ("--prompt-cache-root", os.environ.get("BASALT_PROMPT_CACHE_ROOT", "2048")),
-        ("--prompt-cache-every", os.environ.get("BASALT_PROMPT_CACHE_EVERY", "2048")),
-        ("--conversation-cache-mib", os.environ.get("BASALT_CONVERSATION_CACHE_MIB", "65536")),
-        ("--conversation-cache-slots", os.environ.get("BASALT_CONVERSATION_CACHE_SLOTS", "32")),
-        ("--conversation-cache-eviction", os.environ.get("BASALT_CONVERSATION_CACHE_EVICTION", "value")),
+        ("--max-running", eff["max_running"]),
+        ("--drafter", eff["drafter"]),
+        ("--answer-room", eff["answer_room"]),
+        ("--more-samplers", eff["more_samplers"]),
+        ("--prompt-cache", eff["prompt_cache"]),
+        ("--checkpoint-pool-mib", eff["checkpoint_pool_mib"]),
+        ("--prompt-cache-root", eff["prompt_cache_root"]),
+        ("--prompt-cache-every", eff["prompt_cache_every"]),
+        ("--conversation-cache-mib", eff["conversation_cache_mib"]),
+        ("--conversation-cache-slots", eff["conversation_cache_slots"]),
+        ("--conversation-cache-eviction", eff["conversation_cache_eviction"]),
+        ("--vram-reserve-mib", eff["vram_reserve_mib"]),
+        ("--ram-reserve-mib", eff["ram_reserve_mib"]),
+        ("--conversation-cache-min-free-mib", eff["conversation_cache_min_free_mib"]),
         ("--vision", VISION_MODE),
     ]
     for flag, val in flag_values:
@@ -1403,8 +1950,12 @@ def write_gateway_runner(
     gateway_script: Path,
     key_path: Path,
     allowed_hosts: list[str],
+    *,
+    rag_enabled: bool = LLAMA_RAG_ENABLED,
+    comfy_enabled: bool = COMFYUI_ENABLED,
+    comfy_key_path: Optional[Path] = None,
 ) -> tuple[Path, bool]:
-    basalt_port = basalt_listen_port(True)
+    basalt_port = basalt_listen_port(rag_enabled, comfy_enabled)
     cmd = [
         python_bin,
         "-u",
@@ -1419,11 +1970,65 @@ def write_gateway_runner(
         "--api-key-file", str(key_path),
         "--allowed-hosts", ",".join(allowed_hosts),
     ]
+    if not rag_enabled:
+        cmd.append("--disable-rag")
+    if comfy_enabled:
+        cmd += [
+            "--comfy-url", f"http://127.0.0.1:{COMFYUI_PORT}",
+            "--comfy-packs", COMFYUI_PACKS,
+        ]
+        if comfy_key_path is not None:
+            cmd += ["--comfy-key-file", str(comfy_key_path)]
+    gw_hash = ""
+    if gateway_script.is_file():
+        import hashlib
+        gw_hash = hashlib.sha256(gateway_script.read_bytes()).hexdigest()[:16]
+    env_lines = (f"# gateway_sha256={gw_hash}",) if gw_hash else ()
     return _write_timestamped_runner(
         work_dir / "run_rag_gateway.sh",
         work_dir,
         cmd,
         log_dir / "rag_gateway.log",
+        env_lines=env_lines,
+        mode=0o700,
+    )
+
+
+def build_comfyui_cmd(python_bin: str, comfy_dir: Path) -> list[str]:
+    """Build ComfyUI server command line with safe co-residency VRAM reserve and no --highvram."""
+    cmd = [
+        python_bin,
+        "-u",
+        str(comfy_dir / "main.py"),
+        "--listen", "127.0.0.1",
+        "--port", str(COMFYUI_PORT),
+        "--reserve-vram", str(COMFYUI_RESERVE_VRAM),
+    ]
+    if COMFYUI_EXTRA_ARGS:
+        extra_tokens = shlex.split(COMFYUI_EXTRA_ARGS)
+        if not COMFYUI_ALLOW_HIGHVRAM:
+            extra_tokens = [tok for tok in extra_tokens if tok not in ("--highvram", "--gpu-only")]
+        cmd += extra_tokens
+    log(f"[boot_g4] comfyui cmd: {' '.join(cmd)}")
+    return cmd
+
+
+def write_comfyui_runner(
+    work_dir: Path,
+    log_dir: Path,
+    comfy_dir: Path,
+    python_bin: str,
+) -> tuple[Path, bool]:
+    cmd = build_comfyui_cmd(python_bin, comfy_dir)
+    env_lines = (
+        "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+    )
+    return _write_timestamped_runner(
+        work_dir / "run_comfyui.sh",
+        comfy_dir,
+        cmd,
+        log_dir / "comfyui.log",
+        env_lines=env_lines,
         mode=0o700,
     )
 
@@ -1693,10 +2298,19 @@ def _stop_old_basalt(wait_ports: tuple[int, ...]) -> None:
     time.sleep(1)
 
 
-def wait_for_handover(use_tmux: bool, check_rag: bool = LLAMA_RAG_ENABLED) -> None:
+def wait_for_handover(
+    use_tmux: bool,
+    check_rag: bool = LLAMA_RAG_ENABLED,
+    check_comfy: bool = COMFYUI_ENABLED,
+) -> None:
     if os.environ.get("BASALT_HANDOVER_NONCE") != BOOT_NONCE:
         return
-    wait_for_health(use_tmux, int(os.environ.get("BASALT_READY_TIMEOUT", "300")), check_rag=check_rag)
+    wait_for_health(
+        use_tmux,
+        int(os.environ.get("BASALT_READY_TIMEOUT", "300")),
+        check_rag=check_rag,
+        check_comfy=check_comfy,
+    )
     # The controller pauses the old tunnel only after this specific candidate is healthy.
     _ = (WORK / ".handover_ready").write_text(BOOT_NONCE, encoding="utf-8")
     activation = WORK / ".handover_activate"
@@ -1788,24 +2402,64 @@ def _ensure_named_service(
         _wait_local_http_ok(port, session, log_name, use_tmux, timeout_sec=180)
 
 
+def _stop_old_comfyui() -> None:
+    """Stop ComfyUI completely so 0 GiB stale PyTorch CUDA context remains before Basalt sizes VRAM."""
+    _kill_named_service(
+        "comfyui",
+        (r"ComfyUI/main\.py", rf"main\.py.*--port[[:space:]]+{COMFYUI_PORT}\b"),
+        "comfyui.pid",
+        wait_port=COMFYUI_PORT,
+    )
+
+
+def _wait_local_comfyui_ok(use_tmux: bool, timeout_sec: int = 180) -> None:
+    deadline = time.time() + timeout_sec
+    url = f"http://127.0.0.1:{COMFYUI_PORT}/system_stats"
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                if resp.status == 200:
+                    log(f"[boot_g4] comfyui ready on :{COMFYUI_PORT}")
+                    return
+        except (urllib.error.URLError, OSError):
+            pass
+        if use_tmux and (not _tmux_has("comfyui")):
+            tail = ""
+            srv_log = LOG_DIR / "comfyui.log"
+            if srv_log.is_file():
+                tail = "\n".join(srv_log.read_text(errors="replace").splitlines()[-30:])
+            raise SystemExit(f"[boot_g4] comfyui tmux exited early:\n{tail}")
+        time.sleep(1.5)
+    raise SystemExit(f"[boot_g4] timed out after {timeout_sec}s waiting for {url}")
+
+
 def _launch_decoupled_services(
     basalt_runner: Path,
     runners: dict[str, tuple[Path, bool]],
     restart_basalt_only: bool,
     *,
     rag_services: Optional[dict[str, tuple[Path, bool]]] = None,
+    comfy_runner: Optional[tuple[Path, bool]] = None,
+    gateway_runner: Optional[tuple[Path, bool]] = None,
 ) -> bool:
     use_tmux = shutil.which("tmux") is not None or _ensure_apt_packages(["tmux"])
-    if rag_services:
+
+    # Always stop ComfyUI first so PyTorch releases all CUDA context before Basalt computes VRAM budgets.
+    _stop_old_comfyui()
+
+    if gateway_runner is not None:
         # Leave an already-running rag-gateway alive on PORT during Basalt hot restarts.
         gw_up = _service_healthy("rag-gateway", r"rag_gateway\.py", PORT, use_tmux)
         stop_ports = (BASALT_INTERNAL_PORT,) if gw_up else (BASALT_INTERNAL_PORT, PORT)
         _stop_old_basalt(stop_ports)
+    else:
+        _kill_named_service("rag-gateway", (r"rag_gateway\.py",), "rag_gateway.pid", wait_port=PORT)
+        _stop_old_basalt((PORT, BASALT_INTERNAL_PORT))
 
-        # Start embed & rerank llama-servers first so they lock ~10.5 GiB VRAM before Basalt sizes KV pools.
+    if rag_services:
+        # Start embed & rerank llama-servers first so they lock VRAM before Basalt sizes KV pools.
         embed_runner, embed_changed = rag_services["embed"]
         rerank_runner, rerank_changed = rag_services["rerank"]
-        gw_runner, gw_changed = rag_services["gateway"]
         _ensure_named_service(
             "llama-embed",
             rf"llama-server.*--port[[:space:]]+{LLAMA_EMBED_PORT}\b",
@@ -1830,22 +2484,7 @@ def _launch_decoupled_services(
             use_tmux,
             wait_ready=True,
         )
-        start_runner("basalt-server", basalt_runner, "basalt_server.pid", use_tmux)
-        _ensure_named_service(
-            "rag-gateway",
-            r"rag_gateway\.py",
-            (r"rag_gateway\.py",),
-            PORT,
-            gw_runner,
-            gw_changed,
-            "rag_gateway.pid",
-            "rag_gateway.log",
-            use_tmux,
-            wait_ready=False,
-        )
     else:
-        # Stop any residual RAG gateway/sidecars cleanly when RAG is disabled.
-        _kill_named_service("rag-gateway", (r"rag_gateway\.py",), "rag_gateway.pid", wait_port=PORT)
         _kill_named_service(
             "llama-embed",
             (rf"llama-server.*--port[[:space:]]+{LLAMA_EMBED_PORT}\b",),
@@ -1858,11 +2497,39 @@ def _launch_decoupled_services(
             "llama_rerank.pid",
             wait_port=LLAMA_RERANK_PORT,
         )
-        _stop_old_basalt((PORT, BASALT_INTERNAL_PORT))
-        start_runner("basalt-server", basalt_runner, "basalt_server.pid", use_tmux)
+
+    start_runner("basalt-server", basalt_runner, "basalt_server.pid", use_tmux)
+
+    if comfy_runner is not None:
+        # Wait for Basalt to load weights & size VRAM reserve before launching ComfyUI.
+        basalt_port = basalt_listen_port(bool(rag_services), True)
+        ready_timeout = int(os.environ.get("BASALT_READY_TIMEOUT", "300"))
+        _wait_local_http_ok(basalt_port, "basalt-server", "basalt_server.log", use_tmux, timeout_sec=ready_timeout)
+        c_runner, _ = comfy_runner
+        start_runner("comfyui", c_runner, "comfyui.pid", use_tmux)
+        _wait_local_comfyui_ok(use_tmux, timeout_sec=180)
+
+    if gateway_runner is not None:
+        gw_runner, gw_changed = gateway_runner
+        _ensure_named_service(
+            "rag-gateway",
+            r"rag_gateway\.py",
+            (r"rag_gateway\.py",),
+            PORT,
+            gw_runner,
+            gw_changed,
+            "rag_gateway.pid",
+            "rag_gateway.log",
+            use_tmux,
+            wait_ready=False,
+        )
 
     if not restart_basalt_only:
-        wait_for_handover(use_tmux, check_rag=bool(rag_services))
+        wait_for_handover(
+            use_tmux,
+            check_rag=bool(rag_services),
+            check_comfy=comfy_runner is not None,
+        )
         for kind in ("cf", "ssh"):
             if kind not in runners:
                 _kill_tunnel_session(kind)
@@ -1876,16 +2543,20 @@ def wait_for_health(
     timeout_sec: int = 300,
     *,
     check_rag: bool = LLAMA_RAG_ENABLED,
+    check_comfy: bool = COMFYUI_ENABLED,
 ) -> None:
     deadline = time.time() + timeout_sec
     url = f"http://127.0.0.1:{PORT}/health"
     watch_sessions = [("basalt-server", "basalt_server.log")]
+    if check_rag or check_comfy:
+        watch_sessions.append(("rag-gateway", "rag_gateway.log"))
     if check_rag:
         watch_sessions += [
-            ("rag-gateway", "rag_gateway.log"),
             ("llama-embed", "llama_embed.log"),
             ("llama-rerank", "llama_rerank.log"),
         ]
+    if check_comfy:
+        watch_sessions.append(("comfyui", "comfyui.log"))
     while time.time() < deadline:
         try:
             with urllib.request.urlopen(url, timeout=3) as resp:
@@ -1903,11 +2574,16 @@ def wait_for_health(
                                 and bool((rag_info.get("rerank") or {}).get("ok"))
                             )
                         )
-                        if loaded_ok and rag_ok:
+                        comfy_info = data.get("comfyui") if isinstance(data.get("comfyui"), dict) else None
+                        comfy_ok = (
+                            not check_comfy
+                            or (comfy_info is not None and bool(comfy_info.get("ok")))
+                        )
+                        if loaded_ok and rag_ok and comfy_ok:
                             log(f"[boot_g4] local health ready: {body.strip()}")
                             return
                     except json.JSONDecodeError:
-                        if not check_rag:
+                        if not check_rag and not check_comfy:
                             log(f"[boot_g4] local health 200: {body.strip()}")
                             return
         except (urllib.error.URLError, OSError):
@@ -2014,8 +2690,12 @@ def write_boot_ready(
         "port": PORT,
         "basalt_port": basalt_listen_port(),
         "rag_enabled": LLAMA_RAG_ENABLED,
+        "rag_profile": "compact" if LLAMA_RAG_COMPACT else "full",
         "embed_alias": LLAMA_EMBED_ALIAS if LLAMA_RAG_ENABLED else "",
         "rerank_alias": LLAMA_RERANK_ALIAS if LLAMA_RAG_ENABLED else "",
+        "comfyui_enabled": COMFYUI_ENABLED,
+        "comfyui_packs": COMFYUI_PACKS if COMFYUI_ENABLED else "",
+        "comfyui_port": COMFYUI_PORT if COMFYUI_ENABLED else 0,
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if ssh_cfg:
@@ -2037,11 +2717,14 @@ def print_access_block(
     ssh_cfg: Optional[dict[str, object]] = None,
 ) -> None:
     tunnel_sess = " + ".join(_tunnel_session_name(k) for k in tunnel_kinds(tunnel_mode))
-    svc_label = (
-        f"rag-gateway + basalt-server + llama-embed + llama-rerank + {tunnel_sess}"
-        if LLAMA_RAG_ENABLED
-        else f"decoupled basalt-server + {tunnel_sess}"
-    )
+    parts = ["basalt-server"]
+    if LLAMA_RAG_ENABLED:
+        parts += ["llama-embed", "llama-rerank"]
+    if COMFYUI_ENABLED:
+        parts.append("comfyui")
+    if gateway_enabled():
+        parts.insert(0, "rag-gateway")
+    svc_label = " + ".join(parts) + f" + {tunnel_sess}"
     log("=" * 60)
     log(f"[boot_g4] READY — {svc_label}")
     log(f"  Tunnel mode:        {tunnel_mode}")
@@ -2050,6 +2733,8 @@ def print_access_block(
     if LLAMA_RAG_ENABLED:
         log(f"  Embeddings URL:     {endpoint_url}/v1/embeddings ({LLAMA_EMBED_ALIAS})")
         log(f"  Rerank URL:         {endpoint_url}/v1/rerank ({LLAMA_RERANK_ALIAS})")
+    if COMFYUI_ENABLED:
+        log(f"  ComfyUI Web URL:    {endpoint_url}/ (packs={COMFYUI_PACKS}, login=COMFYUI_KEY/BASALT_KEY)")
     if ssh_cfg:
         log(
             f"  SSH Reverse Tunnel: {ssh_cfg['user']}@{ssh_cfg['host']}:{ssh_cfg['port']} "
@@ -2064,6 +2749,7 @@ def print_access_block(
 
 
 def run_dry_run() -> int:
+    validate_comfyui_config()
     validate_rag_ports()
     mode = validate_tunnel_mode(TUNNEL_MODE)
     ssh_cfg = resolve_ssh_config(dry_run=True) if "ssh" in tunnel_kinds(mode) else None
@@ -2074,6 +2760,7 @@ def run_dry_run() -> int:
         log_dir = work_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         cfg_path, key_path = write_config_and_key(work_dir, dry_run=True, tunnel_mode=mode)
+        comfy_key_path = write_comfy_key_file(work_dir)
         cmd = discover_basalt_cmd(
             work_dir / "basalt_pkg/bin/basalt",
             sys.executable,
@@ -2084,10 +2771,8 @@ def run_dry_run() -> int:
         basalt_runner = write_basalt_runner(
             work_dir, log_dir, work_dir / "basalt_pkg", cmd
         )
-        rag_runners: list[tuple[str, Path]] = []
+        sidecar_runners: list[tuple[str, Path]] = []
         if LLAMA_RAG_ENABLED:
-            cfg_obj_tmp = json.loads(cfg_path.read_text(encoding="utf-8"))
-            allowed_hosts_list = [str(x) for x in cfg_obj_tmp["server"]["allowed-host"]]
             embed_cmd = discover_llama_cmd(
                 work_dir / "llama_pkg/bin/llama-server",
                 work_dir / LLAMA_EMBED_MODEL,
@@ -2112,6 +2797,18 @@ def run_dry_run() -> int:
             rerank_runner, _ = write_llama_runner(
                 work_dir, log_dir, work_dir / "llama_pkg/bin", "rerank", rerank_cmd
             )
+            sidecar_runners += [
+                ("run_llama_embed.sh", embed_runner),
+                ("run_llama_rerank.sh", rerank_runner),
+            ]
+        if COMFYUI_ENABLED:
+            comfy_runner, _ = write_comfyui_runner(
+                work_dir, log_dir, work_dir / "ComfyUI", sys.executable
+            )
+            sidecar_runners.append(("run_comfyui.sh", comfy_runner))
+        if gateway_enabled():
+            cfg_obj_tmp = json.loads(cfg_path.read_text(encoding="utf-8"))
+            allowed_hosts_list = [str(x) for x in cfg_obj_tmp["server"]["allowed-host"]]
             gw_runner, _ = write_gateway_runner(
                 work_dir,
                 log_dir,
@@ -2119,12 +2816,9 @@ def run_dry_run() -> int:
                 Path(__file__).resolve().parent / "rag_gateway.py",
                 key_path,
                 allowed_hosts_list,
+                comfy_key_path=comfy_key_path,
             )
-            rag_runners = [
-                ("run_llama_embed.sh", embed_runner),
-                ("run_llama_rerank.sh", rerank_runner),
-                ("run_rag_gateway.sh", gw_runner),
-            ]
+            sidecar_runners.append(("run_rag_gateway.sh", gw_runner))
         kh_path: Optional[Path] = None
         tunnel_runners: list[tuple[str, Path]] = []
         if "cf" in tunnel_kinds(mode):
@@ -2167,8 +2861,12 @@ def run_dry_run() -> int:
             "port": PORT,
             "basalt_port": basalt_listen_port(),
             "rag_enabled": LLAMA_RAG_ENABLED,
+            "rag_profile": "compact" if LLAMA_RAG_COMPACT else "full",
             "embed_alias": LLAMA_EMBED_ALIAS if LLAMA_RAG_ENABLED else "",
             "rerank_alias": LLAMA_RERANK_ALIAS if LLAMA_RAG_ENABLED else "",
+            "comfyui_enabled": COMFYUI_ENABLED,
+            "comfyui_packs": COMFYUI_PACKS if COMFYUI_ENABLED else "",
+            "comfyui_port": COMFYUI_PORT if COMFYUI_ENABLED else 0,
         }
         if ssh_cfg:
             ready_payload["ssh_target"] = f"{ssh_cfg['user']}@{ssh_cfg['host']}:{ssh_cfg['port']}"
@@ -2196,16 +2894,20 @@ def run_dry_run() -> int:
         assert "dry-run-placeholder-key" not in cfg_text, "API key leaked into JSON"
         assert "--answer-room 0" in cmd_str
         assert "--more-samplers on" in cmd_str
+        eff = _effective_basalt_defaults()
         expected_flags = [
-            ("--max-running", os.environ.get("BASALT_MAX_RUNNING", "16")),
-            ("--drafter", os.environ.get("BASALT_DRAFTER", "dflash2")),
-            ("--prompt-cache", os.environ.get("BASALT_PROMPT_CACHE", "32")),
-            ("--checkpoint-pool-mib", os.environ.get("BASALT_CHECKPOINT_POOL_MIB", "32768")),
-            ("--prompt-cache-root", os.environ.get("BASALT_PROMPT_CACHE_ROOT", "2048")),
-            ("--prompt-cache-every", os.environ.get("BASALT_PROMPT_CACHE_EVERY", "2048")),
-            ("--conversation-cache-mib", os.environ.get("BASALT_CONVERSATION_CACHE_MIB", "65536")),
-            ("--conversation-cache-slots", os.environ.get("BASALT_CONVERSATION_CACHE_SLOTS", "32")),
-            ("--conversation-cache-eviction", os.environ.get("BASALT_CONVERSATION_CACHE_EVICTION", "value")),
+            ("--max-running", eff["max_running"]),
+            ("--drafter", eff["drafter"]),
+            ("--prompt-cache", eff["prompt_cache"]),
+            ("--checkpoint-pool-mib", eff["checkpoint_pool_mib"]),
+            ("--prompt-cache-root", eff["prompt_cache_root"]),
+            ("--prompt-cache-every", eff["prompt_cache_every"]),
+            ("--conversation-cache-mib", eff["conversation_cache_mib"]),
+            ("--conversation-cache-slots", eff["conversation_cache_slots"]),
+            ("--conversation-cache-eviction", eff["conversation_cache_eviction"]),
+            ("--vram-reserve-mib", eff["vram_reserve_mib"]),
+            ("--ram-reserve-mib", eff["ram_reserve_mib"]),
+            ("--conversation-cache-min-free-mib", eff["conversation_cache_min_free_mib"]),
             ("--vision", VISION_MODE),
         ]
         for flag, val in expected_flags:
@@ -2214,25 +2916,47 @@ def run_dry_run() -> int:
         assert cfg_obj["models"][0]["vision"] == _vision_json_value(VISION_MODE), (
             f"unexpected JSON vision: {cfg_obj['models'][0]['vision']!r}"
         )
+        if BASALT_VRAM_RESERVE_MIB > 0:
+            assert cfg_obj["engine"]["vram-reserve-mib"] == BASALT_VRAM_RESERVE_MIB
+        if BASALT_RAM_RESERVE_MIB > 0:
+            assert cfg_obj["engine"]["ram-reserve-mib"] == BASALT_RAM_RESERVE_MIB
         assert BOOT_NONCE in ready_text
         assert f'"tunnel_mode": "{mode}"' in ready_text
         assert cfg_obj["server"]["port"] == basalt_listen_port(), (
             f"unexpected basalt port: {cfg_obj['server']['port']}"
         )
+        runners_by_name = {label: path.read_text(encoding="utf-8") for label, path in sidecar_runners}
         if LLAMA_RAG_ENABLED:
-            assert len(rag_runners) == 3
-            e_txt = rag_runners[0][1].read_text(encoding="utf-8")
-            r_txt = rag_runners[1][1].read_text(encoding="utf-8")
-            g_txt = rag_runners[2][1].read_text(encoding="utf-8")
+            e_txt = runners_by_name["run_llama_embed.sh"]
+            r_txt = runners_by_name["run_llama_rerank.sh"]
             assert "--embedding --pooling last" in e_txt
             assert "--reranking --pooling rank --embedding" in r_txt
             assert "--api-key-file" in e_txt and "--api-key-file" in r_txt
             assert "dry-run-placeholder-key" not in e_txt and "dry-run-placeholder-key" not in r_txt
+            assert f"-c {LLAMA_CTX_SIZE}" in e_txt and f"--parallel {LLAMA_PARALLEL}" in e_txt
+        if COMFYUI_ENABLED:
+            c_txt = runners_by_name["run_comfyui.sh"]
+            assert f"--port {COMFYUI_PORT}" in c_txt
+            assert f"--reserve-vram {COMFYUI_RESERVE_VRAM}" in c_txt
+            assert "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" in c_txt
+            if not COMFYUI_ALLOW_HIGHVRAM:
+                assert "--highvram" not in c_txt and "--gpu-only" not in c_txt
+        if gateway_enabled():
+            g_txt = runners_by_name["run_rag_gateway.sh"]
             assert f"--port {PORT}" in g_txt and f"127.0.0.1:{BASALT_INTERNAL_PORT}" in g_txt
-            assert f"--embed-alias {LLAMA_EMBED_ALIAS}" in g_txt
-            assert f"--rerank-alias {LLAMA_RERANK_ALIAS}" in g_txt
+            if LLAMA_RAG_ENABLED:
+                assert f"--embed-alias {LLAMA_EMBED_ALIAS}" in g_txt
+                assert f"--rerank-alias {LLAMA_RERANK_ALIAS}" in g_txt
+                assert "--disable-rag" not in g_txt
+            else:
+                assert "--disable-rag" in g_txt
+            if COMFYUI_ENABLED:
+                assert f"--comfy-url http://127.0.0.1:{COMFYUI_PORT}" in g_txt
+                assert f"--comfy-packs {COMFYUI_PACKS}" in g_txt
+            else:
+                assert "--comfy-url" not in g_txt
         else:
-            assert not rag_runners
+            assert not sidecar_runners
         for t_label, t_path in tunnel_runners:
             t_text = t_path.read_text(encoding="utf-8")
             if t_label == "run_cloudflared.sh":
@@ -2259,7 +2983,9 @@ def run_dry_run() -> int:
 
         print(
             f"=== DRY-RUN TUNNEL_MODE={mode} ENDPOINT={endpoint_url} "
-            f"MODEL_SOURCE={MODEL_SOURCE} MODEL_HF_REPO={MODEL_HF_REPO} ==="
+            f"MODEL_SOURCE={MODEL_SOURCE} MODEL_HF_REPO={MODEL_HF_REPO} "
+            f"RAG={LLAMA_RAG_ENABLED}({'compact' if LLAMA_RAG_COMPACT else 'full'}) "
+            f"COMFYUI={COMFYUI_ENABLED}({COMFYUI_PACKS}) ==="
         )
         print("=== DRY-RUN .boot_ready ===")
         print(ready_text)
@@ -2267,7 +2993,7 @@ def run_dry_run() -> int:
         print(cfg_text)
         print("=== DRY-RUN run_basalt.sh ===")
         print(basalt_runner.read_text(encoding="utf-8"))
-        for r_label, r_path in rag_runners:
+        for r_label, r_path in sidecar_runners:
             print(f"=== DRY-RUN {r_label} ===")
             print(r_path.read_text(encoding="utf-8"))
         for t_label, t_path in tunnel_runners:
@@ -2288,12 +3014,16 @@ def main() -> int:
     if args.dry_run:
         return run_dry_run()
 
+    validate_comfyui_config()
     validate_rag_ports()
     mode = validate_tunnel_mode(TUNNEL_MODE)
     ssh_cfg = resolve_ssh_config(dry_run=False) if "ssh" in tunnel_kinds(mode) else None
     endpoint_url = resolve_endpoint_url(mode, ssh_cfg)
 
-    log(f"[boot_g4] starting (model_source={MODEL_SOURCE} tunnel_mode={mode} nonce={BOOT_NONCE})")
+    log(
+        f"[boot_g4] starting (model_source={MODEL_SOURCE} tunnel_mode={mode} "
+        f"rag={LLAMA_RAG_ENABLED} comfyui={COMFYUI_ENABLED}[{COMFYUI_PACKS}] nonce={BOOT_NONCE})"
+    )
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     _lock_fh = acquire_boot_lock()
     try:
@@ -2313,7 +3043,7 @@ def main() -> int:
                         "attach-ssh: running basalt_config.json allowed-host lacks 127.0.0.1/localhost; "
                         "run ctl_g4.sh restart-basalt first"
                     )
-            wait_for_health(use_tmux=False, timeout_sec=6, check_rag=False)
+            wait_for_health(use_tmux=False, timeout_sec=6, check_rag=False, check_comfy=False)
             wait_for_tunnel_ready("cf")
             runner, changed = write_ssh_tunnel_runner(WORK, LOG_DIR, ensure_ssh_client(), find_ssh_key(),
                                                       find_ssh_known_hosts(), ssh_cfg)
@@ -2332,6 +3062,9 @@ def main() -> int:
         if MODEL_SOURCE == "drive" and not DRIVE_ROOT.is_dir():
             raise SystemExit(f"[boot_g4] MODEL_SOURCE=drive but Drive not mounted at {DRIVE_ROOT}")
 
+        # Verify NVMe headroom before downloading large weights; auto-prune inactive weights if switching presets.
+        ensure_disk_headroom_for_models(COMFYUI_DIR)
+
         rebuild = args.rebuild_basalt or (os.environ.get("BASALT_REBUILD", "0") == "1")
         rebuild_llama = os.environ.get("LLAMA_REBUILD", "0") == "1"
 
@@ -2344,6 +3077,11 @@ def main() -> int:
             return _prepare_tunnel_tools()
 
         def _fetch_rag_models(allow_skip: bool) -> tuple[Path, Path]:
+            # When ComfyUI is enabled, pull GGUFs serially to minimize peak cache disk usage.
+            if COMFYUI_ENABLED:
+                e_p = download_gguf_hf(LLAMA_EMBED_HF_REPO, LLAMA_EMBED_MODEL, allow_skip_if_present=allow_skip)
+                r_p = download_gguf_hf(LLAMA_RERANK_HF_REPO, LLAMA_RERANK_MODEL, allow_skip_if_present=allow_skip)
+                return e_p, r_p
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as mpool:
                 f_e = mpool.submit(
                     download_gguf_hf,
@@ -2359,18 +3097,29 @@ def main() -> int:
                 )
                 return f_e.result(), f_r.result()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4 if LLAMA_RAG_ENABLED else 2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4 if (LLAMA_RAG_ENABLED or COMFYUI_ENABLED) else 2) as pool:
             f_bin = pool.submit(ensure_basalt_binary, rebuild)
             f_assets = pool.submit(_fetch_assets, args.restart_basalt_only)
             f_llama_bin = pool.submit(ensure_llama_server_binary, rebuild_llama) if LLAMA_RAG_ENABLED else None
             f_rag_models = pool.submit(_fetch_rag_models, args.restart_basalt_only) if LLAMA_RAG_ENABLED else None
+            f_comfy_install = pool.submit(ensure_comfyui_install) if COMFYUI_ENABLED else None
             basalt_bin, pkg_root = f_bin.result()
             tunnel_bin = f_assets.result()
             llama_bin_pair = f_llama_bin.result() if f_llama_bin is not None else None
             rag_model_pair = f_rag_models.result() if f_rag_models is not None else None
+            comfy_install_pair = f_comfy_install.result() if f_comfy_install is not None else None
+
+        # Pull ComfyUI model packs serially AFTER Basalt/RAG downloads complete so peak NVMe staging stays bounded.
+        comfy_runner_pair: Optional[tuple[Path, bool]] = None
+        if COMFYUI_ENABLED:
+            assert comfy_install_pair is not None
+            comfy_dir, comfy_py = comfy_install_pair
+            stage_comfyui_models(comfy_dir, allow_skip_if_present=args.restart_basalt_only)
+            comfy_runner_pair = write_comfyui_runner(WORK, LOG_DIR, comfy_dir, comfy_py)
 
         python_bin = ensure_basalt_python(pkg_root)
         cfg_path, key_path = write_config_and_key(WORK, dry_run=False, tunnel_mode=mode)
+        comfy_key_path = write_comfy_key_file(WORK)
         basalt_cmd = discover_basalt_cmd(
             basalt_bin, python_bin, cfg_path, key_path, dry_run=False
         )
@@ -2381,14 +3130,6 @@ def main() -> int:
             assert llama_bin_pair is not None and rag_model_pair is not None
             llama_bin, llama_pkg_bin = llama_bin_pair
             embed_model_path, rerank_model_path = rag_model_pair
-            gw_script = DEPLOY_DIR / "rag_gateway.py"
-            if not gw_script.is_file():
-                gw_script = Path(__file__).resolve().parent / "rag_gateway.py"
-            if not gw_script.is_file():
-                raise SystemExit(f"[boot_g4] FATAL: missing rag_gateway.py (checked {DEPLOY_DIR})")
-            gw_py = ensure_gateway_python(python_bin)
-            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
-            allowed_hosts_list = [str(x) for x in cfg_obj["server"]["allowed-host"]]
             embed_cmd = discover_llama_cmd(
                 llama_bin,
                 embed_model_path,
@@ -2410,10 +3151,27 @@ def main() -> int:
             rag_services = {
                 "embed": write_llama_runner(WORK, LOG_DIR, llama_pkg_bin, "embed", embed_cmd),
                 "rerank": write_llama_runner(WORK, LOG_DIR, llama_pkg_bin, "rerank", rerank_cmd),
-                "gateway": write_gateway_runner(
-                    WORK, LOG_DIR, gw_py, gw_script, key_path, allowed_hosts_list
-                ),
             }
+
+        gateway_runner_pair: Optional[tuple[Path, bool]] = None
+        if gateway_enabled():
+            gw_script = DEPLOY_DIR / "rag_gateway.py"
+            if not gw_script.is_file():
+                gw_script = Path(__file__).resolve().parent / "rag_gateway.py"
+            if not gw_script.is_file():
+                raise SystemExit(f"[boot_g4] FATAL: missing rag_gateway.py (checked {DEPLOY_DIR})")
+            gw_py = ensure_gateway_python(python_bin)
+            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+            allowed_hosts_list = [str(x) for x in cfg_obj["server"]["allowed-host"]]
+            gateway_runner_pair = write_gateway_runner(
+                WORK,
+                LOG_DIR,
+                gw_py,
+                gw_script,
+                key_path,
+                allowed_hosts_list,
+                comfy_key_path=comfy_key_path,
+            )
 
         runners: dict[str, tuple[Path, bool]] = {}
         if "cf" in tunnel_bin:
@@ -2426,9 +3184,16 @@ def main() -> int:
             runners,
             args.restart_basalt_only,
             rag_services=rag_services,
+            comfy_runner=comfy_runner_pair,
+            gateway_runner=gateway_runner_pair,
         )
         ready_timeout = int(os.environ.get("BASALT_READY_TIMEOUT", "300"))
-        wait_for_health(use_tmux=use_tmux, timeout_sec=ready_timeout, check_rag=LLAMA_RAG_ENABLED)
+        wait_for_health(
+            use_tmux=use_tmux,
+            timeout_sec=ready_timeout,
+            check_rag=LLAMA_RAG_ENABLED,
+            check_comfy=COMFYUI_ENABLED,
+        )
         write_boot_ready(WORK, BOOT_NONCE, mode, endpoint_url, ssh_cfg)
         print_access_block(mode, endpoint_url, ssh_cfg)
         return 0

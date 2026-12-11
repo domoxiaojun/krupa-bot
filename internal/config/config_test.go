@@ -30,8 +30,8 @@ func TestLoadStateMigrationAndClamping(t *testing.T) {
 	if snap.ActiveAccount != "acc2" {
 		t.Fatalf("expected migrated ActiveAccount=acc2, got %q", snap.ActiveAccount)
 	}
-	if snap.ModelPreset != "unbound-mxfp8" {
-		t.Fatalf("expected legacy ModelPreset migrated to unbound-mxfp8, got %q", snap.ModelPreset)
+	if snap.ModelPreset != "official-mxfp8" {
+		t.Fatalf("expected legacy ModelPreset migrated to official-mxfp8, got %q", snap.ModelPreset)
 	}
 	if snap.KeepaliveIntervalSec != 240 {
 		t.Fatalf("expected clamped KeepaliveIntervalSec=240, got %d", snap.KeepaliveIntervalSec)
@@ -361,5 +361,60 @@ func TestKVDtypeNormalizationStateAndEngineDefaults(t *testing.T) {
 	effPref := (&Config{WorkDir: t.TempDir()}).EffectiveDeployment()
 	if effPref.BasaltKVCache != "fp16" || effPref.BasaltConvCacheMiB != "49152" {
 		t.Fatalf("expected canonical BASALT_KV_DTYPE & BASALT_CONVERSATION_CACHE_MIB precedence, got %+v", effPref)
+	}
+}
+
+func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
+	if _, ok := LookupPreset("unbound-nvfp4-q8ple"); !ok {
+		t.Fatal("missing unbound-nvfp4-q8ple preset")
+	}
+	if _, ok := LookupPreset("unbound-nvfp4"); !ok {
+		t.Fatal("missing unbound-nvfp4 preset")
+	}
+	if _, ok := LookupPreset("official-nvfp4"); !ok {
+		t.Fatal("missing official-nvfp4 preset")
+	}
+	if got, ok := NormalizeKVDtype("NVFP4"); !ok || got != "nvfp4" {
+		t.Fatalf("expected NormalizeKVDtype(NVFP4)=nvfp4, got %q ok=%v", got, ok)
+	}
+	if got, ok := NormalizeComfyUIEnabled("yes"); !ok || got != "1" {
+		t.Fatalf("expected NormalizeComfyUIEnabled(yes)=1, got %q ok=%v", got, ok)
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"all", "all"},
+		{"krea2,ltx25", "all"},
+		{"krea2", "krea2"},
+		{"ltx25", "ltx25"},
+		{"none", "none"},
+	} {
+		got, ok := NormalizeComfyUIPacks(tc.in)
+		if !ok || got != tc.want {
+			t.Fatalf("NormalizeComfyUIPacks(%q)=%q,%v want %q,true", tc.in, got, ok, tc.want)
+		}
+	}
+	if _, ok := NormalizeComfyUIPacks("invalid-pack"); ok {
+		t.Fatal("expected invalid pack to fail")
+	}
+	if !IsMXFP8Model("nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt", "") {
+		t.Fatal("expected MXFP8 model detection true")
+	}
+	if IsMXFP8Model("Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt", "nokeepai/Qwen4-35B-A3B-Unbound-Basalt") {
+		t.Fatal("expected NVFP4 model detection false")
+	}
+
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "bot_state.json"), []byte(`{"model_preset":"unbound-nvfp4-q8ple","kv_dtype":"nvfp4","comfyui_enabled":"1","comfyui_packs":"ltx25"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadState(tmp)
+	if err != nil {
+		t.Fatalf("LoadState Plan A: %v", err)
+	}
+	snap := st.Snapshot()
+	if snap.ModelPreset != "unbound-nvfp4-q8ple" || snap.KVDtype != "nvfp4" || snap.ComfyUIEnabled != "1" || snap.ComfyUIPacks != "ltx25" {
+		t.Fatalf("unexpected loaded Plan A state: %+v", snap)
 	}
 }

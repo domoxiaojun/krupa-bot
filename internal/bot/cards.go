@@ -970,6 +970,9 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 		fmt.Sprintf("预设: <code>%s</code> · <code>%s</code> · <code>%s KV</code>", tgapi.Escape(alias), tgapi.Escape(modelLabel), tgapi.Escape(activeKVDtype(snap, st))),
 		ragSummaryLine(snap, st),
 	}
+	if comfyLine := comfySummaryLine(snap, st); comfyLine != "" {
+		svcLines = append(svcLines, comfyLine)
+	}
 	if ssh := snap.SSHRoute; ssh != nil {
 		svcLines = append(svcLines, "SSH 回源: <code>"+tgapi.Escape(ssh.URL)+"</code> · "+probeLabel(ssh.Status, ssh.Err))
 	}
@@ -1140,6 +1143,11 @@ func renderManageCard(snap colab.Snapshot, alias string, st config.BotStateData)
 			"Rerank: <code>"+tgapi.Escape(base+"/v1/rerank")+"</code>",
 		)
 	}
+	if activeComfyUIEnabled(snap, st) {
+		epLines = append(epLines,
+			"ComfyUI 工作台: <code>"+tgapi.Escape(base+"/")+"</code>（同域复用 · 内置登录页鉴权）",
+		)
+	}
 	if ssh := snap.SSHRoute; ssh != nil {
 		epLines = append(epLines, dualRouteSummary(snap), "SSH 回源: <code>"+tgapi.Escape(ssh.URL+"/v1")+"</code> · "+probeLabel(ssh.Status, ssh.Err))
 	}
@@ -1256,6 +1264,9 @@ func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *t
 			formatDiskG(h.DiskFreeBytes), h.DiskUsedPct)
 		if h.ModelBytes > 0 {
 			diskLine += fmt.Sprintf(" · 权重 <code>%s</code>", formatGiB(h.ModelBytes))
+		}
+		if h.ComfyModelBytes > 0 {
+			diskLine += fmt.Sprintf(" · 生图 <code>%s</code>", formatGiB(h.ComfyModelBytes))
 		}
 		hostLines := []string{
 			"<b>🧠 主机资源</b>",
@@ -1495,17 +1506,65 @@ func ragSummaryLine(snap colab.Snapshot, st config.BotStateData) string {
 	return "RAG: ⚪ 关闭"
 }
 
+func activeComfyUIEnabled(snap colab.Snapshot, st config.BotStateData) bool {
+	if v, ok := config.NormalizeComfyUIEnabled(st.ComfyUIEnabled); ok {
+		return v == "1"
+	}
+	if snap.ComfyUI != nil {
+		return snap.ComfyUI.Enabled
+	}
+	return snap.ComfyUIEnabled
+}
+
+func activeComfyUIPacks(snap colab.Snapshot, st config.BotStateData) string {
+	if p, ok := config.NormalizeComfyUIPacks(st.ComfyUIPacks); ok {
+		return p
+	}
+	if snap.ComfyUI != nil && snap.ComfyUI.Packs != "" {
+		return snap.ComfyUI.Packs
+	}
+	if p, ok := config.NormalizeComfyUIPacks(snap.ComfyUIPacks); ok {
+		return p
+	}
+	return "all"
+}
+
+func comfySummaryLine(snap colab.Snapshot, st config.BotStateData) string {
+	packs := activeComfyUIPacks(snap, st)
+	if snap.ComfyUI != nil && snap.ComfyUI.Enabled {
+		if snap.ComfyUI.Packs != "" {
+			packs = snap.ComfyUI.Packs
+		}
+		return fmt.Sprintf("ComfyUI: %s <code>%s</code> · 同域 <code>/</code>",
+			ragStatusDot(snap.ComfyUI.OK), tgapi.Escape(packs))
+	}
+	if activeComfyUIEnabled(snap, st) {
+		return fmt.Sprintf("ComfyUI: ⚪ 已启用 (<code>%s</code> · 热重启生效)", tgapi.Escape(packs))
+	}
+	return ""
+}
+
 // RenderModelsCard builds the HuggingFace model preset & hot-restart panel.
 func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
 	var b strings.Builder
-	b.WriteString("<b>‹ 实例总览 › 🎛 模型预设与热重启配置</b>\n\n")
+	b.WriteString("<b>‹ 实例总览 › 🎛 模型预设与多服务热切换</b>\n\n")
 
 	activeKV := activeKVDtype(snap, st)
 	ragOn := activeRAGEnabled(snap, st)
+	comfyOn := activeComfyUIEnabled(snap, st)
+	comfyPacks := activeComfyUIPacks(snap, st)
 	embedAlias, rerankAlias := displayRAGAliases(snap)
 	ragText := "⚪ 关闭"
 	if ragOn {
-		ragText = fmt.Sprintf("🟢 开启 (%s + %s)", embedAlias, rerankAlias)
+		if comfyOn {
+			ragText = fmt.Sprintf("🟢 开启 · 方案A Q6_K (%s + %s, ~7.5G)", embedAlias, rerankAlias)
+		} else {
+			ragText = fmt.Sprintf("🟢 开启 (%s + %s)", embedAlias, rerankAlias)
+		}
+	}
+	comfyText := "⚪ 关闭"
+	if comfyOn {
+		comfyText = fmt.Sprintf("🟢 开启 (%s · 同域复用 / & /ws)", comfyPacks)
 	}
 	features := strings.TrimSpace(snap.EngineFeatures)
 	if features == "" {
@@ -1522,33 +1581,48 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		instanceOutputInfo(snap),
 		fmt.Sprintf("引擎特性: <code>%s</code>", tgapi.Escape(features)),
 		fmt.Sprintf("RAG 组件: <code>%s</code>", tgapi.Escape(ragText)),
-		"安全策略: <code>allowed-host 收紧 · 不开启 --image-remote-only</code>",
+		fmt.Sprintf("ComfyUI: <code>%s</code>", tgapi.Escape(comfyText)),
+		"安全策略: <code>allowed-host 收紧 · Cookie+Origin 同源防 CSRF · 不开启 --image-remote-only</code>",
 	}
 	if snap.Hardware != nil && snap.Hardware.Host != nil && len(snap.Hardware.Host.ModelFiles) > 1 {
-		infoLines = append(infoLines, fmt.Sprintf("磁盘权重: <code>%d 个 .basalt 文件（共 %s，可清理旧权重）</code>",
+		infoLines = append(infoLines, fmt.Sprintf("磁盘权重: <code>%d 个 .basalt 文件（共 %s，切换时自动清理）</code>",
 			len(snap.Hardware.Host.ModelFiles), formatDiskG(snap.Hardware.Host.ModelBytes)))
 	}
 	infoBlock := strings.Join(infoLines, "\n")
 	b.WriteString(tgapi.QuoteBlock(infoBlock) + "\n\n")
 
 	compareBlock := strings.Join([]string{
-		"<b>📚 预设与 KV 精度参考</b>",
-		"• <b>Unbound-v1.2-MXFP8 (默认)</b>：Unbound v1.2 全 8-bit MXFP8 + Q8_0 PLE（61.9 GB）",
-		"• <b>Official MXFP8 (jesdga)</b>：官方原版全 8-bit MXFP8 + Q8_0 PLE（61.9 GB）",
-		"• <b>KV int8 (默认)</b>：更高并发容量（~5–6× @ 1M）与更快解码",
-		"• <b>KV fp16 (无损)</b>：零 KV 量化误差，长文/代码更精准（~2.5–3× @ 1M）",
+		"<b>📚 常用搭配说明（选完后点「热重启生效」即可在线切换）</b>",
+		"• <b>⚡ 方案A全开</b>：Official NVFP4 · jesdga (34.4G) + RAG Q6_K 常驻 (~7.5G) + ComfyUI (Krea2+LTX2.5, 45G池)，CF/SSH 同域复用",
+		"• <b>⚡ 纯推理满血</b>：Official MXFP8 · jesdga (61.9G) + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）",
+		"• <b>自由按需组合</b>：可切 Unbound 权重；ComfyUI 可选 <code>all / krea2 / ltx25 / none</code>；KV 可选 <code>int8 / fp16 / nvfp4</code>",
 	}, "\n")
 	b.WriteString(tgapi.QuoteBlock(compareBlock) + "\n")
 
 	var presetRows [][]tgapi.InlineKeyboardButton
-	for _, p := range config.BuiltinModelPresets {
-		txt := p.Label
-		btn := tgapi.InlineKeyboardButton{Text: txt, CallbackData: "model:set:" + p.ID}
-		if p.ID == st.ModelPreset {
-			btn.Text = "✅ " + p.Label
-			btn.Style = "success"
+	planABtn := tgapi.InlineKeyboardButton{Text: "⚡ 方案A全开(NVFP4+RAG+生图)", CallbackData: "combo:plan_a", Style: "primary"}
+	pureBtn := tgapi.InlineKeyboardButton{Text: "⚡ 纯推理满血(MXFP8+RAG)", CallbackData: "combo:pure_mxfp8"}
+	if comfyOn && !config.IsMXFP8Model(snap.ModelName, snap.ModelHFRepo) && ragOn {
+		planABtn.Text = "✅ 方案A全开(NVFP4+RAG+生图)"
+		planABtn.Style = "success"
+	} else if !comfyOn && st.ModelPreset == "official-mxfp8" && ragOn {
+		pureBtn.Text = "✅ 纯推理满血(MXFP8+RAG)"
+		pureBtn.Style = "success"
+	}
+	presetRows = append(presetRows, []tgapi.InlineKeyboardButton{planABtn, pureBtn})
+
+	for i := 0; i < len(config.BuiltinModelPresets); i += 2 {
+		var row []tgapi.InlineKeyboardButton
+		for j := i; j < i+2 && j < len(config.BuiltinModelPresets); j++ {
+			p := config.BuiltinModelPresets[j]
+			btn := tgapi.InlineKeyboardButton{Text: p.Label, CallbackData: "model:set:" + p.ID}
+			if p.ID == st.ModelPreset {
+				btn.Text = "✅ " + p.Label
+				btn.Style = "success"
+			}
+			row = append(row, btn)
 		}
-		presetRows = append(presetRows, []tgapi.InlineKeyboardButton{btn})
+		presetRows = append(presetRows, row)
 	}
 
 	var kvRow []tgapi.InlineKeyboardButton
@@ -1573,6 +1647,31 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	}
 	presetRows = append(presetRows, []tgapi.InlineKeyboardButton{ragOnBtn, ragOffBtn})
 
+	comfyOffBtn := tgapi.InlineKeyboardButton{Text: "ComfyUI: 关闭", CallbackData: "comfy:set:off"}
+	comfyAllBtn := tgapi.InlineKeyboardButton{Text: "ComfyUI: 全套(图+视频)", CallbackData: "comfy:set:all"}
+	comfyKreaBtn := tgapi.InlineKeyboardButton{Text: "ComfyUI: 仅 Krea2", CallbackData: "comfy:set:krea2"}
+	comfyLtxBtn := tgapi.InlineKeyboardButton{Text: "ComfyUI: 仅 LTX2.5", CallbackData: "comfy:set:ltx25"}
+	if !comfyOn {
+		comfyOffBtn.Text = "✅ " + comfyOffBtn.Text
+		comfyOffBtn.Style = "success"
+	} else {
+		switch comfyPacks {
+		case "krea2":
+			comfyKreaBtn.Text = "✅ " + comfyKreaBtn.Text
+			comfyKreaBtn.Style = "success"
+		case "ltx25":
+			comfyLtxBtn.Text = "✅ " + comfyLtxBtn.Text
+			comfyLtxBtn.Style = "success"
+		default:
+			comfyAllBtn.Text = "✅ " + comfyAllBtn.Text
+			comfyAllBtn.Style = "success"
+		}
+	}
+	presetRows = append(presetRows,
+		[]tgapi.InlineKeyboardButton{comfyOffBtn, comfyAllBtn},
+		[]tgapi.InlineKeyboardButton{comfyKreaBtn, comfyLtxBtn},
+	)
+
 	presetRows = append(presetRows,
 		[]tgapi.InlineKeyboardButton{
 			tgapi.SafeCopyButton("📋 复制模型别名: "+displayModelAlias(snap), displayModelAlias(snap)),
@@ -1588,7 +1687,7 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	return b.String(), appendNav(presetRows)
 }
 
-var logSources = []struct{ id, label string }{{"basalt", "推理"}, {"rag", "RAG"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"}}
+var logSources = []struct{ id, label string }{{"basalt", "推理"}, {"rag", "RAG"}, {"comfyui", "生图"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"}}
 
 func RenderLogsCard(target string, lines int, logBody string) (string, *tgapi.InlineKeyboardMarkup) {
 	return renderLogsView(target, lines, logBody, false, nil, time.Now())

@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
-"""Unified single-port HTTP gateway for Basalt + llama.cpp (Embedding + Reranker).
+"""Unified single-port HTTP/WebSocket gateway for Basalt + llama.cpp RAG + optional ComfyUI.
 
-Listens on a single loopback port (default 18060) behind Cloudflare/SSH tunnels:
-  - `/health`                              -> aggregated Basalt + Embed + Rerank health
-  - `GET /v1/models`                       -> merged model list (Basalt + embed/rerank aliases)
-  - `/v1/embeddings`, `/embeddings`, `/embedding` -> llama-embed
-  - `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` -> llama-rerank (/v1/rerank)
-  - All other paths (`/v1/chat/completions`, `/v1/messages`, ...) -> true streaming passthrough to Basalt
+Listens on a single loopback port (default 18060) behind Cloudflare and/or SSH tunnels,
+enabling shared-domain access across both CF and SSH tunnel domains:
+  - `GET /health`                                    -> aggregated Basalt + RAG + ComfyUI health
+  - `GET /v1/models`                                 -> merged model list (Basalt + embed/rerank aliases)
+  - `POST /v1/embeddings`, `POST /embeddings`, `POST /embedding`
+                                                     -> llama-embed (when RAG enabled)
+  - `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`
+                                                     -> llama-rerank (/v1/rerank, when RAG enabled)
+  - Basalt routes (`/v1/*`, `/metrics`, `/slots`, `/props`, `/sleep`, `/wake`, `/load`,
+    `/api/state/stream`, `/api/pricing`)             -> true streaming passthrough to Basalt
+  - ComfyUI auth routes (`/_comfy_auth/login`, `/_comfy_auth/logout`)
+                                                     -> built-in login form issuing HMAC-SHA256 HttpOnly Cookie
+  - Remaining routes when ComfyUI enabled (`/`, `/ws`, `/prompt`, `/queue`, `/history`,
+    `/view`, `/upload/*`, `/object_info`, `/system_stats`, `/free`, `/interrupt`,
+    `GET /embeddings`, `/api/*`, `/assets/*`, ...)   -> authenticated HTTP streaming + WebSocket proxy to ComfyUI
 
-Pure routing/auth/header/merge logic has zero external dependencies so `--self-test`
-runs cleanly without `aiohttp` or network/loopback sockets.
+Security invariants:
+  - ComfyUI browser session cookies are strictly scoped to ComfyUI routes and never accepted for Basalt/RAG APIs.
+  - Cookie-authenticated WebSocket upgrades and non-GET/HEAD/OPTIONS mutations enforce strict Origin == Host/X-Forwarded-Host checks to prevent CSRF/CSWSH.
+  - Pure routing/auth/header/merge logic has zero external dependencies so `--self-test` runs cleanly offline.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import hmac
+import html
 import json
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -35,6 +50,24 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "upgrade",
     }
 )
+
+_BASALT_EXACT_PATHS = frozenset(
+    {
+        "/metrics",
+        "/slots",
+        "/props",
+        "/sleep",
+        "/wake",
+        "/load",
+        "/tokenize",
+        "/detokenize",
+        "/api/state/stream",
+        "/api/pricing",
+    }
+)
+
+_COMFY_COOKIE_NAME = "g4_comfy_auth"
+_COMFY_COOKIE_TTL_SEC = 7 * 24 * 3600
 
 
 def normalize_host(host_header: str) -> str:
@@ -75,6 +108,14 @@ def check_allowed_host(host_header: str, allowed_hosts: set[str]) -> bool:
     return norm_req in norm_allowed
 
 
+def _header_get_ci(headers: Mapping[str, str], name: str) -> str:
+    target = name.lower()
+    for k, v in headers.items():
+        if k.lower() == target:
+            return v or ""
+    return ""
+
+
 def extract_client_key(headers: Mapping[str, str]) -> str:
     """Extract client API key from Authorization: Bearer or x-api-key (case-insensitive)."""
     bearer = ""
@@ -90,6 +131,22 @@ def extract_client_key(headers: Mapping[str, str]) -> str:
     return bearer or api_key
 
 
+def extract_basic_credentials(headers: Mapping[str, str]) -> Optional[tuple[str, str]]:
+    """Decode HTTP Basic Auth header into (user, password) if present and valid."""
+    auth = _header_get_ci(headers, "authorization").strip()
+    if len(auth) < 6 or auth[:6].lower() != "basic ":
+        return None
+    raw_b64 = auth[6:].strip()
+    try:
+        decoded = base64.b64decode(raw_b64, validate=True).decode("utf-8", "strict")
+    except Exception:  # noqa: BLE001
+        return None
+    if ":" not in decoded:
+        return None
+    user, pwd = decoded.split(":", 1)
+    return user, pwd
+
+
 def check_auth(headers: Mapping[str, str], expected_key: str) -> bool:
     """Validate client API key using constant-time digest comparison (fails closed when expected_key empty)."""
     if not expected_key:
@@ -100,19 +157,171 @@ def check_auth(headers: Mapping[str, str], expected_key: str) -> bool:
     return hmac.compare_digest(got.encode("utf-8"), expected_key.encode("utf-8"))
 
 
-def resolve_route(method: str, path: str) -> tuple[str, str]:
+def make_comfy_cookie_token(expected_key: str, *, issued_at: Optional[int] = None) -> str:
+    """Create a deterministic-secret HMAC-SHA256 session cookie token bound to expected_key."""
+    ts = int(time.time()) if issued_at is None else int(issued_at)
+    msg = f"comfy-v1:{ts}".encode("utf-8")
+    sig = hmac.new(expected_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"{ts}.{sig}"
+
+
+def verify_comfy_cookie_token(
+    token: str,
+    expected_key: str,
+    *,
+    now: Optional[int] = None,
+    ttl_sec: int = _COMFY_COOKIE_TTL_SEC,
+) -> bool:
+    """Verify HMAC-SHA256 ComfyUI browser session cookie token."""
+    if not token or not expected_key or "." not in token:
+        return False
+    ts_str, got_sig = token.split(".", 1)
+    if not ts_str.isdigit() or len(got_sig) != 64:
+        return False
+    ts = int(ts_str)
+    cur = int(time.time()) if now is None else int(now)
+    if ts > cur + 300 or (cur - ts) > ttl_sec:
+        return False
+    expected_tok = make_comfy_cookie_token(expected_key, issued_at=ts)
+    _, exp_sig = expected_tok.split(".", 1)
+    return hmac.compare_digest(got_sig.encode("utf-8"), exp_sig.encode("utf-8"))
+
+
+def extract_cookie(headers: Mapping[str, str], name: str) -> str:
+    """Extract a named cookie value from Cookie request headers."""
+    raw = _header_get_ci(headers, "cookie")
+    if not raw:
+        return ""
+    for part in raw.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k.strip() == name:
+            return v.strip()
+    return ""
+
+
+def check_comfy_auth(
+    headers: Mapping[str, str],
+    expected_key: str,
+    *,
+    now: Optional[int] = None,
+) -> tuple[bool, str]:
+    """Authenticate a ComfyUI request via Bearer/x-api-key, HTTP Basic, or signed browser cookie.
+
+    Returns (ok, auth_kind) where auth_kind is one of 'header', 'basic', 'cookie', or 'none'.
+    """
+    if not expected_key:
+        return False, "none"
+    if check_auth(headers, expected_key):
+        return True, "header"
+    basic = extract_basic_credentials(headers)
+    if basic is not None:
+        user, pwd = basic
+        if hmac.compare_digest(pwd.encode("utf-8"), expected_key.encode("utf-8")) or hmac.compare_digest(
+            user.encode("utf-8"), expected_key.encode("utf-8")
+        ):
+            return True, "basic"
+    cookie_val = extract_cookie(headers, _COMFY_COOKIE_NAME)
+    if verify_comfy_cookie_token(cookie_val, expected_key, now=now):
+        return True, "cookie"
+    return False, "none"
+
+
+def is_websocket_upgrade(headers: Mapping[str, str]) -> bool:
+    """Return True when HTTP request headers ask for a WebSocket upgrade."""
+    upgrade = _header_get_ci(headers, "upgrade").strip().lower()
+    conn = _header_get_ci(headers, "connection").lower()
+    return upgrade == "websocket" and "upgrade" in conn
+
+
+def check_cookie_origin(
+    headers: Mapping[str, str],
+    allowed_hosts: set[str],
+) -> bool:
+    """Enforce strict same-origin verification for cookie-authenticated WS upgrades and mutations."""
+    origin = _header_get_ci(headers, "origin").strip()
+    if not origin:
+        return False
+    parsed = urllib.parse.urlsplit(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    origin_host = normalize_host(parsed.netloc)
+    if not origin_host:
+        return False
+
+    req_host = normalize_host(_header_get_ci(headers, "host"))
+    if req_host and origin_host == req_host:
+        return True
+
+    # Support reverse proxies (e.g., Nginx over SSH tunnel forwarding Host: 127.0.0.1 + X-Forwarded-Host: <public>).
+    xf_host_raw = _header_get_ci(headers, "x-forwarded-host").split(",", 1)[0].strip()
+    xf_host = normalize_host(xf_host_raw)
+    if xf_host and origin_host == xf_host:
+        if not allowed_hosts or xf_host in allowed_hosts or req_host in ("127.0.0.1", "localhost", "::1"):
+            return True
+    return False
+
+
+def sanitize_next_path(raw: str) -> str:
+    """Restrict post-login redirect targets to safe relative paths on this origin."""
+    s = (raw or "").strip()
+    if not s or not s.startswith("/") or s.startswith("//") or s.startswith("/\\"):
+        return "/"
+    if "\r" in s or "\n" in s:
+        return "/"
+    if s.startswith("/_comfy_auth"):
+        return "/"
+    return s
+
+
+def is_browser_html_request(method: str, path: str, headers: Mapping[str, str]) -> bool:
+    """Return True if a browser navigation should be redirected to the login page instead of raw 401 JSON."""
+    if (method or "").upper() != "GET":
+        return False
+    if is_websocket_upgrade(headers):
+        return False
+    clean = (path or "/").split("?", 1)[0]
+    if clean.startswith("/api/") or clean in ("/system_stats", "/queue", "/history", "/object_info", "/prompt"):
+        return False
+    accept = _header_get_ci(headers, "accept").lower()
+    return "text/html" in accept or clean == "/"
+
+
+def resolve_route(
+    method: str,
+    path: str,
+    *,
+    rag_enabled: bool = True,
+    comfy_enabled: bool = False,
+) -> tuple[str, str]:
     """Map HTTP (method, path) to (route_name, upstream_path)."""
     clean = (path or "/").split("?", 1)[0] or "/"
+    m = (method or "").upper()
+
     if clean == "/health":
         return ("health", "/health")
-    if clean == "/v1/models" and (method or "").upper() == "GET":
+    if clean == "/v1/models" and m == "GET":
         return ("models", "/v1/models")
-    if clean in ("/v1/embeddings", "/embeddings"):
-        return ("embed", "/v1/embeddings")
-    if clean == "/embedding":
-        return ("embed", "/embedding")
-    if clean in ("/v1/rerank", "/v1/reranking", "/rerank", "/reranking"):
-        return ("rerank", "/v1/rerank")
+
+    if comfy_enabled and clean in ("/_comfy_auth/login", "/_comfy_auth/logout"):
+        return ("comfy_auth", clean)
+
+    if rag_enabled:
+        if clean == "/v1/embeddings":
+            return ("embed", "/v1/embeddings")
+        if clean == "/embeddings" and (m != "GET" or not comfy_enabled):
+            return ("embed", "/v1/embeddings")
+        if clean == "/embedding":
+            return ("embed", "/embedding")
+        if clean in ("/v1/rerank", "/v1/reranking", "/rerank", "/reranking"):
+            return ("rerank", "/v1/rerank")
+
+    if comfy_enabled:
+        if clean == "/v1" or clean.startswith("/v1/") or clean in _BASALT_EXACT_PATHS:
+            return ("basalt", clean)
+        return ("comfyui", clean)
+
     return ("basalt", clean)
 
 
@@ -194,8 +403,13 @@ def merge_health_payload(
     embed_alias: str,
     rerank_ok: bool,
     rerank_alias: str,
+    *,
+    rag_enabled: bool = True,
+    comfy_enabled: bool = False,
+    comfy_ok: bool = False,
+    comfy_packs: str = "",
 ) -> tuple[int, dict[str, Any]]:
-    """Preserve Basalt /health fields while attaching non-breaking `rag` sub-status."""
+    """Preserve Basalt /health fields while attaching non-breaking `rag` and `comfyui` sub-status."""
     payload: dict[str, Any] = {}
     if isinstance(basalt_body, dict):
         payload.update(basalt_body)
@@ -213,12 +427,50 @@ def merge_health_payload(
     if "status" not in payload:
         payload["status"] = "ok" if status_code == 200 else "error"
 
-    payload["rag"] = {
-        "enabled": True,
-        "embed": {"ok": bool(embed_ok), "alias": embed_alias},
-        "rerank": {"ok": bool(rerank_ok), "alias": rerank_alias},
-    }
+    if rag_enabled:
+        payload["rag"] = {
+            "enabled": True,
+            "embed": {"ok": bool(embed_ok), "alias": embed_alias},
+            "rerank": {"ok": bool(rerank_ok), "alias": rerank_alias},
+        }
+    if comfy_enabled:
+        payload["comfyui"] = {
+            "enabled": True,
+            "ok": bool(comfy_ok),
+            "packs": comfy_packs or "all",
+        }
     return status_code, payload
+
+
+def render_login_html(next_path: str, error_msg: str = "") -> str:
+    safe_next = html.escape(sanitize_next_path(next_path), quote=True)
+    err_html = f'<p class="err">{html.escape(error_msg)}</p>' if error_msg else ""
+    return (
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>ComfyUI 访问认证</title>"
+        "<style>"
+        "body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;"
+        "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}"
+        ".card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px;"
+        "width:min(380px,90vw);box-shadow:0 20px 50px rgba(0,0,0,.4)}"
+        "h1{margin:0 0 8px;font-size:18px}p{margin:0 0 18px;font-size:13px;color:#94a3b8}"
+        ".err{color:#f87171;background:#450a0a;border:1px solid #7f1d1d;padding:8px 10px;border-radius:6px}"
+        "input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;"
+        "border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:14px;margin-bottom:14px}"
+        "button{width:100%;padding:10px 14px;border:0;border-radius:8px;background:#3b82f6;"
+        "color:#fff;font-weight:600;font-size:14px;cursor:pointer}"
+        "button:hover{background:#2563eb}"
+        "</style></head><body><div class='card'>"
+        "<h1>ComfyUI 工作台认证</h1>"
+        "<p>请输入 COMFYUI_KEY（未单独配置时复用 BASALT_KEY）</p>"
+        f"{err_html}"
+        "<form method='post' action='/_comfy_auth/login'>"
+        f"<input type='hidden' name='next' value='{safe_next}'>"
+        "<input type='password' name='key' placeholder='输入访问密钥' autofocus required>"
+        "<button type='submit'>登录进入 ComfyUI</button>"
+        "</form></div></body></html>"
+    )
 
 
 def _read_api_key(path_str: str) -> str:
@@ -244,10 +496,15 @@ def run_server(args: argparse.Namespace) -> int:
         ) from exc
 
     expected_key = _read_api_key(args.api_key_file)
+    comfy_key = _read_api_key(args.comfy_key_file) if args.comfy_key_file else expected_key
     allowed_hosts = parse_allowed_hosts_arg(args.allowed_hosts)
     basalt_base = args.basalt_url.rstrip("/")
+    rag_enabled = not args.disable_rag
     embed_base = args.embed_url.rstrip("/")
     rerank_base = args.rerank_url.rstrip("/")
+    comfy_enabled = bool(args.comfy_url and args.comfy_url.strip())
+    comfy_base = (args.comfy_url or "").strip().rstrip("/")
+    comfy_packs = (args.comfy_packs or "all").strip()
 
     async def probe_json(
         session: "aiohttp.ClientSession",
@@ -275,6 +532,8 @@ def run_server(args: argparse.Namespace) -> int:
         session: "aiohttp.ClientSession",
         base_url: str,
     ) -> bool:
+        if not rag_enabled:
+            return False
         hdrs = {"Authorization": f"Bearer {expected_key}"} if expected_key else None
         status, parsed = await probe_json(session, f"{base_url}/health", headers=hdrs, timeout_sec=3.0)
         if status != 200:
@@ -283,6 +542,12 @@ def run_server(args: argparse.Namespace) -> int:
             return False
         return True
 
+    async def check_comfy_health(session: "aiohttp.ClientSession") -> bool:
+        if not comfy_enabled:
+            return False
+        status, parsed = await probe_json(session, f"{comfy_base}/system_stats", timeout_sec=3.0)
+        return status == 200 and isinstance(parsed, dict)
+
     def log_access(method: str, path: str, route: str, status: int, start_ns: int) -> None:
         ms = (time.monotonic_ns() - start_ns) / 1_000_000.0
         print(
@@ -290,15 +555,138 @@ def run_server(args: argparse.Namespace) -> int:
             flush=True,
         )
 
+    def is_https_request(request: "web.Request") -> bool:
+        xf_proto = request.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+        if xf_proto:
+            return xf_proto == "https"
+        return request.scheme == "https"
+
+    async def handle_comfy_auth(request: "web.Request", clean_path: str, t0: int) -> "web.StreamResponse":
+        if clean_path == "/_comfy_auth/logout":
+            resp = web.HTTPFound("/_comfy_auth/login")
+            resp.del_cookie(_COMFY_COOKIE_NAME, path="/")
+            log_access(request.method, request.path, "comfy_auth", 302, t0)
+            return resp
+
+        if request.method == "GET":
+            next_path = sanitize_next_path(request.query.get("next", "/"))
+            return web.Response(
+                text=render_login_html(next_path),
+                content_type="text/html",
+                charset="utf-8",
+            )
+
+        if request.method == "POST":
+            form = await request.post()
+            submitted = str(form.get("key", "")).strip()
+            next_path = sanitize_next_path(str(form.get("next", "/")))
+            if comfy_key and hmac.compare_digest(submitted.encode("utf-8"), comfy_key.encode("utf-8")):
+                token = make_comfy_cookie_token(comfy_key)
+                resp = web.HTTPFound(next_path)
+                resp.set_cookie(
+                    _COMFY_COOKIE_NAME,
+                    token,
+                    max_age=_COMFY_COOKIE_TTL_SEC,
+                    path="/",
+                    httponly=True,
+                    samesite="Lax",
+                    secure=is_https_request(request),
+                )
+                log_access(request.method, request.path, "comfy_auth", 302, t0)
+                return resp
+            log_access(request.method, request.path, "comfy_auth", 401, t0)
+            return web.Response(
+                text=render_login_html(next_path, error_msg="密钥错误，请重试。"),
+                status=401,
+                content_type="text/html",
+                charset="utf-8",
+            )
+
+        return web.json_response({"error": {"message": "method not allowed"}}, status=405)
+
+    async def proxy_comfy_ws(
+        request: "web.Request",
+        session: "aiohttp.ClientSession",
+        upstream_path: str,
+        t0: int,
+    ) -> "web.StreamResponse":
+        ws_base = comfy_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
+        target_ws_url = f"{ws_base}{upstream_path}"
+        if request.query_string:
+            target_ws_url = f"{target_ws_url}?{request.query_string}"
+
+        req_protos = [
+            p.strip()
+            for p in request.headers.get("Sec-WebSocket-Protocol", "").split(",")
+            if p.strip()
+        ]
+        ws_client = web.WebSocketResponse(protocols=req_protos, autoping=True, heartbeat=30.0)
+        await ws_client.prepare(request)
+
+        try:
+            async with session.ws_connect(
+                target_ws_url,
+                protocols=req_protos,
+                autoping=True,
+                heartbeat=30.0,
+                max_msg_size=0,
+            ) as ws_upstream:
+                async def c2u() -> None:
+                    async for msg in ws_client:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await ws_upstream.send_str(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await ws_upstream.send_bytes(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.CLOSE:
+                            await ws_upstream.close()
+                            break
+                        elif msg.type == aiohttp.WSMsgType.ERROR:
+                            break
+
+                async def u2c() -> None:
+                    async for msg in ws_upstream:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await ws_client.send_str(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await ws_client.send_bytes(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.CLOSE:
+                            await ws_client.close()
+                            break
+                        elif msg.type == aiohttp.WSMsgType.ERROR:
+                            break
+
+                tasks = [asyncio.create_task(c2u()), asyncio.create_task(u2c())]
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                for d in done:
+                    _ = d.exception()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log_access(request.method, request.path, "comfyui-ws", 502, t0)
+            if not ws_client.closed:
+                await ws_client.close(code=1011, message=f"upstream error: {type(exc).__name__}".encode("utf-8"))
+        return ws_client
+
     async def handle_all(request: "web.Request") -> "web.StreamResponse":
         t0 = time.monotonic_ns()
         method = request.method
         path = request.path
-        route, upstream_path = resolve_route(method, path)
+        route, upstream_path = resolve_route(
+            method,
+            path,
+            rag_enabled=rag_enabled,
+            comfy_enabled=comfy_enabled,
+        )
 
         if not check_allowed_host(request.headers.get("Host", ""), allowed_hosts):
             log_access(method, path, route, 403, t0)
             return web.json_response({"error": {"message": "forbidden host"}}, status=403)
+
+        if route == "comfy_auth":
+            return await handle_comfy_auth(request, upstream_path, t0)
 
         session: aiohttp.ClientSession = request.app["http_client"]
 
@@ -306,10 +694,11 @@ def run_server(args: argparse.Namespace) -> int:
             basalt_headers = {}
             if host_hdr := request.headers.get("Host"):
                 basalt_headers["Host"] = host_hdr
-            (b_res, embed_ok, rerank_ok) = await asyncio.gather(
+            (b_res, embed_ok, rerank_ok, comfy_ok) = await asyncio.gather(
                 probe_json(session, f"{basalt_base}/health", headers=basalt_headers, timeout_sec=3.0),
                 check_llama_health(session, embed_base),
                 check_llama_health(session, rerank_base),
+                check_comfy_health(session),
             )
             b_status, b_body = b_res
             status_code, payload = merge_health_payload(
@@ -319,6 +708,10 @@ def run_server(args: argparse.Namespace) -> int:
                 args.embed_alias,
                 rerank_ok,
                 args.rerank_alias,
+                rag_enabled=rag_enabled,
+                comfy_enabled=comfy_enabled,
+                comfy_ok=comfy_ok,
+                comfy_packs=comfy_packs,
             )
             if status_code != 200:
                 log_access(method, path, "health", status_code, t0)
@@ -329,16 +722,42 @@ def run_server(args: argparse.Namespace) -> int:
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
 
+        if route == "comfyui":
+            ok, auth_kind = check_comfy_auth(request.headers, comfy_key)
+            if not ok:
+                if is_browser_html_request(method, path, request.headers):
+                    next_q = urllib.parse.quote(request.rel_url.path_qs, safe="")
+                    log_access(method, path, "comfyui", 302, t0)
+                    return web.HTTPFound(f"/_comfy_auth/login?next={next_q}")
+                log_access(method, path, "comfyui", 401, t0)
+                return web.json_response(
+                    {"error": {"message": "unauthorized"}},
+                    status=401,
+                    headers={"WWW-Authenticate": 'Basic realm="ComfyUI"'},
+                )
+            ws_req = is_websocket_upgrade(request.headers)
+            if auth_kind == "cookie" and (ws_req or method.upper() not in ("GET", "HEAD", "OPTIONS")):
+                if not check_cookie_origin(request.headers, allowed_hosts):
+                    log_access(method, path, "comfyui", 403, t0)
+                    return web.json_response({"error": {"message": "forbidden origin"}}, status=403)
+            if ws_req:
+                return await proxy_comfy_ws(request, session, upstream_path, t0)
+
         if route == "models":
             b_hdrs = {"Authorization": f"Bearer {expected_key}"}
             if host_hdr := request.headers.get("Host"):
                 b_hdrs["Host"] = host_hdr
-            llama_hdrs = {"Authorization": f"Bearer {expected_key}"}
-            (b_res, e_res, r_res) = await asyncio.gather(
-                probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0),
-                probe_json(session, f"{embed_base}/v1/models", headers=llama_hdrs, timeout_sec=3.0),
-                probe_json(session, f"{rerank_base}/v1/models", headers=llama_hdrs, timeout_sec=3.0),
-            )
+            if rag_enabled:
+                llama_hdrs = {"Authorization": f"Bearer {expected_key}"}
+                (b_res, e_res, r_res) = await asyncio.gather(
+                    probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0),
+                    probe_json(session, f"{embed_base}/v1/models", headers=llama_hdrs, timeout_sec=3.0),
+                    probe_json(session, f"{rerank_base}/v1/models", headers=llama_hdrs, timeout_sec=3.0),
+                )
+            else:
+                b_res = await probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0)
+                e_res = (503, None)
+                r_res = (503, None)
             b_status, b_payload = b_res
             e_status, e_payload = e_res
             r_status, r_payload = r_res
@@ -350,9 +769,9 @@ def run_server(args: argparse.Namespace) -> int:
 
             merged = merge_models_payload(
                 b_payload,
-                e_status == 200,
+                rag_enabled and e_status == 200,
                 args.embed_alias,
-                r_status == 200,
+                rag_enabled and r_status == 200,
                 args.rerank_alias,
                 embed_payload=e_payload,
                 rerank_payload=r_payload,
@@ -366,14 +785,24 @@ def run_server(args: argparse.Namespace) -> int:
                 request.headers, keep_host=False, drop_content_length=False
             )
             # Remove client auth headers before injecting canonical llama-server bearer token.
-            for hkey in [k for k in fwd_headers if k.lower() in ("authorization", "x-api-key")]:
+            for hkey in [k for k in fwd_headers if k.lower() in ("authorization", "x-api-key", "cookie")]:
                 del fwd_headers[hkey]
             fwd_headers["Authorization"] = f"Bearer {expected_key}"
+        elif route == "comfyui":
+            target_base = comfy_base
+            fwd_headers = filter_hop_by_hop_headers(
+                request.headers, keep_host=False, drop_content_length=False
+            )
+            # Strip gateway auth headers, cookies, and client Origin (already verified by gateway) before forwarding to local ComfyUI.
+            for hkey in [k for k in fwd_headers if k.lower() in ("authorization", "x-api-key", "cookie", "origin")]:
+                del fwd_headers[hkey]
         else:
             target_base = basalt_base
             fwd_headers = filter_hop_by_hop_headers(
                 request.headers, keep_host=True, drop_content_length=False
             )
+            for hkey in [k for k in fwd_headers if k.lower() == "cookie"]:
+                del fwd_headers[hkey]
 
         target_url = f"{target_base}{upstream_path}"
         if request.query_string:
@@ -389,6 +818,7 @@ def run_server(args: argparse.Namespace) -> int:
                 target_url,
                 headers=fwd_headers,
                 data=req_body,
+                allow_redirects=False,
             ) as upstream:
                 resp_headers = filter_hop_by_hop_headers(
                     upstream.headers, keep_host=True, drop_content_length=False
@@ -429,16 +859,21 @@ def run_server(args: argparse.Namespace) -> int:
         if client is not None:
             await client.close()
 
-    # Disable aiohttp's 1 MiB body limit to support 1M context prompts and base64 images.
+    # Disable aiohttp's 1 MiB body limit to support 1M context prompts, base64 images, and ComfyUI uploads.
     app = web.Application(client_max_size=0)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_route("*", "/{tail:.*}", handle_all)
 
+    rag_desc = (
+        f"embed={embed_base}[{args.embed_alias}], rerank={rerank_base}[{args.rerank_alias}]"
+        if rag_enabled
+        else "rag=off"
+    )
+    comfy_desc = f"comfyui={comfy_base}[{comfy_packs}]" if comfy_enabled else "comfyui=off"
     print(
         f"[rag-gateway] listening on http://{args.host}:{args.port} "
-        f"(basalt={basalt_base}, embed={embed_base}[{args.embed_alias}], "
-        f"rerank={rerank_base}[{args.rerank_alias}])",
+        f"(basalt={basalt_base}, {rag_desc}, {comfy_desc})",
         flush=True,
     )
     web.run_app(app, host=args.host, port=args.port, print=None, access_log=None)
@@ -446,7 +881,7 @@ def run_server(args: argparse.Namespace) -> int:
 
 
 def run_self_test() -> int:
-    """Run offline self-tests covering routing, host filter, auth, header filtering, and payload merges."""
+    """Run offline self-tests covering routing, host filter, auth, CSRF origin, header filtering, and payload merges."""
     assert normalize_host("Example.COM:18060") == "example.com"
     assert normalize_host("127.0.0.1:18060") == "127.0.0.1"
     assert normalize_host("[::1]:18060") == "::1"
@@ -468,11 +903,41 @@ def run_self_test() -> int:
     assert not check_auth({}, "secret-123")
     assert not check_auth({"Authorization": "Bearer anything"}, "")
 
+    # ComfyUI Cookie / Basic / Bearer auth + CSRF Origin checks
+    tok = make_comfy_cookie_token("comfy-secret", issued_at=1_700_000_000)
+    assert verify_comfy_cookie_token(tok, "comfy-secret", now=1_700_000_100)
+    assert not verify_comfy_cookie_token(tok, "wrong-secret", now=1_700_000_100)
+    assert not verify_comfy_cookie_token(tok, "comfy-secret", now=1_700_000_000 + _COMFY_COOKIE_TTL_SEC + 10)
+
+    basic_hdr = "Basic " + base64.b64encode(b"user:comfy-secret").decode("ascii")
+    assert check_comfy_auth({"Authorization": "Bearer comfy-secret"}, "comfy-secret") == (True, "header")
+    assert check_comfy_auth({"Authorization": basic_hdr}, "comfy-secret") == (True, "basic")
+    assert check_comfy_auth({"Cookie": f"foo=1; {_COMFY_COOKIE_NAME}={tok}"}, "comfy-secret", now=1_700_000_100) == (True, "cookie")
+    assert check_comfy_auth({"Cookie": f"{_COMFY_COOKIE_NAME}=bad.token"}, "comfy-secret", now=1_700_000_100) == (False, "none")
+    # Cookie must NOT authorize Basalt/RAG API check_auth
+    assert not check_auth({"Cookie": f"{_COMFY_COOKIE_NAME}={tok}"}, "comfy-secret")
+
+    assert check_cookie_origin({"Host": "gpu.example.com", "Origin": "https://gpu.example.com"}, allowed)
+    assert check_cookie_origin(
+        {"Host": "127.0.0.1", "X-Forwarded-Host": "bot.example.com", "Origin": "https://bot.example.com"},
+        allowed,
+    )
+    assert not check_cookie_origin({"Host": "gpu.example.com", "Origin": "https://evil.example.com"}, allowed)
+    assert not check_cookie_origin({"Host": "gpu.example.com"}, allowed)
+    assert not check_cookie_origin({"Host": "gpu.example.com", "Origin": "https://sub.gpu.example.com"}, allowed)
+
+    assert sanitize_next_path("/?foo=1") == "/?foo=1"
+    assert sanitize_next_path("//evil.com") == "/"
+    assert sanitize_next_path("https://evil.com") == "/"
+    assert sanitize_next_path("/_comfy_auth/login") == "/"
+
+    # Classic RAG-only routing (comfy_enabled=False)
     assert resolve_route("GET", "/health") == ("health", "/health")
     assert resolve_route("GET", "/v1/models") == ("models", "/v1/models")
     assert resolve_route("POST", "/v1/models") == ("basalt", "/v1/models")
     assert resolve_route("POST", "/v1/embeddings") == ("embed", "/v1/embeddings")
     assert resolve_route("POST", "/embeddings") == ("embed", "/v1/embeddings")
+    assert resolve_route("GET", "/embeddings", rag_enabled=True, comfy_enabled=False) == ("embed", "/v1/embeddings")
     assert resolve_route("POST", "/embedding") == ("embed", "/embedding")
     assert resolve_route("POST", "/v1/rerank") == ("rerank", "/v1/rerank")
     assert resolve_route("POST", "/v1/reranking") == ("rerank", "/v1/rerank")
@@ -480,6 +945,31 @@ def run_self_test() -> int:
     assert resolve_route("POST", "/reranking") == ("rerank", "/v1/rerank")
     assert resolve_route("POST", "/v1/chat/completions") == ("basalt", "/v1/chat/completions")
     assert resolve_route("POST", "/v1/messages") == ("basalt", "/v1/messages")
+
+    # Unified Basalt + RAG + ComfyUI routing (comfy_enabled=True)
+    assert resolve_route("GET", "/", rag_enabled=True, comfy_enabled=True) == ("comfyui", "/")
+    assert resolve_route("GET", "/ws", rag_enabled=True, comfy_enabled=True) == ("comfyui", "/ws")
+    assert resolve_route("POST", "/prompt", rag_enabled=True, comfy_enabled=True) == ("comfyui", "/prompt")
+    assert resolve_route("POST", "/api/prompt", rag_enabled=True, comfy_enabled=True) == ("comfyui", "/api/prompt")
+    assert resolve_route("GET", "/system_stats", rag_enabled=True, comfy_enabled=True) == ("comfyui", "/system_stats")
+    assert resolve_route("GET", "/models", rag_enabled=True, comfy_enabled=True) == ("comfyui", "/models")
+    assert resolve_route("GET", "/models/checkpoints", rag_enabled=True, comfy_enabled=True) == ("comfyui", "/models/checkpoints")
+    assert resolve_route("GET", "/embeddings", rag_enabled=True, comfy_enabled=True) == ("comfyui", "/embeddings")
+    assert resolve_route("POST", "/embeddings", rag_enabled=True, comfy_enabled=True) == ("embed", "/v1/embeddings")
+    assert resolve_route("POST", "/v1/embeddings", rag_enabled=True, comfy_enabled=True) == ("embed", "/v1/embeddings")
+    assert resolve_route("POST", "/v1/chat/completions", rag_enabled=True, comfy_enabled=True) == ("basalt", "/v1/chat/completions")
+    assert resolve_route("GET", "/metrics", rag_enabled=True, comfy_enabled=True) == ("basalt", "/metrics")
+    assert resolve_route("GET", "/api/state/stream", rag_enabled=True, comfy_enabled=True) == ("basalt", "/api/state/stream")
+    assert resolve_route("GET", "/_comfy_auth/login", rag_enabled=True, comfy_enabled=True) == ("comfy_auth", "/_comfy_auth/login")
+    # ComfyUI-only mode (rag_enabled=False, comfy_enabled=True)
+    assert resolve_route("POST", "/v1/embeddings", rag_enabled=False, comfy_enabled=True) == ("basalt", "/v1/embeddings")
+    assert resolve_route("GET", "/", rag_enabled=False, comfy_enabled=True) == ("comfyui", "/")
+
+    assert is_websocket_upgrade({"Upgrade": "websocket", "Connection": "keep-alive, Upgrade"})
+    assert not is_websocket_upgrade({"Connection": "keep-alive"})
+    assert is_browser_html_request("GET", "/", {"Accept": "text/html,application/xhtml+xml"})
+    assert not is_browser_html_request("GET", "/system_stats", {"Accept": "application/json"})
+    assert not is_browser_html_request("POST", "/prompt", {"Accept": "text/html"})
 
     filtered = filter_hop_by_hop_headers(
         {
@@ -531,6 +1021,10 @@ def run_self_test() -> int:
         "qwen3-embed",
         False,
         "qwen3-rerank",
+        rag_enabled=True,
+        comfy_enabled=True,
+        comfy_ok=True,
+        comfy_packs="all",
     )
     assert h_status == 200
     assert h_payload["status"] == "ok"
@@ -540,6 +1034,27 @@ def run_self_test() -> int:
         "embed": {"ok": True, "alias": "qwen3-embed"},
         "rerank": {"ok": False, "alias": "qwen3-rerank"},
     }
+    assert h_payload["comfyui"] == {
+        "enabled": True,
+        "ok": True,
+        "packs": "all",
+    }
+
+    h_status2, h_payload2 = merge_health_payload(
+        200,
+        {"status": "ok"},
+        False,
+        "qwen3-embed",
+        False,
+        "qwen3-rerank",
+        rag_enabled=False,
+        comfy_enabled=True,
+        comfy_ok=True,
+        comfy_packs="krea2",
+    )
+    assert h_status2 == 200
+    assert "rag" not in h_payload2
+    assert h_payload2["comfyui"] == {"enabled": True, "ok": True, "packs": "krea2"}
 
     print("RAG_GATEWAY_SELF_TEST_OK")
     return 0
@@ -554,6 +1069,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--rerank-url", default="http://127.0.0.1:18062")
     ap.add_argument("--embed-alias", default="qwen3-embed")
     ap.add_argument("--rerank-alias", default="qwen3-rerank")
+    ap.add_argument("--disable-rag", action="store_true", help="Disable RAG embed/rerank routing")
+    ap.add_argument("--comfy-url", default="", help="Optional local ComfyUI URL (e.g. http://127.0.0.1:8188)")
+    ap.add_argument("--comfy-packs", default="all", help="Active ComfyUI model packs label for /health")
+    ap.add_argument("--comfy-key-file", default="", help="Optional dedicated ComfyUI auth key file (defaults to --api-key-file)")
     ap.add_argument("--api-key-file", default="")
     ap.add_argument("--allowed-hosts", default="")
     ap.add_argument("--self-test", action="store_true")

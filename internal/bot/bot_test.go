@@ -1130,3 +1130,89 @@ func TestModelsCardRAGButtonsHomeAndLogs(t *testing.T) {
 		t.Fatalf("expected active RAG log source button, got %+v", ragLogKB.InlineKeyboard[0])
 	}
 }
+
+func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
+	nvfp4Preset, ok := config.LookupPreset("unbound-nvfp4-q8ple")
+	if !ok {
+		t.Fatalf("missing unbound-nvfp4-q8ple preset")
+	}
+	snap := colab.Snapshot{
+		CollectedAt:    time.Now(),
+		PublicURL:      "https://gpu.example.com",
+		ModelHFRepo:    nvfp4Preset.HFRepo,
+		ModelName:      nvfp4Preset.FileName,
+		ModelAlias:     nvfp4Preset.Alias,
+		Preset:         nvfp4Preset,
+		KVDtype:        "int8",
+		RAGEnabled:     true,
+		EmbedAlias:     "qwen3-embed",
+		RerankAlias:    "qwen3-rerank",
+		ComfyUIEnabled: true,
+		ComfyUIPacks:   "all",
+		ComfyUI:        &colab.ComfyUIHealthInfo{Enabled: true, OK: true, Packs: "all"},
+		EngineFeatures: "int8 KV · dflash2 · max-running 4 · 24G 会话缓存 · 16G 检查点池 · --vision dynamic · 45G VRAM预留 · RAG 精简Q6 (qwen3-embed+qwen3-rerank) · ComfyUI(all)",
+		Env:            colab.EnvStatus{TunnelMode: "both", HasBasaltKey: true, HasTunnelToken: true},
+	}
+	st := config.BotStateData{
+		ActiveAccount:       "acc1",
+		SessionName:         "g4_unbound",
+		ModelPreset:         "unbound-nvfp4-q8ple",
+		ModelPresetSelected: true,
+		KVDtype:             "int8",
+		RAGEnabled:          "1",
+		ComfyUIEnabled:      "1",
+		ComfyUIPacks:        "all",
+	}
+
+	body, kb := RenderModelsCard(snap, st)
+	if tgapi.UTF16Len(body) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("Plan A RenderModelsCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(body))
+	}
+	if !strings.Contains(body, "🟢 开启 (all · 同域复用 / &amp; /ws)") {
+		t.Fatalf("expected active ComfyUI line in RenderModelsCard, got %s", body)
+	}
+	wantCBs := map[string]bool{
+		"combo:plan_a":                  false,
+		"combo:pure_mxfp8":              false,
+		"model:set:unbound-nvfp4-q8ple": false,
+		"kv:set:nvfp4":                  false,
+		"comfy:set:off":                 false,
+		"comfy:set:all":                 false,
+		"comfy:set:krea2":               false,
+		"comfy:set:ltx25":               false,
+	}
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if len(btn.CallbackData) > 64 {
+				t.Fatalf("callback_data exceeds 64 bytes: %q (%d)", btn.CallbackData, len(btn.CallbackData))
+			}
+			if _, ok := wantCBs[btn.CallbackData]; ok {
+				wantCBs[btn.CallbackData] = true
+			}
+		}
+	}
+	for cb, found := range wantCBs {
+		if !found {
+			t.Fatalf("missing button %q in RenderModelsCard", cb)
+		}
+	}
+
+	homeBody, _ := RenderHomeCard(snap, st)
+	if !strings.Contains(homeBody, "ComfyUI: 🟢 <code>all</code>") {
+		t.Fatalf("expected ComfyUI online status in RenderHomeCard, got %s", homeBody)
+	}
+	manageBody, _ := renderManageCard(snap, "qwen4", st)
+	if !strings.Contains(manageBody, "ComfyUI 工作台") {
+		t.Fatalf("expected ComfyUI web endpoint in renderManageCard, got %s", manageBody)
+	}
+	_, logKB := RenderLogsCard("comfyui", 50, "2026-12-11T08:05:12Z Starting server")
+	var gotComfyLog bool
+	for _, btn := range logKB.InlineKeyboard[0] {
+		if btn.CallbackData == "tab:logs:comfyui:50" && btn.Style == "primary" {
+			gotComfyLog = true
+		}
+	}
+	if !gotComfyLog {
+		t.Fatalf("expected active comfyui log tab, got %+v", logKB.InlineKeyboard[0])
+	}
+}

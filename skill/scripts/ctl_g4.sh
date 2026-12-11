@@ -71,6 +71,8 @@ BASALT_PORT="${BASALT_PORT:-18060}"
 LLAMA_RAG_ENABLED="${LLAMA_RAG_ENABLED:-1}"
 LLAMA_EMBED_ALIAS="${LLAMA_EMBED_ALIAS:-qwen3-embed}"
 LLAMA_RERANK_ALIAS="${LLAMA_RERANK_ALIAS:-qwen3-rerank}"
+COMFYUI_ENABLED="${COMFYUI_ENABLED:-0}"
+COMFYUI_PACKS="${COMFYUI_PACKS:-all}"
 TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
 if [[ "$TUNNEL_MODE" != "cf" && "$TUNNEL_MODE" != "ssh" && "$TUNNEL_MODE" != "both" ]]; then
   echo "ERROR: invalid TUNNEL_MODE='$TUNNEL_MODE' (expected cf, ssh or both)" >&2
@@ -141,7 +143,7 @@ Commands:
   restart-basalt [account] [session]          Upload updated .env + boot_g4.py and hot-restart basalt-server (keeps active tunnel up)
   rebuild-basalt [account] [session]          Rebuild Basalt main from source and hot-restart basalt-server
   prune-models [--dry-run] [account] [sess]   Remove unused *.basalt model weights on Colab while keeping active/running weights
-  logs <basalt|rag|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive> [N] [account] [session]
+  logs <basalt|rag|comfyui|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive> [N] [account] [session]
                                               Print last N lines (default 50, >= 1) from remote/local logs
   attach-ssh [account] [session]              Attach the container SSH route to an existing Cloudflare deployment
   verify-ssh                                  Check the reverse tunnel and model authentication
@@ -191,8 +193,8 @@ if env_path.is_file():
             v = v[1:-1]
         vals[k] = v
 
-passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE"}
-passthrough_prefixes = ("BASALT_", "LLAMA_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
+passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE", "AUTO_PRUNE_INACTIVE_MODELS"}
+passthrough_prefixes = ("BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
 lines = []
 seen = {}
@@ -314,7 +316,7 @@ print(subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,u
 print("--- tmux ls ---")
 print(subprocess.run(["tmux", "ls"], capture_output=True, text=True).stdout.strip() or "(no tmux sessions)")
 print("--- service procs ---")
-print(subprocess.run(r"ps -eo pid,stat,args | grep -E 'basalt|cloudflared|run_ssh_tunnel|ssh-tunnel\.key|serve\.server|boot_g4|llama-server|rag_gateway' | grep -v grep", shell=True, capture_output=True, text=True).stdout.strip() or "(none)")
+print(subprocess.run(r"ps -eo pid,stat,args | grep -E 'basalt|cloudflared|run_ssh_tunnel|ssh-tunnel\.key|serve\.server|boot_g4|llama-server|rag_gateway|ComfyUI/main\.py' | grep -v grep", shell=True, capture_output=True, text=True).stdout.strip() or "(none)")
 print("--- .boot_ready ---")
 rp = Path("/content/work/.boot_ready")
 print(rp.read_text(encoding="utf-8").strip() if rp.is_file() else "(missing)")
@@ -394,7 +396,7 @@ import shlex, subprocess
 cmd = "chmod 600 /content/colab-g4-basalt/.env && set -a && source /content/colab-g4-basalt/.env && set +a && exec python3 -u /content/colab-g4-basalt/boot_g4.py " + " ".join(shlex.quote(a) for a in extra_args)
 subprocess.check_call(["bash", "-lc", cmd])
 PY
-  } | noproxy_colab -a "$acc" exec -s "$sess" --timeout 900
+  } | noproxy_colab -a "$acc" exec -s "$sess" --timeout 1800
   if [[ "$TUNNEL_MODE" == both ]]; then
     verify_both_endpoints
     return
@@ -426,6 +428,7 @@ cmd_logs() {
   case "$target" in
     basalt) rpaths=("/content/colab-g4-basalt/logs/basalt_server.log") ;;
     rag) rpaths=("/content/colab-g4-basalt/logs/rag_gateway.log" "/content/colab-g4-basalt/logs/llama_embed.log" "/content/colab-g4-basalt/logs/llama_rerank.log") ;;
+    comfyui) rpaths=("/content/colab-g4-basalt/logs/comfyui.log") ;;
     rag-gateway) rpaths=("/content/colab-g4-basalt/logs/rag_gateway.log") ;;
     llama-embed) rpaths=("/content/colab-g4-basalt/logs/llama_embed.log") ;;
     llama-rerank) rpaths=("/content/colab-g4-basalt/logs/llama_rerank.log") ;;
@@ -441,7 +444,7 @@ cmd_logs() {
       fi
       ;;
     boot) rpaths=("/content/colab-g4-basalt/logs/boot_g4.log") ;;
-    *) echo "Unknown log target: $target (expected basalt|rag|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
+    *) echo "Unknown log target: $target (expected basalt|rag|comfyui|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
   esac
 
   {
@@ -562,6 +565,37 @@ PY
     fi
     uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" rerank "$LOG_DIR/smoke_rerank.json" || return 1
     echo "/v1/rerank: HTTP $c_rr"
+  fi
+
+  local comfy_smoke=0
+  case "$(printf '%s' "${COMFYUI_ENABLED:-0}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) comfy_smoke=1 ;;
+  esac
+  if [[ "$comfy_smoke" == "0" && -s "$LOG_DIR/smoke_health.json" ]]; then
+    if python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d.get("comfyui"), dict) and d["comfyui"].get("enabled") else 1)' "$LOG_DIR/smoke_health.json" 2>/dev/null; then
+      comfy_smoke=1
+    fi
+  fi
+  if [[ "$comfy_smoke" == "1" ]]; then
+    local comfy_auth_key="${COMFYUI_KEY:-$BASALT_KEY}" c_comfy_unauth c_comfy
+    c_comfy_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/system_stats")"
+    echo "ComfyUI /system_stats unauth: HTTP $c_comfy_unauth (expected 401)"
+    [[ "$c_comfy_unauth" == "401" ]]
+
+    c_comfy="$(curl_endpoint -s -o "$LOG_DIR/smoke_comfyui.json" -w '%{http_code}' --connect-timeout 15 --max-time 30 \
+      "${ENDPOINT_URL}/system_stats" \
+      -H "Authorization: Bearer ${comfy_auth_key}")"
+    if [[ "$c_comfy" != "200" ]]; then
+      echo "ComfyUI /system_stats: HTTP $c_comfy"
+      return 1
+    fi
+    COMFY_JSON="$LOG_DIR/smoke_comfyui.json" python3 -B - <<'PY'
+import json, os
+from pathlib import Path
+d = json.loads(Path(os.environ["COMFY_JSON"]).read_text(encoding="utf-8"))
+assert isinstance(d, dict) and ("system" in d or "devices" in d)
+PY
+    echo "ComfyUI /system_stats: HTTP $c_comfy"
   fi
   if [[ "$TUNNEL_MODE" == both ]]; then verify_ssh_endpoint; fi
 }
@@ -704,6 +738,7 @@ disk_pct = round(disk_used * 100.0 / disk_total, 1) if disk_total > 0 else 0.0
 
 model_bytes = 0
 rag_model_bytes = 0
+comfy_model_bytes = 0
 model_files = []
 work_dir = Path("/content/work")
 if work_dir.is_dir():
@@ -715,6 +750,11 @@ if work_dir.is_dir():
     for p in work_dir.glob("*.gguf"):
         if p.is_file():
             rag_model_bytes += p.stat().st_size
+    comfy_models = work_dir / "ComfyUI" / "models"
+    if comfy_models.is_dir():
+        for p in comfy_models.rglob("*.safetensors"):
+            if p.is_file():
+                comfy_model_bytes += p.stat().st_size
 model_files.sort(key=lambda item: (-item["bytes"], item["name"]))
 
 load1, load5, load15 = (0.0, 0.0, 0.0)
@@ -746,6 +786,7 @@ host = {
     "disk_used_pct": disk_pct,
     "model_bytes": model_bytes,
     "rag_model_bytes": rag_model_bytes,
+    "comfy_model_bytes": comfy_model_bytes,
     "model_files": model_files,
 }
 
@@ -764,8 +805,11 @@ if br_path.is_file():
             "model": br.get("model", ""),
             "tunnel_mode": br.get("tunnel_mode", ""),
             "rag_enabled": bool(br.get("rag_enabled", False)),
+            "rag_profile": br.get("rag_profile", ""),
             "embed_alias": br.get("embed_alias", ""),
             "rerank_alias": br.get("rerank_alias", ""),
+            "comfyui_enabled": bool(br.get("comfyui_enabled", False)),
+            "comfyui_packs": br.get("comfyui_packs", ""),
             "ts": br.get("ts", ""),
             "nonce": br.get("nonce", ""),
         }
@@ -810,6 +854,8 @@ for line in (ps_res.stdout or "").splitlines()[1:]:
         name = "llama-embed"
     elif "rag_gateway" in low:
         name = "rag-gateway"
+    elif "comfyui/main.py" in low or ("main.py" in low and "--reserve-vram" in low):
+        name = "comfyui"
     elif "cloudflared" in low:
         name = "cloudflared"
     elif "run_ssh_tunnel" in low or "ssh-tunnel.key" in low:
