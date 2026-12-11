@@ -382,7 +382,7 @@ func DiagnoseLogError(rawLog string, err error) string {
 	case strings.Contains(lower, "gpu 释放未确认") || strings.Contains(lower, "切换回滚未确认"):
 		return "请检查账号会话与服务入口，确认 GPU 释放及当前在线账号。"
 	case strings.Contains(lower, "gated model") || (strings.Contains(lower, "ltx-2.5") && (strings.Contains(lower, "hf_token") || strings.Contains(lower, "401") || strings.Contains(lower, "403"))):
-		return "Lightricks/LTX-2.5 为 HuggingFace 授权仓库：请先在 HF 页面同意协议并配置 HF_TOKEN，或在「🎛 模型」先选「ComfyUI: 仅 Krea2」。"
+		return "Lightricks/LTX-2.5 为 HuggingFace 授权仓库：请发送 /hf（或点「🎛 模型 → 🤗 登录 HuggingFace」）登录 HF_TOKEN 并同意协议，或先切换「ComfyUI: 仅 Krea2」。"
 	case strings.Contains(lower, "insufficient disk space"):
 		return "Colab NVMe 磁盘空间不足：请先点「🧹 清理旧权重」或将 ComfyUI 切换为「仅 Krea2」/「仅 LTX2.5」。"
 	case strings.Contains(lower, "comfyui_enabled=1 is incompatible with mxfp8"):

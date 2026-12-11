@@ -690,3 +690,14 @@ func (c *Client) AskForReply(ctx context.Context, chatID, threadID, userID int64
 	}
 	return &msg, nil
 }
+
+// DeleteMessage removes a message (best-effort, e.g. deleting a pasted secret token in private chat).
+func (c *Client) DeleteMessage(ctx context.Context, chatID int64, messageID int) error {
+	if chatID == 0 || messageID <= 0 {
+		return nil
+	}
+	return c.doJSON(ctx, "deleteMessage", map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
+	}, nil)
+}

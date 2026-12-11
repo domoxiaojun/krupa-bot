@@ -431,6 +431,8 @@ type EffectiveEnv struct {
 	KeepalivePeers []string
 	TunnelMode     string
 	HasHFToken     bool
+	HFUsername     string
+	HFTokenSource  string
 	AllowedHosts   string
 	SSHTunnelHost           string
 	SSHTunnelURL            string
@@ -861,6 +863,12 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 			url = sshURL
 		}
 	}
+	hfTok, hfSrc := c.HFToken()
+	hfMeta := ReadHFMeta(c.RootDir())
+	hfUser := ""
+	if hfSrc == "bot" {
+		hfUser = hfMeta.Username
+	}
 	return EffectiveEnv{
 		PublicHost:     host,
 		PublicURL:      strings.TrimRight(url, "/"),
@@ -871,7 +879,9 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		ModelAlias:     get("MODEL_ALIAS", "qwen4"),
 		KeepalivePeers: peers,
 		TunnelMode:     tunnelMode,
-		HasHFToken:     get("HF_TOKEN", "") != "",
+		HasHFToken:     hfTok != "",
+		HFUsername:     hfUser,
+		HFTokenSource:  hfSrc,
 		AllowedHosts:   get("ALLOWED_HOSTS", ""),
 		SSHTunnelHost:           get("SSH_TUNNEL_HOST", ""),
 		SSHTunnelURL:            sshURL,

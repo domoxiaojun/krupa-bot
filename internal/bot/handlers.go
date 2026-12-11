@@ -58,6 +58,7 @@ type Bot struct {
 
 	loginMu      sync.Mutex
 	pendingLogin map[int64]pendingLogin
+	hfLogins     *hfLoginStore
 
 	seenMu    sync.Mutex
 	seenOrder []int64
@@ -72,6 +73,7 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 		tg:             tg,
 		mgr:            mgr,
 		pendingLogin:   make(map[int64]pendingLogin),
+		hfLogins:       newHFLoginStore(),
 		seenMap:        make(map[int64]struct{}),
 		inputs:         &cardInputs{pending: make(map[cardInputKey]cardInput)},
 		cards:          &cardTracker{seq: make(map[cardMsgKey]uint64)},
@@ -99,6 +101,7 @@ func (b *Bot) RegisterCommands(ctx context.Context) {
 		{Command: "bench", Description: "运行 Agent 快速基准测试"},
 		{Command: "accounts", Description: "查看账号池或按别名、邮箱、备注搜索"},
 		{Command: "login", Description: "无头 OAuth2 登录/续签 (/login acc1)"},
+		{Command: "hf", Description: "登录/管理 HuggingFace Token (LTX-2.5 授权)"},
 		{Command: "note", Description: "设置账号备注 (/note acc1 主力卡)"},
 		{Command: "settings", Description: "打开当前实例设置"},
 		{Command: "schedule", Description: "查看值班与抢卡账号，或设置启停时间"},
@@ -312,6 +315,12 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		}
 	}
 
+	// Check pending HF token reply in private chat unless user invokes another slash command.
+	if !strings.HasPrefix(text, "/") && msg.Chat.ID == uid && b.hfLogins.acquire(uid) {
+		b.submitHFToken(ctx, msg, text)
+		return
+	}
+
 	// Check pending OAuth code reply unless user invokes another slash command.
 	if !strings.HasPrefix(text, "/") && msg.Chat.ID == uid {
 		b.loginMu.Lock()
@@ -395,6 +404,13 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		}
 		if hasLogin && time.Now().Before(pending.expiresAt) {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID, Text: "已取消本次账号登录。"})
+			return
+		}
+		if hfCancelled, hfBusy := b.hfLogins.cancel(uid); hfBusy {
+			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "正在校验 HuggingFace Token，请稍候。"})
+			return
+		} else if hfCancelled {
+			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID, Text: "已取消本次 HuggingFace 登录。"})
 			return
 		}
 		if name, ok := b.mgr.CancelTask(); ok {
@@ -526,6 +542,9 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 				{{Text: "💳 查看账号", CallbackData: "tab:accounts", Style: "primary"}},
 			}},
 		})
+
+	case "hf":
+		b.handleHFCommand(ctx, msg, arg)
 
 	case "settings":
 		body, kb := renderSettingsCard(b.state.Snapshot())
@@ -763,6 +782,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	switch {
 	case data == "noop":
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "", false)
+
+	case strings.HasPrefix(data, "hf:"):
+		b.handleHFCallback(ctx, cq, data)
 
 	case data == "tab:home":
 		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
@@ -1430,6 +1452,7 @@ func (b *Bot) reserveLogin(uid int64, acc string) (pendingLogin, bool) {
 			return pendingLogin{}, false
 		}
 	}
+	b.hfLogins.del(uid)
 	login := pendingLogin{account: acc, expiresAt: now.Add(10 * time.Minute), busy: true}
 	b.pendingLogin[uid] = login
 	return login, true

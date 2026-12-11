@@ -59,18 +59,20 @@ func RedactSecrets(s string, extraSecrets ...string) string {
 }
 
 func (r *Manager) redact(s string) string {
-	var basaltKey, apiKey, webhookSecret string
+	var basaltKey, apiKey, webhookSecret, hfToken string
 	if r != nil && r.cfg != nil {
 		eff := r.cfg.EffectiveDeployment()
 		basaltKey = eff.BasaltKey
 		apiKey = r.cfg.APIKey
 		webhookSecret = r.cfg.TGWebhookSecret
+		hfToken, _ = r.cfg.HFToken()
 	}
 	return RedactSecrets(
 		s,
 		basaltKey,
 		apiKey,
 		webhookSecret,
+		hfToken,
 		os.Getenv("TG_BOT_TOKEN"),
 		os.Getenv("HF_TOKEN"),
 		os.Getenv("BOT_API_KEY"),
@@ -210,6 +212,8 @@ type EnvStatus struct {
 	HasTunnelToken      bool
 	HasBasaltKey        bool
 	HasHFToken          bool
+	HFUsername          string
+	HFTokenSource       string
 	ManualStopLocked    bool
 	WorkEnvExists       bool
 }

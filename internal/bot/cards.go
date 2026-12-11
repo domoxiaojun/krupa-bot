@@ -751,7 +751,10 @@ func renderAccountPool(all []GlobalAccountEntry, page int, filter string, now ti
 		}
 		filters = append(filters, btn)
 	}
-	rows = append(rows, filters, []tgapi.InlineKeyboardButton{settingsButton("🔎 搜索账号", "fleet:search")})
+	rows = append(rows, filters, []tgapi.InlineKeyboardButton{
+		settingsButton("🔎 搜索账号", "fleet:search"),
+		settingsButton("🤗 HF 授权", "hf:panel"),
+	})
 	rows = append(rows, []tgapi.InlineKeyboardButton{
 		{Text: "➕ 添加新账号", CallbackData: "fleet:add_account", Style: "success"},
 		{Text: "🔄 刷新配额", CallbackData: fmt.Sprintf("refresh:pool:%s:%d", filter, lo/accountsPerPage)},
@@ -1574,6 +1577,14 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		}
 		features = activeKV + " KV · dflash2 · max-running 16 · 64G 会话缓存 · 32G 检查点池 · --vision 0 · " + ragFeat
 	}
+	hfStatusText := "⚪ 未登录（LTX-2.5 视频需授权，可点下方按钮登录）"
+	if snap.Env.HasHFToken {
+		if snap.Env.HFUsername != "" {
+			hfStatusText = fmt.Sprintf("🟢 已登录 (@%s)", snap.Env.HFUsername)
+		} else {
+			hfStatusText = "🟢 已配置 HF_TOKEN"
+		}
+	}
 	infoLines := []string{
 		fmt.Sprintf("当前 HF 源: <code>%s</code>", tgapi.Escape(snap.ModelHFRepo)),
 		fmt.Sprintf("当前权重: <code>%s</code>", tgapi.Escape(snap.ModelName)),
@@ -1582,6 +1593,7 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		fmt.Sprintf("引擎特性: <code>%s</code>", tgapi.Escape(features)),
 		fmt.Sprintf("RAG 组件: <code>%s</code>", tgapi.Escape(ragText)),
 		fmt.Sprintf("ComfyUI: <code>%s</code>", tgapi.Escape(comfyText)),
+		fmt.Sprintf("HF 授权: <code>%s</code>", tgapi.Escape(hfStatusText)),
 		"安全策略: <code>allowed-host 收紧 · Cookie+Origin 同源防 CSRF · 不开启 --image-remote-only</code>",
 	}
 	if snap.Hardware != nil && snap.Hardware.Host != nil && len(snap.Hardware.Host.ModelFiles) > 1 {
@@ -1672,8 +1684,17 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		[]tgapi.InlineKeyboardButton{comfyKreaBtn, comfyLtxBtn},
 	)
 
+	hfBtnLabel := "🤗 登录 HuggingFace (LTX-2.5)"
+	if snap.Env.HasHFToken {
+		if snap.Env.HFUsername != "" {
+			hfBtnLabel = "🤗 HF 授权: @" + snap.Env.HFUsername
+		} else {
+			hfBtnLabel = "🤗 HF 授权管理"
+		}
+	}
 	presetRows = append(presetRows,
 		[]tgapi.InlineKeyboardButton{
+			{Text: hfBtnLabel, CallbackData: "hf:panel"},
 			tgapi.SafeCopyButton("📋 复制模型别名: "+displayModelAlias(snap), displayModelAlias(snap)),
 		},
 		[]tgapi.InlineKeyboardButton{

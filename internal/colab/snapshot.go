@@ -313,6 +313,8 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	snap.Env.TunnelMode = eff.TunnelMode
 	snap.Env.HasBasaltKey = eff.BasaltKey != ""
 	snap.Env.HasHFToken = eff.HasHFToken
+	snap.Env.HFUsername = eff.HFUsername
+	snap.Env.HFTokenSource = eff.HFTokenSource
 	snap.Env.BotUptime = time.Since(m.startedAt)
 	_, manualStopErr := os.Stat(filepath.Join(m.cfg.WorkDir, "logs", "manual_stop"))
 	snap.Env.ManualStopLocked = manualStopErr == nil
@@ -723,6 +725,8 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 			HasTunnelToken:   hasTunnelToken,
 			HasBasaltKey:     eff.BasaltKey != "",
 			HasHFToken:       eff.HasHFToken,
+			HFUsername:       eff.HFUsername,
+			HFTokenSource:    eff.HFTokenSource,
 			ManualStopLocked: manualStopErr == nil,
 			WorkEnvExists:    nonEmptyFile(filepath.Join(m.cfg.WorkDir, ".env")),
 		},

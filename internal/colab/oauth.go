@@ -168,6 +168,9 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 	for k, v := range m.cfg.Overrides {
 		envMap[k] = v
 	}
+	if hfTok, _ := m.cfg.HFToken(); hfTok != "" {
+		envMap["HF_TOKEN"] = hfTok
+	}
 	if m.cfg.BoundAccount != "" {
 		envMap["COLAB_ACCOUNT"] = m.cfg.BoundAccount
 		envMap["COLAB_SESSION"] = st.SessionName

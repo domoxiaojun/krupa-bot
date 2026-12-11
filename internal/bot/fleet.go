@@ -104,7 +104,9 @@ func (f *Fleet) attach(name string, cfg *config.Config, st *config.BotState) *Bo
 		mgr.SetAccountProbeCache(f.acctCache)
 	}
 	child := New(cfg, st, f.root.tg.Scoped(name), mgr)
+	child.fleet = f
 	child.inputs = f.root.inputs
+	child.hfLogins = f.root.hfLogins
 	if f.root.cards != nil {
 		child.cards = f.root.cards
 	}
@@ -778,7 +780,16 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 					return f.card(bgCtx, page, true)
 				}
 			}
-		case data == "act:cancel_login" || strings.HasPrefix(data, "cancel:login:") || strings.HasPrefix(data, "acc:login:"):
+		case data == "tab:models":
+			target := f.selected(cq.From.ID)
+			if target == nil {
+				target = f.get("main")
+			}
+			if target != nil {
+				target.handleCallback(ctx, cq)
+				return true
+			}
+		case data == "act:cancel_login" || strings.HasPrefix(data, "cancel:login:") || strings.HasPrefix(data, "acc:login:") || strings.HasPrefix(data, "hf:"):
 			return false
 		default:
 			body, kb, stale = f.cardSWR(ctx, 0)
@@ -805,12 +816,15 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		return true
 	}
 	cmd, arg := parseCommand(text)
-	if cmd == "login" {
+	if cmd == "login" || cmd == "hf" {
 		return false
 	}
 	f.root.loginMu.Lock()
 	_, pending := f.root.pendingLogin[uid]
 	f.root.loginMu.Unlock()
+	if !pending {
+		pending = f.root.hfLogins.hasActive(uid)
+	}
 	isMenuShortcut := text == menuHome || text == "🏠 主控面板" ||
 		text == menuGrab || text == "🗂 实例列表" || text == "🚀 双号抢卡" || text == "🚀 多账号抢卡" ||
 		text == menuAccounts || text == "💳 账号配额" ||
