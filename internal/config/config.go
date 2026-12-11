@@ -309,8 +309,42 @@ type EffectiveEnv struct {
 	TunnelMode     string
 	HasHFToken     bool
 	AllowedHosts   string
-	SSHTunnelHost  string
-	SSHTunnelURL   string
+	SSHTunnelHost      string
+	SSHTunnelURL       string
+	BasaltKVCache      string
+	BasaltDrafter      string
+	BasaltMaxRunning   string
+	BasaltConvCacheMiB string
+	BasaltVision       string
+}
+
+// EngineFeaturesSummary formats active Basalt engine tuning flags concisely for UI cards.
+func (e EffectiveEnv) EngineFeaturesSummary() string {
+	kv := strings.TrimSpace(e.BasaltKVCache)
+	if kv == "" {
+		kv = "int8"
+	}
+	drafter := strings.TrimSpace(e.BasaltDrafter)
+	if drafter == "" {
+		drafter = "dflash2"
+	}
+	maxRun := strings.TrimSpace(e.BasaltMaxRunning)
+	if maxRun == "" {
+		maxRun = "8"
+	}
+	convRaw := strings.TrimSpace(e.BasaltConvCacheMiB)
+	if convRaw == "" {
+		convRaw = "32768"
+	}
+	convLabel := convRaw + " MiB 会话缓存"
+	if mib, err := strconv.Atoi(convRaw); err == nil && mib > 0 && mib%1024 == 0 {
+		convLabel = fmt.Sprintf("%dG 会话缓存", mib/1024)
+	}
+	vision := strings.TrimSpace(e.BasaltVision)
+	if vision == "" {
+		vision = "dynamic"
+	}
+	return fmt.Sprintf("%s KV · %s · max-running %s · %s · --vision %s", kv, drafter, maxRun, convLabel, vision)
 }
 
 // LoadFromEnv constructs Config from process environment variables (auto-loading ./.env when unset).
@@ -631,8 +665,13 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		TunnelMode:     tunnelMode,
 		HasHFToken:     get("HF_TOKEN", "") != "",
 		AllowedHosts:   get("ALLOWED_HOSTS", ""),
-		SSHTunnelHost:  get("SSH_TUNNEL_HOST", ""),
-		SSHTunnelURL:   sshURL,
+		SSHTunnelHost:      get("SSH_TUNNEL_HOST", ""),
+		SSHTunnelURL:       sshURL,
+		BasaltKVCache:      get("BASALT_KV_CACHE", "int8"),
+		BasaltDrafter:      get("BASALT_DRAFTER", "dflash2"),
+		BasaltMaxRunning:   get("BASALT_MAX_RUNNING", "8"),
+		BasaltConvCacheMiB: get("BASALT_CONV_CACHE_MIB", "32768"),
+		BasaltVision:       get("BASALT_VISION", "dynamic"),
 	}
 }
 

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Run go vet
+        run: go vet ./...
+      - name: Run Go test suite with race detector
+        run: go test -count=1 -race ./...
+      - name: Build g4bot binary
+        run: go build -trimpath -o /tmp/g4bot ./cmd/g4bot
+
+  scripts-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Check shell syntax
+        run: bash -n skill/scripts/*.sh deploy/*.sh tests/*.sh
+      - name: Run Python self-tests and dry-runs
+        run: |
+          uv run --no-project python skill/scripts/colab_probe.py --self-test
+          uv run --no-project python skill/scripts/keepalive_3layer.py --self-test
+          BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid TUNNEL_MODE=cf uv run --no-project python skill/scripts/boot_g4.py --dry-run
+          BASALT_KEY=ci-dummy SSH_TUNNEL_HOST=ci.example.invalid TUNNEL_MODE=ssh uv run --no-project python skill/scripts/boot_g4.py --dry-run
+          BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid SSH_TUNNEL_HOST=ci.example.invalid TUNNEL_MODE=both uv run --no-project python skill/scripts/boot_g4.py --dry-run
+      - name: Run multi-instance CLI fixture tests
+        run: bash tests/instances.sh

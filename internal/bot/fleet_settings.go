@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -253,9 +254,25 @@ func (f *Fleet) askSetupValue(ctx context.Context, cq *tgapi.CallbackQuery, acto
 		case "port":
 			port, err := strconv.ParseUint(input, 10, 16)
 			if err != nil || port == 0 {
-				validation = fmt.Errorf("SSH 回源端口无效")
+				validation = fmt.Errorf("SSH 回源端口无效（范围 1–65535）")
 			} else {
-				current.port = strconv.FormatUint(port, 10)
+				portStr := strconv.FormatUint(port, 10)
+				current.port = portStr
+				if ports, bundled := f.availableSSHPorts(); bundled && !slices.Contains(ports, portStr) {
+					validation = fmt.Errorf("端口 %s 已被占用或未在 SSH_TUNNEL_LISTEN_PORTS 中开放", portStr)
+				} else if boundCfg, bindErr := f.root.cfg.Bind(config.Instance{Name: current.name, Account: current.account, Route: current.route(), Key: "pending"}); bindErr != nil {
+					validation = bindErr
+				} else {
+					f.mu.RLock()
+					for existingName, existingBot := range f.bots {
+						em := existingBot.cfg.EffectiveDeployment().TunnelMode
+						if (em == "ssh" || em == "both") && existingBot.cfg.SSHRemotePort() == boundCfg.SSHRemotePort() {
+							validation = fmt.Errorf("入口端口 %s 已由实例 %s 使用", portStr, existingName)
+							break
+						}
+					}
+					f.mu.RUnlock()
+				}
 			}
 		}
 		if validation == nil {

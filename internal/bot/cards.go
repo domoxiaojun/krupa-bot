@@ -1258,10 +1258,21 @@ func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *t
 			"  内存已用 <code>" + tgapi.ProgressBar(memRatio, 10) + "</code>",
 			diskLine,
 			"  磁盘已用 <code>" + tgapi.ProgressBar(diskRatio, 10) + "</code>",
-			fmt.Sprintf("• CPU：<code>%d 核</code> · Load <code>%.2f / %.2f / %.2f</code> · 运行 <code>%s</code>",
-				h.CPUCores, h.Load1m, h.Load5m, h.Load15m,
-				formatUptime(time.Duration(h.UptimeSec)*time.Second)),
 		}
+		if len(h.ModelFiles) > 1 {
+			names := make([]string, 0, min(len(h.ModelFiles), 3))
+			for _, mf := range h.ModelFiles[:min(len(h.ModelFiles), 3)] {
+				names = append(names, fmt.Sprintf("%s (%s)", mf.Name, formatDiskG(mf.Bytes)))
+			}
+			more := ""
+			if len(h.ModelFiles) > 3 {
+				more = fmt.Sprintf(" 等 %d 个", len(h.ModelFiles))
+			}
+			hostLines = append(hostLines, fmt.Sprintf("• 权重文件：<code>%s%s</code>（可点清理释放空间）", tgapi.Escape(strings.Join(names, ", ")), more))
+		}
+		hostLines = append(hostLines, fmt.Sprintf("• CPU：<code>%d 核</code> · Load <code>%.2f / %.2f / %.2f</code> · 运行 <code>%s</code>",
+			h.CPUCores, h.Load1m, h.Load5m, h.Load15m,
+			formatUptime(time.Duration(h.UptimeSec)*time.Second)))
 		b.WriteString(tgapi.QuoteBlock(strings.Join(hostLines, "\n")) + "\n\n")
 	}
 
@@ -1294,6 +1305,9 @@ func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *t
 	rows := [][]tgapi.InlineKeyboardButton{
 		{
 			{Text: "🔄 刷新硬件", CallbackData: "refresh:hw", Style: "primary"},
+			{Text: "🧹 清理旧权重", CallbackData: "act:prune_models"},
+		},
+		{
 			{Text: "🔄 热重启", CallbackData: "act:restart_basalt"},
 			{Text: "📜 日志", CallbackData: "tab:logs:basalt:50"},
 		},
@@ -1404,14 +1418,23 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	var b strings.Builder
 	b.WriteString("<b>‹ 实例总览 › 🎛 模型预设与热重启配置</b>\n\n")
 
-	infoBlock := strings.Join([]string{
+	features := strings.TrimSpace(snap.EngineFeatures)
+	if features == "" {
+		features = "int8 KV · dflash2 · max-running 8 · 32G 会话缓存 · --vision dynamic"
+	}
+	infoLines := []string{
 		fmt.Sprintf("当前 HF 源: <code>%s</code>", tgapi.Escape(snap.ModelHFRepo)),
 		fmt.Sprintf("当前权重: <code>%s</code>", tgapi.Escape(snap.ModelName)),
 		fmt.Sprintf("模型别名: <code>%s</code>", tgapi.Escape(displayModelAlias(snap))),
 		instanceOutputInfo(snap),
-		"引擎特性: <code>int8 KV · dflash2 · max-running 8 · 32G 会话缓存 · --vision dynamic</code>",
+		fmt.Sprintf("引擎特性: <code>%s</code>", tgapi.Escape(features)),
 		"安全策略: <code>allowed-host 收紧 · 不开启 --image-remote-only</code>",
-	}, "\n")
+	}
+	if snap.Hardware != nil && snap.Hardware.Host != nil && len(snap.Hardware.Host.ModelFiles) > 1 {
+		infoLines = append(infoLines, fmt.Sprintf("磁盘权重: <code>%d 个 .basalt 文件（共 %s，可清理旧权重）</code>",
+			len(snap.Hardware.Host.ModelFiles), formatDiskG(snap.Hardware.Host.ModelBytes)))
+	}
+	infoBlock := strings.Join(infoLines, "\n")
 	b.WriteString(tgapi.QuoteBlock(infoBlock) + "\n\n")
 
 	compareBlock := strings.Join([]string{
@@ -1439,6 +1462,9 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		[]tgapi.InlineKeyboardButton{
 			{Text: "🔄 热重启生效", CallbackData: "act:restart_basalt", Style: "primary"},
 			{Text: "🔨 重编 main", CallbackData: "act:rebuild_basalt", Style: "primary"},
+		},
+		[]tgapi.InlineKeyboardButton{
+			{Text: "🧹 清理旧权重", CallbackData: "act:prune_models"},
 		},
 	)
 	return b.String(), appendNav(presetRows)

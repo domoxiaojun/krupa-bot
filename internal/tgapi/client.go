@@ -37,6 +37,15 @@ func NewClient(baseURL, token string) *Client {
 		token:   token,
 		httpClient: &http.Client{
 			Timeout: 65 * time.Second,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				MaxIdleConns:          32,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+				ForceAttemptHTTP2:     true,
+			},
 		},
 		activeDrafts: make(map[string]context.CancelFunc),
 	}
@@ -444,15 +453,21 @@ func maybeDowngradeMarkup(kb *InlineKeyboardMarkup, err error) (*InlineKeyboardM
 // StreamUpdater delivers live updates via Bot API `sendMessageDraft` (private chats)
 // and automatically falls back to throttled `editMessageText` if unavailable.
 type StreamUpdater struct {
-	client    *Client
-	chatID    int64
-	threadID  int64
-	draftID   int64
-	useDraft  bool
-	msgID     int
-	lastSent  time.Time
-	mu        sync.Mutex
-	finalized bool
+	client      *Client
+	chatID      int64
+	threadID    int64
+	draftID     int64
+	useDraft    bool
+	msgID       int
+	lastSent    time.Time
+	mu          sync.Mutex
+	finalized   bool
+	pendingText string
+	pendingKB   *InlineKeyboardMarkup
+	hasPending  bool
+	flushTimer  *time.Timer
+	minGapEdit  time.Duration
+	minGapDraft time.Duration
 }
 
 // NewStreamUpdater initializes a streaming updater.
@@ -519,7 +534,7 @@ func (s *StreamUpdater) Start(ctx context.Context, initialHTML string, kb *Inlin
 	return nil
 }
 
-// Push throttles and renders an intermediate update.
+// Push throttles intermediate updates with trailing-edge coalescing so the final intermediate frame is never dropped.
 func (s *StreamUpdater) Push(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -527,14 +542,57 @@ func (s *StreamUpdater) Push(ctx context.Context, htmlText string, kb *InlineKey
 		return
 	}
 
-	minGap := 1200 * time.Millisecond
-	if s.useDraft {
-		minGap = 350 * time.Millisecond
+	minGap := s.minGapEdit
+	if minGap <= 0 {
+		minGap = 1200 * time.Millisecond
 	}
-	if time.Since(s.lastSent) < minGap {
+	if s.useDraft {
+		if s.minGapDraft > 0 {
+			minGap = s.minGapDraft
+		} else {
+			minGap = 350 * time.Millisecond
+		}
+	}
+	if rem := minGap - time.Since(s.lastSent); rem > 0 {
+		s.pendingText = htmlText
+		s.pendingKB = kb
+		s.hasPending = true
+		if s.flushTimer == nil {
+			flushCtx := ctx
+			s.flushTimer = time.AfterFunc(rem, func() {
+				s.flushPending(flushCtx)
+			})
+		}
 		return
 	}
 
+	s.hasPending = false
+	s.pendingText, s.pendingKB = "", nil
+	if s.flushTimer != nil {
+		s.flushTimer.Stop()
+		s.flushTimer = nil
+	}
+	s.sendLocked(ctx, htmlText, kb)
+}
+
+func (s *StreamUpdater) flushPending(parentCtx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushTimer = nil
+	if s.finalized || !s.hasPending || parentCtx.Err() != nil {
+		s.hasPending = false
+		s.pendingText, s.pendingKB = "", nil
+		return
+	}
+	text, kb := s.pendingText, s.pendingKB
+	s.pendingText, s.pendingKB = "", nil
+	s.hasPending = false
+	reqCtx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+	defer cancel()
+	s.sendLocked(reqCtx, text, kb)
+}
+
+func (s *StreamUpdater) sendLocked(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup) {
 	if s.useDraft {
 		err := s.client.SendMessageDraft(ctx, SendMessageDraftReq{
 			ChatID:          s.chatID,
@@ -581,6 +639,12 @@ func (s *StreamUpdater) Finalize(ctx context.Context, htmlText string, kb *Inlin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.finalized = true
+	s.hasPending = false
+	s.pendingText, s.pendingKB = "", nil
+	if s.flushTimer != nil {
+		s.flushTimer.Stop()
+		s.flushTimer = nil
+	}
 
 	if s.msgID == 0 {
 		msg, err := s.client.SendMessage(ctx, SendMessageReq{

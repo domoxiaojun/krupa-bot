@@ -23,14 +23,14 @@ a=$2; op=$3; shift 3
 cd "$COLAB_WORKDIR"
 gpu="$FIXTURE_CLOUD/$a.gpu"
 case "$op" in
- sessions) if [[ -f "$gpu" ]]; then echo "[$(cat "$gpu")] ep-$a | Hardware: G4"; else echo '[colab] No active sessions found on server.'; fi ;;
+ sessions) if [[ -n "${FIXTURE_EXEC_LOG:-}" ]]; then echo "sessions" >>"$FIXTURE_EXEC_LOG"; fi; if [[ -f "$gpu" ]]; then echo "[$(cat "$gpu")] ep-$a | Hardware: G4"; else echo '[colab] No active sessions found on server.'; fi ;;
  new) [[ "$2" == "$COLAB_SESSION" ]] || exit 2
     if [[ -n "${FIXTURE_ALLOC_SLEEP:-}" ]]; then /bin/sleep "$FIXTURE_ALLOC_SLEEP"; fi
     if [[ ! -f attempted ]]; then touch attempted; echo '[colab] Backend returned HTTP 503' >&2; exit 1; fi
     echo "$2" >"$gpu" ;;
  stop) [[ "$2" == "$(cat "$gpu")" ]] || exit 2; rm "$gpu" ;;
  upload) echo "$4" >>uploads; if [[ "${4##*/}" == .env ]]; then sed -n 's/^BOOT_NONCE=//p' "$3" > nonce; fi ;;
- exec) code=$(cat);if [[ "$code" == *"print('STAGED_NONCE'"* ]]; then echo "BOOT_READY_NONCE $(cat nonce)"; fi ;;
+ exec) code=$(cat); if [[ -n "${FIXTURE_EXEC_LOG:-}" ]]; then echo "exec" >>"$FIXTURE_EXEC_LOG"; fi; if [[ "$code" == *"print('STAGED_NONCE'"* ]]; then echo "BOOT_READY_NONCE $(cat nonce)"; elif [[ "$code" == *'"status": "online"'* ]]; then echo '{"ok":true,"status":"online","host":{"model_files":[{"name":"a.basalt","bytes":100},{"name":"b.basalt","bytes":50}]}}'; elif [[ "$code" == *"受保护保留权重"* ]]; then echo '受保护保留权重: ["a.basalt"]'; fi ;;
  usage) : ;;
  *) exit 3 ;;
 esac
@@ -124,4 +124,11 @@ mkdir "$COLAB_WORKDIR"; echo fixture >"$COLAB_WORKDIR/cf-tunnel.token"; touch "$
 if FIXTURE_ALLOC_SLEEP=4 COLAB_ALLOC_MAX_WALL_SEC=1 "$scripts/start_g4.sh" >"$fixture/late.log" 2>&1; then exit 1; fi
 [[ ! -e "$FIXTURE_CLOUD/late.gpu" ]]
 grep -q 'could not allocate G4' "$fixture/late.log"
+export COLAB_WORKDIR="$fixture/acc1" COLAB_ACCOUNT=acc1 COLAB_SESSION=g4_acc1 FIXTURE_EXEC_LOG="$fixture/hw_calls.log"
+hw_json="$("$scripts/ctl_g4.sh" hw --json --skip-preflight acc1 g4_acc1)"
+grep -q '"status": "online"' <<<"$hw_json"
+! grep -qx 'sessions' "$fixture/hw_calls.log"
+prune_out="$("$scripts/ctl_g4.sh" prune-models --dry-run acc1 g4_acc1)"
+grep -q '受保护保留权重' <<<"$prune_out"
+unset FIXTURE_EXEC_LOG
 echo 'CF/NVFP4 and SSH/MXFP8 deployed concurrently; restart, targeted stop and foreign-session protection passed.'

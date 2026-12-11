@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ type Fleet struct {
 	mu         sync.RWMutex
 	ctx        context.Context
 	root       *Bot
+	acctCache  *colab.AccountProbeCache
 	bots       map[string]*Bot
 	cancels    map[string]context.CancelFunc
 	selections map[int64]string
@@ -31,7 +33,11 @@ type Fleet struct {
 
 // EnableFleet adopts the existing workdir and restores separately stored instances.
 func (b *Bot) EnableFleet(ctx context.Context) error {
-	f := &Fleet{ctx: ctx, root: b, bots: map[string]*Bot{}, cancels: map[string]context.CancelFunc{}, selections: map[int64]string{}, setups: make(map[cardActor]instanceSetup)}
+	cache := colab.NewAccountProbeCache(45 * time.Second)
+	if b.mgr != nil {
+		b.mgr.SetAccountProbeCache(cache)
+	}
+	f := &Fleet{ctx: ctx, root: b, acctCache: cache, bots: map[string]*Bot{}, cancels: map[string]context.CancelFunc{}, selections: map[int64]string{}, setups: make(map[cardActor]instanceSetup)}
 	mainCfg, err := b.cfg.Bind(config.Instance{Name: "main", Account: b.state.Snapshot().ActiveAccount})
 	if err != nil {
 		return err
@@ -93,8 +99,15 @@ func (b *Bot) EnableFleet(ctx context.Context) error {
 }
 
 func (f *Fleet) attach(name string, cfg *config.Config, st *config.BotState) *Bot {
-	child := New(cfg, st, f.root.tg.Scoped(name), colab.NewManager(cfg, st))
+	mgr := colab.NewManager(cfg, st)
+	if f.acctCache != nil {
+		mgr.SetAccountProbeCache(f.acctCache)
+	}
+	child := New(cfg, st, f.root.tg.Scoped(name), mgr)
 	child.inputs = f.root.inputs
+	if f.root.cards != nil {
+		child.cards = f.root.cards
+	}
 	child.updateSettings = func(update func(*config.BotStateData)) error {
 		f.mu.RLock()
 		defer f.mu.RUnlock()
@@ -215,6 +228,9 @@ func (f *Fleet) get(name string) *Bot {
 }
 
 func (f *Fleet) invalidateAllSnapshots() {
+	if f.acctCache != nil {
+		f.acctCache.Invalidate()
+	}
 	if f.root != nil && f.root.mgr != nil {
 		f.root.mgr.InvalidateSnapshotCache()
 	}
@@ -254,7 +270,13 @@ func (b *Bot) DrainInstances(ctx context.Context) error {
 	}
 	wg.Wait()
 	close(errs)
-	return <-errs
+	var all []error
+	for err := range errs {
+		if err != nil {
+			all = append(all, err)
+		}
+	}
+	return errors.Join(all...)
 }
 
 func (f *Fleet) selectInstance(uid int64, name string) bool {
@@ -281,14 +303,7 @@ func (f *Fleet) selected(uid int64) *Bot {
 	return nil
 }
 
-func (f *Fleet) gatherAccountEntries(ctx context.Context, forceRefresh bool) []GlobalAccountEntry {
-	probeTimeout := 8 * time.Second
-	if forceRefresh {
-		probeTimeout = 15 * time.Second
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-
+func (f *Fleet) buildAccountEntries(probed []colab.AccountUsage) []GlobalAccountEntry {
 	boundByAcc := make(map[string]FleetInstanceSummary)
 	for _, n := range f.list() {
 		if b := f.get(n); b != nil {
@@ -299,12 +314,6 @@ func (f *Fleet) gatherAccountEntries(ctx context.Context, forceRefresh bool) []G
 				State:  st,
 			}
 		}
-	}
-
-	var probed []colab.AccountUsage
-	if f.root != nil && f.root.mgr != nil {
-		snap := f.root.mgr.CollectSnapshotCached(probeCtx, forceRefresh)
-		probed = snap.Accounts
 	}
 
 	entries := make([]GlobalAccountEntry, 0, len(probed))
@@ -335,6 +344,33 @@ func (f *Fleet) gatherAccountEntries(ctx context.Context, forceRefresh bool) []G
 	return entries
 }
 
+func (f *Fleet) gatherAccountEntries(ctx context.Context, forceRefresh bool) []GlobalAccountEntry {
+	probeTimeout := 8 * time.Second
+	if forceRefresh {
+		probeTimeout = 15 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	var probed []colab.AccountUsage
+	if f.root != nil && f.root.mgr != nil {
+		probed, _ = f.root.mgr.ProbeAccounts(probeCtx, forceRefresh)
+	}
+	return f.buildAccountEntries(probed)
+}
+
+func (f *Fleet) gatherAccountEntriesSWR(ctx context.Context) ([]GlobalAccountEntry, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	var probed []colab.AccountUsage
+	var stale bool
+	if f.root != nil && f.root.mgr != nil {
+		probed, stale = f.root.mgr.ProbeAccountsSWR(probeCtx)
+	}
+	return f.buildAccountEntries(probed), stale
+}
+
 func (f *Fleet) now() time.Time {
 	if f != nil && f.root != nil && f.root.cfg != nil && f.root.cfg.Location != nil {
 		return time.Now().In(f.root.cfg.Location)
@@ -355,11 +391,13 @@ func (f *Fleet) card(ctx context.Context, page int, forceRefresh bool) (string, 
 	var poolAccounts []colab.AccountUsage
 	var wg sync.WaitGroup
 
+	// Register pool singleflight before launching instance probes so colab_probe.py executes at most once.
 	if f.root != nil && f.root.mgr != nil {
+		waitPool := f.root.mgr.StartAccountPoolProbe(probeCtx, forceRefresh)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			poolAccounts = f.root.mgr.CollectSnapshotCached(probeCtx, forceRefresh).Accounts
+			poolAccounts, _ = waitPool(probeCtx)
 		}()
 	}
 
@@ -392,9 +430,73 @@ func (f *Fleet) card(ctx context.Context, page int, forceRefresh bool) (string, 
 	return RenderFleetCard(items, poolAccounts, page, botMode, f.now())
 }
 
+func (f *Fleet) cardSWR(ctx context.Context, page int) (string, *tgapi.InlineKeyboardMarkup, bool) {
+	names := f.list()
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	items := make([]FleetInstanceSummary, 0, len(names))
+	var poolAccounts []colab.AccountUsage
+	var poolStale bool
+	instStale := make([]bool, len(names))
+	var wg sync.WaitGroup
+
+	if f.root != nil && f.root.mgr != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			poolAccounts, poolStale = f.root.mgr.ProbeAccountsSWR(probeCtx)
+		}()
+	}
+
+	for _, name := range names {
+		inst := f.get(name)
+		if inst == nil {
+			continue
+		}
+		idx := len(items)
+		items = append(items, FleetInstanceSummary{
+			Name:   name,
+			Config: inst.cfg,
+			State:  inst.state.Snapshot(),
+		})
+		if inst.mgr != nil {
+			wg.Add(1)
+			go func(pos int, mgr *colab.Manager) {
+				defer wg.Done()
+				snap, st := mgr.CollectSnapshotSWR(probeCtx)
+				items[pos].Snap = snap
+				items[pos].HasSnap = true
+				instStale[pos] = st
+			}(idx, inst.mgr)
+		}
+	}
+	wg.Wait()
+
+	stale := poolStale
+	for _, s := range instStale {
+		if s {
+			stale = true
+			break
+		}
+	}
+	botMode := "polling"
+	if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
+		botMode = f.root.cfg.TGMode
+	}
+	body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
+	return body, kb, stale
+}
+
 func (f *Fleet) accountsCard(ctx context.Context, page int, forceRefresh bool) (string, *tgapi.InlineKeyboardMarkup) {
 	entries := f.gatherAccountEntries(ctx, forceRefresh)
 	return RenderGlobalAccountsCard(entries, page, f.now())
+}
+
+func (f *Fleet) accountsCardSWR(ctx context.Context, page int) (string, *tgapi.InlineKeyboardMarkup, bool) {
+	entries, stale := f.gatherAccountEntriesSWR(ctx)
+	body, kb := RenderGlobalAccountsCard(entries, page, f.now())
+	return body, kb, stale
 }
 
 func (f *Fleet) searchAccounts(ctx context.Context, query string) (string, *tgapi.InlineKeyboardMarkup) {
@@ -434,6 +536,17 @@ func (f *Fleet) accountDetailCard(ctx context.Context, acc string, forceRefresh 
 		}
 	}
 	return "当前账号池中未找到该账号，请刷新列表。", &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{{Text: "返回账号池", CallbackData: "fleet:accounts"}}}}
+}
+
+func (f *Fleet) accountDetailCardSWR(ctx context.Context, acc string) (string, *tgapi.InlineKeyboardMarkup, bool) {
+	entries, stale := f.gatherAccountEntriesSWR(ctx)
+	for _, e := range entries {
+		if strings.EqualFold(e.Usage.Account, acc) {
+			body, kb := RenderAccountDetailCard(e, f.now())
+			return body, kb, stale
+		}
+	}
+	return "当前账号池中未找到该账号，请刷新列表。", &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{{Text: "返回账号池", CallbackData: "fleet:accounts"}}}}, stale
 }
 
 func nextAutoAccountAlias(entries []GlobalAccountEntry) string {
@@ -522,7 +635,16 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		if !f.root.IsAllowed(cq.From.ID) || cq.Message == nil {
 			return false
 		}
-		data := cq.Data
+		data, matched, ok := resolveAccountCallback(
+			cq.Data,
+			f.root.cfg.EffectiveDeployment().KeepalivePeers,
+			"fleet:acc:", "fleet:check:", "fleet:bind:", "fleet:note:", "fleet:clear_note:",
+		)
+		if matched && !ok {
+			_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "账号已变更，请刷新列表", false)
+			return true
+		}
+
 		if strings.HasPrefix(data, "i:") {
 			name, action, ok := strings.Cut(data[2:], ":")
 			target := f.get(name)
@@ -538,53 +660,78 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			}
 		}
 
-		for _, prefix := range []string{"fleet:acc:", "fleet:check:", "fleet:bind:", "fleet:note:", "fleet:clear_note:"} {
-			if !strings.HasPrefix(data, prefix+"~") {
-				continue
-			}
-			resolved := false
-			for _, acc := range f.root.cfg.EffectiveDeployment().KeepalivePeers {
-				if config.AccountCallback(prefix, acc) == data {
-					data = prefix + acc
-					resolved = true
-					break
-				}
-			}
-			if !resolved {
-				_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "账号已变更，请刷新列表", false)
-				return true
+		chatID := cq.Message.Chat.ID
+		msgID := cq.Message.MessageID
+		seq := f.root.nextCardSeq(chatID, msgID)
+		answered := false
+		ackEarly := func(toast string) {
+			if !answered {
+				answered = true
+				_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
 			}
 		}
 
 		var body string
 		var kb *tgapi.InlineKeyboardMarkup
+		var stale bool
+		var swrFetch func(context.Context) (string, *tgapi.InlineKeyboardMarkup)
 		toast := ""
 		switch {
 		case strings.HasPrefix(data, "fleet:use:"):
 			name := strings.TrimPrefix(data, "fleet:use:")
 			if f.selectInstance(cq.From.ID, name) {
-				body, kb = f.panel(ctx, name)
+				body, kb, stale = f.panelSWR(ctx, name)
 				toast = "已切换至实例 " + name
+				if stale {
+					swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+						return f.panel(bgCtx, name)
+					}
+				}
 			} else {
-				body, kb = f.card(ctx, 0, false)
+				body, kb, stale = f.cardSWR(ctx, 0)
+				if stale {
+					swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+						return f.card(bgCtx, 0, true)
+					}
+				}
 			}
 		case data == "fleet:refresh":
+			ackEarly("正在刷新实例状态...")
 			body, kb = f.card(ctx, 0, true)
-			toast = "已刷新实例状态"
 		case data == "fleet:accounts":
-			body, kb = f.accountsCard(ctx, 0, false)
+			body, kb, stale = f.accountsCardSWR(ctx, 0)
+			if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.accountsCard(bgCtx, 0, true)
+				}
+			}
 		case data == "fleet:accounts:refresh":
+			ackEarly("正在刷新账号配额...")
 			body, kb = f.accountsCard(ctx, 0, true)
-			toast = "已刷新账号配额"
 		case strings.HasPrefix(data, "page:pool:") || strings.HasPrefix(data, "refresh:pool:"):
 			parts := strings.Split(data, ":")
 			if len(parts) != 4 {
 				return true
 			}
 			page, _ := strconv.Atoi(parts[3])
-			body, kb = renderAccountPool(f.gatherAccountEntries(ctx, parts[0] == "refresh"), page, parts[2], f.now())
+			if parts[0] == "refresh" {
+				ackEarly("正在刷新账号池...")
+				body, kb = renderAccountPool(f.gatherAccountEntries(ctx, true), page, parts[2], f.now())
+			} else {
+				entries, st := f.gatherAccountEntriesSWR(ctx)
+				body, kb = renderAccountPool(entries, page, parts[2], f.now())
+				stale = st
+				if stale {
+					filter := parts[2]
+					swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+						return renderAccountPool(f.gatherAccountEntries(bgCtx, true), page, filter, f.now())
+					}
+				}
+			}
 		case strings.HasPrefix(data, "fleet:check:"):
-			body, kb = f.accountDetailCard(ctx, strings.TrimPrefix(data, "fleet:check:"), true)
+			acc := strings.TrimPrefix(data, "fleet:check:")
+			ackEarly("正在刷新账号状态...")
+			body, kb = f.accountDetailCard(ctx, acc, true)
 		case strings.HasPrefix(data, "fleet:bind:"):
 			f.startInstanceSetup(ctx, cq, strings.TrimPrefix(data, "fleet:bind:"))
 			return true
@@ -604,10 +751,20 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			body, kb = f.saveAccountNote(strings.TrimPrefix(data, "fleet:clear_note:"), "-")
 		case strings.HasPrefix(data, "page:fleet_accounts:"):
 			page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:fleet_accounts:"))
-			body, kb = f.accountsCard(ctx, page, false)
+			body, kb, stale = f.accountsCardSWR(ctx, page)
+			if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.accountsCard(bgCtx, page, true)
+				}
+			}
 		case strings.HasPrefix(data, "fleet:acc:"):
 			acc := strings.TrimPrefix(data, "fleet:acc:")
-			body, kb = f.accountDetailCard(ctx, acc, false)
+			body, kb, stale = f.accountDetailCardSWR(ctx, acc)
+			if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.accountDetailCard(bgCtx, acc, true)
+				}
+			}
 		case data == "fleet:add_account":
 			body, kb = f.addAccountCard(ctx)
 		case data == "fleet:add" || strings.HasPrefix(data, "page:add_instance:"):
@@ -615,19 +772,26 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			body, kb = f.addGuideCard(ctx, page)
 		case strings.HasPrefix(data, "page:instances:"):
 			page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:instances:"))
-			body, kb = f.card(ctx, page, false)
+			body, kb, stale = f.cardSWR(ctx, page)
+			if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.card(bgCtx, page, true)
+				}
+			}
 		case data == "act:cancel_login" || strings.HasPrefix(data, "cancel:login:") || strings.HasPrefix(data, "acc:login:"):
 			return false
 		default:
-			body, kb = f.card(ctx, 0, false)
+			body, kb, stale = f.cardSWR(ctx, 0)
+			if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.card(bgCtx, 0, true)
+				}
+			}
 		}
-		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
-		_ = f.root.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
-			ChatID:      cq.Message.Chat.ID,
-			MessageID:   cq.Message.MessageID,
-			Text:        body,
-			ReplyMarkup: kb,
-		})
+		f.root.ackAndEditCard(ctx, cq, answered, toast, body, kb)
+		if swrFetch != nil {
+			f.root.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, swrFetch)
+		}
 		return true
 	}
 
@@ -777,11 +941,30 @@ func (f *Fleet) panel(ctx context.Context, name string) (string, *tgapi.InlineKe
 	if b == nil {
 		return f.card(ctx, 0, false)
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	snap := b.mgr.CollectSnapshotCached(probeCtx, false)
+	if snap.Hardware == nil {
+		b.mgr.PrefetchHardwareAsync(ctx)
+	}
 	body, kb := RenderHomeCard(snap, b.state.Snapshot())
 	return b.tg.ScopeText(body), b.tg.ScopeMarkup(kb)
+}
+
+func (f *Fleet) panelSWR(ctx context.Context, name string) (string, *tgapi.InlineKeyboardMarkup, bool) {
+	b := f.get(name)
+	if b == nil {
+		body, kb, stale := f.cardSWR(ctx, 0)
+		return body, kb, stale
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	snap, stale := b.mgr.CollectSnapshotSWR(probeCtx)
+	if snap.Hardware == nil {
+		b.mgr.PrefetchHardwareAsync(ctx)
+	}
+	body, kb := RenderHomeCard(snap, b.state.Snapshot())
+	return b.tg.ScopeText(body), b.tg.ScopeMarkup(kb), stale
 }
 
 func (b *Bot) HasFleet() bool { return b.fleet != nil }
@@ -789,4 +972,38 @@ func (b *Bot) HasFleet() bool { return b.fleet != nil }
 func (b *Bot) BroadcastDirectory(ctx context.Context) {
 	body, kb := b.fleet.card(ctx, 0, false)
 	b.Broadcast(ctx, body, kb)
+}
+
+// WarmupCaches primes the shared account pool, per-instance snapshots, and active hardware cache asynchronously.
+func (b *Bot) WarmupCaches(ctx context.Context) {
+	if b == nil || b.fleet == nil {
+		return
+	}
+	warmCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	f := b.fleet
+	var wg sync.WaitGroup
+	if f.root != nil && f.root.mgr != nil {
+		waitPool := f.root.mgr.StartAccountPoolProbe(warmCtx, false)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = waitPool(warmCtx)
+		}()
+	}
+	for _, name := range f.list() {
+		inst := f.get(name)
+		if inst == nil || inst.mgr == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(m *colab.Manager) {
+			defer wg.Done()
+			snap := m.CollectSnapshotCached(warmCtx, false)
+			if snap.HealthOK || snap.ModelsOK {
+				m.PrefetchHardwareAsync(ctx)
+			}
+		}(inst.mgr)
+	}
+	wg.Wait()
 }

@@ -148,6 +148,45 @@ esac
 	}
 }
 
+func TestManualSSHPortInputRejectsConflictEarly(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TUNNEL_MODE", "ssh")
+	t.Setenv("SSH_TUNNEL_HOST", "vps.example.invalid")
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2 acc3")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+	cli := `#!/bin/sh
+case "${3:-}" in
+  usage) printf 'Available compute units: 1200.0\nUsage rate: 0.00/h\n' ;;
+  sessions) printf '[colab] No active sessions found on server.\n' ;;
+  '') exit 0 ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "colab"), []byte(cli), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, cards := settingsFixture(t, dir)
+	if err := f.add([]string{"beta", "acc2", "unbound-mxfp8", "ssh:18095"}); err != nil {
+		t.Fatal(err)
+	}
+	cards.click(10, 7, "fleet:add")
+	cards.click(10, 7, cards.button("选择 acc3"))
+	cards.click(10, 7, cards.buttonContaining("Unbound-v1.2-MXFP8"))
+	cards.click(10, 7, cards.button("反向 SSH"))
+	cards.click(10, 7, cards.button("输入端口"))
+	promptID := cards.replyPrompt()
+	// Port 18095 is already used by beta: manual input must be rejected immediately before review stage.
+	cards.reply(10, 7, promptID, "18095")
+	f.setupMu.Lock()
+	draft := f.setups[cardActor{chat: -1, thread: 7, user: 10}]
+	f.setupMu.Unlock()
+	if draft.port != "" {
+		t.Fatalf("expected conflicting manual port 18095 to be rejected, got port=%q", draft.port)
+	}
+}
+
 type settingsCardsFixture struct {
 	t      *testing.T
 	root   *Bot

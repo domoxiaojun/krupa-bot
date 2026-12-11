@@ -518,3 +518,129 @@ func TestForegroundTasksAllowKeepaliveExceptDuringReleaseAndAllocation(t *testin
 		}
 	}
 }
+
+func TestRedactSecretsRingLogAndSharedAccountCache(t *testing.T) {
+	// 1. RedactSecrets keeps -basalt HF repo names while redacting BOT_API_KEY and TG_WEBHOOK_SECRET.
+	cfg := &config.Config{
+		WorkDir:         t.TempDir(),
+		APIKey:          "bot-api-secret-xyz",
+		TGWebhookSecret: "wh-secret-token-xyz",
+		Location:        time.UTC,
+	}
+	mgr := NewManager(cfg, config.DefaultState(cfg.WorkDir))
+	raw := "repo=geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt api=bot-api-secret-xyz wh=wh-secret-token-xyz tok=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEF"
+	redacted := mgr.redact(raw)
+	if !strings.Contains(redacted, "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt") {
+		t.Fatalf("HF repo with -basalt suffix was wrongly redacted: %q", redacted)
+	}
+	for _, secret := range []string{"bot-api-secret-xyz", "wh-secret-token-xyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEF"} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("secret %q leaked after redact: %q", secret, redacted)
+		}
+	}
+
+	// 2. Circular RingLog retains only max latest lines in chronological order.
+	rl := NewRingLog(3)
+	for _, line := range []string{"L1", "L2", "L3", "L4", "L5"} {
+		rl.Append(line)
+	}
+	if got := strings.Join(rl.Tail(10), ","); got != "L3,L4,L5" {
+		t.Fatalf("RingLog.Tail(10) = %q, want L3,L4,L5", got)
+	}
+	if got := strings.Join(rl.Tail(2), ","); got != "L4,L5" {
+		t.Fatalf("RingLog.Tail(2) = %q, want L4,L5", got)
+	}
+
+	// 3. Shared AccountProbeCache coalesces superset flights and derives per-session ActiveG4.
+	cache := NewAccountProbeCache(30 * time.Second)
+	var runs atomic.Int32
+	execPool := func() (bool, []AccountUsage, bool) {
+		runs.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		return true, []AccountUsage{
+			{
+				Account:     "acc1",
+				AuthState:   "ok",
+				AnyActiveG4: true,
+				SessionsRaw: "[g4_main] ep1 | Hardware: G4\n[g4_beta] ep2 | Hardware: CPU",
+				Sessions:    []string{"g4_main (G4)", "g4_beta (CPU)"},
+			},
+			{
+				Account:     "acc2",
+				AuthState:   "ok",
+				SessionsRaw: "No active sessions",
+			},
+		}, true
+	}
+
+	var wg sync.WaitGroup
+	wPool := cache.StartFlight([]string{"acc1", "acc2"}, "g4_main", true, execPool)
+	wBeta := cache.StartFlight([]string{"acc1"}, "g4_beta", true, execPool)
+	wMain := cache.StartFlight([]string{"acc1"}, "g4_main", false, execPool)
+
+	var poolRes, betaRes, mainRes []AccountUsage
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_, poolRes, _ = wPool(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		_, betaRes, _ = wBeta(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		_, mainRes, _ = wMain(context.Background())
+	}()
+	wg.Wait()
+
+	if runs.Load() != 1 {
+		t.Fatalf("expected superset flight coalescing into 1 probe run, got %d", runs.Load())
+	}
+	if len(poolRes) != 2 || len(betaRes) != 1 || len(mainRes) != 1 {
+		t.Fatalf("unexpected account counts: pool=%d beta=%d main=%d", len(poolRes), len(betaRes), len(mainRes))
+	}
+	if !mainRes[0].ActiveG4 || betaRes[0].ActiveG4 {
+		t.Fatalf("per-session ActiveG4 isolation failed: main=%v beta=%v", mainRes[0].ActiveG4, betaRes[0].ActiveG4)
+	}
+}
+
+func TestQuickSnapshotAndSWRDecoupledFromHardware(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("PATH", tmp)
+	t.Setenv("BASALT_DRAFTER", "mtp")
+	t.Setenv("BASALT_MAX_RUNNING", "4")
+	t.Setenv("BASALT_CONV_CACHE_MIB", "16384")
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC, TZ: "UTC"}
+	st, err := config.LoadState(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, st)
+	mgr.snapTTL = 20 * time.Millisecond
+
+	var calls atomic.Int32
+	mgr.collectFn = func(context.Context) Snapshot {
+		calls.Add(1)
+		return Snapshot{CollectedAt: time.Now(), HealthOK: true, ModelsOK: true}
+	}
+
+	// QuickSnapshot works with zero network probes and overlays dynamic engine features.
+	q0 := mgr.QuickSnapshot()
+	if !strings.Contains(q0.EngineFeatures, "mtp") || !strings.Contains(q0.EngineFeatures, "max-running 4") || !strings.Contains(q0.EngineFeatures, "16G 会话缓存") {
+		t.Fatalf("QuickSnapshot missing live EngineFeatures: %q", q0.EngineFeatures)
+	}
+
+	// Cold SWR populates cache synchronously.
+	s1, stale1 := mgr.CollectSnapshotSWR(context.Background())
+	if stale1 || !s1.HealthOK || calls.Load() != 1 {
+		t.Fatalf("cold SWR unexpected: stale=%v ok=%v calls=%d", stale1, s1.HealthOK, calls.Load())
+	}
+
+	// Wait past TTL: SWR returns stale=true immediately without calling collectFn.
+	time.Sleep(35 * time.Millisecond)
+	s2, stale2 := mgr.CollectSnapshotSWR(context.Background())
+	if !stale2 || !s2.HealthOK || calls.Load() != 1 {
+		t.Fatalf("stale SWR unexpected: stale=%v ok=%v calls=%d", stale2, s2.HealthOK, calls.Load())
+	}
+}

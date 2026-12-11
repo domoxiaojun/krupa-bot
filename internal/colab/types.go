@@ -1,0 +1,606 @@
+package colab
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"colab-g4-tgbot/internal/config"
+)
+
+var (
+	reToken       = regexp.MustCompile(`[A-Za-z0-9_=-]{36,}`)
+	reBearer      = regexp.MustCompile(`(?i)(bearer\s+)[^\s"']+`)
+	reURL         = regexp.MustCompile(`https://[^\s<>"']+`)
+	reCCUBalance  = regexp.MustCompile(`(?i)(?:available\s+compute\s+units|balance|ccu|remaining)\D{0,20}([0-9]+(?:\.[0-9]+)?)`)
+	reCCURate     = regexp.MustCompile(`(?i)(?:consumption\s+rate|burn\s+rate|rate)\D{0,20}([0-9]+(?:\.[0-9]+)?)\s*/\s*h`)
+	rePlainNumber = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s*(?:CCU|units)\b`)
+)
+
+// RedactSecrets masks bearer tokens and long credential-like strings while preserving .basalt model stems and repos.
+func RedactSecrets(s string, extraSecrets ...string) string {
+	out := s
+	for _, sec := range extraSecrets {
+		if len(sec) >= 6 {
+			out = strings.ReplaceAll(out, sec, "<redacted>")
+		}
+	}
+	out = reBearer.ReplaceAllString(out, "${1}<redacted>")
+	locs := reToken.FindAllStringIndex(out, -1)
+	if len(locs) == 0 {
+		return out
+	}
+	var b strings.Builder
+	b.Grow(len(out))
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		if start < last {
+			continue
+		}
+		segLow := strings.ToLower(out[start:end])
+		if strings.HasPrefix(strings.ToLower(out[end:]), ".basalt") ||
+			strings.HasSuffix(segLow, "-basalt") ||
+			strings.HasSuffix(segLow, "_basalt") {
+			continue
+		}
+		b.WriteString(out[last:start])
+		b.WriteString("<redacted>")
+		last = end
+	}
+	b.WriteString(out[last:])
+	return b.String()
+}
+
+func (r *Manager) redact(s string) string {
+	var basaltKey, apiKey, webhookSecret string
+	if r != nil && r.cfg != nil {
+		eff := r.cfg.EffectiveDeployment()
+		basaltKey = eff.BasaltKey
+		apiKey = r.cfg.APIKey
+		webhookSecret = r.cfg.TGWebhookSecret
+	}
+	return RedactSecrets(
+		s,
+		basaltKey,
+		apiKey,
+		webhookSecret,
+		os.Getenv("TG_BOT_TOKEN"),
+		os.Getenv("HF_TOKEN"),
+		os.Getenv("BOT_API_KEY"),
+		os.Getenv("TG_WEBHOOK_SECRET"),
+	)
+}
+
+// RingLog stores the latest N lines in a fixed-capacity circular buffer across goroutines.
+type RingLog struct {
+	mu    sync.Mutex
+	max   int
+	buf   []string
+	head  int
+	count int
+}
+
+// NewRingLog creates a circular ring buffer retaining up to maxLines lines.
+func NewRingLog(maxLines int) *RingLog {
+	if maxLines <= 0 {
+		maxLines = 200
+	}
+	return &RingLog{
+		max: maxLines,
+		buf: make([]string, maxLines),
+	}
+}
+
+// Append adds a line, overwriting the oldest entry when full without reallocating.
+func (r *RingLog) Append(line string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.max <= 0 {
+		return
+	}
+	if len(r.buf) != r.max {
+		r.buf = make([]string, r.max)
+		r.head = 0
+		r.count = 0
+	}
+	r.buf[r.head] = line
+	r.head = (r.head + 1) % r.max
+	if r.count < r.max {
+		r.count++
+	}
+}
+
+// Tail returns up to n most recent lines in chronological order.
+func (r *RingLog) Tail(n int) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.count == 0 || r.max <= 0 {
+		return nil
+	}
+	want := r.count
+	if n > 0 && n < want {
+		want = n
+	}
+	out := make([]string, want)
+	start := (r.head - want + r.max) % r.max
+	for i := 0; i < want; i++ {
+		out[i] = r.buf[(start+i)%r.max]
+	}
+	return out
+}
+
+// TaskStatus describes the current or last heavy operation.
+type TaskStatus struct {
+	Running     bool
+	Name        string
+	StartedAt   time.Time
+	FinishedAt  time.Time
+	LastErr     string
+	RecentLines []string
+}
+
+// BenchLevel captures metrics for one concurrency tier in bench_agent.py.
+type BenchLevel struct {
+	Concurrency int
+	OK, Total   int
+	TPS         float64
+}
+
+// BenchSummary holds condensed metrics extracted from WORKDIR/logs/bench_quick.json.
+type BenchSummary struct {
+	Levels                                  []BenchLevel
+	ContextTokens                           int
+	FailedChecks                            []string
+	BurstTotal, BurstErrors, IsolationLeaks int
+	Tag                                     string
+	Model                                   string
+	TimestampUTC                            string
+	QualityPassed                           int
+	QualityTotal                            int
+	GatePassed                              bool
+	HasQuality                              bool
+	ColdTTFTMS                              float64
+	WarmTTFTMS                              float64
+	WarmDecodeTPS                           float64
+	HasPrefix                               bool
+	TrajectoryAvgTTFT                       float64
+	HasTrajectory                           bool
+	BurstPeakTPS                            float64
+	MTPMeanTokens                           float64
+	HasMTP                                  bool
+	HasBurst                                bool
+}
+
+// KeepaliveResult captures one run of scripts/keepalive_3layer.py.
+type KeepaliveResult struct {
+	OK         bool      `json:"ok"`
+	Status     string    `json:"status,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	Account    string    `json:"account,omitempty"`
+	Session    string    `json:"session,omitempty"`
+	Token      string    `json:"token,omitempty"`
+	TFE        string    `json:"tfe,omitempty"`
+	Kernel     string    `json:"kernel,omitempty"`
+	Health     string    `json:"health,omitempty"`
+	Partial    bool      `json:"partial,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	ExitCode   int       `json:"-"`
+	RunMS      int64     `json:"-"`
+	WallGapSec int64     `json:"-"`
+	Timestamp  time.Time `json:"-"`
+}
+
+// EnvStatus captures local/container runtime readiness and deployment prerequisites.
+type EnvStatus struct {
+	InDocker            bool
+	RuntimeLabel        string
+	BotMode             string
+	BotUptime           time.Duration
+	ColabCLIPath        string
+	HasColabExt         bool
+	ColabExtCheckFailed bool `json:",omitempty"`
+	TunnelMode          string
+	HasTunnelToken      bool
+	HasBasaltKey        bool
+	HasHFToken          bool
+	ManualStopLocked    bool
+	WorkEnvExists       bool
+}
+
+// AccountUsage summarizes colab usage & active sessions for one account.
+type AccountUsage struct {
+	Account      string
+	Email        string
+	Note         string
+	Registered   bool
+	AuthProvider string
+	AuthStorage  string
+	DriveLabel   string
+	Sessions     []string
+	AuthState    string
+	AuthNote     string
+	Balance      float64
+	HasBalance   bool
+	RatePerHr    float64
+	HasRate      bool
+	ActiveG4     bool
+	AnyActiveG4  bool
+	ActiveHW     string
+	UsageRaw     string
+	SessionsRaw  string
+}
+
+// GPUInfo holds remote NVIDIA GPU telemetry parsed from ctl_g4.sh hw --json.
+type GPUInfo struct {
+	Name          string  `json:"name"`
+	DriverVersion string  `json:"driver_version,omitempty"`
+	CUDAVersion   string  `json:"cuda_version,omitempty"`
+	MemUsedMiB    int     `json:"mem_used_mib"`
+	MemTotalMiB   int     `json:"mem_total_mib"`
+	MemFreeMiB    int     `json:"mem_free_mib"`
+	TempC         int     `json:"temp_c"`
+	PState        string  `json:"pstate"`
+	UtilGPUPct    int     `json:"util_gpu_pct"`
+	UtilMemPct    int     `json:"util_mem_pct"`
+	PowerW        float64 `json:"power_w"`
+	PowerLimitW   float64 `json:"power_limit_w"`
+	ClockSMMHz    int     `json:"clock_sm_mhz,omitempty"`
+	ClockMemMHz   int     `json:"clock_mem_mhz,omitempty"`
+}
+
+// ModelFileInfo describes one .basalt file found in /content/work on the Colab VM.
+type ModelFileInfo struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}
+
+// HostMetrics captures remote Colab VM CPU, load, RAM, and disk usage.
+type HostMetrics struct {
+	CPUCores       int             `json:"cpu_cores"`
+	Load1m         float64         `json:"load_1m"`
+	Load5m         float64         `json:"load_5m"`
+	Load15m        float64         `json:"load_15m"`
+	UptimeSec      float64         `json:"uptime_sec"`
+	MemTotalBytes  int64           `json:"mem_total_bytes"`
+	MemUsedBytes   int64           `json:"mem_used_bytes"`
+	MemCacheBytes  int64           `json:"mem_cache_bytes"`
+	MemAvailBytes  int64           `json:"mem_avail_bytes"`
+	DiskMount      string          `json:"disk_mount"`
+	DiskTotalBytes int64           `json:"disk_total_bytes"`
+	DiskUsedBytes  int64           `json:"disk_used_bytes"`
+	DiskFreeBytes  int64           `json:"disk_free_bytes"`
+	DiskUsedPct    float64         `json:"disk_used_pct"`
+	ModelBytes     int64           `json:"model_bytes"`
+	ModelFiles     []ModelFileInfo `json:"model_files,omitempty"`
+}
+
+// ProcInfo describes one active remote inference or tunnel process.
+type ProcInfo struct {
+	PID     int     `json:"pid"`
+	Name    string  `json:"name"`
+	RSSMiB  float64 `json:"rss_mib"`
+	CPUPct  float64 `json:"cpu_pct"`
+	Elapsed string  `json:"etime"`
+}
+
+// BootReadyInfo mirrors remote /content/work/.boot_ready summary fields.
+type BootReadyInfo struct {
+	Alias      string `json:"alias"`
+	Model      string `json:"model"`
+	TunnelMode string `json:"tunnel_mode"`
+	Timestamp  string `json:"ts"`
+	Nonce      string `json:"nonce"`
+}
+
+// ServiceMetrics captures remote tmux, local listening port, .boot_ready, and processes.
+type ServiceMetrics struct {
+	TmuxSessions  []string       `json:"tmux_sessions"`
+	Port18060Open bool           `json:"port_18060_open"`
+	BootReady     *BootReadyInfo `json:"boot_ready,omitempty"`
+	Processes     []ProcInfo     `json:"processes"`
+}
+
+// HardwareTelemetry holds full remote GPU, host, and service metrics for an active G4 session.
+type HardwareTelemetry struct {
+	OK          bool            `json:"ok"`
+	Status      string          `json:"status"`
+	Error       string          `json:"error,omitempty"`
+	Account     string          `json:"account"`
+	Session     string          `json:"session"`
+	CollectedAt time.Time       `json:"collected_at"`
+	GPU         *GPUInfo        `json:"gpu,omitempty"`
+	Host        *HostMetrics    `json:"host,omitempty"`
+	Services    *ServiceMetrics `json:"services,omitempty"`
+}
+
+// ModelRoute reports the model-list check for an additional instance endpoint.
+type ModelRoute struct {
+	URL    string
+	OK     bool
+	Status int
+	Err    string
+}
+
+// Snapshot holds a point-in-time overview of the G4 service and accounts.
+type Snapshot struct {
+	CollectedAt      time.Time
+	TZ               string
+	PublicURL        string
+	HealthOK         bool
+	HealthStatus     int
+	HealthLatencyMS  int64
+	HealthErr        string
+	HealthBody       string
+	MaxContextTokens int `json:"max_context_tokens,omitempty"`
+	ModelsOK         bool
+	ModelsStatus     int
+	ModelsErr        string
+	Models           []string
+	SSHRoute         *ModelRoute `json:"ssh_route,omitempty"`
+	Accounts         []AccountUsage
+	Keepalive        *KeepaliveResult
+	Task             TaskStatus
+	Preset           config.ModelPreset
+	ModelSource      string
+	ModelHFRepo      string
+	ModelName        string
+	ModelAlias       string
+	EngineFeatures   string `json:"engine_features,omitempty"`
+	Env              EnvStatus
+	Bench            *BenchSummary
+	Hardware         *HardwareTelemetry
+}
+
+type activeTask struct {
+	script           string
+	done             chan struct{}
+	name             string
+	startedAt        time.Time
+	cancel           context.CancelFunc
+	keepaliveAccount string
+	logs             *RingLog
+}
+
+type snapCall struct {
+	done chan struct{}
+	snap Snapshot
+}
+
+type hwCall struct {
+	done chan struct{}
+	hw   *HardwareTelemetry
+}
+
+// Manager coordinates colab CLI operations, background tasks, and 3-layer keepalive.
+type Manager struct {
+	oauthMu    sync.Mutex
+	cfg        *config.Config
+	state      *config.BotState
+	httpClient *http.Client
+	startedAt  time.Time
+
+	taskMu   sync.Mutex
+	current  *activeTask
+	lastTask TaskStatus
+
+	eventMu     sync.RWMutex
+	onTaskEvent func(event, account string)
+
+	kaMu            sync.RWMutex
+	lastKA          *KeepaliveResult
+	prevKATime      time.Time
+	kaConsecFail    int
+	kaMissingStreak int
+
+	acctCache *AccountProbeCache
+
+	snapMu       sync.Mutex
+	snapCache    Snapshot
+	snapCachedAt time.Time
+	snapTTL      time.Duration
+	snapFlight   *snapCall
+	collectFn    func(context.Context) Snapshot
+
+	hwMu       sync.Mutex
+	hwCache    *HardwareTelemetry
+	hwCachedAt time.Time
+	hwTTL      time.Duration
+	hwFlight   *hwCall
+}
+
+// NewManager creates a colab Manager.
+func NewManager(cfg *config.Config, state *config.BotState) *Manager {
+	return &Manager{
+		cfg:       cfg,
+		state:     state,
+		startedAt: time.Now(),
+		snapTTL:   45 * time.Second,
+		hwTTL:     60 * time.Second,
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				MaxIdleConns:          16,
+				MaxIdleConnsPerHost:   8,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   8 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+			},
+		},
+	}
+}
+
+// SetAccountProbeCache attaches a shared cross-instance account probe cache.
+func (m *Manager) SetAccountProbeCache(cache *AccountProbeCache) {
+	m.acctCache = cache
+}
+
+// SetTaskEventHook registers a listener for the bound instance’s keepalive events.
+func (m *Manager) SetTaskEventHook(fn func(event, account string)) {
+	m.eventMu.Lock()
+	m.onTaskEvent = fn
+	m.eventMu.Unlock()
+}
+
+func (m *Manager) emitTaskEvent(event, account string) {
+	m.eventMu.RLock()
+	fn := m.onTaskEvent
+	m.eventMu.RUnlock()
+	if fn != nil {
+		fn(event, account)
+	}
+}
+
+// InvalidateSnapshotCache forces the next CollectSnapshotCached call to run a fresh probe.
+func (m *Manager) InvalidateSnapshotCache() {
+	m.snapMu.Lock()
+	m.snapCachedAt = time.Time{}
+	m.snapMu.Unlock()
+}
+
+// InvalidateHardwareCache clears cached hardware telemetry.
+func (m *Manager) InvalidateHardwareCache() {
+	m.hwMu.Lock()
+	m.hwCache = nil
+	m.hwCachedAt = time.Time{}
+	m.hwMu.Unlock()
+}
+
+// InvalidateAllCaches clears snapshot, hardware, and shared account pool caches.
+func (m *Manager) InvalidateAllCaches() {
+	m.InvalidateSnapshotCache()
+	m.InvalidateHardwareCache()
+	if m.acctCache != nil {
+		m.acctCache.Invalidate()
+	}
+}
+
+// RemoveManualStop deletes WORKDIR/logs/manual_stop and clears the snapshot cache.
+func (m *Manager) RemoveManualStop() error {
+	p := filepath.Join(m.cfg.WorkDir, "logs", "manual_stop")
+	err := os.Remove(p)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	m.InvalidateSnapshotCache()
+	return nil
+}
+
+// LoadBenchSummary parses the latest bench_agent.py JSON report if present.
+func LoadBenchSummary(workDir string) *BenchSummary {
+	if workDir == "" {
+		return nil
+	}
+	return loadBenchFile(filepath.Join(workDir, "logs", "bench_quick.json"))
+}
+
+func loadBenchFile(path string) *BenchSummary {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Metadata struct {
+			Tag          string `json:"tag"`
+			Model        string `json:"model"`
+			TimestampUTC string `json:"timestamp_utc"`
+		} `json:"metadata"`
+		Scenarios struct {
+			Quality *struct {
+				Checks []struct {
+					Name   string `json:"name"`
+					Passed bool   `json:"passed"`
+				} `json:"checks"`
+				GatePassed bool `json:"gate_passed"`
+				Passed     int  `json:"passed"`
+				Total      int  `json:"total"`
+			} `json:"quality"`
+			Prefix *struct {
+				Entries []struct {
+					Target  int `json:"target_tokens"`
+					Summary struct {
+						ColdTTFTMS      float64 `json:"cold_ttft_ms"`
+						WarmTTFTP50MS   float64 `json:"warm_ttft_p50_ms"`
+						WarmDecodeTPS50 float64 `json:"warm_decode_tps_p50"`
+					} `json:"summary"`
+				} `json:"entries"`
+			} `json:"prefix"`
+			Trajectory *struct {
+				Summary struct {
+					AvgTTFTMS float64 `json:"avg_ttft_ms"`
+				} `json:"summary"`
+			} `json:"trajectory"`
+			Burst *struct {
+				Levels []struct {
+					Concurrency int `json:"concurrency"`
+					Summary     struct {
+						AggregateOutputTPS float64 `json:"aggregate_output_tps"`
+						Total              int     `json:"total_requests"`
+						Errors             int     `json:"error_requests"`
+						Leaks              int     `json:"cross_slot_leaks"`
+					} `json:"summary"`
+					EngineMetrics *struct {
+						MTPMeanTokens *float64 `json:"mtp_mean_tokens_per_step"`
+					} `json:"engine_metrics"`
+				} `json:"levels"`
+			} `json:"burst"`
+		} `json:"scenarios"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil || doc.Metadata.Model == "" || (doc.Scenarios.Quality == nil && doc.Scenarios.Prefix == nil && doc.Scenarios.Burst == nil && doc.Scenarios.Trajectory == nil) {
+		return nil
+	}
+	out := &BenchSummary{
+		Tag:          doc.Metadata.Tag,
+		Model:        doc.Metadata.Model,
+		TimestampUTC: doc.Metadata.TimestampUTC,
+	}
+	if doc.Scenarios.Quality != nil {
+		for _, chk := range doc.Scenarios.Quality.Checks {
+			if !chk.Passed {
+				out.FailedChecks = append(out.FailedChecks, chk.Name)
+			}
+		}
+		out.HasQuality = true
+		out.GatePassed = doc.Scenarios.Quality.GatePassed
+		out.QualityPassed = doc.Scenarios.Quality.Passed
+		out.QualityTotal = doc.Scenarios.Quality.Total
+	}
+	if doc.Scenarios.Prefix != nil && len(doc.Scenarios.Prefix.Entries) > 0 {
+		last := doc.Scenarios.Prefix.Entries[len(doc.Scenarios.Prefix.Entries)-1]
+		out.ContextTokens = last.Target
+		out.HasPrefix = true
+		out.ColdTTFTMS = last.Summary.ColdTTFTMS
+		out.WarmTTFTMS = last.Summary.WarmTTFTP50MS
+		out.WarmDecodeTPS = last.Summary.WarmDecodeTPS50
+	}
+	if doc.Scenarios.Trajectory != nil {
+		out.HasTrajectory = true
+		out.TrajectoryAvgTTFT = doc.Scenarios.Trajectory.Summary.AvgTTFTMS
+	}
+	if doc.Scenarios.Burst != nil && len(doc.Scenarios.Burst.Levels) > 0 {
+		out.HasBurst = true
+		for _, lvl := range doc.Scenarios.Burst.Levels {
+			if lvl.Concurrency > 0 {
+				out.Levels = append(out.Levels, BenchLevel{Concurrency: lvl.Concurrency, OK: lvl.Summary.Total - lvl.Summary.Errors, Total: lvl.Summary.Total, TPS: lvl.Summary.AggregateOutputTPS})
+			}
+			out.BurstTotal += lvl.Summary.Total
+			out.BurstErrors += lvl.Summary.Errors
+			out.IsolationLeaks += lvl.Summary.Leaks
+			if lvl.Summary.AggregateOutputTPS > out.BurstPeakTPS {
+				out.BurstPeakTPS = lvl.Summary.AggregateOutputTPS
+			}
+			if lvl.EngineMetrics != nil && lvl.EngineMetrics.MTPMeanTokens != nil && *lvl.EngineMetrics.MTPMeanTokens > 0 {
+				out.HasMTP = true
+				out.MTPMeanTokens = *lvl.EngineMetrics.MTPMeanTokens
+			}
+		}
+	}
+	return out
+}

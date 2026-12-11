@@ -855,3 +855,103 @@ func TestBothCardsIdentifyWorkingRoute(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchUpdateRecoversPanicAndWebhookFailClosed(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := &config.Config{
+		AllowedUsers:      map[int64]bool{123456: true},
+		AllowedUsersSlice: []int64{123456},
+		WorkDir:           tmp,
+		Location:          time.UTC,
+	}
+	st, _ := config.LoadState(tmp)
+	b := New(cfg, st, tgapi.NewClient("https://api.telegram.org", "tok"), colab.NewManager(cfg, st))
+
+	// 1. Empty webhook secret must fail-closed with 500 Internal Server Error.
+	h := b.WebhookHandler(context.Background(), "")
+	req := httptest.NewRequest(http.MethodPost, "/telegram/webhook", strings.NewReader(`{"update_id":1}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 fail-closed when secretToken is empty, got %d", rec.Code)
+	}
+
+	// 2. Panic inside update handler goroutine is recovered safely without crashing.
+	recoveredCh := make(chan any, 1)
+	b.updateRecover = func(r any) { recoveredCh <- r }
+	b.updateFn = func(context.Context, tgapi.Update) { panic("boom-test-panic") }
+	b.dispatchUpdate(context.Background(), tgapi.Update{UpdateID: 42})
+	select {
+	case r := <-recoveredCh:
+		if r != "boom-test-panic" {
+			t.Fatalf("unexpected recovered value: %v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for panic recovery")
+	}
+}
+
+func TestBuildQuickBenchArgsPrefersSSHTunnelURLInBothMode(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("BASALT_KEY", "bench-key")
+	t.Setenv("PUBLIC_URL", "https://cf.example.com")
+	t.Setenv("SSH_TUNNEL_URL", "http://127.0.0.1:18090")
+	t.Setenv("TUNNEL_MODE", "both")
+
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC}
+	st, _ := config.LoadState(tmp)
+	b := New(cfg, st, tgapi.NewClient("http://127.0.0.1:1", "tok"), colab.NewManager(cfg, st))
+
+	argsBoth, err := b.buildQuickBenchArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(argsBoth, "http://127.0.0.1:18090/v1") {
+		t.Fatalf("expected both mode quick bench to prefer local SSH loopback, got %v", argsBoth)
+	}
+
+	t.Setenv("TUNNEL_MODE", "cf")
+	argsCF, err := b.buildQuickBenchArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(argsCF, "https://cf.example.com/v1") {
+		t.Fatalf("expected cf mode quick bench to use PublicURL, got %v", argsCF)
+	}
+}
+
+func TestModelsCardDynamicEngineFeaturesAndPruneButton(t *testing.T) {
+	snap := colab.Snapshot{
+		ModelHFRepo:    "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt",
+		ModelName:      "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt",
+		EngineFeatures: "fp8 KV · mtp · max-running 4 · 16G 会话缓存 · --vision off",
+		Hardware: &colab.HardwareTelemetry{
+			OK: true,
+			Host: &colab.HostMetrics{
+				ModelBytes: 100 << 30,
+				ModelFiles: []colab.ModelFileInfo{
+					{Name: "a.basalt", Bytes: 60 << 30},
+					{Name: "old.basalt", Bytes: 40 << 30},
+				},
+			},
+		},
+	}
+	body, kb := RenderModelsCard(snap, config.BotStateData{ModelPreset: "unbound-mxfp8"})
+	if !strings.Contains(body, "fp8 KV · mtp · max-running 4 · 16G 会话缓存 · --vision off") {
+		t.Fatalf("expected dynamic EngineFeatures in RenderModelsCard, got %s", body)
+	}
+	if !strings.Contains(body, "2 个 .basalt 文件") {
+		t.Fatalf("expected multi-model disk warning, got %s", body)
+	}
+	foundPrune := false
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if btn.CallbackData == "act:prune_models" {
+				foundPrune = true
+			}
+		}
+	}
+	if !foundPrune {
+		t.Fatalf("missing act:prune_models button in RenderModelsCard: %+v", kb.InlineKeyboard)
+	}
+}

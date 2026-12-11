@@ -134,9 +134,10 @@ Usage: ctl_g4.sh <command> [args...]
 
 Commands:
   status [account] [session]                  Show multi-account usage/sessions, remote GPU/tmux/.boot_ready, endpoint health (cf/ssh), and keepalive status
-  hw [--json] [account] [session]             Inspect remote GPU, host RAM/disk/CPU load, and inference process telemetry
+  hw [--json] [--skip-preflight] [acc] [sess] Inspect remote GPU, host RAM/disk/CPU load, and inference process telemetry
   restart-basalt [account] [session]          Upload updated .env + boot_g4.py and hot-restart basalt-server (keeps active tunnel up)
   rebuild-basalt [account] [session]          Rebuild Basalt main from source and hot-restart basalt-server
+  prune-models [--dry-run] [account] [sess]   Remove unused *.basalt model weights on Colab while keeping active/running weights
   logs <basalt|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive> [N] [account] [session]
                                               Print last N lines (default 50, >= 1) from remote/local logs
   attach-ssh [account] [session]              Attach the container SSH route to an existing Cloudflare deployment
@@ -507,38 +508,46 @@ PY
 }
 
 cmd_hw() {
-  local json_mode=0
-  if [[ "${1:-}" == "--json" ]]; then
-    json_mode=1
-    shift
-  fi
+  local json_mode=0 skip_preflight=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) json_mode=1; shift ;;
+      --skip-preflight) skip_preflight=1; shift ;;
+      --) shift; break ;;
+      -*) echo "Unknown flag for hw: $1" >&2; return 2 ;;
+      *) break ;;
+    esac
+  done
   local acc="${1:-$DEFAULT_ACCOUNT}"
   local sess="${2:-$DEFAULT_SESSION}"
   local py_bin="${COLAB_CLI_PYTHON:-python3}"
 
-  local has_ext=0
-  if env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy -u COLAB_ACCOUNT colab account --help </dev/null >/dev/null 2>&1; then
-    has_ext=1
-  fi
-
-  local sess_out rc
-  set +e
-  if (( has_ext == 1 )); then
-    sess_out="$(noproxy_colab -a "$acc" sessions </dev/null 2>&1)"
-    rc=$?
-  else
-    sess_out="$(noproxy_colab sessions </dev/null 2>&1)"
-    rc=$?
-  fi
-  set -e
-
-  if (( rc != 0 )) || ! printf '%s\n' "$sess_out" | awk -v name="[$sess]" '$1 == name {found=1} END {exit !found}'; then
-    if (( json_mode == 1 )); then
-      "$py_bin" -B -c 'import json,sys; print(json.dumps({"ok":False,"status":"offline","account":sys.argv[1],"session":sys.argv[2]}))' "$acc" "$sess"
-    else
-      echo "⚠️ 会话 ${acc}/${sess} 当前未运行，无法采集远端硬件占用。"
+  local has_ext=0 sess_out rc=0
+  if (( skip_preflight == 0 )); then
+    if env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy -u COLAB_ACCOUNT colab account --help </dev/null >/dev/null 2>&1; then
+      has_ext=1
     fi
-    return 0
+
+    set +e
+    if (( has_ext == 1 )); then
+      sess_out="$(noproxy_colab -a "$acc" sessions </dev/null 2>&1)"
+      rc=$?
+    else
+      sess_out="$(noproxy_colab sessions </dev/null 2>&1)"
+      rc=$?
+    fi
+    set -e
+
+    if (( rc != 0 )) || ! printf '%s\n' "$sess_out" | awk -v name="[$sess]" '$1 == name {found=1} END {exit !found}'; then
+      if (( json_mode == 1 )); then
+        "$py_bin" -B -c 'import json,sys; print(json.dumps({"ok":False,"status":"offline","account":sys.argv[1],"session":sys.argv[2]}))' "$acc" "$sess"
+      else
+        echo "⚠️ 会话 ${acc}/${sess} 当前未运行，无法采集远端硬件占用。"
+      fi
+      return 0
+    fi
+  else
+    has_ext=1
   fi
 
   local remote_py
@@ -587,10 +596,28 @@ if q.returncode == 0 and q.stdout.strip():
         "clock_sm_mhz": to_int(parts[11]),
         "clock_mem_mhz": to_int(parts[12]),
     }
-    ns = subprocess.run(["nvidia-smi"], capture_output=True, text=True)
-    m = re.search(r"CUDA Version:\s*([0-9.]+)", ns.stdout or "")
-    if m:
-        gpu["cuda_version"] = m.group(1)
+    cuda_ver = ""
+    ver_json = Path("/usr/local/cuda/version.json")
+    ver_txt = Path("/usr/local/cuda/version.txt")
+    if ver_json.is_file():
+        try:
+            cuda_ver = str((json.loads(ver_json.read_text(encoding="utf-8")).get("cuda") or {}).get("version") or "").strip()
+        except Exception:
+            cuda_ver = ""
+    if not cuda_ver and ver_txt.is_file():
+        try:
+            m = re.search(r"CUDA Version\s+([0-9.]+)", ver_txt.read_text(encoding="utf-8"))
+            if m:
+                cuda_ver = m.group(1)
+        except Exception:
+            pass
+    if not cuda_ver:
+        ns = subprocess.run(["nvidia-smi"], capture_output=True, text=True)
+        m = re.search(r"CUDA Version:\s*([0-9.]+)", ns.stdout or "")
+        if m:
+            cuda_ver = m.group(1)
+    if cuda_ver:
+        gpu["cuda_version"] = cuda_ver
 
 meminfo = {}
 try:
@@ -617,11 +644,15 @@ disk_used = max(0, (stv.f_blocks - stv.f_bfree) * stv.f_frsize)
 disk_pct = round(disk_used * 100.0 / disk_total, 1) if disk_total > 0 else 0.0
 
 model_bytes = 0
+model_files = []
 work_dir = Path("/content/work")
 if work_dir.is_dir():
     for p in work_dir.glob("*.basalt"):
         if p.is_file():
-            model_bytes += p.stat().st_size
+            sz = p.stat().st_size
+            model_bytes += sz
+            model_files.append({"name": p.name, "bytes": sz})
+model_files.sort(key=lambda item: (-item["bytes"], item["name"]))
 
 load1, load5, load15 = (0.0, 0.0, 0.0)
 try:
@@ -651,6 +682,7 @@ host = {
     "disk_free_bytes": disk_free,
     "disk_used_pct": disk_pct,
     "model_bytes": model_bytes,
+    "model_files": model_files,
 }
 
 tmux_out = subprocess.run(["tmux", "ls", "-F", "#S"], capture_output=True, text=True)
@@ -740,13 +772,17 @@ PY
   if (( has_ext == 1 )); then
     raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab -a "$acc" exec -s "$sess" --timeout 20 2>&1)"
     rc=$?
+    if (( skip_preflight == 1 && rc != 0 )) && [[ "$raw_out" == *"No such option: -a"* ]]; then
+      raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab exec -s "$sess" --timeout 20 2>&1)"
+      rc=$?
+    fi
   else
     raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab exec -s "$sess" --timeout 20 2>&1)"
     rc=$?
   fi
   set -e
 
-  RAW_HW_OUT="$raw_out" HW_RC="$rc" HW_ACC="$acc" HW_SESS="$sess" HW_JSON="$json_mode" "$py_bin" -B - <<'PY'
+  RAW_HW_OUT="$raw_out" HW_RC="$rc" HW_ACC="$acc" HW_SESS="$sess" HW_JSON="$json_mode" HW_SKIP_PREFLIGHT="$skip_preflight" "$py_bin" -B - <<'PY'
 import json, os
 
 raw = os.environ.get("RAW_HW_OUT", "")
@@ -754,6 +790,7 @@ rc = int(os.environ.get("HW_RC", "1"))
 acc = os.environ.get("HW_ACC", "")
 sess = os.environ.get("HW_SESS", "")
 json_mode = os.environ.get("HW_JSON", "0") == "1"
+skip_preflight = os.environ.get("HW_SKIP_PREFLIGHT", "0") == "1"
 
 parsed = None
 for line in reversed(raw.splitlines()):
@@ -766,6 +803,13 @@ for line in reversed(raw.splitlines()):
             pass
 
 if not parsed:
+    low = raw.lower()
+    if skip_preflight and any(k in low for k in ("session not found", "no active session", "not found", "does not exist")):
+        if json_mode:
+            print(json.dumps({"ok": False, "status": "offline", "account": acc, "session": sess}))
+        else:
+            print(f"⚠️ 会话 {acc}/{sess} 当前未运行，无法采集远端硬件占用。")
+        raise SystemExit(0)
     err_txt = raw.strip() or f"colab exec failed rc={rc}"
     if json_mode:
         print(json.dumps({"ok": False, "status": "error", "account": acc, "session": sess, "error": err_txt[-400:]}))
@@ -811,6 +855,148 @@ if procs or sv.get("tmux_sessions"):
 PY
 }
 
+cmd_prune_models() {
+  local dry_run=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run) dry_run=1; shift ;;
+      --) shift; break ;;
+      -*) echo "Unknown flag for prune-models: $1" >&2; return 2 ;;
+      *) break ;;
+    esac
+  done
+  local acc="${1:-$DEFAULT_ACCOUNT}"
+  local sess="${2:-$DEFAULT_SESSION}"
+
+  echo "[prune] 检查远端权重占用 ($acc/$sess, dry_run=$dry_run)..."
+  local remote_py
+  remote_py="$(
+    python3 -B -c 'import json, sys; print(f"configured_model = {json.dumps(sys.argv[1])}\ndry_run = {bool(int(sys.argv[2]))}")' "${MODEL_NAME:-}" "$dry_run"
+    cat <<'PY'
+import json
+import os
+from pathlib import Path
+
+work_dir = Path("/content/work")
+if not work_dir.is_dir():
+    print("未找到 /content/work 目录，无需清理。")
+    raise SystemExit(0)
+
+keep = set()
+def add_keep(candidate):
+    if not candidate:
+        return
+    base = os.path.basename(str(candidate).strip())
+    if base:
+        keep.add(base)
+
+add_keep(configured_model)
+
+br_path = work_dir / ".boot_ready"
+if br_path.is_file():
+    try:
+        br = json.loads(br_path.read_text(encoding="utf-8"))
+        add_keep(br.get("model"))
+    except Exception:
+        pass
+
+for proc in Path("/proc").glob("[0-9]*"):
+    try:
+        cmd_raw = (proc / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
+    except OSError:
+        continue
+    if "basalt" not in cmd_raw.lower():
+        continue
+    for tok in cmd_raw.split():
+        if ".basalt" in tok:
+            add_keep(tok)
+    fd_dir = proc / "fd"
+    try:
+        for fd in fd_dir.iterdir():
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if ".basalt" in target:
+                add_keep(target)
+    except OSError:
+        continue
+
+# Normalize keep names (strip .part/.tmp suffixes if an active process holds a temp file)
+norm_keep = set()
+for k in keep:
+    for suf in (".part", ".tmp"):
+        if k.endswith(suf):
+            norm_keep.add(k[:-len(suf)])
+    norm_keep.add(k)
+keep = norm_keep
+
+print("受保护保留权重:", sorted(keep) if keep else "(无)")
+
+targets = []
+for p in sorted(work_dir.iterdir(), key=lambda x: x.name):
+    if not p.is_file():
+        continue
+    name = p.name
+    stem = None
+    if name.endswith(".basalt"):
+        stem = name
+    elif name.endswith(".basalt.part"):
+        stem = name[:-5]
+    elif name.endswith(".basalt.tmp"):
+        stem = name[:-4]
+    if stem is None:
+        continue
+    if stem in keep or name in keep:
+        continue
+    targets.append(p)
+
+if not targets:
+    print("没有可清理的闲置权重文件。")
+else:
+    freed = 0
+    for p in targets:
+        sz = 0
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            pass
+        gi = sz / (1024 ** 3)
+        if dry_run:
+            print(f"[dry-run] 计划删除: {p.name} ({gi:.2f} GiB)")
+            freed += sz
+        else:
+            try:
+                p.unlink()
+                freed += sz
+                print(f"已删除旧权重: {p.name} (释放 {gi:.2f} GiB)")
+            except OSError as exc:
+                print(f"删除失败 {p.name}: {exc}")
+    if dry_run:
+        print(f"[dry-run] 预计可释放: {freed / (1024 ** 3):.2f} GiB")
+    else:
+        print(f"累计释放空间: {freed / (1024 ** 3):.2f} GiB")
+
+mount = "/content" if Path("/content").is_dir() else "/"
+stv = os.statvfs(mount)
+free_g = (stv.f_bavail * stv.f_frsize) / (1024 ** 3)
+total_g = (stv.f_blocks * stv.f_frsize) / (1024 ** 3)
+print(f"磁盘剩余 ({mount}): {free_g:.1f}G / {total_g:.1f}G")
+PY
+  )"
+  local out rc
+  set +e
+  out="$(printf '%s\n' "$remote_py" | noproxy_colab -a "$acc" exec -s "$sess" --timeout 60 2>&1)"
+  rc=$?
+  if (( rc != 0 )) && [[ "$out" == *"No such option: -a"* ]]; then
+    out="$(printf '%s\n' "$remote_py" | noproxy_colab exec -s "$sess" --timeout 60 2>&1)"
+    rc=$?
+  fi
+  set -e
+  [[ -n "$out" ]] && printf '%s\n' "$out"
+  return "$rc"
+}
+
 sub="${1:-}"
 case "$sub" in
   -h|--help|"")
@@ -824,6 +1010,10 @@ case "$sub" in
   hw)
     shift
     cmd_hw "$@"
+    ;;
+  prune-models)
+    shift
+    cmd_prune_models "$@"
     ;;
   attach-ssh) shift; cmd_attach_ssh "$@" ;;
   verify-ssh) verify_ssh_endpoint ;;

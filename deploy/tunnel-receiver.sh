@@ -1,13 +1,18 @@
 #!/bin/sh
 set -eu
 umask 077
+# SSH_TUNNEL_PORT: external host port advertised to Colab clients in known_hosts (default 18091).
+# SSH_TUNNEL_LISTEN_PORT: in-container sshd listen port (default 18091; match SSH_TUNNEL_PORT in host-network mode).
 : "${SSH_TUNNEL_HOST:?set the public DNS name of the container host}"
 : "${SSH_TUNNEL_PORT:=18091}"
+: "${SSH_TUNNEL_LISTEN_PORT:=18091}"
 PORTS_RAW="${SSH_TUNNEL_LISTEN_PORTS:-${SSH_TUNNEL_REMOTE_PORT:-18090}}"
 case "$SSH_TUNNEL_HOST" in *[!A-Za-z0-9.-]*|'') exit 2;; esac
 case "$SSH_TUNNEL_PORT" in *[!0-9]*|'') exit 2;; esac
+case "$SSH_TUNNEL_LISTEN_PORT" in *[!0-9]*|'') exit 2;; esac
 case "$PORTS_RAW" in ,*|*,|'') exit 2;; esac
 [ "$SSH_TUNNEL_PORT" -ge 1 ] && [ "$SSH_TUNNEL_PORT" -le 65535 ] || exit 2
+[ "$SSH_TUNNEL_LISTEN_PORT" -ge 1 ] && [ "$SSH_TUNNEL_LISTEN_PORT" -le 65535 ] || exit 2
 case "${1:-}" in
   prepare)
     mkdir -p /keys/server /keys/client /run/sshd
@@ -49,7 +54,7 @@ done
 IFS=$old_ifs
 [ -n "$listen_addresses" ] || exit 2
 
-exec /usr/sbin/sshd "$@" -f /dev/null -p 18091 -h /keys/server/host \
+exec /usr/sbin/sshd "$@" -f /dev/null -p "$SSH_TUNNEL_LISTEN_PORT" -h /keys/server/host \
     -o AllowUsers=forward -o AuthorizedKeysFile=/run/tunnel-authorized \
     -o AuthenticationMethods=publickey -o PasswordAuthentication=no -o PermitRootLogin=no \
     -o MaxSessions=0 -o PermitTTY=no -o AllowStreamLocalForwarding=no \

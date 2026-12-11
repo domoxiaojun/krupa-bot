@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,16 @@ type pendingLogin struct {
 	expiresAt time.Time
 }
 
+type cardMsgKey struct {
+	chat int64
+	msg  int
+}
+
+type cardTracker struct {
+	mu  sync.Mutex
+	seq map[cardMsgKey]uint64
+}
+
 // Bot handles Telegram long-polling updates, command routing, and card callbacks.
 type Bot struct {
 	fleet          *Fleet
@@ -39,6 +50,10 @@ type Bot struct {
 	tg             *tgapi.Client
 	mgr            *colab.Manager
 	inputs         *cardInputs
+	cards          *cardTracker
+	updateSem      chan struct{}
+	updateRecover  func(any)
+	updateFn       func(context.Context, tgapi.Update)
 	updateSettings func(func(*config.BotStateData)) error
 
 	loginMu      sync.Mutex
@@ -59,6 +74,8 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 		pendingLogin:   make(map[int64]pendingLogin),
 		seenMap:        make(map[int64]struct{}),
 		inputs:         &cardInputs{pending: make(map[cardInputKey]cardInput)},
+		cards:          &cardTracker{seq: make(map[cardMsgKey]uint64)},
+		updateSem:      make(chan struct{}, 32),
 		updateSettings: state.Update,
 	}
 }
@@ -133,10 +150,37 @@ func (b *Bot) RunPolling(ctx context.Context) {
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
 			}
-			u := upd
-			go b.handleUpdate(ctx, u)
+			b.dispatchUpdate(ctx, upd)
 		}
 	}
+}
+
+func (b *Bot) dispatchUpdate(ctx context.Context, upd tgapi.Update) {
+	if b.updateSem != nil {
+		select {
+		case b.updateSem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+	}
+	go func(u tgapi.Update) {
+		if b.updateSem != nil {
+			defer func() { <-b.updateSem }()
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[bot] recovered panic in handleUpdate: %v\n%s", r, debug.Stack())
+				if b.updateRecover != nil {
+					b.updateRecover(r)
+				}
+			}
+		}()
+		if b.updateFn != nil {
+			b.updateFn(ctx, u)
+			return
+		}
+		b.handleUpdate(ctx, u)
+	}(upd)
 }
 
 func (b *Bot) IsAllowed(userID int64) bool {
@@ -179,14 +223,18 @@ func (b *Bot) WebhookHandler(parentCtx context.Context, secretToken string) http
 			_, _ = w.Write([]byte(`{"ok":false,"error":"method not allowed"}`))
 			return
 		}
-		if secretToken != "" {
-			got := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(secretToken)) != 1 {
-				log.Printf("[audit] rejected webhook request: invalid secret token")
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized"}`))
-				return
-			}
+		if strings.TrimSpace(secretToken) == "" {
+			log.Printf("[audit] webhook secret token not configured; rejecting request (fail-closed)")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"webhook secret not configured"}`))
+			return
+		}
+		got := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(secretToken)) != 1 {
+			log.Printf("[audit] rejected webhook request: invalid secret token")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized"}`))
+			return
 		}
 
 		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
@@ -201,7 +249,7 @@ func (b *Bot) WebhookHandler(parentCtx context.Context, secretToken string) http
 			_, _ = w.Write([]byte(`{"ok":true,"duplicate":true}`))
 			return
 		}
-		go b.handleUpdate(parentCtx, upd)
+		b.dispatchUpdate(parentCtx, upd)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
@@ -386,7 +434,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
 
 	case "hw":
-		snap := b.mgr.CollectSnapshotCached(ctx, true)
+		snap := b.mgr.CollectHardwareSnapshot(ctx, true)
 		body, kb := RenderHardwareCard(snap, b.state.Snapshot())
 		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
 			ChatID:          msg.Chat.ID,
@@ -435,22 +483,10 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		b.launchStreamTask(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "端到端安全冒烟", "ctl_g4.sh", []string{"smoke"})
 
 	case "bench":
-		eff := b.cfg.EffectiveDeployment()
-		_, _, _, _, eff.ModelAlias = b.mgr.ModelDeployment()
-		if eff.BasaltKey == "" {
-			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "❌ BASALT_KEY 未配置，无法执行压测。"})
+		benchArgs, err := b.buildQuickBenchArgs()
+		if err != nil {
+			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "❌ " + tgapi.Escape(err.Error()) + "，无法执行压测。"})
 			return
-		}
-		benchArgs := []string{
-			"--base-url", eff.PublicURL + "/v1",
-			"--model", eff.ModelAlias,
-			"--tag", "tg-quick",
-			"--quick",
-			"--temperature", "1.0",
-			"--top-p", "0.95",
-			"--seed", "42",
-			"--extra-body", `{"top_k":20,"chat_template_kwargs":{"enable_thinking":true,"preserve_thinking":true}}`,
-			"-o", filepath.Join(b.cfg.WorkDir, "logs", "bench_quick.json"),
 		}
 		b.launchStreamTask(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "Agent 快速基准测试", "bench_agent.py", benchArgs)
 
@@ -498,7 +534,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 	case "schedule":
 		fields := strings.Fields(arg)
 		if len(fields) == 0 {
-			snap := b.mgr.CollectSnapshotCached(ctx, false)
+			snap := b.mgr.QuickSnapshot()
 			body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID, Text: body, ReplyMarkup: kb})
 			return
@@ -546,6 +582,149 @@ func (b *Bot) logsCard(ctx context.Context, target string, lines int, expanded b
 	return "请选择日志来源。", appendNav([][]tgapi.InlineKeyboardButton{{{Text: "查看日志", CallbackData: "tab:logs:basalt:50"}}})
 }
 
+func (b *Bot) buildQuickBenchArgs() ([]string, error) {
+	eff := b.cfg.EffectiveDeployment()
+	_, _, _, _, alias := b.mgr.ModelDeployment()
+	if eff.BasaltKey == "" {
+		return nil, errors.New("BASALT_KEY 未配置")
+	}
+	baseURL := eff.PublicURL
+	if (eff.TunnelMode == "both" || eff.TunnelMode == "ssh") && eff.SSHTunnelURL != "" {
+		baseURL = eff.SSHTunnelURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/") + "/v1"
+	return []string{
+		"--base-url", baseURL,
+		"--model", alias,
+		"--tag", "tg-quick",
+		"--quick",
+		"--temperature", "1.0",
+		"--top-p", "0.95",
+		"--seed", "42",
+		"--extra-body", `{"top_k":20,"chat_template_kwargs":{"enable_thinking":true,"preserve_thinking":true}}`,
+		"-o", filepath.Join(b.cfg.WorkDir, "logs", "bench_quick.json"),
+	}, nil
+}
+
+func resolveAccountCallback(data string, peers []string, prefixes ...string) (resolved string, matched, ok bool) {
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(data, prefix+"~") {
+			continue
+		}
+		for _, acc := range peers {
+			if config.AccountCallback(prefix, acc) == data {
+				return prefix + acc, true, true
+			}
+		}
+		return data, true, false
+	}
+	return data, false, true
+}
+
+func (b *Bot) nextCardSeq(chatID int64, msgID int) uint64 {
+	if b == nil || b.cards == nil || msgID <= 0 {
+		return 0
+	}
+	b.cards.mu.Lock()
+	defer b.cards.mu.Unlock()
+	if b.cards.seq == nil {
+		b.cards.seq = make(map[cardMsgKey]uint64)
+	}
+	k := cardMsgKey{chat: chatID, msg: msgID}
+	b.cards.seq[k]++
+	return b.cards.seq[k]
+}
+
+func (b *Bot) isCardSeqCurrent(chatID int64, msgID int, seq uint64) bool {
+	if seq == 0 || b == nil || b.cards == nil {
+		return false
+	}
+	b.cards.mu.Lock()
+	defer b.cards.mu.Unlock()
+	return b.cards.seq[cardMsgKey{chat: chatID, msg: msgID}] == seq
+}
+
+func cardFingerprint(body string, kb *tgapi.InlineKeyboardMarkup) string {
+	if kb == nil {
+		return body
+	}
+	raw, _ := json.Marshal(kb)
+	return body + "\x00" + string(raw)
+}
+
+func (b *Bot) bgContext(parent context.Context) context.Context {
+	if b != nil && b.fleet != nil && b.fleet.ctx != nil {
+		return b.fleet.ctx
+	}
+	return parent
+}
+
+func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alreadyAnswered bool, toast, body string, kb *tgapi.InlineKeyboardMarkup) {
+	chatID := cq.Message.Chat.ID
+	msgID := cq.Message.MessageID
+	if alreadyAnswered {
+		_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
+			ChatID:      chatID,
+			MessageID:   msgID,
+			Text:        body,
+			ReplyMarkup: kb,
+		})
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
+			ChatID:      chatID,
+			MessageID:   msgID,
+			Text:        body,
+			ReplyMarkup: kb,
+		})
+	}()
+	wg.Wait()
+}
+
+func (b *Bot) scheduleSWRUpdate(
+	ctx context.Context,
+	chatID int64,
+	msgID int,
+	seq uint64,
+	oldBody string,
+	oldKB *tgapi.InlineKeyboardMarkup,
+	fetchFn func(context.Context) (string, *tgapi.InlineKeyboardMarkup),
+) {
+	if seq == 0 {
+		return
+	}
+	baseCtx := b.bgContext(ctx)
+	if baseCtx.Err() != nil {
+		return
+	}
+	oldFP := cardFingerprint(oldBody, oldKB)
+	go func() {
+		bgCtx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
+		defer cancel()
+		newBody, newKB := fetchFn(bgCtx)
+		if bgCtx.Err() != nil || newBody == "" || !b.isCardSeqCurrent(chatID, msgID, seq) {
+			return
+		}
+		if cardFingerprint(newBody, newKB) == oldFP {
+			return
+		}
+		_ = b.tg.EditMessageText(bgCtx, tgapi.EditMessageTextReq{
+			ChatID:      chatID,
+			MessageID:   msgID,
+			Text:        newBody,
+			ReplyMarkup: newKB,
+		})
+	}()
+}
+
 func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	if !b.IsAllowed(cq.From.ID) {
 		log.Printf("[audit] rejected unauthorized callback from user=%d", cq.From.ID)
@@ -559,32 +738,22 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	chatID := cq.Message.Chat.ID
 	msgID := cq.Message.MessageID
-	data := cq.Data
-	for _, prefix := range []string{"acc:login:", "fleet:acc:"} {
-		if !strings.HasPrefix(data, prefix+"~") {
-			continue
-		}
-		for _, acc := range b.cfg.EffectiveDeployment().KeepalivePeers {
-			if config.AccountCallback(prefix, acc) == data {
-				data = prefix + acc
-				break
-			}
-		}
-		if strings.HasPrefix(data, prefix+"~") {
-			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "账号已变更，请刷新面板", false)
-			return
-		}
-		break
+	seq := b.nextCardSeq(chatID, msgID)
+	data, matched, ok := resolveAccountCallback(cq.Data, b.cfg.EffectiveDeployment().KeepalivePeers, "acc:login:", "fleet:acc:")
+	if matched && !ok {
+		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "账号已变更，请刷新面板", false)
+		return
 	}
 
+	answered := false
+	ackEarly := func(toast string) {
+		if !answered {
+			answered = true
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
+		}
+	}
 	editCard := func(toast, body string, kb *tgapi.InlineKeyboardMarkup) {
-		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
-		_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
-			ChatID:      chatID,
-			MessageID:   msgID,
-			Text:        body,
-			ReplyMarkup: kb,
-		})
+		b.ackAndEditCard(ctx, cq, answered, toast, body, kb)
 	}
 
 	switch {
@@ -592,55 +761,100 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "", false)
 
 	case data == "tab:home":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
 		editCard("已加载总览", body, kb)
+		if snap.Hardware == nil {
+			b.mgr.PrefetchHardwareAsync(b.bgContext(ctx))
+		}
+		if stale {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				fresh := b.mgr.CollectSnapshot(bgCtx)
+				if fresh.Hardware == nil {
+					b.mgr.PrefetchHardwareAsync(bgCtx)
+				}
+				return RenderHomeCard(fresh, b.state.Snapshot())
+			})
+		}
 
 	case data == "refresh:home":
+		ackEarly("正在刷新实例概览...")
 		snap := b.mgr.CollectSnapshotCached(ctx, true)
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
-		editCard("已刷新实例概览", body, kb)
+		editCard("", body, kb)
+		if snap.Hardware == nil {
+			b.mgr.PrefetchHardwareAsync(b.bgContext(ctx))
+		}
 
 	case data == "tab:settings":
 		body, kb := renderSettingsCard(b.state.Snapshot())
 		editCard("", body, kb)
 
 	case data == "tab:manage":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap := b.mgr.QuickSnapshot()
 		_, _, _, _, alias := b.mgr.ModelDeployment()
 		body, kb := renderManageCard(snap, alias, b.state.Snapshot())
 		editCard("", body, kb)
 
 	case data == "tab:hw":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
-		body, kb := RenderHardwareCard(snap, b.state.Snapshot())
-		editCard("已加载硬件占用", body, kb)
+		_, missing, hwStale := b.mgr.HardwareCacheStatus()
+		if !missing {
+			snap, _ := b.mgr.CollectSnapshotSWR(ctx)
+			body, kb := RenderHardwareCard(snap, b.state.Snapshot())
+			editCard("已加载硬件占用", body, kb)
+			if hwStale {
+				b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					fresh := b.mgr.CollectHardwareSnapshot(bgCtx, true)
+					return RenderHardwareCard(fresh, b.state.Snapshot())
+				})
+			}
+		} else {
+			ackEarly("正在采集远端硬件...")
+			snap := b.mgr.CollectHardwareSnapshot(ctx, false)
+			body, kb := RenderHardwareCard(snap, b.state.Snapshot())
+			editCard("", body, kb)
+		}
 
 	case data == "refresh:hw":
-		snap := b.mgr.CollectSnapshotCached(ctx, true)
+		ackEarly("正在采集远端硬件...")
+		snap := b.mgr.CollectHardwareSnapshot(ctx, true)
 		body, kb := RenderHardwareCard(snap, b.state.Snapshot())
-		editCard("已刷新硬件占用", body, kb)
+		editCard("", body, kb)
 
 	case strings.HasPrefix(data, "page:accounts:"):
 		page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:accounts:"))
-		body, kb := renderAccountsPage(b.mgr.CollectSnapshotCached(ctx, false), b.state.Snapshot(), page)
+		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
+		body, kb := renderAccountsPage(snap, b.state.Snapshot(), page)
 		editCard("", body, kb)
+		if stale {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return renderAccountsPage(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot(), page)
+			})
+		}
+
 	case data == "tab:accounts":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
 		body, kb := RenderAccountsCard(snap, b.state.Snapshot())
 		editCard("已加载账号", body, kb)
+		if stale {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return RenderAccountsCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot())
+			})
+		}
 
 	case data == "refresh:accounts":
+		ackEarly("正在刷新账号配额...")
 		snap := b.mgr.CollectSnapshotCached(ctx, true)
 		body, kb := RenderAccountsCard(snap, b.state.Snapshot())
-		editCard("已刷新配额", body, kb)
+		editCard("", body, kb)
 
 	case data == "tab:models":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsCard(snap, b.state.Snapshot())
 		editCard("已加载模型预设", body, kb)
 
 	case strings.HasPrefix(data, "tab:logs:"):
+		ackEarly("正在读取日志...")
 		parts := strings.Split(data, ":")
 		target := "basalt"
 		lines := 50
@@ -653,27 +867,29 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			}
 		}
 		body, kb := b.logsCard(ctx, target, min(lines, 100), len(parts) > 4 && parts[4] == "raw")
-		editCard("日志已刷新", body, kb)
+		editCard("", body, kb)
 
 	case data == "tab:schedule":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
 		editCard("已加载值班与保活设置", body, kb)
 
 	case data == "refresh:schedule":
+		ackEarly("正在刷新值班与保活...")
 		snap := b.mgr.CollectSnapshotCached(ctx, true)
 		body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
-		editCard("已刷新值班与保活设置", body, kb)
+		editCard("", body, kb)
 
 	case data == "tab:bench":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderBenchCard(snap)
 		editCard("", body, kb)
 
 	case data == "refresh:bench":
+		ackEarly("正在刷新基准状态...")
 		snap := b.mgr.CollectSnapshotCached(ctx, true)
 		body, kb := RenderBenchCard(snap)
-		editCard("已刷新基准状态", body, kb)
+		editCard("", body, kb)
 
 	case data == "confirm:stop":
 		body, kb := RenderStopConfirmCard(b.state.Snapshot())
@@ -698,8 +914,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存预设失败: "+err.Error(), true)
 			return
 		}
-		b.mgr.InvalidateSnapshotCache()
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsCard(snap, b.state.Snapshot())
 		editCard("已切换预设，热重启 Basalt 后生效", body, kb)
 
@@ -741,14 +956,14 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "解除失败: "+err.Error(), true)
 			return
 		}
-		snap := b.mgr.CollectSnapshotCached(ctx, true)
+		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
 		editCard("已解除 manual_stop 锁", body, kb)
 
 	case data == "act:keepalive_now":
-		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "正在执行三层心跳...", false)
+		ackEarly("正在执行三层心跳...")
 		res, _, _ := b.mgr.RunKeepaliveOnce(ctx)
-		snap := b.mgr.CollectSnapshot(ctx)
+		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
 		_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
 			ChatID:      chatID,
@@ -833,6 +1048,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		st := b.state.Snapshot()
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "重编 Basalt main", "ctl_g4.sh", []string{"rebuild-basalt", st.ActiveAccount, st.SessionName})
 
+	case data == "act:prune_models":
+		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "正在扫描并清理闲置权重...", false)
+		st := b.state.Snapshot()
+		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "清理旧权重", "ctl_g4.sh", []string{"prune-models", st.ActiveAccount, st.SessionName})
+
 	case data == "act:stop_confirmed" || strings.HasPrefix(data, "stop:confirm:"):
 		st := b.state.Snapshot()
 		if data != stopTarget(st) {
@@ -848,28 +1068,16 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "端到端安全冒烟", "ctl_g4.sh", []string{"smoke"})
 
 	case data == "act:bench_quick":
-		eff := b.cfg.EffectiveDeployment()
-		_, _, _, _, eff.ModelAlias = b.mgr.ModelDeployment()
-		if eff.BasaltKey == "" {
-			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "BASALT_KEY 未配置", true)
+		benchArgs, err := b.buildQuickBenchArgs()
+		if err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, err.Error(), true)
 			return
 		}
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "启动 Agent 快速基准...", false)
-		benchArgs := []string{
-			"--base-url", eff.PublicURL + "/v1",
-			"--model", eff.ModelAlias,
-			"--tag", "tg-quick",
-			"--quick",
-			"--temperature", "1.0",
-			"--top-p", "0.95",
-			"--seed", "42",
-			"--extra-body", `{"top_k":20,"chat_template_kwargs":{"enable_thinking":true,"preserve_thinking":true}}`,
-			"-o", filepath.Join(b.cfg.WorkDir, "logs", "bench_quick.json"),
-		}
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "Agent 快速基准测试", "bench_agent.py", benchArgs)
 
 	case data == "fleet:accounts":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
 		entries := make([]GlobalAccountEntry, 0, len(snap.Accounts))
 		st := b.state.Snapshot()
 		for _, a := range snap.Accounts {
@@ -886,10 +1094,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		}
 		body, kb := RenderGlobalAccountsCard(entries, 0, time.Now().In(loc))
 		editCard("", body, kb)
+		_ = stale
 
 	case strings.HasPrefix(data, "fleet:acc:"):
 		acc := strings.TrimPrefix(data, "fleet:acc:")
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
 		st := b.state.Snapshot()
 		entry := GlobalAccountEntry{Usage: colab.AccountUsage{Account: acc, AuthState: "unauthenticated", AuthNote: "未登录"}}
 		if au, ok := findAccountInSnapshot(snap, acc); ok {
@@ -907,9 +1116,14 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		editCard("", body, kb)
 
 	case data == "fleet:list":
-		snap := b.mgr.CollectSnapshotCached(ctx, false)
+		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
 		editCard("", body, kb)
+		if stale {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return RenderHomeCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot())
+			})
+		}
 
 	default:
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "未知操作", false)
@@ -1004,6 +1218,14 @@ func (b *Bot) launchStreamTask(
 				}
 			} else if scriptRel == "ctl_g4.sh" && len(args) > 0 && args[0] == "smoke" {
 				txt += "\n" + tgapi.SmokeResult(lines)
+			} else if scriptRel == "ctl_g4.sh" && len(args) > 0 && args[0] == "prune-models" && taskErr == nil {
+				tail := lines
+				if len(tail) > 8 {
+					tail = tail[len(tail)-8:]
+				}
+				if len(tail) > 0 {
+					txt += "\n" + tgapi.QuoteBlock(tgapi.Escape(strings.Join(tail, "\n")))
+				}
 			}
 			if scriptRel == "start_g4.sh" && taskErr == nil {
 				txt += "\n入口 <code>" + tgapi.Escape(b.cfg.EffectiveDeployment().PublicURL) + "</code>"
@@ -1027,6 +1249,11 @@ func (b *Bot) launchStreamTask(
 				actionRow = append(actionRow,
 					tgapi.InlineKeyboardButton{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
 					tgapi.InlineKeyboardButton{Text: "📜 查看日志", CallbackData: "tab:logs:basalt:50"},
+				)
+			} else if scriptRel == "ctl_g4.sh" && len(args) > 0 && args[0] == "prune-models" {
+				actionRow = append(actionRow,
+					tgapi.InlineKeyboardButton{Text: "📊 查看硬件", CallbackData: "tab:hw", Style: "primary"},
+					tgapi.InlineKeyboardButton{Text: "🏠 返回主控面板", CallbackData: "tab:home"},
 				)
 			} else {
 				actionRow = append(actionRow,

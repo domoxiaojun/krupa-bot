@@ -1,0 +1,311 @@
+package colab
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// ErrTaskRunning is returned when starting a second mutually-exclusive heavy task.
+var ErrTaskRunning = errors.New("another heavy task is already running")
+
+// TaskState returns the current or most recent task summary.
+func (m *Manager) TaskState() TaskStatus {
+	m.taskMu.Lock()
+	defer m.taskMu.Unlock()
+	if m.current != nil {
+		return TaskStatus{
+			Running:     true,
+			Name:        m.current.name,
+			StartedAt:   m.current.startedAt,
+			RecentLines: m.current.logs.Tail(40),
+		}
+	}
+	return m.lastTask
+}
+
+func defaultTaskTimeout(scriptRel string, args []string) time.Duration {
+	switch scriptRel {
+	case "stop_g4.sh":
+		return 3 * time.Minute
+	case "bench_agent.py":
+		return 20 * time.Minute
+	case "ctl_g4.sh":
+		if len(args) > 0 {
+			switch args[0] {
+			case "smoke":
+				return 3 * time.Minute
+			case "prune-models":
+				return 3 * time.Minute
+			case "restart-basalt":
+				return 15 * time.Minute
+			case "rebuild-basalt":
+				return 20 * time.Minute
+			}
+		}
+		return 10 * time.Minute
+	default:
+		return 0
+	}
+}
+
+// CancelTask terminates any active heavy task process group.
+func (m *Manager) CancelTask() (string, bool) {
+	m.taskMu.Lock()
+	cur := m.current
+	m.taskMu.Unlock()
+	if cur == nil {
+		return "", false
+	}
+	cur.cancel()
+	return cur.name, true
+}
+
+// CancelTaskStartedAt ignores buttons from an earlier task.
+func (m *Manager) CancelTaskStartedAt(started int64) bool {
+	m.taskMu.Lock()
+	defer m.taskMu.Unlock()
+	if m.current == nil || m.current.startedAt.UnixNano() != started {
+		return false
+	}
+	m.current.cancel()
+	return true
+}
+
+// DrainTask waits for the active script to finish its shutdown handlers.
+func (m *Manager) DrainTask(ctx context.Context) error {
+	m.taskMu.Lock()
+	cur := m.current
+	m.taskMu.Unlock()
+	if cur == nil {
+		return nil
+	}
+	cur.cancel()
+	select {
+	case <-cur.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CancelGrab lets scheduled shutdown drain a potentially unbounded capacity race.
+func (m *Manager) CancelGrab() {
+	m.taskMu.Lock()
+	defer m.taskMu.Unlock()
+	if m.current != nil && m.current.script == "start_g4.sh" {
+		m.current.cancel()
+	}
+}
+
+func taskInvalidatesHardware(scriptRel string, args []string) bool {
+	switch scriptRel {
+	case "start_g4.sh", "stop_g4.sh":
+		return true
+	case "ctl_g4.sh":
+		if len(args) > 0 {
+			switch args[0] {
+			case "prune-models", "restart-basalt", "rebuild-basalt", "attach-ssh":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// StartTask launches a mutually-exclusive skill script in its own process group.
+func (m *Manager) StartTask(
+	parentCtx context.Context,
+	name string,
+	scriptRel string,
+	args []string,
+	extraEnv map[string]string,
+	onProgress func(lines []string),
+	onDone func(err error, lines []string),
+) error {
+	if scriptRel == "start_g4.sh" || (scriptRel == "ctl_g4.sh" && len(args) > 0 && args[0] == "attach-ssh") {
+		if err := m.cfg.CheckReceiverPort(); err != nil {
+			return err
+		}
+	}
+	if scriptRel == "start_g4.sh" {
+		args = nil
+		extraEnv = map[string]string{"COLAB_MANAGED_INSTANCE": "1", "COLAB_HANDOVER_FROM": "", "COLAB_REUSE_SESSION": "0"}
+	}
+	m.taskMu.Lock()
+	if m.current != nil {
+		curName := m.current.name
+		m.taskMu.Unlock()
+		return fmt.Errorf("%w: %s", ErrTaskRunning, curName)
+	}
+
+	var (
+		taskCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if tout := defaultTaskTimeout(scriptRel, args); tout > 0 {
+		taskCtx, cancel = context.WithTimeout(parentCtx, tout)
+	} else {
+		taskCtx, cancel = context.WithCancel(parentCtx)
+	}
+	ring := NewRingLog(250)
+	cur := &activeTask{
+		done:      make(chan struct{}),
+		script:    scriptRel,
+		name:      name,
+		startedAt: time.Now(),
+		cancel:    cancel,
+		logs:      ring,
+	}
+	m.current = cur
+	m.taskMu.Unlock()
+
+	var pendingReport, finalReport string
+	if scriptRel == "bench_agent.py" {
+		args = append([]string(nil), args...)
+		for i, arg := range args {
+			if arg == "-o" && i+1 < len(args) {
+				finalReport = args[i+1]
+				pendingReport = fmt.Sprintf("%s.%d.tmp", finalReport, cur.startedAt.UnixNano())
+				args[i+1] = pendingReport
+				break
+			}
+		}
+	}
+	scriptPath := filepath.Join(m.cfg.SkillDir, "scripts", scriptRel)
+	var cmd *exec.Cmd
+	if strings.HasSuffix(scriptRel, ".py") {
+		pyArgs := append([]string{"-B", scriptPath}, args...)
+		cmd = exec.CommandContext(taskCtx, m.cfg.ColabPython, pyArgs...)
+	} else {
+		cmd = exec.CommandContext(taskCtx, scriptPath, args...)
+	}
+	cmd.Dir = m.cfg.WorkDir
+	cmd.Env = m.buildSubprocessEnv(false, extraEnv)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	processDone := make(chan struct{})
+	cmd.Cancel = func() error {
+		pgid := cmd.Process.Pid
+		err := syscall.Kill(-pgid, syscall.SIGTERM)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		grace := 3 * time.Second
+		if scriptRel == "start_g4.sh" {
+			grace = 4 * time.Minute
+		} // allow named-session release verification to finish
+		go func() {
+			select {
+			case <-processDone:
+			case <-time.After(grace):
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
+		}()
+		return err
+	}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		m.finishTask(cur, err)
+		cancel()
+		return err
+	}
+	cmd.Stderr = cmd.Stdout
+
+	if err := cmd.Start(); err != nil {
+		m.finishTask(cur, err)
+		cancel()
+		return err
+	}
+
+	go func() {
+		defer cancel()
+		stopWatch := make(chan struct{})
+		if onProgress != nil {
+			go func() {
+				ticker := time.NewTicker(900 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopWatch:
+						return
+					case <-ticker.C:
+						onProgress(ring.Tail(30))
+					}
+				}
+			}()
+		}
+
+		scanner := bufio.NewScanner(stdoutPipe)
+		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for scanner.Scan() {
+			line := m.redact(scanner.Text())
+			ring.Append(line)
+		}
+
+		waitErr := cmd.Wait()
+		if pendingReport != "" {
+			defer os.Remove(pendingReport)
+			if waitErr == nil {
+				if loadBenchFile(pendingReport) == nil {
+					waitErr = errors.New("本次基准报告缺失或格式无效")
+				} else {
+					waitErr = os.Rename(pendingReport, finalReport)
+				}
+			}
+		}
+		close(processDone)
+		close(stopWatch)
+		var exitErr *exec.ExitError
+		if scriptRel == "start_g4.sh" && errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 24 {
+			waitErr = fmt.Errorf("GPU 释放未确认，请检查此实例账号：%w", waitErr)
+		} else if errors.Is(taskCtx.Err(), context.Canceled) && waitErr != nil {
+			waitErr = context.Canceled
+		} else if errors.Is(taskCtx.Err(), context.DeadlineExceeded) && waitErr != nil {
+			waitErr = fmt.Errorf("任务执行超时: %w", context.DeadlineExceeded)
+		}
+		if scriptRel == "start_g4.sh" && waitErr == nil {
+			m.activateGrabKeepalive(cur, m.state.Snapshot().ActiveAccount)
+		}
+		m.finishTask(cur, waitErr)
+		if taskInvalidatesHardware(scriptRel, args) {
+			m.InvalidateAllCaches()
+		} else {
+			m.InvalidateSnapshotCache()
+		}
+		if onDone != nil {
+			onDone(waitErr, ring.Tail(40))
+		}
+	}()
+
+	return nil
+}
+
+func (m *Manager) finishTask(cur *activeTask, err error) {
+	m.taskMu.Lock()
+	defer m.taskMu.Unlock()
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	m.lastTask = TaskStatus{
+		Running:     false,
+		Name:        cur.name,
+		StartedAt:   cur.startedAt,
+		FinishedAt:  time.Now(),
+		LastErr:     errText,
+		RecentLines: cur.logs.Tail(40),
+	}
+	if m.current == cur {
+		m.current = nil
+	}
+	close(cur.done)
+}

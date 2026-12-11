@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,6 +29,17 @@ func buildHTTPMux(
 	mgr *colab.Manager,
 	tgBot *bot.Bot,
 ) *http.ServeMux {
+	return buildHTTPMuxWithHealth(ctx, cfg, state, mgr, tgBot, nil)
+}
+
+func buildHTTPMuxWithHealth(
+	ctx context.Context,
+	cfg *config.Config,
+	state *config.BotState,
+	mgr *colab.Manager,
+	tgBot *bot.Bot,
+	draining *atomic.Bool,
+) *http.ServeMux {
 	mux := http.NewServeMux()
 	mode := cfg.TGMode
 	if mode == "" {
@@ -40,6 +52,11 @@ func buildHTTPMux(
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if draining != nil && draining.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"ok":false,"draining":true}`))
+			return
+		}
 		st := state.Snapshot()
 		ka := mgr.LastKeepalive()
 		resp := map[string]any{
@@ -156,12 +173,18 @@ func main() {
 	tgBot := bot.New(cfg, state, tg, mgr)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var (
+		sshCancel context.CancelFunc
+		sshDone   <-chan struct{}
+	)
 	if os.Getenv("G4BOT_SSH_RECEIVER") == "1" {
-		done, err := startTunnelReceiver(ctx, "/app/tunnel-receiver", 3*time.Second)
+		var sshCtx context.Context
+		sshCtx, sshCancel = context.WithCancel(context.Background())
+		done, err := startTunnelReceiver(sshCtx, "/app/tunnel-receiver", 3*time.Second)
 		if err != nil {
 			log.Fatalf("[ssh] prepare receiver: %v", err)
 		}
-		defer func() { <-done }()
+		sshDone = done
 	}
 	if err := tgBot.EnableFleet(ctx); err != nil {
 		log.Fatalf("load instances: %v", err)
@@ -169,8 +192,9 @@ func main() {
 	if legacy, manager, ok := tgBot.InstanceBackend("main"); ok {
 		state, mgr = legacy, manager
 	}
+	var draining atomic.Bool
 	// Unified HTTP server multiplexing /healthz, /api/v1/status, and (in webhook mode) TGWebhookPath.
-	mux := buildHTTPMux(ctx, cfg, state, mgr, tgBot)
+	mux := buildHTTPMuxWithHealth(ctx, cfg, state, mgr, tgBot, &draining)
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTPListen,
 		Handler:           mux,
@@ -207,6 +231,9 @@ func main() {
 			cfg.HTTPListen, cfg.WorkDir, cfg.SkillDir, cfg.AllowedUsersSlice, cfg.TZ)
 	}
 
+	// Pre-warm shared account pool, snapshots, and online hardware telemetry asynchronously for instant first clicks.
+	go tgBot.WarmupCaches(ctx)
+
 	if cfg.SendStartupCard {
 		go func() {
 			snapCtx, snapCancel := context.WithTimeout(ctx, 25*time.Second)
@@ -217,12 +244,18 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("[main] shutting down gracefully...")
+	draining.Store(true)
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutCtx)
+
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 4*time.Minute+5*time.Second)
 	defer drainCancel()
 	if err := tgBot.DrainInstances(drainCtx); err != nil {
 		log.Printf("[main] task cleanup unconfirmed: %v", err)
 	}
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(shutCtx)
+	if sshCancel != nil {
+		sshCancel()
+		<-sshDone
+	}
 }

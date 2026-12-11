@@ -1,0 +1,216 @@
+package colab
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"colab-g4-tgbot/internal/config"
+)
+
+// StartOAuthLogin initiates headless OAuth2 login and returns the authorization URL.
+func (m *Manager) StartOAuthLogin(ctx context.Context, account string) (string, string, error) {
+	m.oauthMu.Lock()
+	defer m.oauthMu.Unlock()
+	if _, extErr := m.runColabNoAccount(ctx, 5*time.Second, "account", "--help"); extErr != nil {
+		msg := "当前环境缺少 colab-ext 多账号扩展，无法执行无头账号登录；请通过 docker compose up -d 在容器内运行或先安装 colab-ext。"
+		return "", msg, fmt.Errorf("%s", msg)
+	}
+	exists := false
+	if jsonOut, jErr := m.runColabNoAccount(ctx, 12*time.Second, "account", "list", "--json"); jErr == nil {
+		if idx := strings.Index(jsonOut, "{"); idx >= 0 {
+			var parsed struct {
+				Accounts []struct {
+					Account string `json:"account"`
+				} `json:"accounts"`
+			}
+			if json.Unmarshal([]byte(jsonOut[idx:]), &parsed) == nil && len(parsed.Accounts) > 0 {
+				for _, row := range parsed.Accounts {
+					if row.Account == account {
+						exists = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !exists {
+		listOut, _ := m.runColabNoAccount(ctx, 12*time.Second, "account", "list")
+		for _, line := range strings.Split(listOut, "\n") {
+			if strings.Contains(line, " "+account+" ") || strings.HasPrefix(strings.TrimSpace(line), "* "+account) || strings.HasPrefix(strings.TrimSpace(line), account+" ") {
+				exists = true
+				break
+			}
+		}
+	}
+
+	var out string
+	var err error
+	if exists {
+		out, err = m.runColabNoAccount(ctx, 20*time.Second, "account", "login", account, "--no-drive", "--url-only", "--no-browser")
+	} else {
+		out, err = m.runColabNoAccount(ctx, 20*time.Second, "account", "add", account, "--no-drive", "--url-only", "--no-browser")
+	}
+	u := reURL.FindString(out)
+	return u, m.redact(out), err
+}
+
+// CompleteOAuthLogin finishes headless OAuth2 login with the user-pasted code.
+func (m *Manager) CompleteOAuthLogin(ctx context.Context, account, code string) (string, error) {
+	m.oauthMu.Lock()
+	defer m.oauthMu.Unlock()
+	out, err := m.runColabNoAccount(ctx, 25*time.Second, "account", "login", account, "--code", strings.TrimSpace(code), "--no-drive")
+	if err == nil && m.acctCache != nil {
+		m.acctCache.Invalidate()
+		m.InvalidateSnapshotCache()
+	}
+	return m.redact(out), err
+}
+
+func stripEnvKeys(env []string, drop ...string) []string {
+	if len(drop) == 0 {
+		return env
+	}
+	dropSet := make(map[string]bool, len(drop))
+	for _, k := range drop {
+		dropSet[k] = true
+	}
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok && dropSet[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func (m *Manager) runColabNoAccount(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "colab", args...)
+	cmd.Stdin = nil
+	cmd.Env = stripEnvKeys(m.buildSubprocessEnv(true, nil), "COLAB_ACCOUNT")
+	b, err := cmd.CombinedOutput()
+	return string(b), err
+}
+
+func (m *Manager) runColabRaw(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "colab", args...)
+	// Keep Stdin nil (/dev/null) so colab CLI never hangs on interactive OAuth prompts.
+	cmd.Stdin = nil
+	cmd.Env = m.buildSubprocessEnv(true, nil)
+	b, err := cmd.CombinedOutput()
+	return string(b), err
+}
+
+func (m *Manager) runColabCmd(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
+	out, err := m.runColabRaw(ctx, timeout, args...)
+	if err != nil && len(args) >= 2 && args[0] == "-a" && strings.Contains(out, "No such option: -a") {
+		return m.runColabRaw(ctx, timeout, args[2:]...)
+	}
+	return out, err
+}
+
+func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) []string {
+	envMap := make(map[string]string)
+	for _, kv := range os.Environ() {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		k, v := kv[:idx], kv[idx+1:]
+		if stripProxy {
+			low := strings.ToLower(k)
+			if low == "all_proxy" || low == "http_proxy" || low == "https_proxy" {
+				continue
+			}
+		}
+		envMap[k] = v
+	}
+
+	st := m.state.Snapshot()
+	eff := m.cfg.EffectiveDeployment()
+	envMap["COLAB_WORKDIR"] = m.cfg.WorkDir
+	envMap["COLAB_ACCOUNT"] = st.ActiveAccount
+	envMap["COLAB_SESSION"] = st.SessionName
+	envMap["COLAB_TOKEN_STORAGE"] = "file"
+	envMap["COLAB_CLI_PYTHON"] = m.cfg.ColabPython
+	envMap["COLAB_SKIP_DAEMON_KEEPALIVE"] = "1"
+	if stripProxy {
+		envMap["COLAB_US_PROXY"] = "0"
+	}
+	if eff.PublicHost != "" {
+		envMap["PUBLIC_HOST"] = eff.PublicHost
+	}
+	if eff.PublicURL != "" {
+		envMap["PUBLIC_URL"] = eff.PublicURL
+	}
+	if eff.TunnelMode != "" {
+		envMap["TUNNEL_MODE"] = eff.TunnelMode
+	}
+	if eff.BasaltKey != "" {
+		envMap["BASALT_KEY"] = eff.BasaltKey
+	}
+
+	// Overlay optional WORKDIR/.env values for legacy standalone CLI compatibility.
+	for k, v := range m.cfg.DeploymentVars() {
+		if v != "" {
+			envMap[k] = v
+		}
+	}
+	for k, v := range m.cfg.Overrides {
+		envMap[k] = v
+	}
+	if m.cfg.BoundAccount != "" {
+		envMap["COLAB_ACCOUNT"] = m.cfg.BoundAccount
+		envMap["COLAB_SESSION"] = st.SessionName
+	}
+	envMap["COLAB_KEEPALIVE_PEERS"] = strings.Join(eff.KeepalivePeers, " ")
+	_, mSource, mRepo, mName, mAlias := m.resolveModelDeployment(st, eff)
+	envMap["MODEL_SOURCE"] = mSource
+	envMap["MODEL_HF_REPO"] = mRepo
+	envMap["MODEL_NAME"] = mName
+	envMap["MODEL_ALIAS"] = mAlias
+	if st.ModelPresetSelected {
+		envMap["COLAB_BOT_PRESET_HF_REPO"] = mRepo
+		envMap["COLAB_BOT_PRESET_FILE"] = mName
+		envMap["COLAB_BOT_PRESET_ALIAS"] = mAlias
+	}
+	for k, v := range extra {
+		envMap[k] = v
+	}
+
+	out := make([]string, 0, len(envMap))
+	for k, v := range envMap {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func (m *Manager) resolveModelDeployment(st config.BotStateData, eff config.EffectiveEnv) (preset config.ModelPreset, source, repo, fileName, alias string) {
+	var ok bool
+	preset, ok = config.LookupPreset(st.ModelPreset)
+	if !ok {
+		preset = config.BuiltinModelPresets[0]
+	}
+	workEnv := m.cfg.DeploymentVars()
+	hasCustom := func(k string) bool {
+		return strings.TrimSpace(workEnv[k]) != "" || strings.TrimSpace(os.Getenv(k)) != ""
+	}
+	if st.ModelPresetSelected || (!hasCustom("MODEL_HF_REPO") && !hasCustom("MODEL_NAME")) {
+		return preset, "hf", preset.HFRepo, preset.FileName, preset.Alias
+	}
+	return preset, eff.ModelSource, eff.ModelHFRepo, eff.ModelName, eff.ModelAlias
+}
+
+// ModelDeployment returns the resolved preset and active model deployment details.
+func (m *Manager) ModelDeployment() (config.ModelPreset, string, string, string, string) {
+	return m.resolveModelDeployment(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}

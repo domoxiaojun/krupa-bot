@@ -26,7 +26,9 @@ RUN apt-get update -qq && apt-get install -y --no-install-recommends \
 
 COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /uvx /usr/local/bin/
 
-RUN uv tool install google-colab-cli && \
+ARG GOOGLE_COLAB_CLI_VERSION=0.8.1
+
+RUN uv tool install "google-colab-cli==${GOOGLE_COLAB_CLI_VERSION}" && \
     git clone https://github.com/deluxebear/colab-ext.git /opt/colab-ext && \
     git -C /opt/colab-ext checkout --detach 980a39748badc3168a5af8734b2467351bdafcbc && \
     rm -rf /opt/colab-ext/.git && \

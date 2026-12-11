@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,5 +158,32 @@ func TestStatusRequiresDedicatedManagementKey(t *testing.T) {
 		if w.Code != tc.want {
 			t.Fatalf("status = %d, want %d", w.Code, tc.want)
 		}
+	}
+}
+
+func TestHealthzReturns503WhileDraining(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := &config.Config{TGMode: "polling", WorkDir: tmp, Location: time.UTC}
+	st, err := config.LoadState(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := colab.NewManager(cfg, st)
+	var draining atomic.Bool
+	mux := buildHTTPMuxWithHealth(context.Background(), cfg, st, mgr, nil, &draining)
+
+	r1 := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	w1 := httptest.NewRecorder()
+	mux.ServeHTTP(w1, r1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("expected 200 before draining, got %d", w1.Code)
+	}
+
+	draining.Store(true)
+	r2 := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusServiceUnavailable || !strings.Contains(w2.Body.String(), `"draining":true`) {
+		t.Fatalf("expected 503 draining payload, got code=%d body=%s", w2.Code, w2.Body.String())
 	}
 }

@@ -380,3 +380,58 @@ func TestBundledReceiverPortsAcrossCreationAndDeployment(t *testing.T) {
 		t.Fatalf("existing instance did not reject the removed port: %v", err)
 	}
 }
+
+func TestFleetCardCoalescesSharedAccountProbes(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("COLAB_CLI_CONFIG_DIR", filepath.Join(dir, "cli"))
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("TUNNEL_MODE", "cf")
+
+	callLog := filepath.Join(dir, "colab-calls.log")
+	t.Setenv("TEST_CALL_LOG", callLog)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	t.Setenv("PUBLIC_URL", srv.URL)
+
+	cli := `#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_CALL_LOG"
+case "$1:$2:$3" in
+  account:--help:) exit 0 ;;
+  -a:acc1:sessions) sleep 0.05; echo '[g4_unbound] ep1 | Hardware: G4' ;;
+  -a:acc2:sessions) echo '[colab] No active sessions found on server.' ;;
+  *:usage) echo 'Available compute units: 100' ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "colab"), []byte(cli), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: dir, SkillDir: dir, Location: time.UTC}
+	st, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := New(cfg, st, tgapi.NewClient(srv.URL, "fixture"), colab.NewManager(cfg, st))
+	if err := b.EnableFleet(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Render fleet card (with both poolAccounts and main instance present):
+	// colab_probe fallback must only run once per wave across root + main.
+	body, _ := b.fleet.card(ctx, 0, true)
+	if !strings.Contains(body, "main") {
+		t.Fatalf("expected main in fleet card, got %s", body)
+	}
+	rawCalls, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc1UsageCount := strings.Count(string(rawCalls), "-a acc1 usage")
+	if acc1UsageCount != 1 {
+		t.Fatalf("expected single coalesced usage probe for acc1, got %d calls:\n%s", acc1UsageCount, string(rawCalls))
+	}
+}

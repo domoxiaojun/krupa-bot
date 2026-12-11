@@ -328,7 +328,7 @@ func renderNumericSetting(field string, st config.BotStateData) (string, *tgapi.
 }
 
 func (b *Bot) schedulerCard(ctx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
-	return RenderScheduleCard(b.mgr.CollectSnapshotCached(ctx, false), b.state.Snapshot(), b.cfg.TZ)
+	return RenderScheduleCard(b.mgr.QuickSnapshot(), b.state.Snapshot(), b.cfg.TZ)
 }
 
 func (b *Bot) saveNumericSetting(field, raw string) error {

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import contextlib
 import importlib
 import io
@@ -169,37 +170,67 @@ def _probe_via_sdk(
             "sessions_raw": "",
         }
 
+    # Ensure credentials are refreshed once before concurrent API calls so
+    # requests.AuthorizedSession does not race on token refresh.
+    creds = getattr(auth_sess, "credentials", None)
+    if creds is not None and not getattr(creds, "valid", True) and callable(getattr(creds, "refresh", None)):
+        with contextlib.suppress(Exception):
+            from google.auth.transport.requests import Request as _GoogleAuthRequest
+
+            creds.refresh(_GoogleAuthRequest())
+
     client = colab_client.Client(colab_client.Prod(), auth_sess)
     result: dict[str, Any] = {
         "auth_state": "ok",
         "auth_note": "",
         "sessions": sorted(ep_to_name.values()),
     }
-    try:
-        ccu = client.get_consumption_user_info()
+
+    def _call_ccu():
+        return client.get_consumption_user_info()
+
+    def _call_assignments():
+        return client.list_assignments()
+
+    ccu_val = None
+    ccu_err: Exception | None = None
+    assign_val = None
+    assign_err: Exception | None = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_ccu = pool.submit(_call_ccu)
+        fut_assign = pool.submit(_call_assignments)
+        try:
+            ccu_val = fut_ccu.result()
+        except Exception as exc:  # noqa: BLE001
+            ccu_err = exc
+        try:
+            assign_val = fut_assign.result()
+        except Exception as exc:  # noqa: BLE001
+            assign_err = exc
+
+    if ccu_err is None and ccu_val is not None:
         result.update(
-            balance=ccu.paid_compute_units_balance,
+            balance=ccu_val.paid_compute_units_balance,
             has_balance=True,
-            rate_per_hr=ccu.consumption_rate_hourly,
+            rate_per_hr=ccu_val.consumption_rate_hourly,
             has_rate=True,
             usage_raw=(
-                f"Available compute units: {ccu.paid_compute_units_balance:.2f}\n"
-                f"Consumption rate: {ccu.consumption_rate_hourly:.2f}/hr\n"
-                f"Active assignments: {ccu.assignments_count}"
+                f"Available compute units: {ccu_val.paid_compute_units_balance:.2f}\n"
+                f"Consumption rate: {ccu_val.consumption_rate_hourly:.2f}/hr\n"
+                f"Active assignments: {ccu_val.assignments_count}"
             ),
         )
-    except Exception as exc:  # noqa: BLE001
-        result.update(auth_state="error", auth_note="余额查询失败", usage_raw=_redact(str(exc)))
+    else:
+        result.update(auth_state="error", auth_note="余额查询失败", usage_raw=_redact(str(ccu_err)))
 
-    try:
-        assignments = client.list_assignments()
+    if assign_err is None and assign_val is not None:
         lines: list[str] = []
         sess_labels: list[str] = []
         active_g4 = False
         any_active_g4 = False
         has_orphan_g4 = False
         active_hw = ""
-        for a in assignments:
+        for a in assign_val:
             ep = getattr(a, "endpoint", "")
             raw_acc = getattr(a, "accelerator", "")
             accel = getattr(raw_acc, "value", str(raw_acc))
@@ -226,9 +257,9 @@ def _probe_via_sdk(
             sessions_raw=sess_raw,
             sessions=sess_labels,
         )
-    except Exception as exc:  # noqa: BLE001
+    else:
         note = "会话查询失败" if result["auth_state"] == "ok" else "余额和会话查询失败"
-        result.update(auth_state="error", auth_note=note, sessions_raw=_redact(str(exc)))
+        result.update(auth_state="error", auth_note=note, sessions_raw=_redact(str(assign_err)))
 
     if not existing_email:
         detected_email = _resolve_email_from_session(
