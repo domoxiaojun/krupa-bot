@@ -260,11 +260,17 @@ class ComfyMediaClient:
         self.comfy_key = comfy_key or self.api_key
 
     def status(self) -> dict[str, Any]:
-        health = _http_json("GET", f"{self.base_url}/health", timeout=15.0)
+        health: Optional[dict[str, Any]] = None
+        for ep in ("/health", "/v1/health"):
+            try:
+                health = _http_json("GET", f"{self.base_url}{ep}", timeout=15.0)
+                break
+            except RuntimeError:
+                continue
         models = _http_json("GET", f"{self.base_url}/v1/models", api_key=self.api_key, timeout=15.0)
         return {
             "base_url": self.base_url,
-            "health": health,
+            "health": health or {"note": "health endpoint not proxied on this host; /v1/models reachable"},
             "models": [m.get("id") for m in (models.get("data") or []) if isinstance(m, dict)],
         }
 

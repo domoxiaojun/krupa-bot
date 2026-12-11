@@ -305,7 +305,7 @@ def resolve_route(
     clean = (path or "/").split("?", 1)[0] or "/"
     m = (method or "").upper()
 
-    if clean == "/health":
+    if clean in ("/health", "/v1/health"):
         return ("health", "/health")
     if clean == "/v1/models" and m == "GET":
         return ("models", "/v1/models")
@@ -761,7 +761,33 @@ def run_server(args: argparse.Namespace) -> int:
         except Exception:  # noqa: BLE001
             pass
 
-    comfy_state: dict[str, Any] = {"last_family": ""}
+    comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "60")))
+    comfy_state: dict[str, Any] = {"last_family": "", "idle_task": None}
+
+    def _cancel_idle_unload() -> None:
+        t = comfy_state.get("idle_task")
+        if t is not None and not t.done():
+            t.cancel()
+        comfy_state["idle_task"] = None
+
+    def _schedule_idle_unload(session: "aiohttp.ClientSession") -> None:
+        if comfy_idle_unload_sec <= 0:
+            return
+        _cancel_idle_unload()
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(comfy_idle_unload_sec)
+                async with app["comfy_sem"]:
+                    await comfy_free_memory(session, unload_models=True)
+                    comfy_state["last_family"] = ""
+                    log(f"[rag_gateway] idle-unloaded ComfyUI models after {comfy_idle_unload_sec}s")
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001
+                return
+
+        comfy_state["idle_task"] = asyncio.create_task(_delayed())
 
     async def comfy_submit_workflow(
         session: "aiohttp.ClientSession",
@@ -769,8 +795,9 @@ def run_server(args: argparse.Namespace) -> int:
         *,
         family: str = "",
     ) -> str:
+        _cancel_idle_unload()
         # When switching ComfyUI model families (e.g. Krea-2 <-> LTX-2.5), unload previous weights
-        # proactively so both ~35 GB families never co-reside inside the shared 45 GiB VRAM budget.
+        # proactively so both ~35 GB families never co-reside inside the shared VRAM budget.
         last_family = str(comfy_state.get("last_family") or "")
         if family and last_family and last_family != family:
             await comfy_free_memory(session, unload_models=True)
@@ -828,7 +855,11 @@ def run_server(args: argparse.Namespace) -> int:
                             break
 
             if free_vram:
-                await comfy_free_memory(session, unload_models=False)
+                await comfy_free_memory(session, unload_models=(family == "ltx25"))
+                if family == "ltx25":
+                    comfy_state["last_family"] = ""
+            elif family == "krea2":
+                _schedule_idle_unload(session)
 
             if history_entry is None:
                 raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {int(timeout_sec)}s")
@@ -1267,7 +1298,8 @@ def run_server(args: argparse.Namespace) -> int:
                 return web.json_response({"id": prompt_id, "status": "running"}, status=200)
 
             if job_meta.get("free_vram", True) and not job_meta.get("freed"):
-                await comfy_free_memory(session, unload_models=False)
+                await comfy_free_memory(session, unload_models=True)
+                comfy_state["last_family"] = ""
                 if prompt_id in jobs:
                     jobs[prompt_id]["freed"] = True
 
@@ -1583,6 +1615,7 @@ def run_self_test() -> int:
 
     # Classic RAG-only routing (comfy_enabled=False)
     assert resolve_route("GET", "/health") == ("health", "/health")
+    assert resolve_route("GET", "/v1/health", rag_enabled=True, comfy_enabled=True) == ("health", "/health")
     assert resolve_route("GET", "/v1/models") == ("models", "/v1/models")
     assert resolve_route("POST", "/v1/models") == ("basalt", "/v1/models")
     assert resolve_route("POST", "/v1/embeddings") == ("embed", "/v1/embeddings")

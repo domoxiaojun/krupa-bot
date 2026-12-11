@@ -531,12 +531,12 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 		vramRes := strings.TrimSpace(e.BasaltVRAMReserveMiB)
 		if vramRes == "" || vramRes == "0" {
 			if ragOn {
-				vramRes = "46080"
+				vramRes = "28672"
 			} else {
-				vramRes = "49152"
+				vramRes = "32768"
 			}
 		}
-		parts = append(parts, formatPoolMiB(vramRes, "46080", "VRAM预留"))
+		parts = append(parts, formatPoolMiB(vramRes, "28672", "VRAM预留"))
 	}
 	parts = append(parts, ragTag)
 	if comfyOn {

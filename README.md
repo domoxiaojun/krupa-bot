@@ -138,7 +138,7 @@ docker compose logs -f g4bot
 
 单张 Colab G4（95.6 GiB VRAM）支持在 TG Bot「🎛 模型」一键在 **纯推理满血（`jesdga` MXFP8 + RAG）** 与 **方案 A 全开（`jesdga` NVFP4 34.4G + 精简 Q6_K RAG ~7.5G + ComfyUI 45G 池）** 之间在线热重启切换，无需重抢机器、无需额外域名：
 
-- **显存与安全硬隔离**：Basalt 自动启用 `vram-reserve-mib: 46080`、`ram-reserve-mib: 20480`、`--vision dynamic`、`--max-running 4`；ComfyUI 启用 `--reserve-vram 16` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（严禁 `--highvram`）；Web UI（`/` 与 `/ws`）复用原域名并强制走 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`（或独立 `COMFYUI_KEY`）。
+- **显存与安全硬隔离**：Basalt 自动启用 `vram-reserve-mib: 28672`、`ram-reserve-mib: 20480`、`--vision dynamic`、`--max-running 4`；ComfyUI 启用 `--reserve-vram 6` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（严禁 `--highvram`）；Web UI（`/` 与 `/ws`）复用原域名并强制走 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`（或独立 `COMFYUI_KEY`）。
 - **免改 `.env` 配置 HuggingFace Token**：`Lightricks/LTX-2.5` 为 HF gated 仓库，在 TG 私聊发送 `/hf`（或点「🎛 模型 → 🤗 登录 HuggingFace」）即可完成 Token 校验与 LTX-2.5 权限实测；如暂不想配 Token，可在「🎛 模型」先选 `ComfyUI: 仅 Krea2` 零门槛生图/改图。
 - **同域 OpenAI 兼容媒体接口**（严格 `Bearer` / `x-api-key` 鉴权，自动合并 `krea2-turbo` / `ltx-2.5` 至 `/v1/models`）：
   - `POST https://<域名>/v1/images/generations`（Krea-2 Turbo BF16 文生图）

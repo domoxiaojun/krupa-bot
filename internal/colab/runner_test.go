@@ -779,7 +779,7 @@ func TestPlanAComfyUIComboEnvAndQuickSnapshot(t *testing.T) {
 	if !q.ComfyUIEnabled || q.ComfyUIPacks != "krea2" {
 		t.Fatalf("expected QuickSnapshot ComfyUI(krea2), got enabled=%v packs=%q", q.ComfyUIEnabled, q.ComfyUIPacks)
 	}
-	for _, want := range []string{"nvfp4 KV", "max-running 4", "--vision dynamic", "45G VRAM预留", "RAG 精简Q6", "ComfyUI(krea2)"} {
+	for _, want := range []string{"nvfp4 KV", "max-running 4", "--vision dynamic", "28G VRAM预留", "RAG 精简Q6", "ComfyUI(krea2)"} {
 		if !strings.Contains(q.EngineFeatures, want) {
 			t.Fatalf("expected %q in Plan A EngineFeatures, got %q", want, q.EngineFeatures)
 		}

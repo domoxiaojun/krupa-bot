@@ -400,7 +400,7 @@ func TestComboAndComfyUICallbackAutoSwitchGuards(t *testing.T) {
 	// 3. Clicking combo:plan_a atomically applies full Plan A (jesdga official-nvfp4).
 	cards.click(10, 7, scope+"combo:plan_a")
 	st = b.state.Snapshot()
-	if st.ModelPreset != "official-nvfp4" || st.KVDtype != "int8" || st.RAGEnabled != "1" || st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "all" {
+	if st.ModelPreset != "official-nvfp4" || st.KVDtype != "nvfp4" || st.RAGEnabled != "1" || st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "all" {
 		t.Fatalf("expected combo:plan_a full Plan A state, got %+v", st)
 	}
 

@@ -934,7 +934,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			if err := b.updateSettings(func(st *config.BotStateData) {
 				st.ModelPreset = "official-nvfp4"
 				st.ModelPresetSelected = true
-				st.KVDtype = "int8"
+				st.KVDtype = "nvfp4"
 				st.RAGEnabled = "1"
 				st.ComfyUIEnabled = "1"
 				st.ComfyUIPacks = "all"
@@ -942,7 +942,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存方案A配置失败: "+err.Error(), true)
 				return
 			}
-			toast = "已切到方案A（jesdga NVFP4+RAG Q6+ComfyUI全套），点「热重启生效」"
+			toast = "已切到方案A（jesdga NVFP4+nvfp4 KV+RAG Q6+ComfyUI全套），点「热重启生效」"
 		case "pure_mxfp8":
 			if err := b.updateSettings(func(st *config.BotStateData) {
 				st.ModelPreset = "official-mxfp8"

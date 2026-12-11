@@ -141,14 +141,19 @@ LLAMA_BATCH_SIZE = _parse_positive_int("LLAMA_BATCH_SIZE", 4096 if LLAMA_RAG_COM
 LLAMA_UBATCH_SIZE = _parse_positive_int("LLAMA_UBATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
 LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 2 if LLAMA_RAG_COMPACT else 4)
 
-_DEFAULT_VRAM_RESERVE_MIB = (46080 if LLAMA_RAG_ENABLED else 49152) if COMFYUI_ENABLED else 0
+# Empirically calibrated on RTX PRO 6000 Blackwell (94.97 GiB VRAM):
+# Basalt sizes its GPU expert pool & elastic KV ceiling ONCE at boot from (boot_free_vram - vram_reserve_mib).
+# With NVFP4 + Q6_K RAG (~7.5 GiB), boot_free_vram is ~62.5 GiB; reserving 28672 MiB (28 GiB; 32768 without RAG)
+# gives Basalt ~34.5 GiB -> all 10,240 experts resident on GPU (16.9 GiB) + ~17.6 GiB elastic KV (1.5M+ int8 / 2.5M+ nvfp4)
+# while physical VRAM free stays 40-56 GiB for ComfyUI Krea-2 / LTX-2.5 with automatic idle model unload.
+_DEFAULT_VRAM_RESERVE_MIB = (28672 if LLAMA_RAG_ENABLED else 32768) if COMFYUI_ENABLED else 0
 BASALT_VRAM_RESERVE_MIB = _parse_nonneg_int("BASALT_VRAM_RESERVE_MIB", _DEFAULT_VRAM_RESERVE_MIB)
 BASALT_RAM_RESERVE_MIB = _parse_nonneg_int("BASALT_RAM_RESERVE_MIB", 20480 if COMFYUI_ENABLED else 0)
 BASALT_CONVERSATION_CACHE_MIN_FREE_MIB = _parse_nonneg_int(
     "BASALT_CONVERSATION_CACHE_MIN_FREE_MIB", 20480 if COMFYUI_ENABLED else 0
 )
 COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
-    "COMFYUI_RESERVE_VRAM", "16" if LLAMA_RAG_ENABLED else "18"
+    "COMFYUI_RESERVE_VRAM", "6" if LLAMA_RAG_ENABLED else "8"
 )
 
 # Plan A ComfyUI model packs: (hf_repo, hf_path, relative_target_under_ComfyUI, approx_bytes)
