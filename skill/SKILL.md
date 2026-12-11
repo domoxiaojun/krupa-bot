@@ -1,0 +1,153 @@
+---
+name: colab-g4-basalt
+description: >-
+  在 Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell, sm_120) 上通过 HuggingFace hf_xet 并行拉取模型与 Basalt main (>= fc721dec2, v0.7.3+) 源码编译（零 Drive 依赖）、独立实例部署、1M 原生上下文、--vision dynamic 与双模式隧道（TUNNEL_MODE=cf Named Cloudflare Tunnel 或 TUNNEL_MODE=ssh 反向打洞直连 VPS 127.0.0.1:18060）部署并长期运维 Qwen4-35B-A3B 服务，同时提供 ctl_g4.sh 统一运维入口、.boot_ready 防假就绪校验、三层无干扰保活与 Agent 基准测试。用于需要在 Colab G4 上抢占、部署、保活、热重启、巡检或验收 Basalt G4 服务（明确不加 --image-remote-only）的任务。
+---
+
+# Colab G4 Basalt 部署与运维 Skill
+
+本 Skill 固化了 Google Colab G4（`sm_120`，`95.6 GiB` VRAM）上 `Qwen4-35B-A3B` 1M 原生上下文服务的全链路自动化部署与运维规范：
+
+- **默认 HF `hf_xet` + 并行编译（零 Drive 依赖）**：默认从 HuggingFace（`geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt` / `nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt`，`Unbound v1.2` 全 8-bit MXFP8 + `Q8_0` PLE，`61.87 GB`）下载模型，同时并行编译 `Basalt main >= fc721dec2`（`v0.7.3+`，`qwen4exp`, `sm_120`），无需挂载 Google Drive（可选 `MODEL_SOURCE=drive|auto` 回落）。
+- **推理配置（不加 `--image-remote-only`）**：`1,048,576` 原生上下文、`int8` 弹性 KV、`dflash2` 投机解码、`--vision dynamic`、`--answer-room 0 --more-samplers on --max-running 8` 与 `32 GiB / 16 槽 / value 淘汰` 会话缓存 + `16 GiB` 检查点池 + `every=4096` 前缀缓存全套调优，**明确不启用 `--image-remote-only`**。
+- **双隧道模式（`TUNNEL_MODE=cf | ssh | both`）与两阶段防假就绪**：
+  - `TUNNEL_MODE=cf`（默认）：Named Cloudflare Tunnel 固定公网域名入口，收紧 `allowed-host`；
+  - `TUNNEL_MODE=ssh`：从 Colab 发起反向 SSH 隧道（`ssh -N -R` + 自动重连），直接将推理服务映射到 VPS 本机 `http://127.0.0.1:18060`，无需暴露公网或经过 Cloudflare；
+  - `TUNNEL_MODE=both`：同一实例同时启动 `cf-tunnel` 与 `ssh-tunnel`。容器化部署在原 `g4bot` 容器内运行 `sshd` 接收连接，宿主机回环映射模型端口。对已运行的 CF 实例，`ctl_g4.sh attach-ssh 账号 会话` 可单独接入 SSH；`ctl_g4.sh verify-ssh` 验证副入口鉴权和模型列表。
+  - 各模式均通过远端 `/content/work/.boot_ready` + `BOOT_NONCE` 验证确认新实例就绪后再验收端点，避免切换账号时误命中旧隧道。
+- **三层保活与 `ctl_g4.sh` 单入口运维**：覆盖 TFE `/keep-alive/`、Proxy Token 续期与静默 Kernel 心跳，兼容 `colab-ext` 多账号与沙盒冻结监测（`wall_gap_sec`）；日常巡检、看日志与不断隧道热重启全部通过 [scripts/ctl_g4.sh](./scripts/ctl_g4.sh) 完成。
+
+---
+
+## 1. 工作目录与配置准备
+
+在项目工作目录（默认 `$PWD`，或通过 `COLAB_WORKDIR=/path/to/workdir` 指定）准备 `.env` 及对应模式的隧道凭据（权限均为 `0600`，切勿放入 Skill 目录或提交 Git）：
+
+1. **`.env`**：参考 [resources/env.example](./resources/env.example) 创建（若不存在，`start_g4.sh` 会自动生成随机 `BASALT_KEY` 并写入默认 `MODEL_SOURCE=hf`）：
+   - `BASALT_KEY`：API 鉴权密钥
+   - `MODEL_SOURCE` / `MODEL_HF_REPO` / `MODEL_NAME` / `MODEL_ALIAS`：默认 `hf` + `geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt` + `nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt` + `qwen4`（若使用私有 HF 仓库可额外设置 `HF_TOKEN`）
+   - `TUNNEL_MODE`：`cf`（默认，Named Cloudflare Tunnel）、`ssh`（反向 SSH 隧道直连）或 `both`（双隧道同时开启）
+2. **模式 A（`TUNNEL_MODE=cf`，默认）**：
+   - `.env` 配置 `PUBLIC_HOST` / `PUBLIC_URL` / `ALLOWED_HOSTS`；
+   - 准备 `cf-tunnel.token`：Cloudflare Named Tunnel 令牌文件（单行）。
+3. **模式 B（`TUNNEL_MODE=ssh`，VPS 本机 `127.0.0.1:18060` 直连）**：
+   - `.env` 设置 `TUNNEL_MODE=ssh`、`SSH_TUNNEL_HOST=<VPS IP或域名>`、`SSH_TUNNEL_USER=<低权限用户>`（可选 `SSH_TUNNEL_PORT=22`、`SSH_TUNNEL_REMOTE_PORT=18060`）；不设 `ALLOWED_HOSTS` 时默认放行 `127.0.0.1,localhost`。
+   - 生成专用无密码 SSH 私钥 `ssh-tunnel.key`（`0600`）并可选生成 `ssh-tunnel.known_hosts`：
+     ```bash
+     ssh-keygen -t ed25519 -N "" -f ssh-tunnel.key && chmod 600 ssh-tunnel.key
+     ssh-keyscan -p 22 -H <VPS_IP> > ssh-tunnel.known_hosts && chmod 600 ssh-tunnel.known_hosts
+     ```
+   - 在 VPS 专用低权限账号 `~/.ssh/authorized_keys` 中配置最小权限（禁止登录 Shell，仅允许转发到 `127.0.0.1:18060`）：
+     ```text
+     restrict,port-forwarding,permitlisten="127.0.0.1:18060" ssh-ed25519 AAAA... colab-tunnel
+     ```
+   - 部署成功后，VPS 上任意程序直接请求 `http://127.0.0.1:18060/v1`（OpenAI）或 `http://127.0.0.1:18060`（Anthropic）即可。
+4. **可选 SOCKS5 代理辅助（`ensure_us_socks.sh`）**：
+   - 若需通过跳板机分配特定区域算力，必须在 `.env` 或环境变量中显式设置 `US_SOCKS_SSH_TARGET`（如 `user@proxy-host`）与 `US_SOCKS_SSH_KEY`（私钥路径），可选 `US_SOCKS_PORT`（默认 `18082`）。
+
+> 默认 `MODEL_SOURCE=hf` 时**无需做任何 Google Drive 授权或上传**（可直接使用 `colab account add --no-drive` 注册的账号）。仅当设置 `MODEL_SOURCE=drive` 或 `COLAB_MOUNT_DRIVE=1` 时才会挂载 Drive。
+
+---
+
+## 2. 本地离线自检（零 GPU / 零网络）
+
+```bash
+# 1) 验证三层保活核心逻辑（Token 续期、TFE 请求、Kernel busy 跳过与静默心跳、缺失返回码 2）
+uv run --no-project python -B .agents/skills/colab-g4-basalt/scripts/keepalive_3layer.py --self-test
+
+# 2) 验证 Basalt 配置、.boot_ready 与命令行参数（默认 cf 模式，确认含 HF 默认源、不含 --image-remote-only 与密钥）
+uv run --no-project python -B .agents/skills/colab-g4-basalt/scripts/boot_g4.py --dry-run
+
+# 3) 验证 ssh 与 both 双隧道模式的生成脚本与配置
+TUNNEL_MODE=ssh SSH_TUNNEL_HOST=your-vps.example.com SSH_TUNNEL_USER=colab-tunnel \
+  uv run --no-project python -B .agents/skills/colab-g4-basalt/scripts/boot_g4.py --dry-run
+TUNNEL_MODE=both SSH_TUNNEL_HOST=your-vps.example.com SSH_TUNNEL_USER=colab-tunnel \
+  uv run --no-project python -B .agents/skills/colab-g4-basalt/scripts/boot_g4.py --dry-run
+```
+
+---
+
+## 3. 实例抢占与部署
+
+### 方式 A：单账号直接部署
+
+```bash
+COLAB_WORKDIR="$PWD" COLAB_ACCOUNT=acc1 COLAB_SESSION=g4_unbound \
+  .agents/skills/colab-g4-basalt/scripts/start_g4.sh
+```
+
+`start_g4.sh` 会依次完成：核验配额并申请/复用 G4 → 上传 [scripts/boot_g4.py](./scripts/boot_g4.py) / 隧道凭据（`cf-tunnel.token` 或 `ssh-tunnel.key` + 可选 `ssh-tunnel.known_hosts`） / `.env` 并单次 `colab exec` 加锁启动 → 远端并行编译 `Basalt main` 与 `hf_xet` 拉取模型 → 等待 `.boot_ready`（匹配 `BOOT_NONCE`）→ 验证对应端点（`PUBLIC_URL` 或 `http://127.0.0.1:18060`）`401/200` + OpenAI + Anthropic + `/health` → 清除 `logs/manual_stop` 并拉起三层保活。
+
+### 管理多个实例
+
+在 Telegram 中用 `/instance add beta acc2 official-mxfp8 ssh:18061` 创建实例，再发送 `/deploy`。每个实例单独绑定账号、会话、模型、工作目录与隧道入口。用 `/instances` 选择其他实例。直接运行脚本时请传入对应的 `COLAB_ACCOUNT`、`COLAB_SESSION`、`COLAB_WORKDIR` 和 `COLAB_MANAGED_INSTANCE=1`。
+
+---
+
+## 4. 日常运维入口（`ctl_g4.sh`）
+
+日常巡检、看日志、修改参数后热重启应优先使用统一入口 [scripts/ctl_g4.sh](./scripts/ctl_g4.sh)（避免临场拼凑探测脚本）：
+
+```bash
+# 1) 全量状态巡检（多账号 CCU/sessions、远端 GPU/tmux/.boot_ready、端点 /health 与 /v1/models、ssh 模式含本机端口探测、保活状态）
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh status
+
+# 2) 修改 .env 后不断隧道热重启 Basalt（保留 cf-tunnel 或 ssh-tunnel 在线）
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh restart-basalt
+
+# 3) 拉取远端或本地日志（支持 basalt | tunnel | cf-tunnel | ssh-tunnel | boot | keepalive；tunnel 自动匹配当前 TUNNEL_MODE）
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs basalt 60
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs tunnel 60
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs keepalive 30
+
+# 4) 强制重编最新 Basalt main 并热重启
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh rebuild-basalt
+
+# 5) 在已运行的 Cloudflare 实例上动态接入 SSH 副入口并验收（需 TUNNEL_MODE=both）
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh attach-ssh acc1 g4_unbound
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh verify-ssh
+
+# 6) 随时执行端到端安全与协议冒烟验收
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh smoke
+```
+
+---
+
+## 5. 三层保活、自动重抢与优雅停机
+
+- **手动启停保活**：
+  ```bash
+  COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/start-keepalive-g4.sh acc1 g4_unbound
+  ```
+  观察 `logs/keepalive-acc1-g4_unbound.log`（若从 `keepalive/` 运行则在同目录）：正常包含 `"tfe": "200"`、`"kernel": "ok"`（或 `"busy_skip"`）以及 `run_ms`、`wall_gap_sec`。若在会休眠的沙盒中运行出现 `WARN sandbox_freeze_suspected`，建议配合外部 5 分钟 cron 或迁至常驻容器运行保活。
+- **20h 硬回收自动重抢**：在 `.env` 设置 `COLAB_KEEPALIVE_AUTO_REGRAB=1` 时，[scripts/box-keepalive-g4.sh](./scripts/box-keepalive-g4.sh) 在确认非人工停机导致的会话回收后会自动拉起 `start_g4.sh`。
+- **优雅停机**：
+  ```bash
+  COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/stop_g4.sh acc1 g4_unbound
+  ```
+  自动写入 `logs/manual_stop`、停止本机保活、先杀远端隧道（`cf-tunnel` / `ssh-tunnel`）与 `basalt-server` 再 `colab stop`。
+
+---
+
+## 6. Agent 基准测试
+
+```bash
+set -a && source .env && set +a
+# TUNNEL_MODE=cf 时使用 "${PUBLIC_URL}/v1"；TUNNEL_MODE=ssh（在 VPS 上）使用 "http://127.0.0.1:${SSH_TUNNEL_REMOTE_PORT:-18060}/v1"
+TARGET_BASE_URL="${PUBLIC_URL}/v1"
+[[ "${TUNNEL_MODE:-cf}" == "ssh" ]] && TARGET_BASE_URL="http://127.0.0.1:${SSH_TUNNEL_REMOTE_PORT:-18060}/v1"
+
+uv run --no-project python -B .agents/skills/colab-g4-basalt/scripts/bench_agent.py \
+  --base-url "${TARGET_BASE_URL}" \
+  --model "${MODEL_ALIAS}" \
+  --tag g4-basalt-quick --quick \
+  --temperature 1.0 --top-p 0.95 --seed 42 \
+  --extra-body '{"top_k":20,"chat_template_kwargs":{"enable_thinking":true,"preserve_thinking":true}}' \
+  -o logs/bench_quick.json --markdown-output logs/bench_quick.md
+# 提示：脚本默认自动从环境变量 BASALT_KEY / OPENAI_API_KEY 或 --api-key-file 读取密钥，避免在进程列表中暴露；
+# 质量门禁或隔离失败时默认仍返回 exit 0 以便保留报告（配合 --strict-gate 可开启 exit 2 阻断 CI）。
+```
+
+> 注意：Qwen4 禁止传入 `reasoning_effort: "medium"`（仅支持 `none`/`off`、`low`、`high`、`xhigh`）。
+
+更多机制说明与故障排查详见 [references/architecture-and-troubleshooting.md](./references/architecture-and-troubleshooting.md)。

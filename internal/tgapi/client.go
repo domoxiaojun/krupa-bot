@@ -1,0 +1,628 @@
+package tgapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Client wraps Telegram Bot API HTTP calls with graceful downgrade for newer UI fields.
+type Client struct {
+	parent     *Client
+	scope      string
+	baseURL    string
+	token      string
+	httpClient *http.Client
+
+	draftUnsupported atomic.Bool
+
+	draftMu      sync.Mutex
+	activeDrafts map[string]context.CancelFunc
+	nextDraftSeq atomic.Int64
+}
+
+// NewClient creates a new Telegram Bot API client.
+func NewClient(baseURL, token string) *Client {
+	c := &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		token:   token,
+		httpClient: &http.Client{
+			Timeout: 65 * time.Second,
+		},
+		activeDrafts: make(map[string]context.CancelFunc),
+	}
+	c.nextDraftSeq.Store(time.Now().UnixMicro())
+	return c
+}
+
+// Scoped clients share the transport and draft registry. Buttons retain their originating instance.
+func (c *Client) Scoped(name string) *Client {
+	return &Client{parent: c, scope: name, baseURL: c.baseURL, token: c.token, httpClient: c.httpClient}
+}
+
+// ScopeMarkup prefixes non-fleet callback data with this client's instance scope.
+func (c *Client) ScopeMarkup(k *InlineKeyboardMarkup) *InlineKeyboardMarkup {
+	return c.scopeMarkup(k)
+}
+
+// ScopeText prepends this client's instance header to card text when scoped.
+func (c *Client) ScopeText(text string) string {
+	return c.scopeText(text)
+}
+
+func (c *Client) scopeMarkup(k *InlineKeyboardMarkup) *InlineKeyboardMarkup {
+	if c.scope == "" || k == nil {
+		return k
+	}
+	out := &InlineKeyboardMarkup{}
+	for _, row := range k.InlineKeyboard {
+		buttons := append([]InlineKeyboardButton(nil), row...)
+		for i := range buttons {
+			s := buttons[i].CallbackData
+			if s != "" && !strings.HasPrefix(s, "fleet:") {
+				buttons[i].CallbackData = "i:" + c.scope + ":" + s
+			}
+		}
+		out.InlineKeyboard = append(out.InlineKeyboard, buttons)
+	}
+	return out
+}
+func (c *Client) scopeText(text string) string {
+	if c.scope == "" || text == "" {
+		return text
+	}
+	return "<b>实例 · " + Escape(c.scope) + "</b>\n" + text
+}
+
+func (c *Client) isDraftUnsupported() bool {
+	if c.parent != nil {
+		return c.parent.isDraftUnsupported()
+	}
+	return c.draftUnsupported.Load()
+}
+
+func (c *Client) markDraftUnsupported() {
+	if c.parent != nil {
+		c.parent.markDraftUnsupported()
+		return
+	}
+	c.draftUnsupported.Store(true)
+}
+
+// NextDraftID generates a strictly non-zero positive draft identifier.
+func (c *Client) NextDraftID() int64 {
+	if c.parent != nil {
+		return c.parent.NextDraftID()
+	}
+	return c.nextDraftSeq.Add(1)
+}
+
+// RegisterDraftCancel tracks an active streaming task so stopped_message_generation can abort it.
+func (c *Client) RegisterDraftCancel(chatID, draftID int64, cancel context.CancelFunc) {
+	if c.parent != nil {
+		c.parent.RegisterDraftCancel(chatID, draftID, cancel)
+		return
+	}
+	if cancel == nil || draftID == 0 {
+		return
+	}
+	key := fmt.Sprintf("%d:%d", chatID, draftID)
+	c.draftMu.Lock()
+	c.activeDrafts[key] = cancel
+	c.draftMu.Unlock()
+}
+
+// UnregisterDraftCancel removes a finished streaming cancel callback.
+func (c *Client) UnregisterDraftCancel(chatID, draftID int64) {
+	if c.parent != nil {
+		c.parent.UnregisterDraftCancel(chatID, draftID)
+		return
+	}
+	key := fmt.Sprintf("%d:%d", chatID, draftID)
+	c.draftMu.Lock()
+	delete(c.activeDrafts, key)
+	c.draftMu.Unlock()
+}
+
+// StopDraft cancels the task associated with (chatID, draftID) if still running.
+func (c *Client) StopDraft(chatID, draftID int64) bool {
+	if c.parent != nil {
+		return c.parent.StopDraft(chatID, draftID)
+	}
+	key := fmt.Sprintf("%d:%d", chatID, draftID)
+	c.draftMu.Lock()
+	cancel, ok := c.activeDrafts[key]
+	if ok {
+		delete(c.activeDrafts, key)
+	}
+	c.draftMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+// HTTP transport and URL parsing errors can include the credential-bearing URL.
+func telegramRequestError(ctx context.Context, method string, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Timeout() {
+		return fmt.Errorf("Telegram %s: request timed out", method)
+	}
+	return fmt.Errorf("Telegram %s: request failed", method)
+}
+
+func (c *Client) doJSON(ctx context.Context, method string, payload any, out any) error {
+	var raw []byte
+	if payload != nil {
+		var err error
+		raw, err = json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
+	for attempt := 0; attempt < 3; attempt++ {
+		var body io.Reader
+		if raw != nil {
+			body = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+		if err != nil {
+			return telegramRequestError(ctx, method, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return telegramRequestError(ctx, method, err)
+		}
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return readErr
+		}
+
+		var envelope apiResponse
+		if err := json.Unmarshal(respBytes, &envelope); err != nil {
+			return fmt.Errorf("%s: invalid json (%d): %w", method, resp.StatusCode, err)
+		}
+		if envelope.OK {
+			if out != nil && len(envelope.Result) > 0 {
+				if err := json.Unmarshal(envelope.Result, out); err != nil {
+					return fmt.Errorf("%s: decode result: %w", method, err)
+				}
+			}
+			return nil
+		}
+
+		retryAfter := 0
+		if envelope.Parameters != nil {
+			retryAfter = envelope.Parameters.RetryAfter
+		}
+		if envelope.ErrorCode == 429 && retryAfter > 0 && attempt < 2 {
+			waitSec := retryAfter
+			if waitSec > 15 {
+				waitSec = 15
+			}
+			timer := time.NewTimer(time.Duration(waitSec) * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+
+		return &APIError{
+			Method:      method,
+			Code:        envelope.ErrorCode,
+			Description: envelope.Description,
+			RetryAfter:  retryAfter,
+		}
+	}
+	return fmt.Errorf("%s: exhausted retries", method)
+}
+
+// GetUpdates polls Telegram using long polling.
+func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error) {
+	req := struct {
+		Offset         int64    `json:"offset,omitempty"`
+		Timeout        int      `json:"timeout"`
+		AllowedUpdates []string `json:"allowed_updates"`
+	}{
+		Offset:         offset,
+		Timeout:        timeoutSec,
+		AllowedUpdates: DefaultAllowedUpdates,
+	}
+	var updates []Update
+	if err := c.doJSON(ctx, "getUpdates", req, &updates); err != nil {
+		return nil, err
+	}
+	return updates, nil
+}
+
+// SetWebhook registers an HTTPS webhook receiver with Telegram.
+func (c *Client) SetWebhook(ctx context.Context, req SetWebhookReq) error {
+	if len(req.AllowedUpdates) == 0 {
+		req.AllowedUpdates = DefaultAllowedUpdates
+	}
+	return c.doJSON(ctx, "setWebhook", req, nil)
+}
+
+// DeleteWebhook clears any active Telegram webhook so getUpdates polling can run.
+func (c *Client) DeleteWebhook(ctx context.Context, dropPending bool) error {
+	req := struct {
+		DropPendingUpdates bool `json:"drop_pending_updates,omitempty"`
+	}{DropPendingUpdates: dropPending}
+	return c.doJSON(ctx, "deleteWebhook", req, nil)
+}
+
+// GetWebhookInfo retrieves current webhook configuration and error status from Telegram.
+func (c *Client) GetWebhookInfo(ctx context.Context) (*WebhookInfo, error) {
+	var info WebhookInfo
+	if err := c.doJSON(ctx, "getWebhookInfo", nil, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// SetMyCommands configures Telegram's slash command menu.
+func (c *Client) SetMyCommands(ctx context.Context, cmds []BotCommand) error {
+	req := struct {
+		Commands []BotCommand `json:"commands"`
+	}{Commands: cmds}
+	return c.doJSON(ctx, "setMyCommands", req, nil)
+}
+
+// SetCommandsMenu puts the registered commands behind the private-chat Menu button.
+func (c *Client) SetCommandsMenu(ctx context.Context) error {
+	return c.doJSON(ctx, "setChatMenuButton", map[string]any{"menu_button": map[string]string{"type": "commands"}}, nil)
+}
+
+// SendPersistentKeyboard sends native text buttons in the chat input area.
+func (c *Client) SendPersistentKeyboard(ctx context.Context, chatID, threadID int64, text string, rows [][]string) error {
+	type button struct {
+		Text string `json:"text"`
+	}
+	keyboard := make([][]button, len(rows))
+	for i, row := range rows {
+		for _, label := range row {
+			keyboard[i] = append(keyboard[i], button{label})
+		}
+	}
+	payload := map[string]any{"chat_id": chatID, "text": text, "reply_markup": map[string]any{"keyboard": keyboard, "is_persistent": true, "resize_keyboard": true}}
+	if threadID != 0 {
+		payload["message_thread_id"] = threadID
+	}
+	return c.doJSON(ctx, "sendMessage", payload, nil)
+}
+
+// AnswerCallbackQuery acknowledges an inline button press with optional toast text.
+func (c *Client) AnswerCallbackQuery(ctx context.Context, callbackID, text string, showAlert bool) error {
+	req := struct {
+		CallbackQueryID string `json:"callback_query_id"`
+		Text            string `json:"text,omitempty"`
+		ShowAlert       bool   `json:"show_alert,omitempty"`
+	}{
+		CallbackQueryID: callbackID,
+		Text:            text,
+		ShowAlert:       showAlert,
+	}
+	return c.doJSON(ctx, "answerCallbackQuery", req, nil)
+}
+
+// SetReaction sets a lightweight emoji reaction on a message (best-effort).
+func (c *Client) SetReaction(ctx context.Context, chatID int64, messageID int, emoji string) {
+	if chatID == 0 || messageID == 0 || emoji == "" {
+		return
+	}
+	req := struct {
+		ChatID   int64               `json:"chat_id"`
+		MsgID    int                 `json:"message_id"`
+		Reaction []ReactionTypeEmoji `json:"reaction"`
+	}{
+		ChatID:   chatID,
+		MsgID:    messageID,
+		Reaction: []ReactionTypeEmoji{{Type: "emoji", Emoji: emoji}},
+	}
+	_ = c.doJSON(ctx, "setMessageReaction", req, nil)
+}
+
+// SendMessage sends an HTML message, downgrading unsupported button fields if needed.
+func (c *Client) SendMessage(ctx context.Context, req SendMessageReq) (*Message, error) {
+	req.Text = c.scopeText(req.Text)
+	req.ReplyMarkup = c.scopeMarkup(req.ReplyMarkup)
+	if req.ParseMode == "" {
+		req.ParseMode = "HTML"
+	}
+	if req.LinkPreviewOptions == nil {
+		req.LinkPreviewOptions = &LinkPreviewOptions{IsDisabled: true}
+	}
+	var msg Message
+	err := c.doJSON(ctx, "sendMessage", req, &msg)
+	if err == nil {
+		return &msg, nil
+	}
+	if downgraded, ok := maybeDowngradeMarkup(req.ReplyMarkup, err); ok {
+		req.ReplyMarkup = downgraded
+		if err2 := c.doJSON(ctx, "sendMessage", req, &msg); err2 == nil {
+			return &msg, nil
+		}
+	}
+	return nil, err
+}
+
+// EditMessageText edits an HTML message in place, treating "not modified" as success
+// and downgrading unsupported button fields if needed.
+func (c *Client) EditMessageText(ctx context.Context, req EditMessageTextReq) error {
+	req.Text = c.scopeText(req.Text)
+	req.ReplyMarkup = c.scopeMarkup(req.ReplyMarkup)
+	if req.ParseMode == "" {
+		req.ParseMode = "HTML"
+	}
+	if req.LinkPreviewOptions == nil {
+		req.LinkPreviewOptions = &LinkPreviewOptions{IsDisabled: true}
+	}
+	err := c.doJSON(ctx, "editMessageText", req, nil)
+	if err == nil {
+		return nil
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		low := strings.ToLower(apiErr.Description)
+		if strings.Contains(low, "message is not modified") {
+			return nil
+		}
+		if downgraded, ok := maybeDowngradeMarkup(req.ReplyMarkup, err); ok {
+			req.ReplyMarkup = downgraded
+			err2 := c.doJSON(ctx, "editMessageText", req, nil)
+			if err2 == nil {
+				return nil
+			}
+			var apiErr2 *APIError
+			if errors.As(err2, &apiErr2) && strings.Contains(strings.ToLower(apiErr2.Description), "message is not modified") {
+				return nil
+			}
+			return err2
+		}
+	}
+	return err
+}
+
+// SendMessageDraft pushes an ephemeral live-streaming bubble in private chats.
+func (c *Client) SendMessageDraft(ctx context.Context, req SendMessageDraftReq) error {
+	req.Text = c.scopeText(req.Text)
+	if req.ParseMode == "" && req.Text != "" {
+		req.ParseMode = "HTML"
+	}
+	err := c.doJSON(ctx, "sendMessageDraft", req, nil)
+	if err == nil {
+		return nil
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		low := strings.ToLower(apiErr.Description)
+		if apiErr.Code == 404 || strings.Contains(low, "method not found") || strings.Contains(low, "unknown method") {
+			c.markDraftUnsupported()
+		}
+	}
+	return err
+}
+
+func maybeDowngradeMarkup(kb *InlineKeyboardMarkup, err error) (*InlineKeyboardMarkup, bool) {
+	if kb == nil {
+		return nil, false
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != 400 {
+		return nil, false
+	}
+	low := strings.ToLower(apiErr.Description)
+	stripStyle := strings.Contains(low, "style")
+	stripCopy := strings.Contains(low, "copy_text")
+	if !stripStyle && !stripCopy {
+		return nil, false
+	}
+	return StripButtonFields(kb, stripStyle, stripCopy), true
+}
+
+// StreamUpdater delivers live updates via Bot API `sendMessageDraft` (private chats)
+// and automatically falls back to throttled `editMessageText` if unavailable.
+type StreamUpdater struct {
+	client    *Client
+	chatID    int64
+	threadID  int64
+	draftID   int64
+	useDraft  bool
+	msgID     int
+	lastSent  time.Time
+	mu        sync.Mutex
+	finalized bool
+}
+
+// NewStreamUpdater initializes a streaming updater.
+func NewStreamUpdater(client *Client, chatID, threadID int64, isPrivate bool) *StreamUpdater {
+	useDraft := isPrivate && !client.isDraftUnsupported()
+	return &StreamUpdater{
+		client:   client,
+		chatID:   chatID,
+		threadID: threadID,
+		draftID:  client.NextDraftID(),
+		useDraft: useDraft,
+	}
+}
+
+// DraftID returns the assigned draft_id (non-zero).
+func (s *StreamUpdater) DraftID() int64 {
+	return s.draftID
+}
+
+// Start sends the initial streaming indicator ("Thinking..." draft or initial card).
+// When an inline keyboard is supplied (e.g. task card with Cancel button), it opens an editable message card
+// so the buttons stay visible throughout streaming.
+func (s *StreamUpdater) Start(ctx context.Context, initialHTML string, kb *InlineKeyboardMarkup) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if kb != nil {
+		s.useDraft = false
+	}
+
+	if s.useDraft {
+		err := s.client.SendMessageDraft(ctx, SendMessageDraftReq{
+			ChatID:          s.chatID,
+			MessageThreadID: s.threadID,
+			DraftID:         s.draftID,
+			Text:            initialHTML,
+			ParseMode:       "HTML",
+			CanStop:         true,
+			KeepOnStop:      true,
+		})
+		if err == nil {
+			s.lastSent = time.Now()
+			return nil
+		}
+		// Seamless fallback to editable card.
+		s.useDraft = false
+	}
+
+	sendText := initialHTML
+	if strings.TrimSpace(sendText) == "" {
+		sendText = "⏳ <i>思考中...</i>"
+	}
+	msg, err := s.client.SendMessage(ctx, SendMessageReq{
+		ChatID:          s.chatID,
+		MessageThreadID: s.threadID,
+		Text:            sendText,
+		ReplyMarkup:     kb,
+	})
+	if err != nil {
+		return err
+	}
+	s.msgID = msg.MessageID
+	s.lastSent = time.Now()
+	return nil
+}
+
+// Push throttles and renders an intermediate update.
+func (s *StreamUpdater) Push(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.finalized {
+		return
+	}
+
+	minGap := 1200 * time.Millisecond
+	if s.useDraft {
+		minGap = 350 * time.Millisecond
+	}
+	if time.Since(s.lastSent) < minGap {
+		return
+	}
+
+	if s.useDraft {
+		err := s.client.SendMessageDraft(ctx, SendMessageDraftReq{
+			ChatID:          s.chatID,
+			MessageThreadID: s.threadID,
+			DraftID:         s.draftID,
+			Text:            htmlText,
+			ParseMode:       "HTML",
+			CanStop:         true,
+			KeepOnStop:      true,
+		})
+		if err == nil {
+			s.lastSent = time.Now()
+			return
+		}
+		s.useDraft = false
+	}
+
+	if s.msgID == 0 {
+		msg, err := s.client.SendMessage(ctx, SendMessageReq{
+			ChatID:          s.chatID,
+			MessageThreadID: s.threadID,
+			Text:            htmlText,
+			ReplyMarkup:     kb,
+		})
+		if err == nil {
+			s.msgID = msg.MessageID
+			s.lastSent = time.Now()
+		}
+		return
+	}
+
+	if err := s.client.EditMessageText(ctx, EditMessageTextReq{
+		ChatID:      s.chatID,
+		MessageID:   s.msgID,
+		Text:        htmlText,
+		ReplyMarkup: kb,
+	}); err == nil {
+		s.lastSent = time.Now()
+	}
+}
+
+// Finalize persists the final result message with inline keyboard controls.
+func (s *StreamUpdater) Finalize(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.finalized = true
+
+	if s.msgID == 0 {
+		msg, err := s.client.SendMessage(ctx, SendMessageReq{
+			ChatID:          s.chatID,
+			MessageThreadID: s.threadID,
+			Text:            htmlText,
+			ReplyMarkup:     kb,
+		})
+		if err == nil {
+			s.msgID = msg.MessageID
+		}
+		return err
+	}
+
+	return s.client.EditMessageText(ctx, EditMessageTextReq{
+		ChatID:      s.chatID,
+		MessageID:   s.msgID,
+		Text:        htmlText,
+		ReplyMarkup: kb,
+	})
+}
+
+// AskForReply opens Telegram's reply composer for the administrator who requested a field.
+func (c *Client) AskForReply(ctx context.Context, chatID, threadID, userID int64, prompt string) (*Message, error) {
+	if chatID != userID {
+		prompt = fmt.Sprintf("<a href=\"tg://user?id=%d\">设置发起人</a>，请回复此消息。\n", userID) + prompt
+	}
+	payload := struct {
+		SendMessageReq
+		ReplyMarkup struct {
+			ForceReply bool `json:"force_reply"`
+			Selective  bool `json:"selective,omitempty"`
+		} `json:"reply_markup"`
+	}{SendMessageReq: SendMessageReq{ChatID: chatID, MessageThreadID: threadID, Text: c.scopeText(prompt), ParseMode: "HTML"}}
+	payload.ReplyMarkup.ForceReply = true
+	payload.ReplyMarkup.Selective = chatID != userID
+	var msg Message
+	if err := c.doJSON(ctx, "sendMessage", payload, &msg); err != nil {
+		return nil, err
+	}
+	if msg.MessageID <= 0 {
+		return nil, fmt.Errorf("sendMessage: 无法定位输入提示")
+	}
+	return &msg, nil
+}

@@ -1,0 +1,1684 @@
+package bot
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"colab-g4-tgbot/internal/colab"
+	"colab-g4-tgbot/internal/config"
+	"colab-g4-tgbot/internal/tgapi"
+)
+
+const (
+	menuHome     = "🏠 实例总览"
+	menuGrab     = "🗂 实例管理"
+	menuAccounts = "💳 全局账号"
+	menuHardware = "📊 硬件监控"
+)
+
+const accountsPerPage = 4
+
+// FleetInstanceSummary captures one instance's state and latest snapshot for Layer-1 Fleet Console.
+type FleetInstanceSummary struct {
+	Name    string
+	Config  *config.Config
+	State   config.BotStateData
+	Snap    colab.Snapshot
+	HasSnap bool
+}
+
+// GlobalAccountEntry represents an account profile in the Layer-1 Global Account Pool.
+type GlobalAccountEntry struct {
+	Usage         colab.AccountUsage
+	BoundInstance string
+	SessionName   string
+}
+
+func pageBounds(count, page int, kind string) (int, int, []tgapi.InlineKeyboardButton) {
+	pages := max(1, (count+accountsPerPage-1)/accountsPerPage)
+	page = min(max(page, 0), pages-1)
+	var nav []tgapi.InlineKeyboardButton
+	if page > 0 {
+		nav = append(nav, tgapi.InlineKeyboardButton{Text: "‹ 上一页", CallbackData: fmt.Sprintf("page:%s:%d", kind, page-1)})
+	}
+	if page+1 < pages {
+		nav = append(nav, tgapi.InlineKeyboardButton{Text: "下一页 ›", CallbackData: fmt.Sprintf("page:%s:%d", kind, page+1)})
+	}
+	return page * accountsPerPage, min((page+1)*accountsPerPage, count), nav
+}
+
+// Detail pages return to the same instance or to the shared instance management panel.
+func appendNav(rows [][]tgapi.InlineKeyboardButton) *tgapi.InlineKeyboardMarkup {
+	rows = append(rows, []tgapi.InlineKeyboardButton{
+		{Text: "‹ 实例总览", CallbackData: "tab:home", Style: "primary"},
+		{Text: "🗂 实例管理", CallbackData: "fleet:list"},
+	})
+	return &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func yesNoIcon(ok bool) string {
+	if ok {
+		return "✅"
+	}
+	return "❌"
+}
+
+func formatRemainHours(balance, rate float64, hasBalance, hasRate bool) string {
+	if !hasBalance || !hasRate || rate <= 0 || balance <= 0 {
+		return ""
+	}
+	hrs := balance / rate
+	if hrs < 1.0 {
+		return "<1h"
+	}
+	if hrs >= 10.0 {
+		return fmt.Sprintf("~%.0fh", hrs)
+	}
+	return fmt.Sprintf("~%.1fh", hrs)
+}
+
+func formatIdentityHTML(account, email, note string) string {
+	out := tgapi.Code(account)
+	if email != "" {
+		out += " · " + tgapi.Code(email)
+	}
+	if note != "" {
+		out += " [" + tgapi.Escape(note) + "]"
+	}
+	return out
+}
+
+func formatCCUCompact(acc colab.AccountUsage) string {
+	if !acc.HasBalance {
+		return ""
+	}
+	s := fmt.Sprintf("<code>%.1f CCU</code>", acc.Balance)
+	if acc.HasRate {
+		rem := formatRemainHours(acc.Balance, acc.RatePerHr, acc.HasBalance, acc.HasRate)
+		if rem != "" {
+			s += fmt.Sprintf(" (<code>%.1f/h</code> · <code>%s</code>)", acc.RatePerHr, tgapi.Escape(rem))
+		} else {
+			s += fmt.Sprintf(" (<code>%.1f/h</code>)", acc.RatePerHr)
+		}
+	}
+	return s
+}
+
+func accountStateBadge(acc colab.AccountUsage) string {
+	switch {
+	case acc.ActiveG4 || acc.AnyActiveG4:
+		return "🟢 G4 运行中"
+	case acc.ActiveHW != "":
+		return "🟡 " + tgapi.Escape(trimShortHW(acc.ActiveHW))
+	case acc.AuthState == "unauthenticated":
+		return "🔑 未登录"
+	case acc.AuthState == "no_colab_ext":
+		return "⚠️ 需 colab-ext"
+	case acc.AuthState == "cli_missing":
+		return "❌ 无 CLI"
+	case acc.AuthState == "error":
+		note := acc.AuthNote
+		if note == "" {
+			note = "查询异常"
+		}
+		return "⚠️ " + tgapi.Escape(trimShortHW(note))
+	default:
+		if acc.AuthState == "ok" {
+			return "✅ 已登录"
+		}
+		return "⚪ 状态待确认"
+	}
+}
+
+func formatKeepaliveSummary(ka *colab.KeepaliveResult, st config.BotStateData) string {
+	if ka == nil {
+		if st.KeepaliveEnabled {
+			return fmt.Sprintf("⏳ 待机（每 %ds 巡检）", st.KeepaliveIntervalSec)
+		}
+		return "⏸ 已暂停"
+	}
+	switch {
+	case ka.OK || ka.ExitCode == 0:
+		tfe := ka.TFE
+		if tfe == "" {
+			tfe = "ok"
+		}
+		kern := ka.Kernel
+		if kern == "" {
+			kern = "ok"
+		}
+		return fmt.Sprintf("🟢 <code>TFE %s</code> · <code>Kernel %s</code> · <code>%ds</code>",
+			tgapi.Escape(tfe), tgapi.Escape(kern), ka.WallGapSec)
+	case ka.ExitCode == 3 || ka.Status == "idle_no_session":
+		return "⚪ 待机（无活跃会话）"
+	case ka.ExitCode == 4 || ka.Status == "unauthenticated":
+		return "🔑 待登录（请先 /login）"
+	case ka.ExitCode == 2 || ka.Status == "missing":
+		return "⚠️ 会话已离线（waiting/regrab）"
+	default:
+		reason := ka.Status
+		if reason == "" {
+			reason = ka.Error
+		}
+		if reason == "" {
+			reason = fmt.Sprintf("rc=%d", ka.ExitCode)
+		}
+		if len([]rune(reason)) > 48 {
+			reason = string([]rune(reason)[:45]) + "..."
+		}
+		return fmt.Sprintf("⚠️ 异常 (<code>%s</code>)", tgapi.Escape(reason))
+	}
+}
+
+func formatKeepaliveDetail(ka *colab.KeepaliveResult) string {
+	if ka == nil {
+		return "尚未执行保活巡检"
+	}
+	ts := ka.Timestamp.Format("15:04:05")
+	switch {
+	case ka.OK || ka.ExitCode == 0:
+		return fmt.Sprintf(
+			"🟢 <b>正常</b> (<code>%s</code>)\nTFE: <code>%s</code> · Kernel: <code>%s</code> · Token: <code>%s</code> · Health: <code>%s</code>\n耗时: <code>%dms</code> · 间隔: <code>%ds</code>",
+			ts, tgapi.Escape(ka.TFE), tgapi.Escape(ka.Kernel), tgapi.Escape(ka.Token), tgapi.Escape(ka.Health), ka.RunMS, ka.WallGapSec,
+		)
+	case ka.ExitCode == 3 || ka.Status == "idle_no_session":
+		return fmt.Sprintf("⚪ <b>待机</b> (<code>%s</code>) — 无本地活跃会话，已静默跳过", ts)
+	case ka.ExitCode == 4 || ka.Status == "unauthenticated":
+		return fmt.Sprintf("🔑 <b>待登录</b> (<code>%s</code>) — 请先完成无头登录授权", ts)
+	case ka.ExitCode == 2 || ka.Status == "missing":
+		return fmt.Sprintf("⚠️ <b>会话消失</b> (<code>%s</code>) — 将按策略触发重抢", ts)
+	default:
+		diag := tgapi.DiagnoseLogError(ka.Error, nil)
+		if diag == "" {
+			diag = ka.Error
+		}
+		if diag == "" {
+			diag = fmt.Sprintf("rc=%d (%s)", ka.ExitCode, ka.Status)
+		}
+		return fmt.Sprintf("⚠️ <b>异常</b> (<code>%s</code>)\n<code>%s</code>", ts, tgapi.Escape(diag))
+	}
+}
+
+func probeLabel(status int, detail string) string {
+	if detail != "" {
+		return tgapi.Escape(detail)
+	}
+	if status == 0 {
+		return "未探测"
+	}
+	return fmt.Sprintf("%d", status)
+}
+
+func dualRouteSummary(snap colab.Snapshot) string {
+	cfReady := snap.HealthOK && snap.ModelsOK
+	sshReady := snap.SSHRoute != nil && snap.SSHRoute.OK
+	switch {
+	case cfReady && sshReady:
+		return "🟢 CF 和 SSH 均可用"
+	case cfReady:
+		return "🟡 CF 可用 · SSH 回源未就绪"
+	case sshReady:
+		return "🟡 SSH 回源可用 · CF 未就绪"
+	default:
+		return "⚪ CF 和 SSH 均未就绪"
+	}
+}
+
+func formatUptime(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	d = d.Round(time.Second)
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	if d < 24*time.Hour {
+		h := int(d.Hours())
+		m := int(d.Minutes()) % 60
+		return fmt.Sprintf("%dh%dm", h, m)
+	}
+	days := int(d.Hours()) / 24
+	h := int(d.Hours()) % 24
+	return fmt.Sprintf("%dd%dh", days, h)
+}
+
+func trimShortHW(s string) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) > 28 {
+		return string(runes[:25]) + "..."
+	}
+	return s
+}
+
+func shortGPUName(name string) string {
+	s := strings.TrimSpace(name)
+	s = strings.TrimPrefix(s, "NVIDIA ")
+	s = strings.TrimSuffix(s, " Server Edition")
+	runes := []rune(s)
+	if len(runes) > 26 {
+		return string(runes[:23]) + "..."
+	}
+	return s
+}
+
+func formatGiB(b int64) string {
+	if b <= 0 {
+		return "0Gi"
+	}
+	g := float64(b) / float64(1<<30)
+	if g >= 10 {
+		return fmt.Sprintf("%.0fGi", g)
+	}
+	return fmt.Sprintf("%.1fGi", g)
+}
+
+func formatDiskG(b int64) string {
+	if b <= 0 {
+		return "0G"
+	}
+	g := float64(b) / float64(1<<30)
+	if g >= 10 {
+		return fmt.Sprintf("%.0fG", g)
+	}
+	return fmt.Sprintf("%.1fG", g)
+}
+
+func collectBlockers(snap colab.Snapshot) []string {
+	var out []string
+	envPresent := snap.Env.RuntimeLabel != ""
+	if envPresent {
+		if snap.Env.ColabCLIPath == "" {
+			out = append(out, "未找到 colab CLI")
+		} else if snap.Env.ColabExtCheckFailed {
+			out = append(out, "多账号支持检测失败，请重新检测")
+		} else if !snap.Env.HasColabExt {
+			out = append(out, "缺少 colab-ext 多账号插件")
+		}
+	}
+
+	if envPresent {
+		if !snap.Env.HasBasaltKey {
+			out = append(out, "未配置 BASALT_KEY（/v1/models 与对话鉴权不可用）")
+		}
+		if !snap.Env.HasTunnelToken {
+			out = append(out, "缺少隧道凭据（cf-tunnel.token 或 SSH 隧道配置）")
+		}
+		if snap.Env.ManualStopLocked {
+			out = append(out, "存在 manual_stop 锁文件（自动重抢已暂停，重新部署后自动清除）")
+		}
+	}
+	return out
+}
+
+func formatAccountOverviewLine(acc colab.AccountUsage) string {
+	line := fmt.Sprintf("%s · %s", formatIdentityHTML(acc.Account, acc.Email, acc.Note), accountStateBadge(acc))
+	if ccu := formatCCUCompact(acc); ccu != "" {
+		line += " · " + ccu
+	}
+	return line
+}
+
+func formatTaskOverview(task colab.TaskStatus, loc *time.Location) string {
+	if task.Running {
+		elapsed := formatElapsed(time.Since(task.StartedAt))
+		return fmt.Sprintf("任务: 🔄 <b>%s</b> (<code>%s</code>)\n进度: <code>%s</code>",
+			tgapi.Escape(task.Name), elapsed, tgapi.Escape(tgapi.Timeline(task.RecentLines)))
+	}
+	if task.Name == "" {
+		return "任务: ⚪ 暂无运行任务"
+	}
+	finTag := ""
+	if !task.FinishedAt.IsZero() {
+		if loc != nil {
+			finTag = task.FinishedAt.In(loc).Format("15:04:05")
+		} else {
+			finTag = task.FinishedAt.Format("15:04:05")
+		}
+	}
+	if task.LastErr == context.Canceled.Error() {
+		return fmt.Sprintf("任务: ⏹ <code>%s</code> 已取消", tgapi.Escape(task.Name))
+	}
+	if task.LastErr != "" {
+		recentRaw := strings.Join(task.RecentLines, "\n")
+		diag := tgapi.DiagnoseLogError(recentRaw, fmt.Errorf("%s", task.LastErr))
+		reason := diag
+		if reason == "" {
+			reason = task.LastErr
+		}
+		if len([]rune(reason)) > 64 {
+			reason = string([]rune(reason)[:61]) + "..."
+		}
+		if finTag != "" {
+			return fmt.Sprintf("任务: ❌ <code>%s</code> (<code>%s</code>) · %s",
+				tgapi.Escape(task.Name), finTag, tgapi.Escape(reason))
+		}
+		return fmt.Sprintf("任务: ❌ <code>%s</code> · %s", tgapi.Escape(task.Name), tgapi.Escape(reason))
+	}
+	if finTag != "" {
+		return fmt.Sprintf("任务: ✅ <code>%s</code> · 完成于 <code>%s</code>", tgapi.Escape(task.Name), finTag)
+	}
+	return fmt.Sprintf("任务: ✅ <code>%s</code> · 已完成", tgapi.Escape(task.Name))
+}
+
+func displayModelAlias(snap colab.Snapshot) string {
+	if s := strings.TrimSpace(snap.ModelAlias); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(snap.Preset.Alias); s != "" {
+		return s
+	}
+	return "qwen4"
+}
+
+func findAccountInSnapshot(snap colab.Snapshot, name string) (colab.AccountUsage, bool) {
+	for _, acc := range snap.Accounts {
+		if strings.EqualFold(acc.Account, name) {
+			return acc, true
+		}
+	}
+	return colab.AccountUsage{}, false
+}
+
+// RenderFleetCard renders the Layer-1 Instance Management Console.
+// Running/online instances show expanded live GPU/Host/endpoint/model/account telemetry.
+func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountUsage, page int, botMode string, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
+	if botMode == "" {
+		botMode = "polling"
+	}
+
+	acctMap := make(map[string]colab.AccountUsage, len(poolAccounts))
+	for _, a := range poolAccounts {
+		acctMap[strings.ToLower(a.Account)] = a
+	}
+	runningCount := 0
+	for _, it := range items {
+		for _, a := range it.Snap.Accounts {
+			key := strings.ToLower(a.Account)
+			if _, exists := acctMap[key]; !exists {
+				acctMap[key] = a
+			}
+		}
+		boundAU, hasBound := findAccountInSnapshot(it.Snap, it.State.ActiveAccount)
+		if it.Snap.HealthOK || it.Snap.ModelsOK || (it.Snap.SSHRoute != nil && it.Snap.SSHRoute.OK) || (hasBound && boundAU.ActiveG4) || it.Snap.Task.Running || (it.Snap.Hardware != nil && it.Snap.Hardware.OK) {
+			runningCount++
+		}
+	}
+
+	loggedCount := 0
+	measuredCount := 0
+	totalCCU := 0.0
+	for _, a := range acctMap {
+		if a.AuthState == "ok" {
+			loggedCount++
+		}
+		if a.HasBalance {
+			totalCCU += a.Balance
+			measuredCount++
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("<b>🗂 Colab 实例管理控制台</b>\n")
+	summaryLine := fmt.Sprintf("实例: <code>%d/%d 运行中</code> · 账号: <code>%d/%d 已登录</code> · 模式 <code>%s</code>",
+		runningCount, len(items), loggedCount, len(acctMap), tgapi.Escape(botMode))
+	if measuredCount > 0 {
+		summaryLine += fmt.Sprintf("\n已知余额 <code>%.1f CCU</code>（%d/%d 个账号）", totalCCU, measuredCount, len(acctMap))
+	}
+	b.WriteString(tgapi.QuoteBlock(summaryLine) + "\n\n")
+
+	if len(items) == 0 {
+		guide := strings.Join([]string{
+			"<b>👋 当前尚无配置实例</b>",
+			"1. 先点下方「💳 全局账号池」完成 Google 无头登录（支持 <code>/login 别名</code>）",
+			"2. 再点「➕ 新建实例」绑定账号、模型预设与独立入口",
+		}, "\n")
+		b.WriteString(tgapi.QuoteBlock(guide) + "\n\n")
+		b.WriteString(fmt.Sprintf("<i>🕒 更新于 %s</i>", now.Format("15:04:05 MST")))
+		kb := &tgapi.InlineKeyboardMarkup{
+			InlineKeyboard: [][]tgapi.InlineKeyboardButton{
+				{
+					{Text: "💳 全局账号池", CallbackData: "fleet:accounts", Style: "primary"},
+					{Text: "➕ 新建实例", CallbackData: "fleet:add", Style: "success"},
+				},
+				{
+					{Text: "🔄 刷新", CallbackData: "fleet:refresh"},
+				},
+			},
+		}
+		return b.String(), kb
+	}
+
+	lo, hi, nav := pageBounds(len(items), page, "instances")
+	var rows [][]tgapi.InlineKeyboardButton
+	for _, it := range items[lo:hi] {
+		snap := it.Snap
+		st := it.State
+		boundAU, hasBound := findAccountInSnapshot(snap, st.ActiveAccount)
+		if !hasBound {
+			if pooled, ok := acctMap[strings.ToLower(st.ActiveAccount)]; ok {
+				boundAU = pooled
+				hasBound = true
+			} else {
+				boundAU = colab.AccountUsage{Account: st.ActiveAccount}
+			}
+		}
+
+		isOnline := snap.HealthOK && snap.ModelsOK
+		isRunning := isOnline || snap.HealthOK || (snap.SSHRoute != nil && snap.SSHRoute.OK) || boundAU.ActiveG4 || snap.Task.Running || (snap.Hardware != nil && snap.Hardware.OK)
+		isUnauth := hasBound && boundAU.AuthState == "unauthenticated"
+
+		var titleBadge string
+		switch {
+		case snap.SSHRoute != nil && (!snap.Task.Running || isOnline || snap.SSHRoute.OK):
+			titleBadge = fmt.Sprintf("<b>%s</b> · %s", tgapi.Escape(it.Name), dualRouteSummary(snap))
+		case isOnline:
+			titleBadge = fmt.Sprintf("🟢 <b>%s</b> · 接口在线", tgapi.Escape(it.Name))
+			if snap.HealthLatencyMS > 0 {
+				titleBadge += fmt.Sprintf(" · 健康 <code>200 (%dms)</code>", snap.HealthLatencyMS)
+			}
+		case snap.Task.Running:
+			titleBadge = fmt.Sprintf("🔄 <b>%s</b> · %s (<code>%s</code>)",
+				tgapi.Escape(it.Name), tgapi.Escape(snap.Task.Name), formatElapsed(time.Since(snap.Task.StartedAt)))
+		case snap.HealthOK:
+			titleBadge = fmt.Sprintf("🟡 <b>%s</b> · 隧道就绪（模型启动中）", tgapi.Escape(it.Name))
+		case boundAU.ActiveG4 || (snap.Hardware != nil && snap.Hardware.OK):
+			titleBadge = fmt.Sprintf("🟡 <b>%s</b> · G4 实例已分配", tgapi.Escape(it.Name))
+		case isUnauth:
+			titleBadge = fmt.Sprintf("🔑 <b>%s</b> · 账号待登录", tgapi.Escape(it.Name))
+		case snap.HealthErr != "" || snap.HealthStatus > 0:
+			titleBadge = fmt.Sprintf("⚪ <b>%s</b> · 离线待机 (<code>%s</code>)",
+				tgapi.Escape(it.Name), probeLabel(snap.HealthStatus, snap.HealthErr))
+		default:
+			titleBadge = fmt.Sprintf("⚪ <b>%s</b> · 离线待机", tgapi.Escape(it.Name))
+		}
+
+		accLine := "账号: " + formatIdentityHTML(st.ActiveAccount, boundAU.Email, boundAU.Note)
+		if ccu := formatCCUCompact(boundAU); ccu != "" {
+			accLine += " · " + ccu
+		} else if isUnauth {
+			accLine += " · 🔑 未登录"
+		}
+		accLine += fmt.Sprintf(" · 会话 <code>%s</code>", tgapi.Escape(st.SessionName))
+
+		modelLabel := snap.Preset.Alias
+		if modelLabel == "" {
+			modelLabel = "qwen4"
+		}
+		presetLabel := snap.Preset.Label
+		if presetLabel == "" {
+			presetLabel = st.ModelPreset
+		}
+		if len(snap.Models) > 0 && snap.ModelsOK {
+			modelLabel = strings.Join(snap.Models, ", ")
+		}
+		tunnelTag := snap.Env.TunnelMode
+		if tunnelTag == "" {
+			tunnelTag = "cf"
+		}
+		endpoint := snap.PublicURL
+		if endpoint == "" && it.Config != nil {
+			endpoint = it.Config.EffectiveDeployment().PublicURL
+		}
+		modelLine := fmt.Sprintf("模型: <code>%s</code> · <code>%s</code>\n入口: <code>%s</code> (<code>%s</code>)",
+			tgapi.Escape(modelLabel), tgapi.Escape(presetLabel), tgapi.Escape(endpoint), tgapi.Escape(tunnelTag))
+
+		cardLines := []string{titleBadge, accLine, modelLine}
+		if isRunning {
+			if hw := snap.Hardware; hw != nil && hw.OK {
+				if g := hw.GPU; g != nil && g.Name != "" && g.MemTotalMiB > 0 {
+					vramPct := float64(g.MemUsedMiB) * 100.0 / float64(g.MemTotalMiB)
+					cardLines = append(cardLines, fmt.Sprintf(
+						"🎮 GPU: <code>%s</code> · 显存 <code>%.1f/%.1fG (%.0f%%)</code> · <code>%d°C</code> · 负载 <code>%d%%</code> · <code>%.0f/%.0fW</code>",
+						tgapi.Escape(shortGPUName(g.Name)),
+						float64(g.MemUsedMiB)/1024, float64(g.MemTotalMiB)/1024, vramPct,
+						g.TempC, g.UtilGPUPct, g.PowerW, g.PowerLimitW,
+					))
+				}
+				var hostParts []string
+				if h := hw.Host; h != nil && h.MemTotalBytes > 0 {
+					hostParts = append(hostParts, fmt.Sprintf("内存 <code>%s/%s</code>", formatGiB(h.MemUsedBytes), formatGiB(h.MemTotalBytes)))
+					if h.DiskTotalBytes > 0 {
+						hostParts = append(hostParts, fmt.Sprintf("磁盘 <code>%s/%s (%.0f%%)</code>",
+							formatDiskG(h.DiskUsedBytes), formatDiskG(h.DiskTotalBytes), h.DiskUsedPct))
+					}
+				}
+				if sv := hw.Services; sv != nil && len(sv.TmuxSessions) > 0 {
+					hostParts = append(hostParts, fmt.Sprintf("服务 <code>%s</code>", tgapi.Escape(strings.Join(sv.TmuxSessions, ", "))))
+				}
+				if len(hostParts) > 0 {
+					cardLines = append(cardLines, "🧠 "+strings.Join(hostParts, " · "))
+				}
+			}
+			if snap.Task.Running {
+				cardLines = append(cardLines, "⏳ 进度: <code>"+tgapi.Escape(tgapi.Timeline(snap.Task.RecentLines))+"</code>")
+			} else if st.KeepaliveEnabled || snap.Keepalive != nil {
+				cardLines = append(cardLines, "🛡 保活: "+formatKeepaliveSummary(snap.Keepalive, st))
+			}
+		} else {
+			if snap.Task.LastErr != "" && snap.Task.LastErr != context.Canceled.Error() {
+				cardLines = append(cardLines, formatTaskOverview(snap.Task, now.Location()))
+			} else if snap.Env.ManualStopLocked {
+				cardLines = append(cardLines, "🔒 manual_stop 已锁定（重新部署自动解除）")
+			}
+		}
+
+		block := tgapi.QuoteBlock(strings.Join(cardLines, "\n")) + "\n"
+		if tgapi.UTF16Len(b.String())+tgapi.UTF16Len(block)+96 > tgapi.MaxMessageUTF16-64 {
+			compactBlock := tgapi.QuoteBlock(strings.Join(cardLines[:min(3, len(cardLines))], "\n")) + "\n"
+			if tgapi.UTF16Len(b.String())+tgapi.UTF16Len(compactBlock)+96 <= tgapi.MaxMessageUTF16-64 {
+				block = compactBlock
+			} else {
+				b.WriteString("<i>… 其余条目因消息长度限制已折叠</i>\n")
+				break
+			}
+		}
+		b.WriteString(block)
+
+		var instRow []tgapi.InlineKeyboardButton
+		manageBtn := tgapi.InlineKeyboardButton{Text: "🎛 管理 " + it.Name, CallbackData: "fleet:use:" + it.Name}
+		if isRunning {
+			manageBtn.Style = "primary"
+			instRow = append(instRow, manageBtn,
+				tgapi.InlineKeyboardButton{Text: "📊 硬件", CallbackData: "i:" + it.Name + ":tab:hw"},
+				tgapi.InlineKeyboardButton{Text: "📜 日志", CallbackData: "i:" + it.Name + ":tab:logs:basalt:50"},
+			)
+		} else if isUnauth {
+			instRow = append(instRow, manageBtn,
+				tgapi.InlineKeyboardButton{Text: "🔑 登录 " + st.ActiveAccount, CallbackData: config.AccountCallback("acc:login:", st.ActiveAccount), Style: "primary"},
+			)
+		} else {
+			instRow = append(instRow, manageBtn,
+				tgapi.InlineKeyboardButton{Text: "🚀 部署", CallbackData: "i:" + it.Name + ":act:deploy", Style: "success"},
+			)
+		}
+		rows = append(rows, instRow)
+	}
+
+	b.WriteString(fmt.Sprintf("\n<i>🕒 更新于 %s</i>", now.Format("15:04:05 MST")))
+
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	rows = append(rows, []tgapi.InlineKeyboardButton{
+		{Text: "💳 全局账号池", CallbackData: "fleet:accounts", Style: "primary"},
+		{Text: "➕ 新建实例", CallbackData: "fleet:add", Style: "success"},
+		{Text: "🔄 刷新", CallbackData: "fleet:refresh"},
+	})
+	return b.String(), &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// RenderGlobalAccountsCard renders the Layer-1 Global Account Pool with real Google emails,
+// custom notes, CCU balances/remaining hours, bound instances, and auth controls.
+func RenderGlobalAccountsCard(entries []GlobalAccountEntry, page int, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
+	return renderAccountPool(entries, page, "all", now)
+}
+
+var accountFilters = []struct{ id, label string }{{"all", "全部"}, {"bound", "已绑定"}, {"free", "未绑定"}, {"login", "待登录"}}
+
+func renderAccountPool(all []GlobalAccountEntry, page int, filter string, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
+	entries := make([]GlobalAccountEntry, 0, len(all))
+	for _, e := range all {
+		if filter == "all" || (filter == "bound" && e.BoundInstance != "") || (filter == "free" && e.BoundInstance == "") || (filter == "login" && e.Usage.AuthState == "unauthenticated") {
+			entries = append(entries, e)
+		}
+	}
+	logged, g4Count, measured := 0, 0, 0
+	totalCCU := 0.0
+	for _, e := range entries {
+		if e.Usage.AuthState == "ok" {
+			logged++
+		}
+		if e.Usage.AnyActiveG4 || e.Usage.ActiveG4 {
+			g4Count++
+		}
+		if e.Usage.HasBalance {
+			totalCCU += e.Usage.Balance
+			measured++
+		}
+	}
+	quota := "余额尚未取得"
+	if measured > 0 {
+		quota = fmt.Sprintf("已知余额 <code>%.1f CCU</code>（%d/%d 个账号）", totalCCU, measured, len(entries))
+	}
+	var b strings.Builder
+	b.WriteString("<b>💳 全局 Colab 账号池</b>\n")
+	headerSummary := []string{
+		fmt.Sprintf("当前列表 %d 个账号 · 已确认登录 %d · 有 G4 会话 %d\n%s", len(entries), logged, g4Count, quota),
+		"<i>发送 <code>/accounts 关键词</code> 查找别名、邮箱或备注。</i>",
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(headerSummary, "\n")) + "\n\n")
+
+	lo, hi, nav := pageBounds(len(entries), page, "pool:"+filter)
+	if len(entries) == 0 {
+		b.WriteString("当前筛选下没有账号。\n")
+	}
+	var rows [][]tgapi.InlineKeyboardButton
+	for _, e := range entries[lo:hi] {
+		au := e.Usage
+		card := []string{
+			fmt.Sprintf("🏷 <b>%s</b> · %s", tgapi.Escape(au.Account), accountStateBadge(au)),
+		}
+		emailTxt := "<i>尚未取得邮箱</i>"
+		if au.AuthState == "unauthenticated" && !au.Registered {
+			emailTxt = "<i>尚未登录（默认占位槽）</i>"
+		}
+		if au.Email != "" {
+			emailTxt = "<code>" + tgapi.Escape(au.Email) + "</code>"
+		} else if au.Registered {
+			emailTxt = "<i>已注册（点击「刷新配额」自动同步邮箱）</i>"
+		}
+		idLine := "邮箱: " + emailTxt
+		if au.Note != "" {
+			idLine += " · 标签: <b>" + tgapi.Escape(au.Note) + "</b>"
+		}
+		card = append(card, idLine)
+
+		bindTxt := "未绑定"
+		if e.BoundInstance != "" {
+			bindTxt = fmt.Sprintf("<code>%s</code> (会话 <code>%s</code>)", tgapi.Escape(e.BoundInstance), tgapi.Escape(e.SessionName))
+		}
+		card = append(card, "绑定实例: "+bindTxt)
+
+		if au.HasBalance {
+			card = append(card, "算力余额: "+formatCCUCompact(au))
+		} else if au.AuthState == "unauthenticated" {
+			card = append(card, "算力: <i>请先点击下方登录，授权后自动读取配额</i>")
+		} else {
+			card = append(card, "算力: <i>暂未获取到配额信息</i>")
+		}
+
+		var metaParts []string
+		if au.AuthProvider != "" {
+			prov := au.AuthProvider
+			if au.AuthStorage != "" {
+				prov += "/" + au.AuthStorage
+			}
+			metaParts = append(metaParts, "凭据 "+prov)
+		}
+		if au.DriveLabel != "" {
+			metaParts = append(metaParts, "Drive "+au.DriveLabel)
+		}
+		if len(au.Sessions) > 0 {
+			metaParts = append(metaParts, "活跃会话 "+strings.Join(au.Sessions, ", "))
+		}
+		if len(metaParts) > 0 {
+			card = append(card, "状态: <code>"+tgapi.Escape(strings.Join(metaParts, " · "))+"</code>")
+		}
+
+		block := tgapi.QuoteBlock(strings.Join(card, "\n")) + "\n"
+		if tgapi.UTF16Len(b.String())+tgapi.UTF16Len(block)+96 > tgapi.MaxMessageUTF16-64 {
+			compactBlock := tgapi.QuoteBlock(strings.Join(card[:min(3, len(card))], "\n")) + "\n"
+			if tgapi.UTF16Len(b.String())+tgapi.UTF16Len(compactBlock)+96 <= tgapi.MaxMessageUTF16-64 {
+				block = compactBlock
+			} else {
+				b.WriteString("<i>… 其余账号因消息长度限制已折叠</i>\n")
+				break
+			}
+		}
+		b.WriteString(block)
+
+		loginBtn := tgapi.InlineKeyboardButton{
+			Text:         "🔑 登录/续签 " + au.Account,
+			CallbackData: config.AccountCallback("acc:login:", au.Account),
+		}
+		if au.AuthState == "unauthenticated" {
+			loginBtn.Text = "🔑 登录 " + au.Account
+			loginBtn.Style = "primary"
+		}
+		rows = append(rows, []tgapi.InlineKeyboardButton{
+			{Text: "🔍 详情 " + au.Account, CallbackData: config.AccountCallback("fleet:acc:", au.Account)},
+			loginBtn,
+		})
+	}
+
+	b.WriteString(fmt.Sprintf("\n<i>🕒 更新于 %s</i>", now.Format("15:04:05 MST")))
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	filters := make([]tgapi.InlineKeyboardButton, 0, len(accountFilters))
+	for _, opts := range accountFilters {
+		btn := tgapi.InlineKeyboardButton{Text: opts.label, CallbackData: "page:pool:" + opts.id + ":0"}
+		if filter == opts.id {
+			btn.Text = "✓ " + btn.Text
+		}
+		filters = append(filters, btn)
+	}
+	rows = append(rows, filters, []tgapi.InlineKeyboardButton{settingsButton("🔎 搜索账号", "fleet:search")})
+	rows = append(rows, []tgapi.InlineKeyboardButton{
+		{Text: "➕ 添加新账号", CallbackData: "fleet:add_account", Style: "success"},
+		{Text: "🔄 刷新配额", CallbackData: fmt.Sprintf("refresh:pool:%s:%d", filter, lo/accountsPerPage)},
+		{Text: "🗂 实例管理", CallbackData: "fleet:list"},
+	})
+	return b.String(), &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// RenderAccountDetailCard builds the full dossier card for a single Colab account alias.
+func RenderAccountDetailCard(e GlobalAccountEntry, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
+	au := e.Usage
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("<b>💳 账号档案 · <code>%s</code></b>\n\n", tgapi.Escape(au.Account)))
+
+	emailTxt := "<i>尚未取得邮箱</i>"
+	if au.Email != "" {
+		emailTxt = "<code>" + tgapi.Escape(au.Email) + "</code>"
+	}
+	noteTxt := "<i>无</i>"
+	if au.Note != "" {
+		noteTxt = "<b>" + tgapi.Escape(au.Note) + "</b>"
+	}
+	regTxt := "未在本地登记"
+	if au.Registered {
+		regTxt = "已登记"
+	}
+	bindTxt := "未绑定实例"
+	if e.BoundInstance != "" {
+		bindTxt = fmt.Sprintf("<code>%s</code>（会话 <code>%s</code>）", tgapi.Escape(e.BoundInstance), tgapi.Escape(e.SessionName))
+	}
+
+	info := []string{
+		"状态: " + accountStateBadge(au) + " (" + tgapi.Escape(regTxt) + ")",
+		"Google 邮箱: " + emailTxt,
+		"自定义标签: " + noteTxt,
+		"绑定实例: " + bindTxt,
+	}
+	if au.HasBalance {
+		info = append(info, "算力余额: "+formatCCUCompact(au))
+	}
+	if au.AuthProvider != "" || au.AuthStorage != "" {
+		info = append(info, fmt.Sprintf("认证方式: <code>%s</code> (<code>%s</code>)",
+			tgapi.Escape(au.AuthProvider), tgapi.Escape(au.AuthStorage)))
+	}
+	if au.DriveLabel != "" {
+		info = append(info, "Drive 状态: <code>"+tgapi.Escape(au.DriveLabel)+"</code>")
+	}
+	if len(au.Sessions) > 0 {
+		info = append(info, "活跃会话: <code>"+tgapi.Escape(strings.Join(au.Sessions, ", "))+"</code>")
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(info, "\n")) + "\n")
+
+	if raw := strings.TrimSpace(au.UsageRaw + "\n" + au.SessionsRaw); raw != "" {
+		b.WriteString("\n" + tgapi.SafeExpandableText("<b>📜 原始 CLI 输出</b>", tgapi.CleanLogOutput(raw, ""), "", 1600) + "\n")
+	}
+	b.WriteString(fmt.Sprintf("\n<i>更新于 %s</i>", now.Format("15:04:05")))
+
+	row1 := []tgapi.InlineKeyboardButton{
+		{Text: "🔑 登录 / 续签 " + au.Account, CallbackData: config.AccountCallback("acc:login:", au.Account), Style: "primary"},
+	}
+	if e.BoundInstance != "" {
+		row1 = append(row1, tgapi.InlineKeyboardButton{
+			Text: "🎛 进入实例 " + e.BoundInstance, CallbackData: "fleet:use:" + e.BoundInstance, Style: "success",
+		})
+	} else if accountCanDeploy(e) {
+		row1 = append(row1, tgapi.InlineKeyboardButton{
+			Text: "➕ 用此账号建实例", CallbackData: config.AccountCallback("fleet:bind:", au.Account), Style: "success",
+		})
+	}
+	noteRow := []tgapi.InlineKeyboardButton{settingsButton("编辑备注", config.AccountCallback("fleet:note:", au.Account))}
+	if au.Note != "" {
+		noteRow = append(noteRow, settingsButton("清空备注", config.AccountCallback("fleet:clear_note:", au.Account)))
+	}
+	rows := [][]tgapi.InlineKeyboardButton{
+		row1,
+		noteRow,
+		{
+			{Text: "🔄 刷新此账号", CallbackData: config.AccountCallback("fleet:check:", au.Account)},
+			{Text: "‹ 返回账号池", CallbackData: "fleet:accounts"},
+			{Text: "🗂 实例管理", CallbackData: "fleet:list"},
+		},
+	}
+	return b.String(), &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// RenderAddAccountGuideCard explains auto-email discovery and offers 1-tap login shortcuts.
+func RenderAddAccountGuideCard(unlogged []string, nextSlot string) (string, *tgapi.InlineKeyboardMarkup) {
+	guide := strings.Join([]string{
+		"<b>➕ 添加或登录 Colab 账号</b>",
+		"",
+		"• <b>无需手动输入邮箱</b>：点击下方按钮完成 Google 授权后，系统会自动读取对应邮箱并展示在卡片中",
+		"• <code>acc1</code> / <code>acc2</code> 仅是内部槽位名；已登录的旧账号点击「🔄 刷新配额」也会自动补全邮箱",
+		"• 可用推荐别名，也可点击「自定义别名」填写。请在私聊中完成登录授权。",
+	}, "\n")
+
+	var rows [][]tgapi.InlineKeyboardButton
+	for i, acc := range unlogged {
+		if i >= 4 {
+			break
+		}
+		if i%2 == 0 {
+			rows = append(rows, nil)
+		}
+		rows[len(rows)-1] = append(rows[len(rows)-1], tgapi.InlineKeyboardButton{
+			Text:         "🔑 登录 " + acc,
+			CallbackData: config.AccountCallback("acc:login:", acc),
+			Style:        "primary",
+		})
+	}
+	if nextSlot != "" {
+		rows = append(rows, []tgapi.InlineKeyboardButton{
+			{
+				Text:         "➕ 一键新增并登录 " + nextSlot,
+				CallbackData: config.AccountCallback("acc:login:", nextSlot),
+				Style:        "success",
+			},
+		})
+	}
+	rows = append(rows,
+		[]tgapi.InlineKeyboardButton{
+			settingsButton("自定义别名", "fleet:alias"),
+		},
+		[]tgapi.InlineKeyboardButton{
+			{Text: "‹ 返回账号池", CallbackData: "fleet:accounts"},
+			{Text: "🗂 实例管理", CallbackData: "fleet:list"},
+		},
+	)
+	return tgapi.QuoteBlock(guide), &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// RenderAddInstanceGuideCard lists eligible accounts for the instance setup.
+func RenderAddInstanceGuideCard(ready []GlobalAccountEntry, hasAnyLogged bool, sshPort string, page int) (string, *tgapi.InlineKeyboardMarkup) {
+	body := "<b>新建独立实例</b>\n\n选择要绑定的账号。"
+	if len(ready) == 0 {
+		body = "<b>新建独立实例</b>\n\n当前没有已登录、未绑定且空闲的账号。"
+		if !hasAnyLogged {
+			body += " 请先在账号池完成登录。"
+		}
+	} else if sshPort != "" {
+		body += "\n可用 SSH 端口包括 " + tgapi.Code(sshPort) + "。"
+	}
+	lo, hi, nav := pageBounds(len(ready), page, "add_instance")
+	var rows [][]tgapi.InlineKeyboardButton
+	if len(ready) == 0 {
+		rows = append(rows, []tgapi.InlineKeyboardButton{settingsButton("添加或登录账号", "fleet:add_account")})
+	}
+	for _, entry := range ready[lo:hi] {
+		account := entry.Usage.Account
+		body += "\n\n" + formatAccountOverviewLine(entry.Usage)
+		rows = append(rows, []tgapi.InlineKeyboardButton{settingsButton("选择 "+account, config.AccountCallback("fleet:bind:", account))})
+	}
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	rows = append(rows, []tgapi.InlineKeyboardButton{settingsButton("全局账号池", "fleet:accounts"), settingsButton("返回实例管理", "fleet:list")})
+	return body, settingsMarkup(rows...)
+}
+
+// RenderHomeCard renders the Layer-2 Instance Overview Dashboard with structured blockquote sections
+// and 4 categorized action rows.
+func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	boundAU, hasBound := findAccountInSnapshot(snap, st.ActiveAccount)
+	isUnauth := hasBound && boundAU.AuthState == "unauthenticated"
+
+	verdict := "⚪ <b>离线待机 · 可一键部署</b>"
+	switch {
+	case snap.SSHRoute != nil && (!snap.Task.Running || snap.HealthOK && snap.ModelsOK || snap.SSHRoute.OK):
+		verdict = "<b>" + dualRouteSummary(snap) + "</b>"
+	case snap.HealthOK && snap.ModelsOK:
+		verdict = "🟢 <b>接口在线 · 服务就绪</b>"
+	case snap.Task.Running:
+		verdict = fmt.Sprintf("🔄 <b>任务执行中 · %s</b>", tgapi.Escape(snap.Task.Name))
+	case snap.HealthOK:
+		verdict = "🟡 <b>隧道在线 · 模型加载中</b>"
+	case snap.ModelsStatus == 401:
+		verdict = "🔑 <b>模型列表鉴权失败 (401)</b>"
+	case isUnauth:
+		verdict = "🔑 <b>绑定账号待登录</b>"
+	case snap.HealthErr != "" || snap.ModelsErr != "" || snap.HealthStatus > 0 || snap.ModelsStatus > 0:
+		verdict = "🟠 <b>接口检查异常</b>"
+	}
+
+	var b strings.Builder
+	b.WriteString(verdict + "\n\n")
+
+	// 1. 服务与模型
+	tunnelMode := snap.Env.TunnelMode
+	if tunnelMode == "" {
+		tunnelMode = "cf"
+	}
+	hTag := probeLabel(snap.HealthStatus, snap.HealthErr)
+	if snap.HealthOK {
+		hTag = fmt.Sprintf("🟢 %d", snap.HealthStatus)
+		if snap.HealthLatencyMS > 0 {
+			hTag += fmt.Sprintf(" (%dms)", snap.HealthLatencyMS)
+		}
+	}
+	mTag := probeLabel(snap.ModelsStatus, snap.ModelsErr)
+	if snap.ModelsOK {
+		if len(snap.Models) > 0 {
+			mTag = fmt.Sprintf("🟢 %d · %s", snap.ModelsStatus, tgapi.Escape(strings.Join(snap.Models, ", ")))
+		} else {
+			mTag = fmt.Sprintf("🟢 %d", snap.ModelsStatus)
+		}
+	}
+	alias := displayModelAlias(snap)
+	modelLabel := snap.Preset.Label
+	if modelLabel == "" {
+		modelLabel = st.ModelPreset
+	}
+	svcLines := []string{
+		"<b>📡 服务与模型</b>",
+		instanceOutputInfo(snap),
+		fmt.Sprintf("入口: <code>%s</code> (<code>%s</code>)", tgapi.Escape(snap.PublicURL), tgapi.Escape(tunnelMode)),
+		fmt.Sprintf("健康: <code>%s</code> · 模型接口: <code>%s</code>", hTag, mTag),
+		fmt.Sprintf("预设: <code>%s</code> · <code>%s</code>", tgapi.Escape(alias), tgapi.Escape(modelLabel)),
+	}
+	if ssh := snap.SSHRoute; ssh != nil {
+		svcLines = append(svcLines, "SSH 回源: <code>"+tgapi.Escape(ssh.URL)+"</code> · "+probeLabel(ssh.Status, ssh.Err))
+	}
+	if snap.ModelName != "" {
+		svcLines = append(svcLines, fmt.Sprintf("权重: <code>%s</code>", tgapi.Escape(snap.ModelName)))
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(svcLines, "\n")) + "\n\n")
+
+	// 2. 绑定账号与资源
+	accID := formatIdentityHTML(st.ActiveAccount, boundAU.Email, boundAU.Note)
+	accBadge := accountStateBadge(boundAU)
+	if !hasBound {
+		accBadge = "⚪ 未探测"
+	}
+	accLines := []string{
+		"<b>💳 绑定账号与资源</b>",
+		fmt.Sprintf("账号: %s · %s", accID, accBadge),
+	}
+	if ccu := formatCCUCompact(boundAU); ccu != "" {
+		accLines = append(accLines, fmt.Sprintf("算力: %s · 会话 <code>%s</code>", ccu, tgapi.Escape(st.SessionName)))
+	} else {
+		accLines = append(accLines, fmt.Sprintf("会话: <code>%s</code>", tgapi.Escape(st.SessionName)))
+	}
+	if hw := snap.Hardware; hw != nil && hw.OK {
+		if g := hw.GPU; g != nil && g.Name != "" && g.MemTotalMiB > 0 {
+			vramPct := float64(g.MemUsedMiB) * 100.0 / float64(g.MemTotalMiB)
+			accLines = append(accLines, fmt.Sprintf(
+				"GPU: <code>%s</code> · 显存 <code>%.1f / %.1f GiB (%.0f%%)</code> · <code>%d°C</code> · 负载 <code>%d%%</code> · <code>%.0fW</code>",
+				tgapi.Escape(shortGPUName(g.Name)),
+				float64(g.MemUsedMiB)/1024, float64(g.MemTotalMiB)/1024, vramPct,
+				g.TempC, g.UtilGPUPct, g.PowerW,
+			))
+		}
+		if h := hw.Host; h != nil && h.MemTotalBytes > 0 {
+			accLines = append(accLines, fmt.Sprintf("主机: 内存 <code>%s/%s</code> · 磁盘 <code>%s/%s</code>",
+				formatGiB(h.MemUsedBytes), formatGiB(h.MemTotalBytes),
+				formatDiskG(h.DiskUsedBytes), formatDiskG(h.DiskTotalBytes)))
+		}
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(accLines, "\n")) + "\n\n")
+
+	// 3. 保活与调度
+	kaSwitch := "⚪ 关"
+	if st.KeepaliveEnabled {
+		kaSwitch = fmt.Sprintf("🟢 开 (<code>%ds</code>)", st.KeepaliveIntervalSec)
+	}
+	dutySwitch := "⚪ 关"
+	if st.ScheduleEnabled {
+		dutySwitch = fmt.Sprintf("🟢 <code>%s→%s</code>", tgapi.Escape(st.ScheduleStartHHMM), tgapi.Escape(st.ScheduleStopHHMM))
+	} else {
+		dutySwitch = fmt.Sprintf("⚪ 关 (<code>%s→%s</code>)", tgapi.Escape(st.ScheduleStartHHMM), tgapi.Escape(st.ScheduleStopHHMM))
+	}
+	regrabTag := "关"
+	if st.AutoRegrab {
+		regrabTag = "开"
+	}
+	if snap.Env.ManualStopLocked {
+		regrabTag += " · 🔒停机锁"
+	}
+	kaDetail := formatKeepaliveSummary(snap.Keepalive, st)
+	if ka := snap.Keepalive; ka != nil && ka.Partial {
+		kaDetail = "⚠️ 保活部分成功，详见保活页"
+	}
+	schedLines := []string{
+		"<b>🛡 保活与调度</b>",
+		fmt.Sprintf("三层保活: %s · %s", kaSwitch, kaDetail),
+		fmt.Sprintf("定时值班: %s · 自动重抢: <code>%s</code>", dutySwitch, tgapi.Escape(regrabTag)),
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(schedLines, "\n")) + "\n")
+
+	// 4. 任务与提醒（按需展示）
+	blockers := collectBlockers(snap)
+	if snap.Task.Name != "" || len(blockers) > 0 {
+		var misc []string
+		misc = append(misc, "<b>🧩 任务与提醒</b>")
+		if snap.Task.Name != "" {
+			misc = append(misc, formatTaskOverview(snap.Task, snap.CollectedAt.Location()))
+		}
+		for _, blk := range blockers {
+			misc = append(misc, "⚠️ "+tgapi.Escape(blk))
+		}
+		b.WriteString("\n" + tgapi.QuoteBlock(strings.Join(misc, "\n")) + "\n")
+	}
+
+	b.WriteString(fmt.Sprintf("\n<i>🕒 更新于 %s</i>", snap.CollectedAt.Format("15:04:05 MST")))
+
+	var row1 []tgapi.InlineKeyboardButton
+	switch {
+	case snap.Task.Running:
+		row1 = []tgapi.InlineKeyboardButton{
+			{Text: "⏹ 取消任务", CallbackData: fmt.Sprintf("cancel:task:%d", snap.Task.StartedAt.UnixNano()), Style: "danger"},
+			{Text: "🔄 刷新", CallbackData: "refresh:home", Style: "primary"},
+		}
+	case isUnauth:
+		row1 = []tgapi.InlineKeyboardButton{
+			{Text: "🔑 登录 " + st.ActiveAccount, CallbackData: config.AccountCallback("acc:login:", st.ActiveAccount), Style: "primary"},
+			{Text: "🚀 部署", CallbackData: "act:deploy"},
+			{Text: "🔄 刷新", CallbackData: "refresh:home"},
+		}
+	case snap.HealthOK && snap.ModelsOK || snap.SSHRoute != nil && snap.SSHRoute.OK:
+		row1 = []tgapi.InlineKeyboardButton{
+			{Text: "🩺 接口检查", CallbackData: "act:smoke", Style: "primary"},
+			{Text: "🔄 热重启", CallbackData: "act:restart_basalt", Style: "primary"},
+			{Text: "🛑 停机", CallbackData: "confirm:stop", Style: "danger"},
+		}
+	default:
+		row1 = []tgapi.InlineKeyboardButton{
+			{Text: "🚀 部署启动", CallbackData: "act:deploy", Style: "success"},
+			{Text: "🔗 连接运维", CallbackData: "tab:manage"},
+			{Text: "🔄 刷新", CallbackData: "refresh:home"},
+		}
+	}
+
+	rows := [][]tgapi.InlineKeyboardButton{
+		row1,
+		{
+			{Text: "📊 硬件", CallbackData: "tab:hw"},
+			{Text: "📜 日志", CallbackData: "tab:logs:basalt:50"},
+			{Text: "⏰ 值班与保活", CallbackData: "tab:schedule"},
+			{Text: "🧪 基准", CallbackData: "tab:bench"},
+		},
+		{
+			{Text: "🎛 模型", CallbackData: "tab:models"},
+			{Text: "🔗 连接", CallbackData: "tab:manage"},
+			{Text: "💳 账号", CallbackData: "tab:accounts"},
+			{Text: "⚙️ 设置", CallbackData: "tab:settings"},
+		},
+		{
+			{Text: "🗂 实例管理", CallbackData: "fleet:list"},
+			{Text: "🌐 全局账号池", CallbackData: "fleet:accounts"},
+		},
+	}
+	return b.String(), &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func renderManageCard(snap colab.Snapshot, alias string, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	base := strings.TrimRight(snap.PublicURL, "/")
+	if base == "" {
+		base = "https://your-domain.example.com"
+	}
+	boundAU, hasBound := findAccountInSnapshot(snap, st.ActiveAccount)
+	accLine := formatIdentityHTML(st.ActiveAccount, boundAU.Email, boundAU.Note)
+	if !hasBound {
+		accLine = tgapi.Code(st.ActiveAccount)
+	}
+	tunnelMode := snap.Env.TunnelMode
+	if tunnelMode == "" {
+		tunnelMode = "cf"
+	}
+
+	infoLines := []string{
+		"<b>🔗 实例连接与全周期运维</b>",
+		instanceOutputInfo(snap),
+		fmt.Sprintf("绑定账号: %s · 会话 <code>%s</code>", accLine, tgapi.Escape(st.SessionName)),
+		fmt.Sprintf("请求模型: <code>%s</code> · 隧道模式 <code>%s</code>", tgapi.Escape(alias), tgapi.Escape(tunnelMode)),
+		fmt.Sprintf("凭据检查: Key %s · 隧道 %s · HF Token %s",
+			yesNoIcon(snap.Env.HasBasaltKey), yesNoIcon(snap.Env.HasTunnelToken), yesNoIcon(snap.Env.HasHFToken)),
+	}
+	epLines := []string{
+		"<b>🌐 接入端点</b>",
+		"OpenAI 兼容: <code>" + tgapi.Escape(base+"/v1") + "</code>",
+		"Anthropic 兼容: <code>" + tgapi.Escape(base) + "</code>",
+		"健康检查: <code>" + tgapi.Escape(base+"/health") + "</code>",
+	}
+	if ssh := snap.SSHRoute; ssh != nil {
+		epLines = append(epLines, dualRouteSummary(snap), "SSH 回源: <code>"+tgapi.Escape(ssh.URL+"/v1")+"</code> · "+probeLabel(ssh.Status, ssh.Err))
+	}
+	body := "<b>‹ 实例总览 › 连接与运维</b>\n\n" +
+		tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n" +
+		tgapi.QuoteBlock(strings.Join(epLines, "\n"))
+
+	rows := [][]tgapi.InlineKeyboardButton{
+		{
+			tgapi.SafeCopyButton("📋 复制 OpenAI", base+"/v1"),
+			tgapi.SafeCopyButton("📋 复制 Anthropic", base),
+			tgapi.SafeCopyButton("📋 复制模型别名", alias),
+		},
+		{
+			{Text: "🚀 部署启动", CallbackData: "act:deploy", Style: "success"},
+			{Text: "🔄 热重启", CallbackData: "act:restart_basalt", Style: "primary"},
+			{Text: "🛑 停机释放", CallbackData: "confirm:stop", Style: "danger"},
+		},
+		{
+			{Text: "🩺 安全冒烟", CallbackData: "act:smoke"},
+			{Text: "🔨 重编 main", CallbackData: "act:rebuild_basalt"},
+		},
+	}
+	if tunnelMode == "both" {
+		rows = append(rows, []tgapi.InlineKeyboardButton{{Text: "接入 SSH 副入口", CallbackData: "act:attach_ssh"}})
+	}
+	return body, appendNav(rows)
+}
+
+// RenderHardwareCard builds the dedicated remote GPU, host RAM/Disk/CPU, and service process telemetry card.
+func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	hw := snap.Hardware
+	acct := st.ActiveAccount
+	sess := st.SessionName
+	if hw != nil && hw.Account != "" {
+		acct = hw.Account
+	}
+	if hw != nil && hw.Session != "" {
+		sess = hw.Session
+	}
+	boundAU, _ := findAccountInSnapshot(snap, acct)
+	var b strings.Builder
+	b.WriteString("<b>‹ 实例总览 › 📊 硬件资源占用</b>\n")
+	b.WriteString(fmt.Sprintf("账号/会话: %s / <code>%s</code>\n\n",
+		formatIdentityHTML(acct, boundAU.Email, boundAU.Note), tgapi.Escape(sess)))
+
+	if hw == nil || !hw.OK {
+		reason := "当前无活跃的 Colab G4 运行实例，未获取到远端硬件信息。"
+		if hw != nil && hw.Error != "" {
+			diag := tgapi.DiagnoseLogError(hw.Error, nil)
+			if diag != "" {
+				reason = diag
+			} else {
+				reason = hw.Error
+			}
+		}
+		b.WriteString(tgapi.QuoteBlock("⚪ "+tgapi.Escape(reason)) + "\n\n")
+		b.WriteString(fmt.Sprintf("<i>🕒 采集于 %s</i>", snap.CollectedAt.Format("15:04:05 MST")))
+		rows := [][]tgapi.InlineKeyboardButton{
+			{
+				{Text: "🚀 部署启动", CallbackData: "act:deploy", Style: "success"},
+				{Text: "📜 启动日志", CallbackData: "tab:logs:boot:50"},
+				{Text: "🔄 刷新硬件", CallbackData: "refresh:hw", Style: "primary"},
+			},
+		}
+		return b.String(), appendNav(rows)
+	}
+
+	if g := hw.GPU; g != nil && g.Name != "" {
+		gpuTitle := "<b>🎮 GPU</b>"
+		metaParts := []string{}
+		if g.DriverVersion != "" {
+			metaParts = append(metaParts, "驱动 "+g.DriverVersion)
+		}
+		if g.CUDAVersion != "" {
+			metaParts = append(metaParts, "CUDA "+g.CUDAVersion)
+		}
+		var gpuLines []string
+		gpuLines = append(gpuLines, gpuTitle)
+		if len(metaParts) > 0 {
+			gpuLines = append(gpuLines, fmt.Sprintf("• %s (<code>%s</code>)", tgapi.Escape(g.Name), tgapi.Escape(strings.Join(metaParts, " · "))))
+		} else {
+			gpuLines = append(gpuLines, "• "+tgapi.Escape(g.Name))
+		}
+		vramRatio := 0.0
+		if g.MemTotalMiB > 0 {
+			vramRatio = float64(g.MemUsedMiB) / float64(g.MemTotalMiB)
+		}
+		gpuLines = append(gpuLines,
+			fmt.Sprintf("• 显存：<code>%d / %d MiB</code>（余 <code>%d MiB</code>）", g.MemUsedMiB, g.MemTotalMiB, g.MemFreeMiB),
+			"  显存已用 <code>"+tgapi.ProgressBar(vramRatio, 10)+"</code>",
+			fmt.Sprintf("• 温度 <code>%d°C</code> · P-State <code>%s</code> · GPU 活跃率 <code>%d%%</code> · 显存读写活跃率 <code>%d%%</code>",
+				g.TempC, tgapi.Escape(g.PState), g.UtilGPUPct, g.UtilMemPct),
+		)
+		pwrLine := fmt.Sprintf("• 功耗 <code>%.2f W</code> / 上限 <code>%.2f W</code>", g.PowerW, g.PowerLimitW)
+		if g.ClockSMMHz > 0 {
+			pwrLine += fmt.Sprintf(" · SM <code>%dMHz</code>", g.ClockSMMHz)
+		}
+		gpuLines = append(gpuLines, pwrLine)
+		b.WriteString(tgapi.QuoteBlock(strings.Join(gpuLines, "\n")) + "\n\n")
+	}
+
+	if h := hw.Host; h != nil {
+		memRatio := 0.0
+		if h.MemTotalBytes > 0 {
+			memRatio = float64(h.MemUsedBytes) / float64(h.MemTotalBytes)
+		}
+		diskRatio := h.DiskUsedPct / 100.0
+		if diskRatio <= 0 && h.DiskTotalBytes > 0 {
+			diskRatio = float64(h.DiskUsedBytes) / float64(h.DiskTotalBytes)
+		}
+		diskLine := fmt.Sprintf("• 磁盘 (<code>%s</code>)：<code>%s / %s</code>（余 <code>%s</code> · <code>%.1f%%</code>）",
+			tgapi.Escape(h.DiskMount), formatDiskG(h.DiskUsedBytes), formatDiskG(h.DiskTotalBytes),
+			formatDiskG(h.DiskFreeBytes), h.DiskUsedPct)
+		if h.ModelBytes > 0 {
+			diskLine += fmt.Sprintf(" · 权重 <code>%s</code>", formatGiB(h.ModelBytes))
+		}
+		hostLines := []string{
+			"<b>🧠 主机资源</b>",
+			fmt.Sprintf("• 内存：<code>%s / %s</code>（缓存 <code>%s</code> · 可用 <code>%s</code>）",
+				formatGiB(h.MemUsedBytes), formatGiB(h.MemTotalBytes),
+				formatGiB(h.MemCacheBytes), formatGiB(h.MemAvailBytes)),
+			"  内存已用 <code>" + tgapi.ProgressBar(memRatio, 10) + "</code>",
+			diskLine,
+			"  磁盘已用 <code>" + tgapi.ProgressBar(diskRatio, 10) + "</code>",
+			fmt.Sprintf("• CPU：<code>%d 核</code> · Load <code>%.2f / %.2f / %.2f</code> · 运行 <code>%s</code>",
+				h.CPUCores, h.Load1m, h.Load5m, h.Load15m,
+				formatUptime(time.Duration(h.UptimeSec)*time.Second)),
+		}
+		b.WriteString(tgapi.QuoteBlock(strings.Join(hostLines, "\n")) + "\n\n")
+	}
+
+	if sv := hw.Services; sv != nil {
+		portBadge := "🔴 未监听"
+		if sv.Port18060Open {
+			portBadge = "🟢 18060 监听中"
+		}
+		tmuxTxt := "无"
+		if len(sv.TmuxSessions) > 0 {
+			tmuxTxt = strings.Join(sv.TmuxSessions, ", ")
+		}
+		svcLines := []string{
+			"<b>⚙️ 服务与进程</b>",
+			fmt.Sprintf("• tmux: <code>%s</code> · 端口: %s", tgapi.Escape(tmuxTxt), portBadge),
+		}
+		if sv.BootReady != nil {
+			svcLines = append(svcLines, fmt.Sprintf("• 就绪信息: <code>%s</code> · <code>%s</code> (<code>%s</code>)",
+				tgapi.Escape(sv.BootReady.Alias), tgapi.Escape(sv.BootReady.Model), tgapi.Escape(sv.BootReady.TunnelMode)))
+		}
+		for _, pr := range sv.Processes {
+			svcLines = append(svcLines, fmt.Sprintf("• <code>%s</code> (pid <code>%d</code>): RSS <code>%.0f MiB</code> · CPU <code>%.1f%%</code> · <code>%s</code>",
+				tgapi.Escape(pr.Name), pr.PID, pr.RSSMiB, pr.CPUPct, tgapi.Escape(pr.Elapsed)))
+		}
+		b.WriteString(tgapi.QuoteBlock(strings.Join(svcLines, "\n")) + "\n\n")
+	}
+
+	b.WriteString(fmt.Sprintf("<i>🕒 采集于 %s</i>", snap.CollectedAt.Format("15:04:05 MST")))
+
+	rows := [][]tgapi.InlineKeyboardButton{
+		{
+			{Text: "🔄 刷新硬件", CallbackData: "refresh:hw", Style: "primary"},
+			{Text: "🔄 热重启", CallbackData: "act:restart_basalt"},
+			{Text: "📜 日志", CallbackData: "tab:logs:basalt:50"},
+		},
+	}
+	return b.String(), appendNav(rows)
+}
+
+// RenderAccountsCard builds the instance-scoped account & CCU detail card.
+func RenderAccountsCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	return renderAccountsPage(snap, st, 0)
+}
+
+func renderAccountsPage(snap colab.Snapshot, st config.BotStateData, page int) (string, *tgapi.InlineKeyboardMarkup) {
+	lo, hi, nav := pageBounds(len(snap.Accounts), page, "accounts")
+	paged := snap.Accounts[lo:hi]
+	var b strings.Builder
+	b.WriteString("<b>‹ 实例总览 › 💳 账号与配额详情</b>\n")
+	b.WriteString(fmt.Sprintf("当前绑定账号: <code>%s</code> · 会话 <code>%s</code>\n\n",
+		tgapi.Escape(st.ActiveAccount), tgapi.Escape(st.SessionName)))
+
+	var rows [][]tgapi.InlineKeyboardButton
+	for _, acc := range paged {
+		tag := "▫️ 备选"
+		if strings.EqualFold(acc.Account, st.ActiveAccount) {
+			tag = "⭐ 当前绑定"
+		}
+		card := []string{
+			fmt.Sprintf("<b>%s</b> (%s) · %s", tgapi.Escape(acc.Account), tag, accountStateBadge(acc)),
+		}
+		emailTxt := "<i>尚未登录（无邮箱记录）</i>"
+		if acc.Email != "" {
+			emailTxt = "<code>" + tgapi.Escape(acc.Email) + "</code>"
+		}
+		idLine := "邮箱: " + emailTxt
+		if acc.Note != "" {
+			idLine += " · 标签: <b>" + tgapi.Escape(acc.Note) + "</b>"
+		}
+		card = append(card, idLine)
+		if acc.HasBalance {
+			card = append(card, "算力余额: "+formatCCUCompact(acc))
+		} else if acc.AuthState == "unauthenticated" {
+			card = append(card, "算力余额: <i>登录后可查询</i>")
+		} else {
+			card = append(card, "算力余额: <i>尚未取得</i>")
+		}
+		var extras []string
+		if acc.AuthProvider != "" {
+			stPart := acc.AuthProvider
+			if acc.AuthStorage != "" {
+				stPart += "/" + acc.AuthStorage
+			}
+			extras = append(extras, "凭据 "+stPart)
+		}
+		if acc.DriveLabel != "" {
+			extras = append(extras, "Drive "+acc.DriveLabel)
+		}
+		if len(acc.Sessions) > 0 {
+			extras = append(extras, "会话 "+strings.Join(acc.Sessions, ", "))
+		}
+		if len(extras) > 0 {
+			card = append(card, "<code>"+tgapi.Escape(strings.Join(extras, " · "))+"</code>")
+		}
+		block := tgapi.QuoteBlock(strings.Join(card, "\n")) + "\n"
+		if tgapi.UTF16Len(b.String())+tgapi.UTF16Len(block)+96 > tgapi.MaxMessageUTF16-64 {
+			compactBlock := tgapi.QuoteBlock(strings.Join(card[:min(3, len(card))], "\n")) + "\n"
+			if tgapi.UTF16Len(b.String())+tgapi.UTF16Len(compactBlock)+96 <= tgapi.MaxMessageUTF16-64 {
+				block = compactBlock
+			} else {
+				b.WriteString("<i>… 其余账号因消息长度限制已折叠</i>\n")
+				break
+			}
+		}
+		b.WriteString(block)
+
+		loginBtn := tgapi.InlineKeyboardButton{
+			Text:         "🔑 登录/续签 " + acc.Account,
+			CallbackData: config.AccountCallback("acc:login:", acc.Account),
+		}
+		if acc.AuthState == "unauthenticated" {
+			loginBtn.Style = "primary"
+		}
+		rows = append(rows, []tgapi.InlineKeyboardButton{
+			loginBtn,
+			{Text: "🔍 档案详情", CallbackData: config.AccountCallback("fleet:acc:", acc.Account)},
+		})
+	}
+
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	rows = append(rows, []tgapi.InlineKeyboardButton{
+		{Text: "🔄 刷新配额", CallbackData: "refresh:accounts"},
+		{Text: "🌐 全局账号池", CallbackData: "fleet:accounts", Style: "primary"},
+	})
+	b.WriteString("\n<i>💡 Google 邮箱会在授权或刷新配额时自动识别，无需手动输入；<code>/note 别名 备注</code> 仅用于可选标签。</i>")
+	return b.String(), appendNav(rows)
+}
+
+func instanceOutputInfo(snap colab.Snapshot) string {
+	if snap.MaxContextTokens <= 0 {
+		return "实例最高输出：按请求剩余上下文；当前窗口尚未从引擎取得"
+	}
+	return fmt.Sprintf("实例最高输出：本次请求的剩余上下文\n引擎窗口：<code>%d tokens</code>（输入和引擎预留占用同一窗口）", snap.MaxContextTokens)
+}
+
+// RenderModelsCard builds the HuggingFace model preset & hot-restart panel.
+func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	var b strings.Builder
+	b.WriteString("<b>‹ 实例总览 › 🎛 模型预设与热重启配置</b>\n\n")
+
+	infoBlock := strings.Join([]string{
+		fmt.Sprintf("当前 HF 源: <code>%s</code>", tgapi.Escape(snap.ModelHFRepo)),
+		fmt.Sprintf("当前权重: <code>%s</code>", tgapi.Escape(snap.ModelName)),
+		fmt.Sprintf("模型别名: <code>%s</code>", tgapi.Escape(displayModelAlias(snap))),
+		instanceOutputInfo(snap),
+		"引擎特性: <code>int8 KV · dflash2 · max-running 8 · 32G 会话缓存 · --vision dynamic</code>",
+		"安全策略: <code>allowed-host 收紧 · 不开启 --image-remote-only</code>",
+	}, "\n")
+	b.WriteString(tgapi.QuoteBlock(infoBlock) + "\n\n")
+
+	compareBlock := strings.Join([]string{
+		"<b>📚 预设档位参考</b>",
+		"• <b>Unbound-v1.2-MXFP8 (默认)</b>：Unbound v1.2 全 8-bit MXFP8 + Q8_0 PLE（61.9 GB）",
+		"• <b>Official MXFP8 (jesdga)</b>：官方原版全 8-bit MXFP8 + Q8_0 PLE（61.9 GB）",
+	}, "\n")
+	b.WriteString(tgapi.QuoteBlock(compareBlock) + "\n")
+
+	var presetRows [][]tgapi.InlineKeyboardButton
+	for _, p := range config.BuiltinModelPresets {
+		txt := p.Label
+		btn := tgapi.InlineKeyboardButton{Text: txt, CallbackData: "model:set:" + p.ID}
+		if p.ID == st.ModelPreset {
+			btn.Text = "✅ " + p.Label
+			btn.Style = "success"
+		}
+		presetRows = append(presetRows, []tgapi.InlineKeyboardButton{btn})
+	}
+
+	presetRows = append(presetRows,
+		[]tgapi.InlineKeyboardButton{
+			tgapi.SafeCopyButton("📋 复制模型别名: "+displayModelAlias(snap), displayModelAlias(snap)),
+		},
+		[]tgapi.InlineKeyboardButton{
+			{Text: "🔄 热重启生效", CallbackData: "act:restart_basalt", Style: "primary"},
+			{Text: "🔨 重编 main", CallbackData: "act:rebuild_basalt", Style: "primary"},
+		},
+	)
+	return b.String(), appendNav(presetRows)
+}
+
+var logSources = []struct{ id, label string }{{"basalt", "推理"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"}}
+
+func RenderLogsCard(target string, lines int, logBody string) (string, *tgapi.InlineKeyboardMarkup) {
+	return renderLogsView(target, lines, logBody, false, nil)
+}
+
+func renderLogsView(target string, lines int, raw string, expanded bool, fetchErr error) (string, *tgapi.InlineKeyboardMarkup) {
+	var sources []tgapi.InlineKeyboardButton
+	label := target
+	callback := func(src string, n int, details bool) string {
+		cb := fmt.Sprintf("tab:logs:%s:%d", src, n)
+		if details {
+			cb += ":raw"
+		}
+		return cb
+	}
+	for _, src := range logSources {
+		btn := tgapi.InlineKeyboardButton{Text: src.label, CallbackData: callback(src.id, lines, false)}
+		if src.id == target {
+			label = src.label
+			btn.Style = "primary"
+		}
+		sources = append(sources, btn)
+	}
+	header := fmt.Sprintf("<b>‹ 实例总览 › 📜 %s日志</b> · 最近 %d 行", tgapi.Escape(label), lines)
+	if fetchErr != nil {
+		header += "\n⚠️ 读取日志失败 · " + tgapi.Escape(fetchErr.Error())
+	} else if diag := tgapi.DiagnoseLogError(raw, nil); diag != "" {
+		header += "\n" + tgapi.QuoteBlock("💡 <b>原因定位</b>\n"+tgapi.Escape(diag))
+	}
+	body := header + "\n" + tgapi.DiagnosticLines(raw)
+	toggle := "查看明细"
+	if expanded {
+		body = tgapi.SafeExpandableLog(header, tgapi.CleanLogOutput(raw, ""), "", 3700)
+		toggle = "查看摘要"
+	}
+	window := 100
+	if lines == 100 {
+		window = 40
+	}
+	return body, appendNav([][]tgapi.InlineKeyboardButton{sources, {
+		{Text: toggle, CallbackData: callback(target, lines, !expanded)},
+		{Text: fmt.Sprintf("最近 %d 行", window), CallbackData: callback(target, window, expanded)},
+		{Text: "🔄 刷新", CallbackData: callback(target, lines, expanded)},
+	}})
+}
+
+// RenderScheduleCard builds the 3-layer keepalive & duty schedule control card.
+func RenderScheduleCard(snap colab.Snapshot, st config.BotStateData, tz string) (string, *tgapi.InlineKeyboardMarkup) {
+	var b strings.Builder
+	b.WriteString("<b>‹ 实例总览 › ⏰ 三层保活与定时值班</b>\n\n")
+
+	onOff := func(v bool) string {
+		if v {
+			return "🟢 开启"
+		}
+		return "⚪ 关闭"
+	}
+
+	regrabLabel := onOff(st.AutoRegrab)
+	if snap.Env.ManualStopLocked {
+		regrabLabel += " · 🔒 manual_stop 已锁定"
+	}
+
+	ccuLabel := "关闭"
+	if st.CCUAlertThreshold > 0 {
+		ccuLabel = strconv.FormatFloat(st.CCUAlertThreshold, 'f', -1, 64) + " CCU"
+	}
+	schedBlock := strings.Join([]string{
+		"抢卡账号: " + tgapi.Code(st.ActiveAccount) + " · 会话 " + tgapi.Code(st.SessionName),
+		fmt.Sprintf("三层保活协程: %s (周期 <code>%ds</code>)", onOff(st.KeepaliveEnabled), st.KeepaliveIntervalSec),
+		fmt.Sprintf("20h 回收重抢: %s", regrabLabel),
+		fmt.Sprintf("每日值班 (%s): %s · %s", tgapi.Escape(tz), onOff(st.ScheduleEnabled), tgapi.Code(dutyTimeLabel(currentDuty(st)))),
+		"CCU 预警阈值: " + tgapi.Code(ccuLabel),
+	}, "\n")
+	b.WriteString(tgapi.QuoteBlock(schedBlock) + "\n\n")
+
+	if snap.Keepalive != nil {
+		b.WriteString(tgapi.QuoteBlock("最近心跳: "+formatKeepaliveDetail(snap.Keepalive)) + "\n\n")
+	}
+
+	toggleBtn := func(lbl string, enabled bool, cb string) tgapi.InlineKeyboardButton {
+		btn := tgapi.InlineKeyboardButton{Text: lbl + " · 关", CallbackData: "sched:set:" + cb + ":1"}
+		if enabled {
+			btn.Text, btn.CallbackData = lbl+" · 开", "sched:set:"+cb+":0"
+			btn.Style = "success"
+		}
+		return btn
+	}
+
+	actionRow := []tgapi.InlineKeyboardButton{
+		{Text: "🔃 刷新状态", CallbackData: "refresh:schedule"},
+	}
+	if snap.Env.ManualStopLocked {
+		actionRow = append(actionRow, tgapi.InlineKeyboardButton{
+			Text: "🔓 解除停机锁", CallbackData: "act:unlock_stop", Style: "danger",
+		})
+	}
+	if snap.Keepalive != nil && (snap.Keepalive.ExitCode == 4 || snap.Keepalive.Status == "unauthenticated") {
+		acct := snap.Keepalive.Account
+		if acct == "" {
+			acct = st.ActiveAccount
+		}
+		actionRow = append(actionRow, tgapi.InlineKeyboardButton{
+			Text: "🔑 立即登录 " + acct, CallbackData: config.AccountCallback("acc:login:", acct), Style: "primary",
+		})
+	}
+
+	rows := [][]tgapi.InlineKeyboardButton{
+		{
+			toggleBtn("💓 三层保活", st.KeepaliveEnabled, "ka"),
+			toggleBtn("♻️ 自动重抢", st.AutoRegrab, "regrab"),
+		},
+		{
+			toggleBtn("⏰ 定时值班", st.ScheduleEnabled, "duty"),
+			{Text: "⚡ 立即心跳", CallbackData: "act:keepalive_now", Style: "primary"},
+		},
+		actionRow,
+		{settingsButton("编辑启停时间", "duty:edit")},
+		{settingsButton("保活周期", "setting:interval"), settingsButton("CCU 预警", "setting:ccu")},
+	}
+	return b.String(), appendNav(rows)
+}
+
+// RenderBenchCard builds the smoke check & bench_agent card.
+func RenderBenchCard(snap colab.Snapshot) (string, *tgapi.InlineKeyboardMarkup) {
+	var b strings.Builder
+	b.WriteString("<b>‹ 实例总览 › 🧪 端到端冒烟与 Agent 基准测试</b>\n\n")
+
+	statusLine := "⚪ 未探测"
+	if snap.HealthOK && snap.ModelsOK {
+		statusLine = fmt.Sprintf("🟢 <code>200</code> (%dms) · 服务就绪", snap.HealthLatencyMS)
+	} else if snap.HealthErr != "" || snap.HealthStatus > 0 {
+		statusLine = "🔴 " + probeLabel(snap.HealthStatus, snap.HealthErr)
+	}
+	metaBlock := strings.Join([]string{
+		fmt.Sprintf("目标入口: <code>%s</code> (%s)", tgapi.Escape(snap.PublicURL), statusLine),
+		fmt.Sprintf("模型别名: <code>%s</code>", tgapi.Escape(displayModelAlias(snap))),
+	}, "\n")
+	b.WriteString(tgapi.QuoteBlock(metaBlock) + "\n\n")
+
+	if snap.Bench != nil {
+		b.WriteString(benchResult(snap.Bench) + "\n\n")
+	}
+
+	descBlock := strings.Join([]string{
+		"• <b>安全与协议冒烟</b>: 校验 <code>401/401/200</code> 鉴权、OpenAI、Anthropic 与 <code>/health</code>",
+		"• <b>Agent 快速基准</b>: 运行 <code>bench_agent.py --quick</code> 测试工具调用与前缀缓存",
+	}, "\n")
+	b.WriteString(tgapi.QuoteBlock(descBlock))
+
+	rows := [][]tgapi.InlineKeyboardButton{
+		{
+			{Text: "🩺 安全冒烟", CallbackData: "act:smoke", Style: "success"},
+			{Text: "🏎 Agent 基准", CallbackData: "act:bench_quick", Style: "primary"},
+		},
+		{
+			{Text: "🔃 刷新", CallbackData: "refresh:bench"},
+		},
+	}
+	return b.String(), appendNav(rows)
+}
+
+func stopTarget(st config.BotStateData) string {
+	sum := sha256.Sum256([]byte(st.ActiveAccount + "\x00" + st.SessionName))
+	return fmt.Sprintf("stop:confirm:%x", sum[:12])
+}
+
+// RenderStopConfirmCard asks explicit confirmation before releasing the billing G4 VM.
+func RenderStopConfirmCard(st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	cliMeta := config.ReadColabAccountMeta()
+	email := cliMeta[st.ActiveAccount].Email
+	steps := strings.Join([]string{
+		fmt.Sprintf("账号/会话: %s / <code>%s</code>", formatIdentityHTML(st.ActiveAccount, email, ""), tgapi.Escape(st.SessionName)),
+		"1. 标记 <code>manual_stop</code> 并暂停自动重抢",
+		"2. 优雅停止远端隧道 (<code>cf</code>/<code>ssh</code>) 与 <code>basalt-server</code>",
+		"3. 调用 <code>colab stop</code> 销毁虚拟机停止计费",
+	}, "\n")
+	text := "⚠️ <b>确认停机并释放 G4 实例？</b>\n\n" + tgapi.QuoteBlock(steps)
+	kb := &tgapi.InlineKeyboardMarkup{
+		InlineKeyboard: [][]tgapi.InlineKeyboardButton{
+			{
+				{Text: "🛑 确认停机释放", CallbackData: stopTarget(st), Style: "danger"},
+				{Text: "↩️ 取消返回", CallbackData: "tab:home", Style: "primary"},
+			},
+		},
+	}
+	return text, kb
+}
+
+func benchResult(r *colab.BenchSummary) string {
+	lines := []string{"<b>最近基准摘要</b> · " + tgapi.Escape(r.Model)}
+	if r.TimestampUTC != "" {
+		lines = append(lines, tgapi.Escape(r.TimestampUTC))
+	}
+	if r.HasQuality {
+		icon := "✅"
+		if !r.GatePassed {
+			icon = "⚠️"
+		}
+		lines = append(lines, fmt.Sprintf("%s 功能检查 · %d/%d 通过", icon, r.QualityPassed, r.QualityTotal))
+		for _, name := range r.FailedChecks {
+			labels := map[string]string{"single_tool_call": "单工具调用", "parallel_tool_calls": "并行工具调用", "reasoning_separation_hygiene": "推理内容分离", "strict_json_arg_types": "JSON 参数类型", "long_context_bug_needle": "长上下文缺陷定位"}
+			label := labels[name]
+			if label == "" {
+				label = name
+			}
+			lines = append(lines, "　未通过 · "+tgapi.Escape(label))
+		}
+	}
+	if r.HasPrefix {
+		if r.ContextTokens > 0 {
+			lines = append(lines, fmt.Sprintf("\n<b>前缀缓存</b> · 目标输入 %d tokens", r.ContextTokens))
+		}
+		if r.ColdTTFTMS > 0 {
+			lines = append(lines, fmt.Sprintf("冷缓存首字 · %.0f ms", r.ColdTTFTMS))
+		}
+		if r.WarmTTFTMS > 0 {
+			lines = append(lines, fmt.Sprintf("热缓存首字 · %.0f ms", r.WarmTTFTMS))
+		}
+		if r.WarmDecodeTPS > 0 {
+			lines = append(lines, fmt.Sprintf("热缓存生成速度 · %.1f tok/s", r.WarmDecodeTPS))
+		}
+	}
+	if r.HasTrajectory && r.TrajectoryAvgTTFT > 0 {
+		lines = append(lines, fmt.Sprintf("多轮平均首字 · %.0f ms", r.TrajectoryAvgTTFT))
+	}
+	if r.HasBurst {
+		lines = append(lines, fmt.Sprintf("并发峰值吞吐 · %.1f tok/s", r.BurstPeakTPS))
+		for _, lv := range r.Levels[:min(len(r.Levels), 8)] {
+			lines = append(lines, fmt.Sprintf("　%d 并发 · %d/%d 成功 · %.1f tok/s", lv.Concurrency, lv.OK, lv.Total, lv.TPS))
+		}
+		if r.BurstTotal > 0 {
+			lines = append(lines, fmt.Sprintf("并发请求 · %d/%d 成功 · 串话 %d 次", r.BurstTotal-r.BurstErrors, r.BurstTotal, r.IsolationLeaks))
+		}
+	}
+	return strings.Join(lines, "\n")
+}

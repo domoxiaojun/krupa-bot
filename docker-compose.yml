@@ -1,0 +1,36 @@
+services:
+  g4bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: colab-g4-tgbot
+    restart: unless-stopped
+    stop_grace_period: 4m15s
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Singapore}
+      WORKDIR: /data/workdir
+      SKILL_DIR: /app/skill
+      COLAB_TOKEN_STORAGE: file
+      # 双更新模式：polling（默认主动长轮询）或 webhook（HTTPS 推送，与 API/健康检查复用同一端口 18092）
+      TG_MODE: ${TG_MODE:-polling}
+      TG_WEBHOOK_URL: ${TG_WEBHOOK_URL:-}
+      TG_WEBHOOK_PATH: ${TG_WEBHOOK_PATH:-/telegram/webhook}
+      TG_WEBHOOK_SECRET: ${TG_WEBHOOK_SECRET:-}
+      TG_WEBHOOK_DROP_PENDING: ${TG_WEBHOOK_DROP_PENDING:-0}
+      # 统一单端口多路复用：/healthz + /api/v1/status + (webhook 模式下的 TG_WEBHOOK_PATH)
+      HTTP_LISTEN: ${HTTP_LISTEN:-0.0.0.0:18092}
+    ports:
+      # 默认仅绑定宿主机回环 127.0.0.1，供 Caddy / Nginx / cloudflared 反代到 127.0.0.1:18092；
+      # 如需直连开放可覆盖 HTTP_BIND=0.0.0.0
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-18092}:18092"
+    volumes:
+      - ./data/colab-cli:/root/.config/colab-cli
+      - ./data/workdir:/data/workdir
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

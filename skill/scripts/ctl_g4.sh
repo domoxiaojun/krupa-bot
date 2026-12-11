@@ -1,0 +1,851 @@
+#!/usr/bin/env bash
+# Unified operations entrypoint for Colab G4 Basalt (status / restart-basalt / rebuild-basalt / logs / smoke).
+# Designed for both interactive operators and headless bots (e.g., grok bot / TG bot).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_BASE="$(basename "$SCRIPT_DIR")"
+if [[ -n "${COLAB_WORKDIR:-}" ]]; then
+  WORKDIR="$COLAB_WORKDIR"
+elif [[ -f "$SCRIPT_DIR/.env" ]]; then
+  WORKDIR="$SCRIPT_DIR"
+elif [[ "$SCRIPT_BASE" == "scripts" ]]; then
+  WORKDIR="$PWD"
+else
+  WORKDIR="$SCRIPT_DIR"
+fi
+
+load_dotenv_defaults() {
+  local f="$1"
+  [[ -f "$f" ]] || return 0
+  local line key val first last
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ "$line" == export[[:space:]]* ]]; then
+      line="${line#export}"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if (( ${#val} >= 2 )); then
+      first="${val:0:1}"
+      last="${val:${#val}-1:1}"
+      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    if [[ -z "${!key+x}" ]]; then
+      printf -v "$key" '%s' "$val"
+      # shellcheck disable=SC2163
+      export "$key"
+    fi
+  done < "$f"
+}
+
+load_dotenv_defaults "$WORKDIR/.env"
+
+SCRIPTS_ROOT="$SCRIPT_DIR"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/apply_model_preset.sh"
+if [[ -d "$SCRIPT_DIR/keepalive" ]]; then
+  KA_RUN_DIR="$SCRIPT_DIR/keepalive"
+else
+  KA_RUN_DIR="$WORKDIR/logs"
+fi
+LOG_DIR="$WORKDIR/logs"
+mkdir -p "$LOG_DIR"
+
+DEFAULT_ACCOUNT="${COLAB_ACCOUNT:-acc1}"
+DEFAULT_SESSION="${COLAB_SESSION:-g4_unbound}"
+PEERS="${COLAB_KEEPALIVE_PEERS:-$DEFAULT_ACCOUNT}"
+MODEL_ALIAS="${MODEL_ALIAS:-qwen4}"
+BASALT_KEY="${BASALT_KEY:-}"
+BASALT_PORT="${BASALT_PORT:-18060}"
+TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
+if [[ "$TUNNEL_MODE" != "cf" && "$TUNNEL_MODE" != "ssh" && "$TUNNEL_MODE" != "both" ]]; then
+  echo "ERROR: invalid TUNNEL_MODE='$TUNNEL_MODE' (expected cf, ssh or both)" >&2
+  exit 2
+fi
+PUBLIC_HOST="${PUBLIC_HOST:-your-domain.example.com}"
+PUBLIC_URL="${PUBLIC_URL:-https://${PUBLIC_HOST}}"
+SSH_TUNNEL_BIND_ADDR="${SSH_TUNNEL_BIND_ADDR:-127.0.0.1}"
+SSH_TUNNEL_REMOTE_PORT="${SSH_TUNNEL_REMOTE_PORT:-$BASALT_PORT}"
+SSH_LISTEN_HOST="$SSH_TUNNEL_BIND_ADDR"
+case "$SSH_LISTEN_HOST" in
+  0.0.0.0|"::"|"[::]"|"*") SSH_LISTEN_HOST="127.0.0.1" ;;
+esac
+SSH_CONNECT_HOST="$SSH_LISTEN_HOST"
+if [[ "$SSH_CONNECT_HOST" == *:* && "$SSH_CONNECT_HOST" != \[*\] ]]; then
+  SSH_CONNECT_HOST="[$SSH_CONNECT_HOST]"
+fi
+if [[ "$TUNNEL_MODE" == "ssh" ]]; then
+  if [[ -n "${SSH_TUNNEL_URL:-}" ]]; then
+    ENDPOINT_URL="${SSH_TUNNEL_URL%/}"
+  else
+    ENDPOINT_URL="http://${SSH_CONNECT_HOST}:${SSH_TUNNEL_REMOTE_PORT}"
+  fi
+else
+  ENDPOINT_URL="${PUBLIC_URL%/}"
+fi
+
+noproxy_colab() {
+  env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
+}
+
+curl_endpoint() {
+  case "${ENDPOINT_URL:-}" in
+    http://127.0.0.1[:/]*|https://127.0.0.1[:/]*|http://localhost[:/]*|https://localhost[:/]*|http://\[::1\][:/]*|https://\[::1\][:/]*)
+      curl --noproxy '*' "$@"
+      ;;
+    *)
+      curl "$@"
+      ;;
+  esac
+}
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$secs" "$@"
+  else
+    python3 -B -c '
+import subprocess, sys
+try:
+    raise SystemExit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    raise SystemExit(124)
+' "$secs" "$@"
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage: ctl_g4.sh <command> [args...]
+
+Commands:
+  status [account] [session]                  Show multi-account usage/sessions, remote GPU/tmux/.boot_ready, endpoint health (cf/ssh), and keepalive status
+  hw [--json] [account] [session]             Inspect remote GPU, host RAM/disk/CPU load, and inference process telemetry
+  restart-basalt [account] [session]          Upload updated .env + boot_g4.py and hot-restart basalt-server (keeps active tunnel up)
+  rebuild-basalt [account] [session]          Rebuild Basalt main from source and hot-restart basalt-server
+  logs <basalt|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive> [N] [account] [session]
+                                              Print last N lines (default 50, >= 1) from remote/local logs
+  attach-ssh [account] [session]              Attach the container SSH route to an existing Cloudflare deployment
+  verify-ssh                                  Check the reverse tunnel and model authentication
+  smoke                                       Run auth (401/200) + OpenAI + Anthropic + /health smoke checks against ENDPOINT_URL
+EOF
+}
+
+build_remote_env() {
+  local nonce="$1"
+  local env_file="$WORKDIR/.env"
+  if [[ "$TUNNEL_MODE" == "ssh" ]]; then
+    ALLOWED_HOSTS="${ALLOWED_HOSTS:-127.0.0.1,localhost}"
+  else
+    ALLOWED_HOSTS="${ALLOWED_HOSTS:-${PUBLIC_HOST},127.0.0.1,localhost}"
+  fi
+  export BASALT_KEY PUBLIC_HOST PUBLIC_URL ALLOWED_HOSTS TUNNEL_MODE MODEL_ALIAS
+  [[ -n "${MODEL_SOURCE:-}" ]] && export MODEL_SOURCE
+  [[ -n "${MODEL_HF_REPO:-}" ]] && export MODEL_HF_REPO
+  [[ -n "${MODEL_NAME:-}" ]] && export MODEL_NAME
+  BOOT_NONCE="$nonce" WORKDIR_ENV="$env_file" REMOTE_ENV_OUT="$LOG_DIR/remote.env" python3 -B - <<'PY'
+import os
+import re
+import shlex
+import sys
+import tempfile
+from pathlib import Path
+
+KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+env_path = Path(os.environ["WORKDIR_ENV"])
+out_path = Path(os.environ["REMOTE_ENV_OUT"])
+vals = {}
+if env_path.is_file():
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export ") or s.startswith("export\t"):
+            s = s[6:].lstrip()
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        if not KEY_RE.match(k):
+            continue
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+            v = v[1:-1]
+        vals[k] = v
+
+passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE"}
+passthrough_prefixes = ("BASALT_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
+passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
+lines = []
+seen = {}
+
+def emit(k, v):
+    if not KEY_RE.match(k):
+        print(f"ERROR: invalid env key {k!r}", file=sys.stderr)
+        sys.exit(1)
+    if "\n" in v or "\r" in v:
+        print(f"ERROR: newline not allowed in {k}", file=sys.stderr)
+        sys.exit(1)
+    lines.append(f"{k}={shlex.quote(v)}")
+    seen[k] = v
+
+for k, v in vals.items():
+    if k in passthrough_exclude:
+        continue
+    if k in passthrough_exact or k.startswith(passthrough_prefixes):
+        if k in os.environ and os.environ[k] != "":
+            v = os.environ[k]
+        emit(k, v)
+for k, v in os.environ.items():
+    if k in passthrough_exclude:
+        continue
+    if k not in seen and (k in passthrough_exact or k.startswith(passthrough_prefixes)) and v != "":
+        emit(k, v)
+
+if not seen.get("BASALT_KEY", "").strip():
+    print(f"ERROR: BASALT_KEY missing in environment and {env_path}", file=sys.stderr)
+    sys.exit(1)
+
+out_path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(prefix=".remote.env.", dir=str(out_path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.chmod(tmp_name, 0o600)
+    os.replace(tmp_name, out_path)
+    os.chmod(out_path, 0o600)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+verify_model_endpoint() {
+  local label="$1" base="$2" code
+  shift 2
+  local url="${base%/}/v1/models"
+  local -a opts=(--silent --show-error --connect-timeout 4 --max-time 10 "$@")
+  code=$(curl "${opts[@]}" -o /dev/null -w '%{http_code}' "$url") || { echo "$label endpoint: connection failed" >&2; return 1; }
+  [[ "$code" == 401 ]] || { echo "$label endpoint: expected unauthenticated HTTP 401, got $code" >&2; return 1; }
+  if ! curl "${opts[@]}" --fail -H "Authorization: Bearer ${BASALT_KEY:?BASALT_KEY required}" "$url" |
+    uv run --offline --no-project python -B -c 'import json,sys; sys.exit(0 if any(m.get("id") == sys.argv[1] for m in json.load(sys.stdin)["data"]) else 1)' "$MODEL_ALIAS"; then
+    echo "$label endpoint: authenticated model $MODEL_ALIAS unavailable" >&2
+    return 1
+  fi
+  echo "$label endpoint: authenticated model $MODEL_ALIAS available"
+}
+
+verify_ssh_endpoint() {
+  local base="${SSH_TUNNEL_URL:-http://${SSH_CONNECT_HOST}:${SSH_TUNNEL_REMOTE_PORT}}"
+  verify_model_endpoint SSH "$base" --noproxy '*' -H 'Host: 127.0.0.1'
+}
+
+verify_both_endpoints() {
+  local result=0
+  verify_model_endpoint Cloudflare "$PUBLIC_URL" || result=1
+  verify_ssh_endpoint || result=1
+  return "$result"
+}
+
+cmd_attach_ssh() {
+  local acc="${1:-$DEFAULT_ACCOUNT}" sess="${2:-$DEFAULT_SESSION}"
+  local key="${SSH_TUNNEL_KEY_FILE:-$WORKDIR/ssh-tunnel.key}"
+  local hosts="${SSH_TUNNEL_KNOWN_HOSTS_FILE:-$WORKDIR/ssh-tunnel.known_hosts}"
+  [[ "$TUNNEL_MODE" == both && -s "$key" && -s "$hosts" ]] || { echo 'attach-ssh requires both mode, tunnel key and pinned host key' >&2; return 1; }
+  build_remote_env "attach-$(date +%s)-$$"
+  noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/attach_boot.py
+  noproxy_colab -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/attach.env
+  noproxy_colab -a "$acc" upload -s "$sess" "$hosts" /content/work/ssh-tunnel.known_hosts
+  noproxy_colab -a "$acc" upload -s "$sess" "$key" /content/work/ssh-tunnel.key
+  noproxy_colab -a "$acc" exec -s "$sess" --timeout 90 <<'PYATTACH'
+import os, subprocess
+try:
+    subprocess.run(['bash','-ec','cd /content/colab-g4-basalt; chmod 600 attach.env /content/work/ssh-tunnel.key; set -a; source attach.env; set +a; exec python3 attach_boot.py --attach-ssh'],check=True)
+finally:
+    for p in ('/content/colab-g4-basalt/attach.env',):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+PYATTACH
+  verify_both_endpoints
+}
+
+cmd_status() {
+  local acc="${1:-$DEFAULT_ACCOUNT}"
+  local sess="${2:-$DEFAULT_SESSION}"
+
+  echo "=== Colab Accounts ($PEERS) ==="
+  for p in $PEERS; do
+    echo "--- [$p] usage ---"
+    colab -a "$p" usage 2>&1 || true
+    echo "--- [$p] sessions ---"
+    colab -a "$p" sessions 2>&1 || true
+  done
+
+  echo "=== Remote Runtime ($acc/$sess) ==="
+  if colab -a "$acc" sessions 2>&1 | awk -v name="[$sess]" '$1 == name {found=1} END {exit !found}'; then
+    noproxy_colab -a "$acc" exec -s "$sess" --timeout 30 <<'PY' || true
+import subprocess
+from pathlib import Path
+print("--- nvidia-smi ---")
+print(subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip())
+print("--- tmux ls ---")
+print(subprocess.run(["tmux", "ls"], capture_output=True, text=True).stdout.strip() or "(no tmux sessions)")
+print("--- service procs ---")
+print(subprocess.run(r"ps -eo pid,stat,args | grep -E 'basalt|cloudflared|run_ssh_tunnel|ssh-tunnel\.key|serve\.server|boot_g4' | grep -v grep", shell=True, capture_output=True, text=True).stdout.strip() or "(none)")
+print("--- .boot_ready ---")
+rp = Path("/content/work/.boot_ready")
+print(rp.read_text(encoding="utf-8").strip() if rp.is_file() else "(missing)")
+PY
+  else
+    echo "(session $acc/$sess is not currently active)"
+  fi
+
+  echo "=== Endpoint (${TUNNEL_MODE}: ${ENDPOINT_URL}) ==="
+  if [[ "$TUNNEL_MODE" == "ssh" || "$TUNNEL_MODE" == "both" ]]; then
+    SSH_CHECK_HOST="$SSH_LISTEN_HOST" SSH_CHECK_PORT="$SSH_TUNNEL_REMOTE_PORT" python3 -B - <<'PY'
+import os, socket
+h = os.environ["SSH_CHECK_HOST"]
+p = int(os.environ["SSH_CHECK_PORT"])
+try:
+    with socket.create_connection((h, p), timeout=2):
+        print(f"local_listen: {h}:{p} (open)")
+except OSError as exc:
+    print(f"local_listen: {h}:{p} (closed: {exc})")
+PY
+  fi
+  local hc mc
+  hc="$(curl_endpoint -s -o "$LOG_DIR/ctl_health.json" -w '%{http_code}' --connect-timeout 8 --max-time 15 "${ENDPOINT_URL}/health" || true)"
+  echo "/health -> HTTP $hc $(tr -d '\n' < "$LOG_DIR/ctl_health.json" 2>/dev/null | head -c 200)"
+  if [[ -n "$BASALT_KEY" ]]; then
+    mc="$(curl_endpoint -s -o "$LOG_DIR/ctl_models.json" -w '%{http_code}' --connect-timeout 8 --max-time 15 -H "Authorization: Bearer $BASALT_KEY" "${ENDPOINT_URL}/v1/models" || true)"
+    echo "/v1/models -> HTTP $mc $(tr -d '\n' < "$LOG_DIR/ctl_models.json" 2>/dev/null | head -c 200)"
+  else
+    echo "/v1/models -> skipped (BASALT_KEY not set in environment or $WORKDIR/.env)"
+  fi
+
+  echo "=== Local Keepalive ($KA_RUN_DIR) ==="
+  for p in $PEERS; do
+    local pidf="$KA_RUN_DIR/keepalive-${p}-${sess}.pid"
+    local stf="$KA_RUN_DIR/keepalive-${p}-${sess}.status"
+    local logf="$KA_RUN_DIR/keepalive-${p}-${sess}.log"
+    if [[ -f "$pidf" || -f "$stf" ]]; then
+      local kpid="" alive="dead" kcmd=""
+      [[ -f "$pidf" ]] && kpid="$(tr -d '[:space:]' < "$pidf" 2>/dev/null || true)"
+      if [[ -n "$kpid" ]] && kill -0 "$kpid" 2>/dev/null; then
+        kcmd="$(ps -p "$kpid" -o command= 2>/dev/null || true)"
+        if [[ "$kcmd" == *"box-keepalive-g4.sh"* ]]; then
+          alive="alive"
+        else
+          alive="stale_pid"
+        fi
+      fi
+      echo "[$p/$sess] pid=${kpid:-none}($alive) status=$(cat "$stf" 2>/dev/null || echo none)"
+      if [[ -f "$logf" ]]; then
+        tail -n 3 "$logf"
+      fi
+    fi
+  done
+}
+
+cmd_restart_basalt() {
+  local rebuild_flag="$1"
+  local acc="${2:-$DEFAULT_ACCOUNT}"
+  local sess="${3:-$DEFAULT_SESSION}"
+  local nonce
+  nonce="hot-${rebuild_flag}-$(date +%s)-$$"
+  build_remote_env "$nonce"
+
+  echo "[ctl_g4] uploading remote.env + boot_g4.py to $acc/$sess (nonce=$nonce)"
+  noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/boot_g4.py
+  noproxy_colab -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
+
+  local -a extra_args=("--restart-basalt-only")
+  [[ "$rebuild_flag" == "rebuild" ]] && extra_args=("--rebuild-basalt" "--restart-basalt-only")
+
+  echo "[ctl_g4] running boot_g4.py ${extra_args[*]} on $acc/$sess"
+  {
+    python3 -B -c 'import json, sys; print(f"extra_args = {json.dumps(sys.argv[1:])}")' "${extra_args[@]}"
+    cat <<'PY'
+import shlex, subprocess
+cmd = "chmod 600 /content/colab-g4-basalt/.env && set -a && source /content/colab-g4-basalt/.env && set +a && exec python3 -u /content/colab-g4-basalt/boot_g4.py " + " ".join(shlex.quote(a) for a in extra_args)
+subprocess.check_call(["bash", "-lc", cmd])
+PY
+  } | noproxy_colab -a "$acc" exec -s "$sess" --timeout 900
+  if [[ "$TUNNEL_MODE" == both ]]; then
+    verify_both_endpoints
+    return
+  fi
+  echo "[ctl_g4] endpoint (${TUNNEL_MODE}) /health check:"
+  curl_endpoint -fsS --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || return 1
+  echo
+}
+
+cmd_logs() {
+  local target="${1:-basalt}"
+  local lines="${2:-50}"
+  local acc="${3:-$DEFAULT_ACCOUNT}"
+  local sess="${4:-$DEFAULT_SESSION}"
+  if [[ ! "$lines" =~ ^[0-9]+$ ]] || (( 10#$lines < 1 )); then
+    echo "Invalid line count: $lines (expected integer >= 1)" >&2
+    exit 2
+  fi
+  lines=$((10#$lines))
+
+  if [[ "$target" == "keepalive" ]]; then
+    local f="$KA_RUN_DIR/keepalive-${acc}-${sess}.log"
+    [[ -f "$f" ]] || { echo "missing $f" >&2; exit 1; }
+    tail -n "$lines" "$f"
+    return 0
+  fi
+
+  local -a rpaths=()
+  case "$target" in
+    basalt) rpaths=("/content/colab-g4-basalt/logs/basalt_server.log") ;;
+    cf-tunnel) rpaths=("/content/colab-g4-basalt/logs/cloudflared.log") ;;
+    ssh-tunnel) rpaths=("/content/colab-g4-basalt/logs/ssh_tunnel.log") ;;
+    tunnel)
+      if [[ "$TUNNEL_MODE" == "ssh" ]]; then
+        rpaths=("/content/colab-g4-basalt/logs/ssh_tunnel.log")
+      elif [[ "$TUNNEL_MODE" == "both" ]]; then
+        rpaths=("/content/colab-g4-basalt/logs/cloudflared.log" "/content/colab-g4-basalt/logs/ssh_tunnel.log")
+      else
+        rpaths=("/content/colab-g4-basalt/logs/cloudflared.log")
+      fi
+      ;;
+    boot) rpaths=("/content/colab-g4-basalt/logs/boot_g4.log") ;;
+    *) echo "Unknown log target: $target (expected basalt|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
+  esac
+
+  {
+    python3 -B -c 'import json, sys; print(f"paths = {json.dumps(sys.argv[2:])}\nlines = {int(sys.argv[1])}")' "$lines" "${rpaths[@]}"
+    cat <<'PY'
+from pathlib import Path
+for idx, raw_p in enumerate(paths):
+    p = Path(raw_p)
+    if len(paths) > 1:
+        if idx > 0:
+            print("")
+        print(f"=== {p} ===")
+    if not p.is_file():
+        print("missing:", p)
+    else:
+        print("\n".join(p.read_text(errors="replace").splitlines()[-lines:]))
+PY
+  } | noproxy_colab -a "$acc" exec -s "$sess" --timeout 30
+}
+
+cmd_smoke() {
+  : "${BASALT_KEY:?BASALT_KEY required in $WORKDIR/.env or environment}"
+  local auth_hdr="Authorization: Bearer ${BASALT_KEY}"
+  echo "smoke target: mode=${TUNNEL_MODE} endpoint=${ENDPOINT_URL}"
+
+  local c_unauth c_bad c_models c_oai c_ant c_health oai_body ant_body
+  c_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/v1/models")"
+  c_bad="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -H 'Authorization: Bearer invalid-probe-key' "${ENDPOINT_URL}/v1/models")"
+  echo "auth_gate: unauth=$c_unauth wrong_key=$c_bad (expected 401/401)"
+  [[ "$c_unauth" == "401" && "$c_bad" == "401" ]]
+
+  c_models="$(curl_endpoint -s -o "$LOG_DIR/smoke_models.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 -H "$auth_hdr" "${ENDPOINT_URL}/v1/models")"
+  echo "/v1/models: HTTP $c_models"
+  [[ "$c_models" == "200" ]]
+  MODELS_JSON="$LOG_DIR/smoke_models.json" EXPECTED_ALIAS="$MODEL_ALIAS" python3 -B - <<'PY'
+import json, os
+from pathlib import Path
+d = json.loads(Path(os.environ["MODELS_JSON"]).read_text())
+ids = [m.get("id") for m in d.get("data", [])]
+print("models:", ids)
+assert os.environ["EXPECTED_ALIAS"] in ids
+PY
+
+  oai_body="$(python3 -B -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "messages": [{"role": "user", "content": "Reply with OK only."}], "temperature": 1.0, "top_p": 0.95, "top_k": 20, "max_tokens": 256}))' "$MODEL_ALIAS")"
+  c_oai="$(curl_endpoint -s -o "$LOG_DIR/smoke_openai.json" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+    "${ENDPOINT_URL}/v1/chat/completions" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d "$oai_body")"
+  if [[ "$c_oai" != "200" ]]; then
+    echo "OpenAI /v1/chat/completions: HTTP $c_oai"
+    return 1
+  fi
+  uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" openai "$LOG_DIR/smoke_openai.json" || return 1
+  echo "OpenAI /v1/chat/completions: HTTP $c_oai"
+
+  ant_body="$(python3 -B -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "max_tokens": 256, "messages": [{"role": "user", "content": "Reply with OK only."}]}))' "$MODEL_ALIAS")"
+  c_ant="$(curl_endpoint -s -o "$LOG_DIR/smoke_anthropic.json" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+    "${ENDPOINT_URL}/v1/messages" \
+    -H "x-api-key: ${BASALT_KEY}" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" \
+    -d "$ant_body")"
+  if [[ "$c_ant" != "200" ]]; then
+    echo "Anthropic /v1/messages: HTTP $c_ant"
+    return 1
+  fi
+  uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" anthropic "$LOG_DIR/smoke_anthropic.json" || return 1
+  echo "Anthropic /v1/messages: HTTP $c_ant"
+
+  c_health="$(curl_endpoint -s -o "$LOG_DIR/smoke_health.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || true)"
+  echo "/health: HTTP $c_health"
+  [[ "$c_health" == "200" ]]
+  if [[ "$TUNNEL_MODE" == both ]]; then verify_ssh_endpoint; fi
+}
+
+cmd_hw() {
+  local json_mode=0
+  if [[ "${1:-}" == "--json" ]]; then
+    json_mode=1
+    shift
+  fi
+  local acc="${1:-$DEFAULT_ACCOUNT}"
+  local sess="${2:-$DEFAULT_SESSION}"
+  local py_bin="${COLAB_CLI_PYTHON:-python3}"
+
+  local has_ext=0
+  if env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy -u COLAB_ACCOUNT colab account --help </dev/null >/dev/null 2>&1; then
+    has_ext=1
+  fi
+
+  local sess_out rc
+  set +e
+  if (( has_ext == 1 )); then
+    sess_out="$(noproxy_colab -a "$acc" sessions </dev/null 2>&1)"
+    rc=$?
+  else
+    sess_out="$(noproxy_colab sessions </dev/null 2>&1)"
+    rc=$?
+  fi
+  set -e
+
+  if (( rc != 0 )) || ! printf '%s\n' "$sess_out" | awk -v name="[$sess]" '$1 == name {found=1} END {exit !found}'; then
+    if (( json_mode == 1 )); then
+      "$py_bin" -B -c 'import json,sys; print(json.dumps({"ok":False,"status":"offline","account":sys.argv[1],"session":sys.argv[2]}))' "$acc" "$sess"
+    else
+      echo "⚠️ 会话 ${acc}/${sess} 当前未运行，无法采集远端硬件占用。"
+    fi
+    return 0
+  fi
+
+  local remote_py
+  remote_py="$(cat <<'PY'
+import json, os, re, socket, subprocess
+from pathlib import Path
+
+def to_int(v):
+    try:
+        return int(round(float(str(v).strip())))
+    except Exception:
+        return 0
+
+def to_float(v):
+    try:
+        return float(str(v).strip())
+    except Exception:
+        return 0.0
+
+gpu = {}
+q = subprocess.run(
+    [
+        "nvidia-smi",
+        "--query-gpu=name,driver_version,memory.used,memory.total,memory.free,temperature.gpu,pstate,utilization.gpu,utilization.memory,power.draw,power.limit,clocks.current.sm,clocks.current.memory",
+        "--format=csv,noheader,nounits",
+    ],
+    capture_output=True,
+    text=True,
+)
+if q.returncode == 0 and q.stdout.strip():
+    parts = [p.strip() for p in q.stdout.strip().splitlines()[0].split(",")]
+    while len(parts) < 13:
+        parts.append("")
+    gpu = {
+        "name": parts[0],
+        "driver_version": parts[1],
+        "mem_used_mib": to_int(parts[2]),
+        "mem_total_mib": to_int(parts[3]),
+        "mem_free_mib": to_int(parts[4]),
+        "temp_c": to_int(parts[5]),
+        "pstate": parts[6],
+        "util_gpu_pct": to_int(parts[7]),
+        "util_mem_pct": to_int(parts[8]),
+        "power_w": round(to_float(parts[9]), 2),
+        "power_limit_w": round(to_float(parts[10]), 2),
+        "clock_sm_mhz": to_int(parts[11]),
+        "clock_mem_mhz": to_int(parts[12]),
+    }
+    ns = subprocess.run(["nvidia-smi"], capture_output=True, text=True)
+    m = re.search(r"CUDA Version:\s*([0-9.]+)", ns.stdout or "")
+    if m:
+        gpu["cuda_version"] = m.group(1)
+
+meminfo = {}
+try:
+    for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+        if ":" in line:
+            k, rest = line.split(":", 1)
+            toks = rest.strip().split()
+            if toks:
+                meminfo[k] = int(toks[0]) * 1024
+except Exception:
+    pass
+
+mem_total = meminfo.get("MemTotal", 0)
+mem_free = meminfo.get("MemFree", 0)
+mem_cache = meminfo.get("Buffers", 0) + meminfo.get("Cached", 0) + meminfo.get("SReclaimable", 0)
+mem_avail = meminfo.get("MemAvailable", mem_free + mem_cache)
+mem_used = max(0, mem_total - mem_free - mem_cache)
+
+disk_mount = "/content" if Path("/content").is_dir() else "/"
+stv = os.statvfs(disk_mount)
+disk_total = stv.f_blocks * stv.f_frsize
+disk_free = stv.f_bavail * stv.f_frsize
+disk_used = max(0, (stv.f_blocks - stv.f_bfree) * stv.f_frsize)
+disk_pct = round(disk_used * 100.0 / disk_total, 1) if disk_total > 0 else 0.0
+
+model_bytes = 0
+work_dir = Path("/content/work")
+if work_dir.is_dir():
+    for p in work_dir.glob("*.basalt"):
+        if p.is_file():
+            model_bytes += p.stat().st_size
+
+load1, load5, load15 = (0.0, 0.0, 0.0)
+try:
+    load1, load5, load15 = os.getloadavg()
+except Exception:
+    pass
+
+uptime_sec = 0.0
+try:
+    uptime_sec = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+except Exception:
+    pass
+
+host = {
+    "cpu_cores": os.cpu_count() or 0,
+    "load_1m": round(load1, 2),
+    "load_5m": round(load5, 2),
+    "load_15m": round(load15, 2),
+    "uptime_sec": round(uptime_sec, 1),
+    "mem_total_bytes": mem_total,
+    "mem_used_bytes": mem_used,
+    "mem_cache_bytes": mem_cache,
+    "mem_avail_bytes": mem_avail,
+    "disk_mount": disk_mount,
+    "disk_total_bytes": disk_total,
+    "disk_used_bytes": disk_used,
+    "disk_free_bytes": disk_free,
+    "disk_used_pct": disk_pct,
+    "model_bytes": model_bytes,
+}
+
+tmux_out = subprocess.run(["tmux", "ls", "-F", "#S"], capture_output=True, text=True)
+tmux_sessions = [x.strip() for x in tmux_out.stdout.splitlines() if x.strip()] if tmux_out.returncode == 0 else []
+
+boot_ready = None
+br_path = work_dir / ".boot_ready"
+basalt_port = 0
+if br_path.is_file():
+    try:
+        br = json.loads(br_path.read_text(encoding="utf-8"))
+        basalt_port = to_int(br.get("port", 0))
+        boot_ready = {
+            "alias": br.get("alias", ""),
+            "model": br.get("model", ""),
+            "tunnel_mode": br.get("tunnel_mode", ""),
+            "ts": br.get("ts", ""),
+            "nonce": br.get("nonce", ""),
+        }
+    except Exception:
+        pass
+if basalt_port <= 0:
+    cfg_path = work_dir / "basalt_config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            basalt_port = to_int((cfg.get("server") or {}).get("port", 0))
+        except Exception:
+            pass
+if basalt_port <= 0:
+    basalt_port = to_int(os.environ.get("BASALT_PORT", "18060")) or 18060
+
+port_open = False
+try:
+    with socket.create_connection(("127.0.0.1", basalt_port), timeout=1.0):
+        port_open = True
+except OSError:
+    pass
+
+procs = []
+ps_res = subprocess.run(["ps", "-eo", "pid,pcpu,rss,etime,args"], capture_output=True, text=True)
+for line in (ps_res.stdout or "").splitlines()[1:]:
+    toks = line.strip().split(None, 4)
+    if len(toks) < 5:
+        continue
+    pid_s, cpu_s, rss_s, etime_s, cmd_s = toks
+    low = cmd_s.lower()
+    if "ps -eo pid" in low or "ctl_g4" in low or "grep" in low:
+        continue
+    name = ""
+    if "bin/basalt" in cmd_s or "basalt-server" in low:
+        name = "basalt"
+    elif "serve.server" in low:
+        name = "serve.server"
+    elif "cloudflared" in low:
+        name = "cloudflared"
+    elif "run_ssh_tunnel" in low or "ssh-tunnel.key" in low:
+        name = "ssh-tunnel"
+    elif "boot_g4.py" in low:
+        name = "boot_g4"
+    if not name:
+        continue
+    procs.append({
+        "pid": to_int(pid_s),
+        "name": name,
+        "cpu_pct": round(to_float(cpu_s), 1),
+        "rss_mib": round(to_int(rss_s) / 1024.0, 1),
+        "etime": etime_s,
+    })
+
+procs.sort(key=lambda x: x["rss_mib"], reverse=True)
+services = {
+    "tmux_sessions": tmux_sessions,
+    "port_18060_open": port_open,
+    "port": basalt_port,
+    "port_open": port_open,
+    "boot_ready": boot_ready,
+    "processes": procs[:6],
+}
+
+print(json.dumps({"ok": True, "status": "online", "gpu": gpu, "host": host, "services": services}))
+PY
+)"
+
+  local raw_out
+  set +e
+  if (( has_ext == 1 )); then
+    raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab -a "$acc" exec -s "$sess" --timeout 20 2>&1)"
+    rc=$?
+  else
+    raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab exec -s "$sess" --timeout 20 2>&1)"
+    rc=$?
+  fi
+  set -e
+
+  RAW_HW_OUT="$raw_out" HW_RC="$rc" HW_ACC="$acc" HW_SESS="$sess" HW_JSON="$json_mode" "$py_bin" -B - <<'PY'
+import json, os
+
+raw = os.environ.get("RAW_HW_OUT", "")
+rc = int(os.environ.get("HW_RC", "1"))
+acc = os.environ.get("HW_ACC", "")
+sess = os.environ.get("HW_SESS", "")
+json_mode = os.environ.get("HW_JSON", "0") == "1"
+
+parsed = None
+for line in reversed(raw.splitlines()):
+    s = line.strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            parsed = json.loads(s)
+            break
+        except Exception:
+            pass
+
+if not parsed:
+    err_txt = raw.strip() or f"colab exec failed rc={rc}"
+    if json_mode:
+        print(json.dumps({"ok": False, "status": "error", "account": acc, "session": sess, "error": err_txt[-400:]}))
+    else:
+        print(f"⚠️ 硬件采集失败 ({acc}/{sess}): {err_txt[-300:]}")
+    raise SystemExit(0 if json_mode else 1)
+
+parsed["account"] = acc
+parsed["session"] = sess
+
+if json_mode:
+    print(json.dumps(parsed, ensure_ascii=False))
+    raise SystemExit(0)
+
+def gi(b):
+    return f"{b / (1024**3):.0f}Gi" if b >= 10 * (1024**3) else f"{b / (1024**3):.1f}Gi"
+
+def dg(b):
+    return f"{b / (1024**3):.0f}G" if b >= 10 * (1024**3) else f"{b / (1024**3):.1f}G"
+
+g = parsed.get("gpu") or {}
+h = parsed.get("host") or {}
+sv = parsed.get("services") or {}
+print(f"📊 {acc} ({sess}) · 硬件占用\n")
+if g:
+    print("🎮 GPU")
+    print(f"• {g.get('name', 'GPU')}")
+    print(f"• 显存：{g.get('mem_used_mib', 0)} / {g.get('mem_total_mib', 0)} MiB（余 {g.get('mem_free_mib', 0)} MiB）")
+    print(f"• 温度 {g.get('temp_c', 0)}°C · P-State {g.get('pstate', '?')} · 负载 {g.get('util_gpu_pct', 0)}%")
+    print(f"• 功耗 {g.get('power_w', 0):.2f} W / 上限 {g.get('power_limit_w', 0):.2f} W\n")
+if h:
+    print("🧠 主机资源")
+    print(f"• 内存：{gi(h.get('mem_used_bytes', 0))} / {gi(h.get('mem_total_bytes', 0))}（缓存 {gi(h.get('mem_cache_bytes', 0))} · 可用 {gi(h.get('mem_avail_bytes', 0))}）")
+    print(f"• 磁盘：{dg(h.get('disk_used_bytes', 0))} / {dg(h.get('disk_total_bytes', 0))}（余 {dg(h.get('disk_free_bytes', 0))} · {h.get('disk_used_pct', 0):.0f}%）")
+    print(f"• CPU：{h.get('cpu_cores', 0)} 核 · Load {h.get('load_1m', 0):.2f}/{h.get('load_5m', 0):.2f}/{h.get('load_15m', 0):.2f}\n")
+procs = sv.get("processes") or []
+if procs or sv.get("tmux_sessions"):
+    print("⚙️ 服务进程")
+    if sv.get("tmux_sessions"):
+        print("• tmux: " + ", ".join(sv["tmux_sessions"]))
+    for pr in procs:
+        print(f"• {pr.get('name')} (pid {pr.get('pid')}): RSS {pr.get('rss_mib', 0):.0f} MiB · CPU {pr.get('cpu_pct', 0):.1f}% · {pr.get('etime', '')}")
+PY
+}
+
+sub="${1:-}"
+case "$sub" in
+  -h|--help|"")
+    usage
+    exit 0
+    ;;
+  status)
+    shift
+    cmd_status "$@"
+    ;;
+  hw)
+    shift
+    cmd_hw "$@"
+    ;;
+  attach-ssh) shift; cmd_attach_ssh "$@" ;;
+  verify-ssh) verify_ssh_endpoint ;;
+  restart-basalt)
+    shift
+    cmd_restart_basalt "restart" "$@"
+    ;;
+  rebuild-basalt)
+    shift
+    cmd_restart_basalt "rebuild" "$@"
+    ;;
+  logs)
+    shift
+    cmd_logs "$@"
+    ;;
+  smoke)
+    shift
+    cmd_smoke "$@"
+    ;;
+  *)
+    echo "Unknown command: $sub" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

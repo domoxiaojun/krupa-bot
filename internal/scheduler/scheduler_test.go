@@ -1,0 +1,286 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"colab-g4-tgbot/internal/colab"
+	"colab-g4-tgbot/internal/config"
+	"colab-g4-tgbot/internal/tgapi"
+)
+
+type fakeBackend struct {
+	mu            sync.Mutex
+	kaResults     []*colab.KeepaliveResult
+	kaIdx         int
+	failStreak    int
+	missStreak    int
+	busy          bool
+	snap          colab.Snapshot
+	startedTasks  []string
+	cancelledGrab bool
+	onDoneMap     map[string]func(error, []string)
+}
+
+func (f *fakeBackend) RunKeepaliveOnce(context.Context) (*colab.KeepaliveResult, int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var res *colab.KeepaliveResult
+	if f.kaIdx < len(f.kaResults) {
+		res = f.kaResults[f.kaIdx]
+		f.kaIdx++
+	} else {
+		res = &colab.KeepaliveResult{ExitCode: 3, Status: "idle_no_session"}
+	}
+	switch res.ExitCode {
+	case 0, 3, 4:
+		f.failStreak = 0
+		f.missStreak = 0
+	case 2:
+		f.missStreak++
+	default:
+		f.failStreak++
+	}
+	return res, f.failStreak, f.missStreak
+}
+
+func (f *fakeBackend) CancelGrab() { f.cancelledGrab = true }
+
+func (f *fakeBackend) IsBusyStopTask() bool {
+	return f.busy
+}
+
+func (f *fakeBackend) StartTask(_ context.Context, name, _ string, _ []string, _ map[string]string, _ func([]string), onDone func(error, []string)) error {
+	f.mu.Lock()
+	f.startedTasks = append(f.startedTasks, name)
+	if f.onDoneMap == nil {
+		f.onDoneMap = make(map[string]func(error, []string))
+	}
+	f.onDoneMap[name] = onDone
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeBackend) CollectSnapshotCached(context.Context, bool) colab.Snapshot {
+	return f.snap
+}
+
+func TestKeepaliveDedupAndRecoveryAlerts(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	_ = st.Update(func(d *config.BotStateData) {
+		d.AutoRegrab = false
+		d.KeepaliveIntervalSec = 60
+	})
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+
+	fb := &fakeBackend{
+		kaResults: []*colab.KeepaliveResult{
+			{ExitCode: 3, Status: "idle_no_session", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 4, Status: "unauthenticated", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 4, Status: "unauthenticated", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 2, Status: "missing", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 2, Status: "missing", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 2, Status: "missing", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 1, Status: "error", Account: "acc1", Session: "g4_unbound", Error: "timeout"},
+			{ExitCode: 1, Status: "error", Account: "acc1", Session: "g4_unbound", Error: "timeout"},
+			{ExitCode: 1, Status: "error", Account: "acc1", Session: "g4_unbound", Error: "timeout"},
+			{ExitCode: 0, OK: true, TFE: "200", Kernel: "ok", Account: "acc1", Session: "g4_unbound"},
+		},
+	}
+
+	var alerts []string
+	sched := New(cfg, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 10; i++ {
+		sched.tickKeepalive(context.Background(), base.Add(time.Duration(i*65)*time.Second))
+	}
+
+	// Expected alerts: 1 unauthenticated (deduped from 2) + 1 missing (deduped from 2 after streak>=2) + 1 failStreak=3 + 1 recovery = 4.
+	if len(alerts) != 4 {
+		t.Fatalf("expected 4 deduplicated alerts, got %d: %#v", len(alerts), alerts)
+	}
+	if !strings.Contains(alerts[0], "尚未登录") ||
+		!strings.Contains(alerts[1], "会话已消失") ||
+		!strings.Contains(alerts[2], "连续失败 3 次") ||
+		!strings.Contains(alerts[3], "已恢复") {
+		t.Fatalf("unexpected alert sequence: %#v", alerts)
+	}
+}
+
+func TestSchedulePersistenceAndStopFailureAlertAndCCULimit(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	_ = st.Update(func(d *config.BotStateData) {
+		d.ScheduleEnabled = true
+		d.ScheduleStartHHMM = "08:50"
+		d.ScheduleStopHHMM = "02:00"
+		d.CCUAlertThreshold = 150
+	})
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+
+	fb := &fakeBackend{
+		snap: colab.Snapshot{
+			Accounts: []colab.AccountUsage{
+				{Account: "acc1", HasBalance: true, Balance: 80},
+				{Account: "acc2", HasBalance: true, Balance: 400},
+			},
+		},
+	}
+	var alerts []string
+	sched := New(cfg, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+
+	startAt := time.Date(2026, 12, 9, 8, 50, 10, 0, time.UTC)
+	sched.tickSchedule(context.Background(), startAt)
+	sched.tickSchedule(context.Background(), startAt.Add(20*time.Second))
+	if st.Snapshot().LastStartDate != "2026-12-09" {
+		t.Fatalf("expected persisted LastStartDate=2026-12-09, got %q", st.Snapshot().LastStartDate)
+	}
+
+	stopAt := time.Date(2026, 12, 9, 2, 0, 5, 0, time.UTC)
+	sched.tickSchedule(context.Background(), stopAt)
+	if len(fb.startedTasks) != 2 || fb.startedTasks[1] != "scheduled_stop" {
+		t.Fatalf("expected scheduled_start and scheduled_stop once, got %v", fb.startedTasks)
+	}
+	fb.onDoneMap["scheduled_stop"](errors.New("exit status 1"), []string{"No such option: -a"})
+
+	foundStopFail := false
+	for _, a := range alerts {
+		if strings.Contains(a, "定时夜间停机失败") && strings.Contains(a, "colab-ext") {
+			foundStopFail = true
+		}
+	}
+	if !foundStopFail {
+		t.Fatalf("expected clean scheduled_stop failure alert with diagnosis, got: %#v", alerts)
+	}
+
+	beforeCCU := len(alerts)
+	sched.tickCCU(context.Background(), startAt)
+	sched.tickCCU(context.Background(), startAt.Add(35*time.Minute))
+	if len(alerts)-beforeCCU != 1 {
+		t.Fatalf("expected 1 CCU alert within 6h cooldown, got %d", len(alerts)-beforeCCU)
+	}
+}
+
+type busyOnceBackend struct {
+	fakeBackend
+	attempts int
+}
+
+func (f *busyOnceBackend) StartTask(ctx context.Context, name, script string, args []string, env map[string]string, progress func([]string), done func(error, []string)) error {
+	f.attempts++
+	if f.attempts == 1 {
+		return colab.ErrTaskRunning
+	}
+	return f.fakeBackend.StartTask(ctx, name, script, args, env, progress, done)
+}
+func TestBusyScheduleSurvivesRestart(t *testing.T) {
+	for _, hhmm := range []string{"08:50", "02:00"} {
+		t.Run(hhmm, func(t *testing.T) {
+			d := t.TempDir()
+			state, _ := config.LoadState(d)
+			_ = state.Update(func(s *config.BotStateData) {
+				s.ScheduleEnabled = true
+				s.ScheduleStartHHMM = "08:50"
+				s.ScheduleStopHHMM = "02:00"
+			})
+			cfg := &config.Config{WorkDir: d, Location: time.UTC}
+			backend := &busyOnceBackend{}
+			now, _ := time.Parse("2006-01-02 15:04", "2026-12-09 "+hhmm)
+			New(cfg, state, backend, nil).tickSchedule(context.Background(), now)
+			state, _ = config.LoadState(d)
+			saved := state.Snapshot()
+			if backend.cancelledGrab != (hhmm == "02:00") {
+				t.Fatal("only a due stop should drain the race")
+			}
+			if saved.PendingScheduleUnix != now.Unix() || saved.LastStartDate != "" || saved.LastStopDate != "" {
+				t.Fatal(saved)
+			}
+			sched := New(cfg, state, backend, nil)
+			sched.tickSchedule(context.Background(), now.Add(2*time.Minute))
+			if hhmm == "02:00" {
+				if state.Snapshot().PendingScheduleUnix == 0 {
+					t.Fatal("stop still awaiting release confirmation")
+				}
+				backend.onDoneMap["scheduled_stop"](nil, nil)
+			}
+			sched.tickSchedule(context.Background(), now.Add(3*time.Minute))
+			if backend.attempts != 2 || state.Snapshot().PendingScheduleUnix != 0 {
+				t.Fatal("expected exactly one accepted retry")
+			}
+		})
+	}
+}
+
+func TestAllocationWakesKeepaliveBeforeNextTick(t *testing.T) {
+	dir := t.TempDir()
+	state, _ := config.LoadState(dir)
+	fb := &fakeBackend{}
+	fb.kaResults = []*colab.KeepaliveResult{{ExitCode: 4, Account: "acc2"}}
+	got := make(chan struct{}, 1)
+	sched := New(&config.Config{WorkDir: dir}, state, fb, func(context.Context, string, *tgapi.InlineKeyboardMarkup) { got <- struct{}{} })
+	sched.lastKARun = time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sched.RequestKeepalive()
+	sched.RequestKeepalive()
+	go sched.Run(ctx)
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("allocation did not wake scheduler")
+	}
+}
+
+func TestOverdueStopRetriesUntilReleaseConfirmed(t *testing.T) {
+	dir := t.TempDir()
+	state, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Update(func(d *config.BotStateData) {
+		d.ScheduleEnabled = true
+		d.ScheduleStartHHMM = "08:50"
+		d.ScheduleStopHHMM = "02:00"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	due := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+	now := due.Add(2 * time.Minute)
+	backend := &fakeBackend{}
+	sched := New(&config.Config{WorkDir: dir, Location: time.UTC}, state, backend, nil)
+	tick := func(offset time.Duration) { sched.tickSchedule(context.Background(), now.Add(offset)) }
+	tick(0)
+	tick(15 * time.Second)
+	if len(backend.startedTasks) != 1 || state.Snapshot().PendingScheduleUnix != due.Unix() {
+		t.Fatal("missed or duplicated overdue stop")
+	}
+	backend.onDoneMap["scheduled_stop"](errors.New("release unconfirmed"), nil)
+	tick(30 * time.Second)
+	if len(backend.startedTasks) != 1 || state.Snapshot().LastStopDate != "" {
+		t.Fatal("failed stop was marked complete or retried too soon")
+	}
+	tick(2 * time.Minute)
+	if len(backend.startedTasks) != 2 {
+		t.Fatal("failed release was not retried")
+	}
+	backend.onDoneMap["scheduled_stop"](nil, nil)
+	tick(4 * time.Minute)
+	restored, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := restored.Snapshot()
+	if len(backend.startedTasks) != 2 || st.LastStopDate != "2026-12-09" || st.PendingScheduleUnix != 0 {
+		t.Fatal("confirmed release was not persisted", st)
+	}
+}

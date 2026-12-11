@@ -1,0 +1,31 @@
+# 此文件给原 g4bot 服务增加 SSH 功能及端口，和 docker-compose.yml 一起使用。
+services:
+  g4bot:
+    init: true
+    environment:
+      G4BOT_SSH_RECEIVER: '1'
+      TUNNEL_MODE: both
+      SSH_TUNNEL_HOST: ${SSH_TUNNEL_HOST:?请设置直达 g4bot 的公网域名}
+      SSH_TUNNEL_USER: forward
+      SSH_TUNNEL_PORT: ${SSH_TUNNEL_PORT:-18091}
+      SSH_TUNNEL_BIND_ADDR: 0.0.0.0
+      SSH_TUNNEL_REMOTE_PORT: "18090"
+      SSH_TUNNEL_LISTEN_PORTS: "${SSH_TUNNEL_LISTEN_PORTS:-18090,18095,18096,18097,18098,18099}"
+      SSH_TUNNEL_URL: http://127.0.0.1:18090
+      SSH_TUNNEL_STRICT_HOST_KEY: 'yes'
+      SSH_TUNNEL_KEY_FILE: /keys/client/ssh-tunnel.key
+      SSH_TUNNEL_KNOWN_HOSTS_FILE: /keys/client/ssh-tunnel.known_hosts
+    ports:
+      - "${SSH_TUNNEL_PORT:-18091}:18091"
+      - "127.0.0.1:18090:18090"
+      - "127.0.0.1:18095:18095"
+      - "127.0.0.1:18096:18096"
+      - "127.0.0.1:18097:18097"
+      - "127.0.0.1:18098:18098"
+      - "127.0.0.1:18099:18099"
+    volumes:
+      - tunnel-host:/keys/server
+      - tunnel-client:/keys/client
+volumes:
+  tunnel-host:
+  tunnel-client:

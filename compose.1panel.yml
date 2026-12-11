@@ -1,0 +1,60 @@
+services:
+  g4bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: colab-g4-tgbot
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 4m15s
+    env_file:
+      - .env
+    environment:
+      TZ: "${TZ:-Asia/Singapore}"
+      WORKDIR: /data/workdir
+      SKILL_DIR: /app/skill
+      COLAB_TOKEN_STORAGE: file
+
+      # Telegram 管理命令与按钮，通过 1Panel 的 HTTPS 路由接收。
+      TG_MODE: "${TG_MODE:-webhook}"
+      TG_WEBHOOK_URL: "${TG_WEBHOOK_URL:-https://bot.example.com/telegram/webhook}"
+      HTTP_LISTEN: "0.0.0.0:18092"
+
+      # Colab 同时启动 Cloudflare 和 SSH 隧道，SSH 接收端在 g4bot 内运行。
+      G4BOT_SSH_RECEIVER: "1"
+      TUNNEL_MODE: both
+      SSH_TUNNEL_HOST: "${SSH_TUNNEL_HOST:-bot.example.com}"
+      SSH_TUNNEL_USER: forward
+      SSH_TUNNEL_PORT: "18091"
+      SSH_TUNNEL_BIND_ADDR: "0.0.0.0"
+      SSH_TUNNEL_REMOTE_PORT: "18090"
+      SSH_TUNNEL_LISTEN_PORTS: "${SSH_TUNNEL_LISTEN_PORTS:-18090,18095,18096,18097,18098,18099}"
+      SSH_TUNNEL_URL: "http://127.0.0.1:18090"
+      SSH_TUNNEL_STRICT_HOST_KEY: "yes"
+      SSH_TUNNEL_KEY_FILE: /keys/client/ssh-tunnel.key
+      SSH_TUNNEL_KNOWN_HOSTS_FILE: /keys/client/ssh-tunnel.known_hosts
+
+    ports:
+      - "127.0.0.1:18090:18090"  # 1Panel → Colab 模型 API
+      - "18091:18091"            # Colab → 容器内 sshd
+      - "127.0.0.1:18092:18092"  # 1Panel → Bot 管理与 webhook
+      - "127.0.0.1:18095:18095"
+      - "127.0.0.1:18096:18096"
+      - "127.0.0.1:18097:18097"
+      - "127.0.0.1:18098:18098"
+      - "127.0.0.1:18099:18099"
+    volumes:
+      - ./data/colab-cli:/root/.config/colab-cli
+      - ./data/workdir:/data/workdir
+      - tunnel-host:/keys/server
+      - tunnel-client:/keys/client
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  tunnel-host: {}
+  tunnel-client: {}

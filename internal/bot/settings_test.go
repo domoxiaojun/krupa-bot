@@ -1,0 +1,254 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"colab-g4-tgbot/internal/colab"
+	"colab-g4-tgbot/internal/config"
+	"colab-g4-tgbot/internal/tgapi"
+)
+
+func TestSettingsCardsPersistPerInstance(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TUNNEL_MODE", "cf")
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+	f, cards := settingsFixture(t, dir)
+	if err := f.add([]string{"beta", "acc2", "official-mxfp8", "cf:b.example.invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	beta := f.get("beta")
+	if !f.selectInstance(10, "main") {
+		t.Fatal("missing main")
+	}
+	const scope = "i:beta:"
+	cards.click(10, 7, scope+"tab:settings")
+	cards.click(10, 7, cards.button("值班与保活"))
+	cards.click(10, 7, cards.button("编辑启停时间"))
+	cards.click(10, 7, cards.button("启动小时"))
+	cards.click(10, 7, cards.button("09"))
+	cards.click(10, 7, cards.button("启动分钟"))
+	cards.click(10, 7, cards.button("17"))
+	save := cards.button("保存时段")
+	cards.click(10, 7, save)
+	if got := beta.state.Snapshot(); got.ScheduleStartHHMM != "09:17" || got.ScheduleEnabled || f.get("main").state.Snapshot().ScheduleStartHHMM == "09:17" {
+		t.Fatalf("time picker changed the wrong settings: %+v", got)
+	}
+	cards.click(10, 7, scope+"sched:set:duty:1")
+	cards.click(10, 7, scope+"sched:set:duty:1")
+	cards.click(10, 7, scope+"setting:interval")
+	cards.click(10, 7, cards.button("600 秒"))
+	if beta.state.Snapshot().KeepaliveIntervalSec != 600 {
+		t.Fatal("interval preset was not saved")
+	}
+	cards.click(10, 7, scope+"setting:interval")
+	cards.click(10, 7, cards.button("自定义数值"))
+	promptID := cards.replyPrompt()
+	cards.reply(20, 7, promptID, "300")
+	cards.reply(10, 8, promptID, "300")
+	if beta.state.Snapshot().KeepaliveIntervalSec == 300 {
+		t.Fatal("another admin or topic used the prompt")
+	}
+	cards.reply(10, 7, promptID, "305")
+	cards.reply(10, 7, promptID, "999")
+	cards.click(10, 7, scope+"setting:ccu")
+	cards.click(10, 7, cards.button("自定义数值"))
+	cards.reply(10, 7, cards.replyPrompt(), "75.25")
+	st, err := config.LoadState(beta.cfg.WorkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := st.Snapshot()
+	if got.ScheduleStartHHMM != "09:17" || got.ScheduleStopHHMM != "02:00" || !got.ScheduleEnabled || got.KeepaliveIntervalSec != 305 || got.CCUAlertThreshold != 75.25 {
+		t.Fatalf("incorrect saved settings: %+v", got)
+	}
+	if err := config.SetAccountNote(dir, "acc1", "旧备注"); err != nil {
+		t.Fatal(err)
+	}
+	cards.click(10, 7, "fleet:note:acc1")
+	cards.reply(10, 7, cards.replyPrompt(), "主实例")
+	if config.LoadAccountNotes(dir)["acc1"] != "主实例" {
+		t.Fatal("edited note not saved")
+	}
+	cards.click(10, 7, "fleet:clear_note:acc1")
+	if len(config.LoadAccountNotes(dir)) != 0 {
+		t.Fatal("note not cleared")
+	}
+	if err := beta.saveDuty(dutyHours{"10:00", "12:00"}, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	cards.click(10, 7, save)
+	if got := beta.state.Snapshot().ScheduleStartHHMM; got != "10:00" {
+		t.Fatalf("stale card overwrote a newer schedule: %s", got)
+	}
+}
+
+func TestCreateInstanceThroughCards(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TUNNEL_MODE", "both")
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2 acc3")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "1")
+	t.Setenv("SSH_TUNNEL_REMOTE_PORT", "18090")
+	t.Setenv("SSH_TUNNEL_LISTEN_PORTS", "18090,18095,18096")
+	cli := `#!/bin/sh
+case "${3:-}" in
+  usage) printf 'Available compute units: 1200.0\nUsage rate: 0.00/h\n' ;;
+  sessions) printf '[colab] No active sessions found on server.\n' ;;
+  '') exit 0 ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "colab"), []byte(cli), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, cards := settingsFixture(t, dir)
+	cards.click(10, 7, "fleet:add")
+	cards.click(10, 7, cards.button("选择 acc2"))
+	preset := cards.buttonContaining("Official MXFP8")
+	cards.click(20, 7, preset)
+	if len(f.list()) != 1 {
+		t.Fatal("another admin used the draft")
+	}
+	cards.click(10, 7, preset)
+	cards.click(10, 7, cards.button("CF + SSH"))
+	cards.click(10, 7, cards.button("18095"))
+	cards.click(10, 7, cards.button("填写 CF 域名"))
+	cards.reply(10, 7, cards.replyPrompt(), "beta.example.invalid")
+	cards.click(10, 7, cards.button("修改实例名"))
+	cards.reply(10, 7, cards.replyPrompt(), "beta")
+	create := cards.button("确认创建")
+	if f.get("beta") != nil {
+		t.Fatal("draft created an instance before confirmation")
+	}
+	cards.click(10, 7, create)
+	cards.click(10, 7, create)
+	beta := f.get("beta")
+	if beta == nil || f.selected(10) != beta || f.selected(20) != nil || beta.cfg.SSHRemotePort() != "18095" || beta.state.Snapshot().ActiveAccount != "acc2" || beta.state.Snapshot().ModelPreset != "official-mxfp8" || !strings.Contains(beta.cfg.EffectiveDeployment().PublicURL, "beta.example.invalid") {
+		t.Fatal("invalid saved binding after card setup")
+	}
+	if got := f.exampleSSHPort(); got != "18096" {
+		t.Fatalf("used port still offered: %s", got)
+	}
+	if beta.mgr.TaskState().Running {
+		t.Fatal("save should not request a GPU")
+	}
+}
+
+type settingsCardsFixture struct {
+	t      *testing.T
+	root   *Bot
+	ctx    context.Context
+	mu     sync.Mutex
+	nextID int
+	prompt int
+	markup tgapi.InlineKeyboardMarkup
+}
+
+func settingsFixture(t *testing.T, dir string) (*Fleet, *settingsCardsFixture) {
+	t.Helper()
+	cards := &settingsCardsFixture{t: t}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sendMessage") || strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			var req struct {
+				Markup struct {
+					tgapi.InlineKeyboardMarkup
+					ForceReply bool `json:"force_reply"`
+				} `json:"reply_markup"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			cards.mu.Lock()
+			defer cards.mu.Unlock()
+			cards.nextID++
+			if req.Markup.ForceReply {
+				cards.prompt = cards.nextID
+			}
+			if req.Markup.InlineKeyboard != nil {
+				cards.markup = req.Markup.InlineKeyboardMarkup
+			}
+			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, cards.nextID)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	t.Cleanup(api.Close)
+	t.Setenv("PUBLIC_URL", api.URL)
+	cfg := &config.Config{WorkDir: dir, SkillDir: dir, AllowedUsers: map[int64]bool{10: true, 20: true}, Location: time.UTC, TZ: "UTC"}
+	st, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cards.ctx = ctx
+	cards.root = New(cfg, st, tgapi.NewClient(api.URL, "fixture"), colab.NewManager(cfg, st))
+	if err := cards.root.EnableFleet(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return cards.root.fleet, cards
+}
+
+func (c *settingsCardsFixture) click(user, thread int64, data string) {
+	c.t.Helper()
+	c.root.handleUpdate(c.ctx, tgapi.Update{CallbackQuery: &tgapi.CallbackQuery{
+		ID: "click", From: tgapi.User{ID: user}, Data: data,
+		Message: &tgapi.Message{MessageID: 1, MessageThreadID: thread, Chat: tgapi.Chat{ID: -1, Type: "supergroup"}},
+	}})
+}
+
+func (c *settingsCardsFixture) reply(user, thread int64, id int, text string) {
+	c.root.handleUpdate(c.ctx, tgapi.Update{Message: &tgapi.Message{Text: text, From: &tgapi.User{ID: user}, MessageThreadID: thread,
+		Chat: tgapi.Chat{ID: -1, Type: "supergroup"}, ReplyToMessage: &tgapi.Message{MessageID: id},
+	}})
+}
+
+func (c *settingsCardsFixture) replyPrompt() int {
+	c.t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.prompt == 0 {
+		c.t.Fatal("missing Telegram ForceReply prompt")
+	}
+	return c.prompt
+}
+
+func (c *settingsCardsFixture) button(text string) string {
+	c.t.Helper()
+	return c.findButton(func(label string) bool { return label == text })
+}
+
+func (c *settingsCardsFixture) buttonContaining(text string) string {
+	c.t.Helper()
+	return c.findButton(func(label string) bool { return strings.Contains(label, text) })
+}
+
+func (c *settingsCardsFixture) findButton(match func(string) bool) string {
+	c.t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, row := range c.markup.InlineKeyboard {
+		for _, button := range row {
+			if len(button.CallbackData) > 64 {
+				c.t.Fatalf("oversized Telegram callback: %s", button.CallbackData)
+			}
+			if match(button.Text) {
+				return button.CallbackData
+			}
+		}
+	}
+	c.t.Fatalf("button not found in %+v", c.markup)
+	return ""
+}

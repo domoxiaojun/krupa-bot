@@ -1,0 +1,186 @@
+# colab-g4-tgbot
+
+基于 **Go（纯标准库、零第三方依赖、静态单二进制常驻 ~10 MB 内存）** 与 **Docker Compose** 部署的高性能、低占用 Colab G4 Basalt 运维与交互 Telegram Bot。
+
+完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= fc721dec2 (v0.7.3+)` + 1M 上下文 + `--vision dynamic` + Named Cloudflare Tunnel，明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互特性。
+
+---
+
+## 1. 技术选型与架构
+
+- **为什么选纯 Go 标准库？**
+  - 常驻容器内存仅约 **10–15 MB RSS**（对比 Python + Bot 框架通常 80–150 MB），编译为单静态二进制，无任何第三方库漏洞与依赖漂移；
+  - 原生 goroutine 调度长轮询 `getUpdates`、进程组子任务（`Setpgid` + `SIGTERM`/`SIGKILL` 一键中断整棵脚本树）以及 `240s` 三层保活定时器。
+
+```mermaid
+flowchart LR
+    TG["Telegram 客户端 (Bot API 7.x-10.x)"] <-->|Polling 或 Webhook 单端口 18092| BOT["g4bot (Go 静态二进制 ~10MB RSS)"]
+    API["运维脚本 / 监控 (/api/v1/status & /healthz)"] -->|同端口 HTTP| BOT
+    subgraph Docker["colab-g4-tgbot 容器 (Debian Slim + uv + colab-ext)"]
+        BOT --> SCHED["调度器: 三层保活 / 定时启停 / CCU 告警"]
+        BOT --> RUN["任务进程组: grab / start / stop / ctl_g4 / bench"]
+        BOT -->|健康及模型元数据检查| G4PUB["Named Cloudflare Tunnel (HTTPS)"]
+        SCHED & RUN --> SKILL["./skill/ (同步自 colab-g4-basalt-skill)"]
+        SKILL --> CLI["google-colab-cli + colab-ext (持久化在 ./data/colab-cli)"]
+    end
+    CLI <-->|WSS Kernel + TFE /keep-alive/| COLAB["Google Colab G4 (RTX PRO 6000 sm_120)"]
+    COLAB -->|Basalt main 1M + dflash2| G4PUB
+```
+
+---
+
+## 2. 最新 Telegram Bot API 特性适配清单
+
+| Bot API 特性 | 在本项目的落地场景 | 降级兼容保障 |
+| :--- | :--- | :--- |
+| **可编辑任务进度**（`editMessageText`） | 部署、停机、冒烟和基准测试在同一消息里更新阶段与结果 | 卡片上的取消按钮只作用于该次任务 |
+| **`InlineKeyboardButton.style`**（`primary` / `success` / `danger`） | 主控台与 6 大视图语义配色：绿色启动/抢卡、蓝色导航/热重启、红色停机/终止 | 服务端返回不支持 `style` 时自动剥离后重试 |
+| **`CopyTextButton` (`copy_text`)**（Bot API 7.11+） | 主控面板一键本地复制 `OpenAI URL`、`Anthropic URL`、`模型别名`，无需回调延迟 | 严格限制 1–256 字符；不支持时自动剔除并保留其余按钮 |
+| **可折叠富文本 `<blockquote expandable>`**（Bot API 7.3+ / 10.4+） | 日志查看器（`Basalt`/`Tunnel`/`Boot`/`保活`）、多账号原始配额 | 按 UTF-16 code units 二分精确裁剪后再 `Escape` 闭合标签，严格 `<= 4096` |
+| **单卡片 SPA 仪表盘 + `link_preview_options`** | 6 个子视图（总览 / 账号 / 模型 / 日志 / 保活 / 压测）在单张消息原地切换，默认关闭链接预览 | — |
+| **`setMessageReaction` & `setMyCommands`** | 收到指令即贴 `⚡` 反应（完成变 `✅`，失败变 `❌`）；启动自动注册 `/` 快捷命令菜单 | 静默忽略反应失败，不影响主流程 |
+
+---
+
+## 3. 目录结构
+
+```text
+colab-g4-tgbot/
+├── cmd/g4bot/main.go             # 入口、信号优雅退出与 /healthz 探针
+├── internal/
+│   ├── config/config.go          # 静态配置、模型预设、bot_state.json 原子持久化（单 .env 即可）
+│   ├── tgapi/                    # Bot API 客户端、流式 DraftUpdater、HTML UTF-16 安全渲染
+│   ├── colab/                    # 进程组任务管理、CCU 解析、三层保活调用、OAuth2
+│   ├── scheduler/scheduler.go    # 三层保活协程、20h 自动重抢、每日定时启停、CCU 低水位告警
+│   └── bot/                      # 白名单鉴权、6 大交互卡片、命令与回调路由
+├── skill/                        # 自包含内置 Skill（与 ../colab-g4-basalt-skill 同步）
+├── Dockerfile                    # 多阶段构建（Go 静态编译 + Debian + uv + colab-ext）
+├── docker-compose.yml            # 一键持久化部署配置
+├── sync-skill.sh                 # 将 ../colab-g4-basalt-skill 同步到 ./skill/
+├── .env.example                  # 环境变量模板（零真实密钥）
+└── .gitignore
+```
+
+---
+
+## 4. 三步 Docker Compose 部署
+
+### 第 1 步：准备唯一 `.env` 与 Tunnel Token
+
+只需维护项目根目录这 **1 份** `.env`（无需在 `data/workdir/` 下再建第二个 `.env`）：
+
+```bash
+cd colab-g4-tgbot
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env，填入 TG_BOT_TOKEN、TG_ALLOWED_USERS、PUBLIC_HOST、BASALT_KEY（仅这 4 项必填）
+
+mkdir -p data/workdir data/colab-cli
+# 将你的 Cloudflare Named Tunnel Token 放入 workdir：
+cp /path/to/cf-tunnel.token data/workdir/cf-tunnel.token
+chmod 600 data/workdir/cf-tunnel.token
+```
+
+### 第 2 步：构建并启动容器
+
+```bash
+# 如修改过上级 Skill，可先同步最新脚本：
+./sync-skill.sh
+
+docker compose up -d --build
+docker compose logs -f g4bot
+```
+
+### 第 3 步：在 Telegram 内完成首次无头 Google 账号授权
+
+1. 给你的 Bot 发送 `/start` 或 `/panel` 呼出主控卡片；
+2. 在私聊中点击 `💳 账号` → `🔑 续签 acc1`（或发送 `/login acc1`）；
+3. 点开返回的 Google 授权链接完成同意，复制页面显示的 `code` 直接回复发送给 Bot，凭据会持久化保存在 `./data/colab-cli/`，容器重建不丢失；
+4. 发送 `/login acc3` 或 `/login team_gpu` 添加更多账号。授权成功后，别名自动加入共享账号池，持久化于 `data/workdir/login-accounts.txt`，无需重启。`COLAB_KEEPALIVE_PEERS="acc1 acc2 acc3"` 可预设账号，列表按顺序去重。
+5. 在 `.env` 中将 `TG_ALLOWED_USERS` 设为多个管理员的 Telegram 数字用户 ID，例如 `123456789,987654321`。重启 Bot 后，每位管理员都可管理共享账号池，并在各自选择的实例上操作。不同管理员可以同时授权不同账号，同一个账号同一时间仅接受一份授权。私聊中 `/cancel` 优先取消自己的待办授权。
+
+---
+
+## 5. 独立实例与常用命令
+
+在 Telegram 实例列表点「新建实例」，依次选账号、模型、SSH 或 CF 入口，再确认保存。实例总览的「⚙️ 设置」可打开模型、连接、值班与保活设置。值班页支持点选启停时刻、开关值班和自动重抢，并修改保活周期及 CCU 预警阈值。修改时段后可在同一页开启值班。账号池支持点按搜索、登录、自定义别名和编辑备注。需要自由输入时，直接回复对应设置提示。
+
+`/instances` 打开实例列表。每个实例独占账号、Colab 会话、模型预设、入口、任务锁、保活和定时配置。升级时已有工作目录的服务显示为 `main`，沿用已保存的活动账号与会话。新安装可以从空列表创建第一个实例。各管理员单独选择操作目标，按钮始终指向创建卡片的实例。
+
+```text
+/instance add alpha acc1 unbound-mxfp8 ssh:18095
+/instance add beta acc2 official-mxfp8 ssh:18096
+/use beta
+/deploy
+/instance rm beta
+```
+
+`add` 保存配置并选中实例，`/deploy` 才开始申请 GPU。账号须先登记，输入 `/instance add` 可查看可选模型 ID。已迁移的账号直接用 `/use main` 管理。SSH 实例复用部署主机配置的 SSH 目标与密钥，每个实例使用独立反向端口；VPS 的转发权限需允许对应端口，Bot 须能访问该端口。使用 Cloudflare 时入口写成 `cf:beta.example.com`，为该域名配置独立的 Named Tunnel，将它的 token 存为 `data/workdir/instances/beta/cf-tunnel.token`。新实例的服务 API 密钥保存在权限为 0600 的 `instance.json` 中。
+
+- `/use <实例名>` 选择当前实例。新增实例初始处于待部署状态，每个实例可单独启动、热重启、压测、定时或停机。
+- `/panel` 或 `/status` 查看当前实例；`/hw` 查看硬件，`/accounts` 查看全局账号池，筛选已绑定、未绑定或待登录账号；`/accounts 关键词` 按别名、邮箱或备注搜索，`/login <别名>` 管理共享登录。
+- `/bench` 完成后直接展示功能检查结果、冷/热首字延迟和并发吞吐。完整 JSON 位于该实例的 `logs/bench_quick.json`。`/smoke` 展示逐项 HTTP 检查，`/logs` 展示近期诊断事件。
+- `/restart`：不断隧道热重启 Basalt（切换模型预设后使用）
+- `/stop`：打开停机释放二次确认卡
+- `/logs [basalt|tunnel|boot|keepalive]`：打开可折叠日志卡片
+- 实例总览和模型页显示 `/health` 返回的实时上下文窗口。API 单次最高输出受该窗口扣除输入与引擎预留后的余额约束；客户端可在请求中指定更小的输出预算。
+- 账号卡片展示 CCU 余额、已知消耗速率及预计可用时长。只有硬件用量展示百分比。
+- `/login <acc>`：无头 OAuth2 账号授权 / 续签
+- `/schedule 08:50 02:00`：配置并开启每日定时值班启停（`TZ` 默认 `Asia/Singapore`）
+- `/cancel`：取消当前登录流程或终止正在运行的重任务进程组
+
+---
+
+## 6. 双模式切换与单端口复用（Polling | Webhook + API）
+
+Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主机 `127.0.0.1:18092`）多路复用：
+
+| 路径 | 认证方式 | 用途 |
+| :--- | :--- | :--- |
+| `GET /healthz` | 无 | 容器存活检查、当前模式 (`polling`/`webhook`)、保活摘要 |
+| `GET /api/v1/status` | `Authorization: Bearer <BOT_API_KEY>`（未设置时返回 503） | 用 `?instance=beta` 查询指定实例的账号、算力与压测快照；加 `refresh=1` 强制重采 |
+| `POST /telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + `update_id` 去重 | 仅在 `TG_MODE=webhook` 时挂载接收 Telegram 推送 |
+
+### 切换方式
+- **默认 Polling 模式**（零域名零配置）：`TG_MODE=polling`，启动时会自动 `deleteWebhook`。
+- **切换为 Webhook 模式**（配合 Cloudflare Tunnel / Caddy / Nginx 反代到 `127.0.0.1:18092`）：
+  ```env
+  TG_MODE=webhook
+  TG_WEBHOOK_URL=https://bot.example.com
+  TG_WEBHOOK_PATH=/telegram/webhook
+  # TG_WEBHOOK_SECRET=your_secret_token  # 留空自动生成随机 hex
+  ```
+  Caddy 反代示例：`bot.example.com { reverse_proxy 127.0.0.1:18092 }`；Nginx 完整生产模板见 [deploy/nginx-g4bot.conf](deploy/nginx-g4bot.conf)：
+  ```bash
+  sudo cp deploy/nginx-g4bot.conf /etc/nginx/sites-available/g4bot.conf
+  sudo ln -s /etc/nginx/sites-available/g4bot.conf /etc/nginx/sites-enabled/g4bot.conf
+  sudo nginx -t && sudo systemctl reload nginx
+  ```
+
+### 让独立 HTTPS 域名同时提供模型 API
+
+同一台 Colab 可以并行运行 `cf-tunnel` 和 `ssh-tunnel`。CF 入口沿用原域名。SSH 由 Colab 主动连到原来的 `g4bot` 容器。容器里的 `sshd` 接收连接，专用用户为 `forward`。
+
+1Panel 可以单独使用 [compose.1panel.yml](compose.1panel.yml)。`/v1/` 回源到 `127.0.0.1:18090`，Colab 主动接入 TCP `18091`，`/telegram/webhook`、`/api/v1/status` 和 `/healthz` 回源到 `127.0.0.1:18092`。迁移旧编排时，需在同一次切换中更新模型和 Bot 的反代目标，随后为已运行的实例重新接入 SSH。
+
+使用通用 Compose 时，在同一步编排中加载 `docker-compose.yml` 和 `compose.tunnel.yml`（后者只补充 `g4bot` 的环境变量、端口和凭据卷），在 `.env` 设置 `SSH_TUNNEL_HOST=your-domain.example.com`（须直达宿主机）和可选的 `SSH_TUNNEL_PORT=18091`。允许 Colab 连接此 TCP 端口。宿主机 `127.0.0.1:18090` 映射到同一 `g4bot` 容器的 `18090`，该监听由 SSH 反向转发建立，目标是 Colab 内的 `127.0.0.1:18060`。保留 Compose 的 `tunnel-host` 和 `tunnel-client` 凭据卷。
+
+叠加配置将 `main` 设为 `TUNNEL_MODE=both`。若 `data/workdir/.env` 显式设置了同名隧道参数，也须与叠加配置一致。已在提供 CF 服务的实例可在 Telegram 的「连接运维」点击「接入 SSH 副入口」，无需重新申请 GPU 或重新加载模型。新部署会启动两个连接。`both` 模式下，实例面板分别显示 CF 和 SSH 回源的探测结果；SSH 检查使用当前实例的端口、密钥与模型别名。热接入后会从 Bot 所在环境验证两个入口的鉴权和模型列表。
+
+两份 SSH 编排都为主实例预留 `18090`，并将 `18095` 至 `18099` 逐一映射到宿主机回环，可再接入五个独立实例。新建实例可选 `ssh:18095` 或 `both:CF域名:18095`；「新建实例」会列出尚未绑定的 SSH 端口。若已在 `.env` 自定义 `SSH_TUNNEL_LISTEN_PORTS`，请将要使用的端口逐个列入，以逗号分隔。需要公网访问额外实例时，在 1Panel 中将它的独立域名反代至对应的回环端口。
+
+[完整 Nginx 模板](deploy/nginx-g4bot.conf)已包含 `/v1/`。在已有的 1Panel 站点上，[模型反代片段](deploy/model-api.inc)可单独保存为站点 `proxy/colab-model-api.conf`，由 HTTPS `server` 的 `proxy/*.conf` 加载。典型 1Panel 站点采用这种布局，`proxy/root.conf` 保存 webhook、状态和健康检查规则。同一个 `server` 只需加载一次 `/v1/`。
+
+宿主机访问 `http://127.0.0.1:18090/v1/models` 应收到 401，携带实例模型密钥应能列出 `qwen4`。
+
+配置生效后，OpenAI 兼容客户端使用 `https://your-domain.example.com/v1`，Anthropic 兼容客户端使用 `https://your-domain.example.com`。两者均使用实例的模型 API Key。用 `GET /v1/models` 验收，无密钥应返回 401，携带有效 Bearer 密钥应返回包含 `qwen4` 的模型列表。
+
+---
+
+## 7. 开发与离线测试
+
+```bash
+go vet ./...
+go test -v -race ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/g4bot ./cmd/g4bot
+```

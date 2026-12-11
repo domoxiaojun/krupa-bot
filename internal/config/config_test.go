@@ -1,0 +1,266 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func TestLoadStateMigrationAndClamping(t *testing.T) {
+	tmp := t.TempDir()
+	// Older installs may retain the removed Telegram-only budget.
+	raw := `{
+  "active_account": "acc2",
+  "session_name": "g4_unbound",
+  "model_preset": "unbound-ple-q8",
+  "ask_max_tokens": 2048,
+  "keepalive_interval_sec": 5
+}`
+	if err := os.WriteFile(filepath.Join(tmp, "bot_state.json"), []byte(raw), 0o600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+
+	st, err := LoadState(tmp)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	snap := st.Snapshot()
+	if snap.ActiveAccount != "acc2" {
+		t.Fatalf("expected migrated ActiveAccount=acc2, got %q", snap.ActiveAccount)
+	}
+	if snap.ModelPreset != "unbound-mxfp8" {
+		t.Fatalf("expected legacy ModelPreset migrated to unbound-mxfp8, got %q", snap.ModelPreset)
+	}
+	if snap.KeepaliveIntervalSec != 240 {
+		t.Fatalf("expected clamped KeepaliveIntervalSec=240, got %d", snap.KeepaliveIntervalSec)
+	}
+
+}
+
+func TestEffectiveDeploymentAndUpdateWorkEnv(t *testing.T) {
+	tmp := t.TempDir()
+	if err := UpdateWorkEnv(tmp, map[string]string{
+		"TUNNEL_MODE":     "ssh",
+		"SSH_TUNNEL_HOST": "vps.example.com",
+		"HF_TOKEN":        "hf_dummy_token",
+		"BASALT_KEY":      "bk_dummy",
+		"ALLOWED_HOSTS":   "127.0.0.1,localhost",
+	}); err != nil {
+		t.Fatalf("UpdateWorkEnv: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(tmp, ".env"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected .env mode 0600, got %v err=%v", info.Mode().Perm(), err)
+	}
+
+	cfg := &Config{WorkDir: tmp}
+	eff := cfg.EffectiveDeployment()
+	if eff.TunnelMode != "ssh" || !eff.HasHFToken || eff.SSHTunnelHost != "vps.example.com" || eff.BasaltKey != "bk_dummy" {
+		t.Fatalf("unexpected EffectiveDeployment: %+v", eff)
+	}
+}
+
+func TestNormalizeWebhookConfig(t *testing.T) {
+	// Default empty mode -> polling.
+	m, u, p, sec, err := NormalizeWebhookConfig("", "", "", "")
+	if err != nil || m != "polling" || u != "" || p != "/telegram/webhook" || sec != "" {
+		t.Fatalf("unexpected default normalization: mode=%q url=%q path=%q sec=%q err=%v", m, u, p, sec, err)
+	}
+
+	// Base HTTPS URL appends path and auto-generates 64-hex secret.
+	m, u, p, sec, err = NormalizeWebhookConfig("webhook", "https://bot.example.com", "", "")
+	if err != nil {
+		t.Fatalf("expected valid webhook base URL, got %v", err)
+	}
+	if m != "webhook" || u != "https://bot.example.com/telegram/webhook" || p != "/telegram/webhook" || len(sec) != 64 {
+		t.Fatalf("unexpected webhook normalization: mode=%q url=%q path=%q secLen=%d", m, u, p, len(sec))
+	}
+
+	// Full URL path overrides default path so route matches Telegram's registered endpoint.
+	_, u, p, sec, err = NormalizeWebhookConfig("WEBHOOK", "https://bot.example.com/hooks/tg1", "/ignored", "my_secret-123")
+	if err != nil {
+		t.Fatalf("expected valid webhook full URL, got %v", err)
+	}
+	if u != "https://bot.example.com/hooks/tg1" || p != "/hooks/tg1" || sec != "my_secret-123" {
+		t.Fatalf("unexpected path override: url=%q path=%q sec=%q", u, p, sec)
+	}
+
+	// Reject non-HTTPS, invalid mode, reserved path collision, and invalid secret.
+	badCases := [][4]string{
+		{"grpc", "", "", ""},
+		{"webhook", "http://bot.example.com", "", ""},
+		{"webhook", "", "", ""},
+		{"webhook", "https://bot.example.com/healthz", "", ""},
+		{"webhook", "https://bot.example.com", "/api/v1/status", ""},
+		{"webhook", "https://bot.example.com", "", "bad secret!"},
+	}
+	for _, tc := range badCases {
+		if _, _, _, _, err := NormalizeWebhookConfig(tc[0], tc[1], tc[2], tc[3]); err == nil {
+			t.Fatalf("expected error for %+v", tc)
+		}
+	}
+}
+
+func TestSlimFourKeyEnvResolution(t *testing.T) {
+	tmp := t.TempDir()
+	slimRoot := "TG_BOT_TOKEN=dummy-tok\nTG_ALLOWED_USERS=12345,67890,12345\nPUBLIC_HOST=your-domain.example.com\nBASALT_KEY=dummy-key\n"
+	if err := os.WriteFile(filepath.Join(tmp, ".env"), []byte(slimRoot), 0o600); err != nil {
+		t.Fatalf("write slim .env: %v", err)
+	}
+	wd := filepath.Join(tmp, "workdir")
+	_ = os.MkdirAll(wd, 0o755)
+	// Intentionally do NOT create wd/.env — root .env alone must suffice.
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	for _, k := range []string{"TG_BOT_TOKEN", "TG_ALLOWED_USERS", "PUBLIC_HOST", "BASALT_KEY", "PUBLIC_URL", "MODEL_SOURCE", "MODEL_ALIAS", "TG_MODE", "WORKDIR"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	t.Setenv("WORKDIR", wd)
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv: %v", err)
+	}
+	st, err := LoadState(cfg.WorkDir)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	eff := cfg.EffectiveDeployment()
+	if len(cfg.AllowedUsersSlice) != 2 || !cfg.AllowedUsers[67890] || !cfg.AllowedUsers[12345] {
+		t.Fatal("administrator allowlist was not loaded or deduplicated")
+	}
+	sd := st.Snapshot()
+	if cfg.TGMode != "polling" || eff.PublicURL != "https://your-domain.example.com" || eff.ModelSource != "hf" || eff.ModelAlias != "qwen4" || sd.ActiveAccount != "acc1" || eff.BasaltKey != "dummy-key" {
+		t.Fatalf("unexpected resolved slim config: mode=%q eff=%+v sd=%+v", cfg.TGMode, eff, sd)
+	}
+}
+
+func TestResolveAccount(t *testing.T) {
+	cfg := &Config{WorkDir: t.TempDir()}
+	t.Setenv("COLAB_CLI_CONFIG_DIR", t.TempDir())
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2")
+	if n, err := cfg.ResolveAccount("Acc2"); err != nil || n != "acc2" {
+		t.Fatalf("%s %v", n, err)
+	}
+	if _, err := cfg.ResolveAccount("missing"); err == nil {
+		t.Fatal("unknown account accepted")
+	}
+}
+
+func TestColabAccountMetaAndNotesPersistence(t *testing.T) {
+	base := t.TempDir()
+	cliDir := filepath.Join(base, "cli")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatalf("mkdir cliDir: %v", err)
+	}
+	accountsJSON := `{
+  "active": "acc1",
+  "accounts": {
+    "default": {"email": "ignored@example.com"},
+    "acc1": {"email": "alice@gmail.com", "auth_provider": "oauth2"},
+    "work_gpu": {"email": "bob@company.io", "auth_provider": "adc", "drive_account": "acc1"}
+  }
+}`
+	if err := os.WriteFile(filepath.Join(cliDir, "accounts.json"), []byte(accountsJSON), 0o600); err != nil {
+		t.Fatalf("write accounts.json: %v", err)
+	}
+	t.Setenv("COLAB_CLI_CONFIG_DIR", cliDir)
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2")
+
+	meta := ReadColabAccountMeta()
+	if meta["acc1"].Email != "alice@gmail.com" || meta["work_gpu"].AuthProvider != "adc" || meta["work_gpu"].DriveAccount != "acc1" {
+		t.Fatalf("unexpected ReadColabAccountMeta: %+v", meta)
+	}
+
+	cfg := &Config{WorkDir: filepath.Join(base, "work")}
+	eff := cfg.EffectiveDeployment()
+	foundWork := false
+	for _, p := range eff.KeepalivePeers {
+		if p == "default" {
+			t.Fatalf("unexpected default pseudo-account merged into KeepalivePeers: %v", eff.KeepalivePeers)
+		}
+		if p == "work_gpu" {
+			foundWork = true
+		}
+	}
+	if !foundWork {
+		t.Fatalf("expected CLI-registered work_gpu in KeepalivePeers, got %v", eff.KeepalivePeers)
+	}
+
+	if err := SetAccountNote(base, "acc1", "主力Pro号"); err != nil {
+		t.Fatalf("SetAccountNote: %v", err)
+	}
+	notes := LoadAccountNotes(base)
+	if notes["acc1"] != "主力Pro号" {
+		t.Fatalf("expected persisted note, got %+v", notes)
+	}
+	info, err := os.Stat(filepath.Join(base, "account-notes.json"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected account-notes.json mode 0600, got %v err=%v", info.Mode().Perm(), err)
+	}
+	if err := SetAccountNote(base, "acc1", "-"); err != nil {
+		t.Fatalf("clear note: %v", err)
+	}
+	if got := LoadAccountNotes(base); len(got) != 0 {
+		t.Fatalf("expected cleared notes map, got %+v", got)
+	}
+}
+
+func TestUpdateWorkEnvQuotingConcurrencyAndSSHBind(t *testing.T) {
+	tmp := t.TempDir()
+	// Verify ReadEnvFile strips export prefix and only matched quotes.
+	envSample := "export PUBLIC_HOST='your-domain.example.com'\nUNMATCHED=\"unclosed\nSPECIAL='it'\\''s ok'\n"
+	samplePath := filepath.Join(tmp, "sample.env")
+	if err := os.WriteFile(samplePath, []byte(envSample), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parsed := ReadEnvFile(samplePath)
+	if parsed["PUBLIC_HOST"] != "your-domain.example.com" || parsed["UNMATCHED"] != "\"unclosed" || parsed["SPECIAL"] != "it's ok" {
+		t.Fatalf("unexpected ReadEnvFile result: %+v", parsed)
+	}
+
+	// Reject invalid keys and newline values.
+	if err := UpdateWorkEnv(tmp, map[string]string{"bad-key": "1"}); err == nil {
+		t.Fatal("expected error for invalid key")
+	}
+	if err := UpdateWorkEnv(tmp, map[string]string{"VALID_KEY": "line1\nline2"}); err == nil {
+		t.Fatal("expected error for newline in value")
+	}
+
+	// Round-trip complex value containing spaces and single quotes + bind normalization.
+	if err := UpdateWorkEnv(tmp, map[string]string{
+		"BASALT_EXTRA_ARGS":    "--image-url-host it's.example.com",
+		"TUNNEL_MODE":          "ssh",
+		"SSH_TUNNEL_BIND_ADDR": "0.0.0.0",
+	}); err != nil {
+		t.Fatalf("UpdateWorkEnv: %v", err)
+	}
+	roundTrip := ReadEnvFile(filepath.Join(tmp, ".env"))
+	if roundTrip["BASALT_EXTRA_ARGS"] != "--image-url-host it's.example.com" {
+		t.Fatalf("round-trip failed: %q", roundTrip["BASALT_EXTRA_ARGS"])
+	}
+	eff := (&Config{WorkDir: tmp}).EffectiveDeployment()
+	if eff.PublicURL != "http://127.0.0.1:18060" {
+		t.Fatalf("expected 0.0.0.0 normalized to http://127.0.0.1:18060, got %q", eff.PublicURL)
+	}
+
+	// Concurrent writes under -race must succeed without corruption.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if err := UpdateWorkEnv(tmp, map[string]string{"CONCURRENT_FLAG": string(rune('a' + idx))}); err != nil {
+				t.Errorf("concurrent UpdateWorkEnv: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+}

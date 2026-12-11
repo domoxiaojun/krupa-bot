@@ -1,0 +1,36 @@
+# Secrets & runtime volumes (never commit)
+.env
+.env.*
+!.env.example
+*.bak*
+*.next
+remote.env*
+*.token
+*.key
+*.pem
+api-key
+cf-tunnel.token*
+ssh-tunnel.key*
+ssh-tunnel.known_hosts*
+data/
+bot_state.json
+account-notes.json
+login-accounts.txt
+instances/
+instance.json
+
+# Logs, PIDs, locks & runtime status
+logs/
+*.log
+*.pid
+*.lock
+*.lockdir/
+*.status
+*.heartbeat
+
+# Build, tooling & OS artifacts
+/g4bot
+.ruff_cache/
+__pycache__/
+*.py[cod]
+.DS_Store

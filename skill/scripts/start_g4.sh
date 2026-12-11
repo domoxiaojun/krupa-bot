@@ -1,0 +1,907 @@
+#!/usr/bin/env bash
+# Local orchestrator: allocate/reuse G4, optionally mount Drive, boot decoupled Basalt main + tunnel (cf | ssh | both),
+# run full auth + OpenAI/Anthropic smoke checks, and start 3-layer box keepalive.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_BASE="$(basename "$SCRIPT_DIR")"
+if [[ -n "${COLAB_WORKDIR:-}" ]]; then
+  WORKDIR="$COLAB_WORKDIR"
+elif [[ -f "$SCRIPT_DIR/.env" ]]; then
+  WORKDIR="$SCRIPT_DIR"
+elif [[ "$SCRIPT_BASE" == "scripts" ]]; then
+  WORKDIR="$PWD"
+else
+  WORKDIR="$SCRIPT_DIR"
+fi
+
+SCRIPTS_ROOT="$SCRIPT_DIR"
+if [[ -d "$SCRIPT_DIR/keepalive" ]]; then
+  KA_DIR="$SCRIPT_DIR/keepalive"
+else
+  KA_DIR="$SCRIPT_DIR"
+fi
+
+# Kernel websocket cannot speak SOCKS: drive mount, exec, and upload go direct.
+noproxy_colab() {
+  env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
+}
+
+curl_endpoint() {
+  case "${ENDPOINT_URL:-}" in
+    http://127.0.0.1[:/]*|https://127.0.0.1[:/]*|http://localhost[:/]*|https://localhost[:/]*|http://\[::1\][:/]*|https://\[::1\][:/]*)
+      curl --noproxy '*' "$@"
+      ;;
+    *)
+      curl "$@"
+      ;;
+  esac
+}
+
+load_dotenv_defaults() {
+  local f="$1"
+  [[ -f "$f" ]] || return 0
+  local line key val first last
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ "$line" == export[[:space:]]* ]]; then
+      line="${line#export}"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if (( ${#val} >= 2 )); then
+      first="${val:0:1}"
+      last="${val:${#val}-1:1}"
+      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    if [[ -z "${!key+x}" ]]; then
+      printf -v "$key" '%s' "$val"
+      # shellcheck disable=SC2163
+      export "$key"
+    fi
+  done < "$f"
+}
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --foreground --kill-after=2s "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --foreground --kill-after=2s "$secs" "$@"
+  else
+    python3 -B -c '
+import subprocess, sys
+try:
+    raise SystemExit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    raise SystemExit(124)
+' "$secs" "$@"
+  fi
+}
+
+ENV_FILE="$WORKDIR/.env"
+BOOT_PY="$SCRIPTS_ROOT/boot_g4.py"
+TOKEN_FILE="${CF_TUNNEL_TOKEN_FILE:-$WORKDIR/cf-tunnel.token}"
+SIBLING_KEY="${SIBLING_KEY:-}"
+CLEANED=0
+OWNS_NEW_SESSION=0
+HANDOFF_OK=0
+START_LOCK_OWNED=0
+LOG_DIR="$WORKDIR/logs"
+mkdir -p "$LOG_DIR"
+START_LOCK_FILE="$LOG_DIR/start_g4.lock"
+START_LOCK_DIR="$LOG_DIR/start_g4.lockdir"
+
+log() { printf '[start_g4] %s\n' "$*"; }
+
+acquire_start_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    exec 7>"$START_LOCK_FILE"
+    if ! flock -n 7; then
+      log "ERROR: another start_g4.sh instance holds $START_LOCK_FILE"
+      exit 75
+    fi
+    START_LOCK_OWNED=1
+    return 0
+  fi
+  if ! mkdir "$START_LOCK_DIR" 2>/dev/null; then
+    local old_pid="" old_cmd=""
+    [[ -f "$START_LOCK_DIR/pid" ]] && old_pid="$(cat "$START_LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+      old_cmd="$(ps -p "$old_pid" -o command= 2>/dev/null || true)"
+      if [[ "$old_cmd" == *"start_g4.sh"* ]]; then
+        log "ERROR: another start_g4.sh instance (pid=$old_pid) holds $START_LOCK_DIR"
+        exit 75
+      fi
+    fi
+    rm -rf "$START_LOCK_DIR"
+    mkdir "$START_LOCK_DIR" 2>/dev/null || {
+      log "ERROR: failed to acquire $START_LOCK_DIR"
+      exit 75
+    }
+  fi
+  echo $$ > "$START_LOCK_DIR/pid"
+  START_LOCK_OWNED=1
+}
+
+# The orchestrator's account and session identify the winning allocation even
+# when a legacy workdir .env contains defaults for another account.
+REQUESTED_ACCOUNT="${COLAB_ACCOUNT:-}"
+REQUESTED_SESSION="${COLAB_SESSION:-}"
+HANDOVER_FROM="${COLAB_HANDOVER_FROM:-}"
+RESTORE_TUNNEL=0
+
+# boot_g4.py and its generated tunnel runner are already on the serving GPU.
+# Both tmux and detached runners use the same session and PID conventions.
+previous_tunnel() {
+  {
+    python3 -B -c 'import json, sys; print(f"action = {json.dumps(sys.argv[1])}\nmode = {json.dumps(sys.argv[2])}")' "$1" "$TUNNEL_MODE"
+    cat <<'PYREMOTE'
+import json, shutil, subprocess, sys, time
+sys.path.insert(0, '/content/colab-g4-basalt')
+import boot_g4 as boot
+
+ready_path = boot.WORK / ".boot_ready"
+if ready_path.is_file():
+    try:
+        mode = json.loads(ready_path.read_text(encoding="utf-8")).get("tunnel_mode") or mode
+    except Exception:
+        pass
+
+for m in (('cf', 'ssh') if mode == 'both' else (mode,)):
+    runner = boot.WORK / ('run_cloudflared.sh' if m == 'cf' else 'run_ssh_tunnel.sh')
+    if not runner.is_file():
+        raise RuntimeError(f'previous tunnel runner missing ({runner})')
+    if action == 'pause':
+        boot._kill_tunnel_session(m)
+        for _ in range(20):
+            if not boot._tunnel_alive(m):
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f'previous tunnel still active ({m})')
+    else:
+        session = boot._tunnel_session_name(m)
+        if not boot._tunnel_alive(m):
+            if shutil.which('tmux'):
+                if not boot._tmux_has(session):
+                    subprocess.run(['tmux', 'new-session', '-d', '-s', session, str(runner)], check=True)
+            else:
+                with open('/dev/null', 'rb+') as null:
+                    child = subprocess.Popen(['bash', str(runner)], stdin=null, stdout=null, stderr=null, start_new_session=True)
+                pidfile = 'cloudflared.pid' if m == 'cf' else 'ssh_tunnel.pid'
+                (boot.LOG_DIR / pidfile).write_text(str(child.pid))
+        boot.wait_for_tunnel_ready(m)
+PYREMOTE
+  } | noproxy_colab -a "$HANDOVER_FROM" exec -s "$SESSION" --timeout 60
+}
+
+ensure_env() {
+  if [[ -f "$ENV_FILE" ]]; then
+    load_dotenv_defaults "$ENV_FILE"
+  elif [[ -n "${BASALT_KEY:-}" ]]; then
+    log "using deployment config from environment (no $ENV_FILE required)"
+  else
+    local key=""
+    if [[ -n "$SIBLING_KEY" && -f "$SIBLING_KEY" ]]; then
+      key="$(tr -d '\r\n' < "$SIBLING_KEY")"
+      log "seeding BASALT_KEY from SIBLING_KEY"
+    else
+      key="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+      log "generated new BASALT_KEY in $ENV_FILE"
+    fi
+    local init_mode
+    init_mode="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
+    ENV_OUT="$ENV_FILE" GEN_KEY="$key" GEN_MODE="$init_mode" python3 -B - <<'PY'
+import os, shlex
+from pathlib import Path
+
+mode = os.environ["GEN_MODE"]
+rows = [
+    ("BASALT_KEY", os.environ["GEN_KEY"]),
+    ("MODEL_SOURCE", os.environ.get("MODEL_SOURCE", "hf") or "hf"),
+    ("MODEL_HF_REPO", os.environ.get("MODEL_HF_REPO", "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt") or "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt"),
+    ("MODEL_NAME", os.environ.get("MODEL_NAME", "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt") or "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt"),
+    ("MODEL_ALIAS", os.environ.get("MODEL_ALIAS", "qwen4") or "qwen4"),
+    ("TUNNEL_MODE", mode),
+]
+if mode in ("ssh", "both"):
+    rows += [
+        ("SSH_TUNNEL_HOST", os.environ.get("SSH_TUNNEL_HOST", "")),
+        ("SSH_TUNNEL_USER", os.environ.get("SSH_TUNNEL_USER", "")),
+        ("SSH_TUNNEL_PORT", os.environ.get("SSH_TUNNEL_PORT", "22") or "22"),
+        ("SSH_TUNNEL_BIND_ADDR", os.environ.get("SSH_TUNNEL_BIND_ADDR", "127.0.0.1") or "127.0.0.1"),
+        ("SSH_TUNNEL_REMOTE_PORT", os.environ.get("SSH_TUNNEL_REMOTE_PORT", "18060") or "18060"),
+    ]
+if mode == "ssh":
+    rows.append(("ALLOWED_HOSTS", os.environ.get("ALLOWED_HOSTS") or "127.0.0.1,localhost"))
+else:
+    host = os.environ.get("PUBLIC_HOST", "your-domain.example.com") or "your-domain.example.com"
+    url = os.environ.get("PUBLIC_URL", f"https://{host}") or f"https://{host}"
+    rows += [
+        ("PUBLIC_HOST", host),
+        ("PUBLIC_URL", url),
+        ("ALLOWED_HOSTS", os.environ.get("ALLOWED_HOSTS", f"{host},127.0.0.1,localhost") or f"{host},127.0.0.1,localhost"),
+    ]
+out = Path(os.environ["ENV_OUT"])
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    for k, v in rows:
+        fh.write(f"{k}={shlex.quote(v)}\n")
+PY
+    load_dotenv_defaults "$ENV_FILE"
+  fi
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/apply_model_preset.sh"
+  : "${BASALT_KEY:?BASALT_KEY missing in environment or $ENV_FILE}"
+  ACCOUNT="${REQUESTED_ACCOUNT:-${COLAB_ACCOUNT:-acc1}}"
+  SESSION="${REQUESTED_SESSION:-${COLAB_SESSION:-g4_unbound}}"
+  MODEL_SOURCE="${MODEL_SOURCE:-hf}"
+  MODEL_HF_REPO="${MODEL_HF_REPO:-geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt}"
+  COLAB_MOUNT_DRIVE="${COLAB_MOUNT_DRIVE:-0}"
+  MODEL_NAME="${MODEL_NAME:-nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt}"
+  MODEL_ALIAS="${MODEL_ALIAS:-qwen4}"
+  BASALT_PORT="${BASALT_PORT:-18060}"
+  TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$TUNNEL_MODE" != "cf" && "$TUNNEL_MODE" != "ssh" && "$TUNNEL_MODE" != "both" ]]; then
+    log "ERROR: invalid TUNNEL_MODE='$TUNNEL_MODE' (expected cf, ssh or both)"
+    exit 2
+  fi
+  PUBLIC_HOST="${PUBLIC_HOST:-your-domain.example.com}"
+  PUBLIC_URL="${PUBLIC_URL:-https://${PUBLIC_HOST}}"
+  SSH_TUNNEL_KEY_FILE="${SSH_TUNNEL_KEY_FILE:-$WORKDIR/ssh-tunnel.key}"
+  SSH_TUNNEL_KNOWN_HOSTS_FILE="${SSH_TUNNEL_KNOWN_HOSTS_FILE:-$WORKDIR/ssh-tunnel.known_hosts}"
+  if [[ "$TUNNEL_MODE" != "cf" ]]; then
+    SSH_TUNNEL_BIND_ADDR="${SSH_TUNNEL_BIND_ADDR:-127.0.0.1}"
+    SSH_TUNNEL_REMOTE_PORT="${SSH_TUNNEL_REMOTE_PORT:-$BASALT_PORT}"
+  fi
+  if [[ "$TUNNEL_MODE" == "ssh" ]]; then
+    ALLOWED_HOSTS="${ALLOWED_HOSTS:-127.0.0.1,localhost}"
+    if [[ -n "${SSH_TUNNEL_URL:-}" ]]; then
+      ENDPOINT_URL="${SSH_TUNNEL_URL%/}"
+    else
+      local ssh_connect_host="$SSH_TUNNEL_BIND_ADDR"
+      case "$ssh_connect_host" in
+        0.0.0.0|"::"|"[::]"|"*") ssh_connect_host="127.0.0.1" ;;
+      esac
+      if [[ "$ssh_connect_host" == *:* && "$ssh_connect_host" != \[*\] ]]; then
+        ssh_connect_host="[$ssh_connect_host]"
+      fi
+      ENDPOINT_URL="http://${ssh_connect_host}:${SSH_TUNNEL_REMOTE_PORT}"
+    fi
+  else
+    ALLOWED_HOSTS="${ALLOWED_HOSTS:-${PUBLIC_HOST},127.0.0.1,localhost}"
+    ENDPOINT_URL="${PUBLIC_URL%/}"
+  fi
+}
+
+# Called via the EXIT trap.
+# shellcheck disable=SC2329
+cleanup() {
+  local ec=$?
+  if [[ "$CLEANED" -eq 1 ]]; then
+    return 0
+  fi
+  CLEANED=1
+  if (( START_LOCK_OWNED == 1 )) && [[ -d "${START_LOCK_DIR:-}" ]]; then
+    rm -rf "$START_LOCK_DIR" 2>/dev/null || true
+  fi
+  if [[ "$HANDOFF_OK" -eq 1 && "$ec" -eq 0 ]]; then
+    log "handoff OK — leaving session ${SESSION:-} running"
+    return 0
+  fi
+  if (( RESTORE_TUNNEL )); then
+    # Release the candidate tunnel before restoring an exclusive SSH bind.
+    STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || log "candidate release unconfirmed"
+    local restore_ok=0
+    if previous_tunnel resume; then
+      for _ in 1 2 3 4 5; do
+        if curl_endpoint -fsS --max-time 10 \
+            -H "Authorization: Bearer $BASALT_KEY" "$ENDPOINT_URL/v1/models" -o /dev/null; then
+          restore_ok=1
+          break
+        fi
+        sleep 2
+      done
+    fi
+    if [[ "$restore_ok" -ne 1 ]]; then
+      log "ERROR: previous tunnel restoration unconfirmed for $HANDOVER_FROM/$SESSION"
+      exit 13
+    fi
+    log "restored previous tunnel on $HANDOVER_FROM/$SESSION"
+    return
+  fi
+  if (( OWNS_NEW_SESSION == 0 )); then
+    return 0
+  fi
+  if [[ -n "${ACCOUNT:-}" && -n "${SESSION:-}" && -f "$LOG_DIR/protect_session_${ACCOUNT}_${SESSION}" ]]; then
+    log "cleanup: $ACCOUNT/$SESSION is protected (logs/protect_session_${ACCOUNT}_${SESSION}) — NOT stopping it (exit=$ec)"
+    return 0
+  fi
+  if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+    log "checking release of $ACCOUNT/$SESSION"
+    STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || { log "ERROR: GPU 释放未确认"; exit 24; }
+    return
+  fi
+  if [[ -n "${ACCOUNT:-}" && -n "${SESSION:-}" ]]; then
+    log "cleanup: stopping $ACCOUNT/$SESSION (exit=$ec)"
+    colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+    log "post-stop sessions:"
+    colab -a "$ACCOUNT" sessions || true
+    log "post-stop usage:"
+    colab -a "$ACCOUNT" usage || true
+  fi
+}
+
+# Called via the INT/TERM trap.
+# shellcheck disable=SC2329
+on_signal() {
+  HANDOFF_OK=0
+  exit 130
+}
+
+trap cleanup EXIT
+trap on_signal INT TERM
+
+ensure_env
+acquire_start_lock
+
+if [[ ! -f "$BOOT_PY" ]]; then
+  log "ERROR: missing $BOOT_PY"
+  exit 1
+fi
+if [[ "$TUNNEL_MODE" != "ssh" ]]; then
+  if [[ ! -s "$TOKEN_FILE" ]]; then
+    log "ERROR: missing or empty $TOKEN_FILE (TUNNEL_MODE=$TUNNEL_MODE)"
+    exit 1
+  fi
+fi
+if [[ "$TUNNEL_MODE" != "cf" ]]; then
+  if [[ ! -s "$SSH_TUNNEL_KEY_FILE" ]]; then
+    log "ERROR: missing or empty SSH tunnel key: $SSH_TUNNEL_KEY_FILE (TUNNEL_MODE=$TUNNEL_MODE)"
+    log "HINT: generate a dedicated key with: ssh-keygen -t ed25519 -N \"\" -f \"$SSH_TUNNEL_KEY_FILE\""
+    exit 1
+  fi
+  if [[ "${SSH_TUNNEL_STRICT_HOST_KEY:-auto}" == yes && ! -s "$SSH_TUNNEL_KNOWN_HOSTS_FILE" ]]; then
+    log "ERROR: missing pinned SSH host key: $SSH_TUNNEL_KNOWN_HOSTS_FILE (TUNNEL_MODE=$TUNNEL_MODE)"
+    exit 1
+  fi
+  _ssh_host="${SSH_TUNNEL_HOST:-}"
+  _ssh_user="${SSH_TUNNEL_USER:-}"
+  _ssh_target="${SSH_TUNNEL_TARGET:-}"
+  if [[ "$_ssh_target" == *@* ]]; then
+    [[ -z "$_ssh_user" ]] && _ssh_user="${_ssh_target%%@*}"
+    [[ -z "$_ssh_host" ]] && _ssh_host="${_ssh_target#*@}"
+  fi
+  if [[ -z "$_ssh_host" || -z "$_ssh_user" ]]; then
+    log "ERROR: TUNNEL_MODE=$TUNNEL_MODE requires SSH_TUNNEL_HOST + SSH_TUNNEL_USER (or SSH_TUNNEL_TARGET=user@host)"
+    exit 1
+  fi
+fi
+
+log "preflight usage ($ACCOUNT):"
+colab -a "$ACCOUNT" usage
+
+REUSE_SESSION="${COLAB_REUSE_SESSION:-0}"
+
+log "preflight sessions ($ACCOUNT):"
+SESS_OUT="$(colab -a "$ACCOUNT" sessions 2>&1)" || { log "ERROR: 会话查询失败"; exit 2; }
+printf '%s\n' "$SESS_OUT"
+if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+  if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$SESS_OUT"; then
+    REUSE_SESSION=1
+  elif ! grep -qE '^(\[colab\] )?No active sessions' <<<"$SESS_OUT"; then
+    log "ERROR: 无法确认账号空闲或已存在其他会话，请检查账号状态"; exit 2
+  fi
+fi
+if [[ "$REUSE_SESSION" == "1" ]]; then
+  if ! printf '%s\n' "$SESS_OUT" | awk -v name="[$SESSION]" '$1 == name {found=1} END {exit !found}'; then
+    log "ERROR: COLAB_REUSE_SESSION=1 but session $SESSION not found on $ACCOUNT"
+    exit 2
+  fi
+  if ! printf '%s\n' "$SESS_OUT" | awk -v name="[$SESSION]" '$1 == name' | grep -q 'Hardware: G4'; then
+    log "ERROR: session $SESSION on $ACCOUNT is not G4 - refusing (no other-GPU fallback)"
+    exit 2
+  fi
+  log "reusing already-allocated G4 session $ACCOUNT/$SESSION (no new allocate)"
+elif ! printf '%s\n' "$SESS_OUT" | grep -qi 'No active sessions'; then
+  log "stopping residual sessions on $ACCOUNT"
+  colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+  sleep 2
+  SESS_OUT2="$(colab -a "$ACCOUNT" sessions 2>&1 || true)"
+  printf '%s\n' "$SESS_OUT2"
+  if ! printf '%s\n' "$SESS_OUT2" | grep -qi 'No active sessions'; then
+    log "ERROR: residual billing sessions remain — refuse to stack"
+    colab -a "$ACCOUNT" usage || true
+    exit 2
+  fi
+fi
+
+if [[ "$REUSE_SESSION" != "1" ]]; then
+  log "creating G4 session: $SESSION"
+  NEW_RC=1
+  attempt=0
+  retry_start=$SECONDS
+  wall_limit=0
+  if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+    wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
+    retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-15}}"
+    if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ ]]; then
+      log "ERROR: allocation time limits and retry delay must be nonnegative integer seconds"; exit 2
+    fi
+  fi
+  while true; do
+    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+      remaining=$((wall_limit - (SECONDS - retry_start)))
+      if (( wall_limit > 0 && remaining <= 0 )); then break; fi
+    elif (( attempt >= 5 )); then break; fi
+    attempt=$((attempt + 1))
+    log "G4 allocate attempt $attempt"
+    set +e
+    OWNS_NEW_SESSION=1
+    if (( wall_limit > 0 )); then
+      run_with_timeout "$remaining" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+    elif [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+      colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+    else
+      run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+    fi
+    NEW_RC=$?
+    set -e
+    if [[ $NEW_RC -eq 124 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
+      log "G4 allocate timed out after 120s"
+      colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+      OWNS_NEW_SESSION=0
+    fi
+    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 && $NEW_RC != 0 ]]; then
+      listing="$(run_with_timeout 20 colab -a "$ACCOUNT" sessions)" || { log "ERROR: GPU 分配状态未确认"; exit 6; }
+      if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$listing"; then
+        NEW_RC=0
+      elif grep -qE '^(\[colab\] )?No active sessions' <<<"$listing"; then
+        OWNS_NEW_SESSION=0
+      else
+        OWNS_NEW_SESSION=0
+        log "ERROR: 账号出现其他会话，停止申请"; exit 2
+      fi
+    elif [[ $NEW_RC -ne 0 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
+      listing="$(colab -a "$ACCOUNT" sessions 2>&1 || true)"
+      if grep -qE '^(\[colab\] )?No active sessions' <<<"$listing"; then
+        OWNS_NEW_SESSION=0
+      fi
+    fi
+    if [[ $NEW_RC -eq 0 ]]; then
+      log "G4 allocated on attempt $attempt"
+      break
+    fi
+    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+      delay=$retry_delay
+      if (( wall_limit > 0 )); then
+        remaining=$((wall_limit - (SECONDS - retry_start)))
+        if (( remaining <= 0 || NEW_RC == 124 )); then break; fi
+        if (( delay > remaining )); then delay=$remaining; fi
+      fi
+      log "G4 allocate failed (rc=$NEW_RC); sleeping ${delay}s then retry"
+      sleep "$delay"
+    elif [[ $attempt -lt 5 ]]; then
+      log "G4 allocate failed (rc=$NEW_RC); sleeping $((attempt * 8))s then retry"
+      sleep $((attempt * 8))
+    fi
+  done
+  if [[ $NEW_RC -ne 0 ]]; then
+    log "ERROR: could not allocate G4 after retries (capacity/entitlement). No other-GPU fallback."
+    exit 6
+  fi
+fi
+
+if [[ "$MODEL_SOURCE" == "drive" || "$COLAB_MOUNT_DRIVE" == "1" ]]; then
+  log "mounting Drive (cli-token first, then DriveFS, no browser)"
+  MOUNT_OK=0
+  if noproxy_colab -a "$ACCOUNT" drivemount -s "$SESSION" --cli-token --no-fallback; then
+    MOUNT_OK=1
+    log "Drive mounted via --cli-token"
+  else
+    log "cli-token mount failed; trying stored dfs (no browser fallback)"
+    if noproxy_colab -a "$ACCOUNT" drivemount -s "$SESSION" --no-fallback; then
+      MOUNT_OK=1
+      log "Drive mounted via DriveFS credentials"
+    fi
+  fi
+  if [[ "$MOUNT_OK" -ne 1 ]]; then
+    log "ERROR: Drive mount failed. Need Drive consent / dfs_credentials for $ACCOUNT."
+    exit 3
+  fi
+else
+  log "MODEL_SOURCE=$MODEL_SOURCE — skipping Google Drive mount"
+fi
+
+if [[ "${COLAB_MOUNT_ONLY:-0}" == "1" ]]; then
+  if [[ "$MODEL_SOURCE" != "drive" && "$COLAB_MOUNT_DRIVE" != "1" ]]; then
+    log "MODEL_SOURCE=$MODEL_SOURCE: no Drive probe required"
+    HANDOFF_OK=1
+    exit 0
+  fi
+  log "COLAB_MOUNT_ONLY=1: Drive mounted; probing Drive model & optional caches"
+  PROBE="$LOG_DIR/drive_probe_${ACCOUNT}.txt"
+  MODEL_NAME="$MODEL_NAME" python3 - <<'PY' | noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 120 >"$PROBE" 2>&1 || true
+import os
+model_repr = repr(os.environ["MODEL_NAME"])
+print(f"""from pathlib import Path
+root = Path('/content/drive/MyDrive')
+model = {model_repr}
+print('MyDrive exists', root.is_dir())
+for sub in ('basalt_g4', 'basalt'):
+    d = root / sub
+    print(sub, 'dir', d.is_dir())
+    if d.is_dir():
+        try:
+            print(sub, 'listing', sorted(x.name for x in d.iterdir())[:40])
+        except Exception as e:
+            print('list err', e)
+model_hits = [str(x) for x in root.rglob(model)] if root.is_dir() else []
+print('NEED_MODEL', model, 'FOUND' if model_hits else 'MISSING', model_hits[:3])
+for pat in ('basalt-main-*-sm120.tar.gz', 'cloudflared-linux-amd64'):
+    hits = [str(x) for x in root.rglob(pat)] if root.is_dir() else []
+    print('OPT_CACHE', pat, 'FOUND' if hits else 'WILL_BUILD_OR_FETCH', hits[:3])
+""")
+PY
+  cat "$PROBE"
+  if grep -q 'NEED_MODEL .* FOUND' "$PROBE"; then
+    log "drive probe OK on $ACCOUNT: required model present"
+    HANDOFF_OK=1
+    exit 0
+  fi
+  log "ERROR: drive probe failed on $ACCOUNT ($MODEL_NAME missing or unreadable)"
+  exit 8
+fi
+
+log "preparing remote dirs (model_source=$MODEL_SOURCE)"
+noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 90 <<'PY'
+from pathlib import Path
+for d in ('/content/work', '/content/colab-g4-basalt', '/content/colab-g4-basalt/logs'):
+    Path(d).mkdir(parents=True, exist_ok=True)
+p = Path('/content/drive/MyDrive')
+print('MyDrive mounted:', p.is_dir())
+print('dirs ok')
+PY
+
+BOOT_NONCE="${BOOT_NONCE:-boot-$(date +%s)-$$}"
+if [[ -n "$HANDOVER_FROM" ]]; then
+  BOOT_NONCE="handover-$(date +%s)-$$"
+  export BASALT_HANDOVER_NONCE="$BOOT_NONCE"
+fi
+export BOOT_NONCE BASALT_KEY PUBLIC_HOST PUBLIC_URL ALLOWED_HOSTS MODEL_SOURCE MODEL_HF_REPO MODEL_NAME MODEL_ALIAS TUNNEL_MODE
+if [[ "$TUNNEL_MODE" != "cf" ]]; then
+  [[ -n "${SSH_TUNNEL_HOST:-}" ]] && export SSH_TUNNEL_HOST
+  [[ -n "${SSH_TUNNEL_USER:-}" ]] && export SSH_TUNNEL_USER
+  [[ -n "${SSH_TUNNEL_PORT:-}" ]] && export SSH_TUNNEL_PORT
+  export SSH_TUNNEL_BIND_ADDR SSH_TUNNEL_REMOTE_PORT
+fi
+log "building remote.env (nonce=$BOOT_NONCE tunnel_mode=$TUNNEL_MODE) and uploading boot_g4.py + tunnel credentials + .env"
+WORKDIR_ENV="$ENV_FILE" REMOTE_ENV_OUT="$LOG_DIR/remote.env" python3 - <<'PY'
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+env_path = Path(os.environ["WORKDIR_ENV"])
+out_path = Path(os.environ["REMOTE_ENV_OUT"])
+vals = {}
+if env_path.is_file():
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+            v = v[1:-1]
+        vals[k] = v
+
+passthrough_exact = {"BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE"}
+passthrough_prefixes = ("BASALT_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
+passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
+re_key = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+lines = []
+seen = {}
+for k, v in vals.items():
+    if k in passthrough_exclude or not re_key.match(k):
+        continue
+    if k in passthrough_exact or k.startswith(passthrough_prefixes):
+        if k in os.environ and os.environ[k] != "":
+            v = os.environ[k]
+        if "\n" in v or "\r" in v:
+            print(f"ERROR: newline not allowed in env {k}", file=sys.stderr)
+            sys.exit(1)
+        lines.append(f"{k}={shlex.quote(v)}")
+        seen[k] = v
+for k, v in os.environ.items():
+    if k in passthrough_exclude or not re_key.match(k):
+        continue
+    if k not in seen and (k in passthrough_exact or k.startswith(passthrough_prefixes)) and v != "":
+        if "\n" in v or "\r" in v:
+            print(f"ERROR: newline not allowed in env {k}", file=sys.stderr)
+            sys.exit(1)
+        lines.append(f"{k}={shlex.quote(v)}")
+        seen[k] = v
+
+if not seen.get("BASALT_KEY", "").strip():
+    print(f"ERROR: BASALT_KEY missing in environment and {env_path}", file=sys.stderr)
+    sys.exit(1)
+
+fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+out_path.chmod(0o600)
+print("remote.env ready (keys:", len(lines), ")")
+PY
+
+noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$BOOT_PY" /content/colab-g4-basalt/boot_g4.py
+if [[ "$TUNNEL_MODE" != "ssh" ]]; then
+  noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/work/cf-tunnel.token
+  noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/colab-g4-basalt/cf-tunnel.token
+fi
+if [[ "$TUNNEL_MODE" != "cf" ]]; then
+  noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KEY_FILE" /content/work/ssh-tunnel.key
+  noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KEY_FILE" /content/colab-g4-basalt/ssh-tunnel.key
+  if [[ -s "$SSH_TUNNEL_KNOWN_HOSTS_FILE" ]]; then
+    noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KNOWN_HOSTS_FILE" /content/work/ssh-tunnel.known_hosts
+    noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KNOWN_HOSTS_FILE" /content/colab-g4-basalt/ssh-tunnel.known_hosts
+  fi
+fi
+noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
+
+log "configuring remote permissions, launcher, and starting boot_g4.py"
+noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 60 <<'PY'
+import fcntl
+import subprocess
+import textwrap
+import time
+from pathlib import Path
+
+for p in (
+    Path('/content/work/cf-tunnel.token'),
+    Path('/content/colab-g4-basalt/cf-tunnel.token'),
+    Path('/content/work/ssh-tunnel.key'),
+    Path('/content/colab-g4-basalt/ssh-tunnel.key'),
+    Path('/content/work/ssh-tunnel.known_hosts'),
+    Path('/content/colab-g4-basalt/ssh-tunnel.known_hosts'),
+    Path('/content/colab-g4-basalt/.env'),
+):
+    if p.exists():
+        p.chmod(0o600)
+
+launcher = Path('/content/colab-g4-basalt/run_boot.sh')
+launcher.write_text(textwrap.dedent('''\
+#!/bin/bash
+set -euo pipefail
+set -a
+# shellcheck disable=SC1091
+source /content/colab-g4-basalt/.env
+set +a
+mkdir -p /content/work /content/colab-g4-basalt/logs
+chmod 600 /content/colab-g4-basalt/.env /content/work/cf-tunnel.token /content/work/ssh-tunnel.key /content/work/ssh-tunnel.known_hosts 2>/dev/null || true
+exec python3 -u /content/colab-g4-basalt/boot_g4.py \
+  >>/content/colab-g4-basalt/logs/boot_g4.log 2>&1
+'''), encoding='utf-8')
+launcher.chmod(0o755)
+
+lock_path = Path('/content/work/.boot_g4.lock')
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+lf = open(lock_path, 'a+', encoding='utf-8')
+try:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    lf.close()
+except BlockingIOError:
+    lf.close()
+    print('BOOT_ALREADY_RUNNING (lock held)')
+    raise SystemExit(75)
+
+log = Path('/content/colab-g4-basalt/logs/boot_g4.log')
+log.parent.mkdir(parents=True, exist_ok=True)
+log.write_text('', encoding='utf-8')
+with open(log, 'ab', buffering=0) as log_fh:
+    proc = subprocess.Popen(
+        ['bash', str(launcher)],
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+Path('/content/colab-g4-basalt/logs/boot_g4.pid').write_text(str(proc.pid), encoding='utf-8')
+time.sleep(1)
+print('boot pid', proc.pid, 'alive', proc.poll() is None)
+PY
+
+log "phase 1: waiting for remote .boot_ready (nonce=${BOOT_NONCE})..."
+BOOT_OK=0
+DEADLINE=$((SECONDS + 2700))
+while (( SECONDS < DEADLINE )); do
+  noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 45 <<'PY' >"$LOG_DIR/boot_tail.txt" 2>&1 || true
+import json, os
+from pathlib import Path
+
+p = Path('/content/colab-g4-basalt/logs/boot_g4.log')
+if p.exists():
+    lines = p.read_text(errors='replace').splitlines()
+    print('--- boot_g4.log tail ---')
+    print('\n'.join(lines[-40:]))
+else:
+    print('log missing')
+
+pidp = Path('/content/colab-g4-basalt/logs/boot_g4.pid')
+if pidp.exists():
+    pid = int(pidp.read_text().strip() or '0')
+    try:
+        os.kill(pid, 0)
+        print('boot_pid_alive', pid)
+    except OSError:
+        print('boot_pid_dead', pid)
+
+stage = Path('/content/work/.handover_ready')
+if stage.is_file():
+    print('STAGED_NONCE', stage.read_text().strip())
+rp = Path('/content/work/.boot_ready')
+if rp.is_file():
+    try:
+        d = json.loads(rp.read_text(encoding='utf-8'))
+        print('BOOT_READY_NONCE', d.get('nonce', ''))
+    except Exception as exc:
+        print('BOOT_READY_PARSE_ERR', exc)
+PY
+  tail -n 45 "$LOG_DIR/boot_tail.txt" || true
+
+  if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|basalt-server tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
+    log "ERROR: boot reported fatal — aborting"
+    exit 4
+  fi
+
+  if [[ -n "$HANDOVER_FROM" && "$RESTORE_TUNNEL" == 0 ]] && grep -Fxq "STAGED_NONCE ${BOOT_NONCE}" "$LOG_DIR/boot_tail.txt"; then
+    previous_tunnel pause
+    RESTORE_TUNNEL=1
+    printf '%s' "$BOOT_NONCE" >"$LOG_DIR/handover_activate"
+    noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$LOG_DIR/handover_activate" /content/work/.handover_activate
+  fi
+  if grep -Fxq "BOOT_READY_NONCE ${BOOT_NONCE}" "$LOG_DIR/boot_tail.txt"; then
+    log "remote .boot_ready verified for nonce=${BOOT_NONCE}"
+    BOOT_OK=1
+    break
+  fi
+  if grep -Eq '^boot_pid_dead ' "$LOG_DIR/boot_tail.txt"; then
+    log "ERROR: remote boot_g4.py exited before writing .boot_ready"
+    exit 4
+  fi
+  sleep 15
+done
+
+if [[ "$BOOT_OK" -ne 1 ]]; then
+  log "ERROR: timed out waiting for remote .boot_ready (nonce=${BOOT_NONCE})"
+  exit 5
+fi
+
+log "phase 2: verifying endpoint (mode=${TUNNEL_MODE} endpoint=${ENDPOINT_URL}/v1/models)..."
+READY=0
+AUTH_HEADER="Authorization: Bearer ${BASALT_KEY}"
+EDGE_DEADLINE=$((SECONDS + 120))
+while (( SECONDS < EDGE_DEADLINE )); do
+  if curl_endpoint -fsS -H "$AUTH_HEADER" --connect-timeout 10 --max-time 30 \
+      "${ENDPOINT_URL}/v1/models" -o "$LOG_DIR/models.json"; then
+    log "ENDPOINT ${ENDPOINT_URL}/v1/models OK (mode=${TUNNEL_MODE})"
+    MODELS_JSON="$LOG_DIR/models.json" EXPECTED_ALIAS="$MODEL_ALIAS" python3 - <<'PY'
+import json, os
+from pathlib import Path
+d = json.loads(Path(os.environ["MODELS_JSON"]).read_text())
+ids = [m.get("id") for m in d.get("data", [])]
+print("models:", ids)
+exp = os.environ["EXPECTED_ALIAS"]
+assert exp in ids, f"expected alias {exp!r} in {ids!r}"
+PY
+    READY=1
+    break
+  fi
+  log "waiting for tunnel readiness (${TUNNEL_MODE}: ${ENDPOINT_URL}); sleeping 5s"
+  sleep 5
+done
+
+if [[ "$READY" -ne 1 ]]; then
+  log "ERROR: timed out waiting for endpoint ${ENDPOINT_URL}/v1/models after .boot_ready (mode=${TUNNEL_MODE})"
+  exit 5
+fi
+
+if [[ "$TUNNEL_MODE" == both ]]; then
+  verify_ssh_ok=0
+  for _ in $(seq 1 12); do
+    if COLAB_WORKDIR="$WORKDIR" "$SCRIPTS_ROOT/ctl_g4.sh" verify-ssh; then
+      verify_ssh_ok=1
+      break
+    fi
+    log "waiting for SSH side-tunnel readiness (both mode); sleeping 5s"
+    sleep 5
+  done
+  if [[ "$verify_ssh_ok" -ne 1 ]]; then
+    log "ERROR: verify-ssh failed in TUNNEL_MODE=both"
+    exit 9
+  fi
+fi
+
+if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
+  log "running end-to-end auth & protocol smoke checks (mode=${TUNNEL_MODE} endpoint=${ENDPOINT_URL})"
+  c_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/v1/models")"
+  c_bad="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -H 'Authorization: Bearer invalid-probe-key' "${ENDPOINT_URL}/v1/models")"
+  log "auth gate check: unauth=$c_unauth wrong_key=$c_bad (expected 401/401)"
+  if [[ "$c_unauth" != "401" || "$c_bad" != "401" ]]; then
+    log "ERROR: auth gate check failed (unauth=$c_unauth wrong_key=$c_bad)"
+    exit 9
+  fi
+
+  oai_req="$(MODEL_ALIAS="$MODEL_ALIAS" python3 -c 'import json,os; print(json.dumps({"model":os.environ["MODEL_ALIAS"],"messages":[{"role":"user","content":"Reply with OK only."}],"temperature":1.0,"top_p":0.95,"top_k":20,"max_tokens":256}))')"
+  oai_tmp="$LOG_DIR/smoke_openai.json"
+  c_oai="$(curl_endpoint -s -o "$oai_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+    "${ENDPOINT_URL}/v1/chat/completions" \
+    -H "$AUTH_HEADER" -H "Content-Type: application/json" \
+    -d "$oai_req")"
+  log "OpenAI /v1/chat/completions status=$c_oai"
+  if [[ "$c_oai" != "200" ]]; then
+    log "ERROR: OpenAI smoke failed: $(head -c 300 "$oai_tmp" 2>/dev/null || true)"
+    exit 9
+  fi
+  uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" openai "$LOG_DIR/smoke_openai.json" || exit 9
+
+  ant_req="$(MODEL_ALIAS="$MODEL_ALIAS" python3 -c 'import json,os; print(json.dumps({"model":os.environ["MODEL_ALIAS"],"max_tokens":256,"messages":[{"role":"user","content":"Reply with OK only."}]}))')"
+  ant_tmp="$LOG_DIR/smoke_anthropic.json"
+  c_ant="$(curl_endpoint -s -o "$ant_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+    "${ENDPOINT_URL}/v1/messages" \
+    -H "x-api-key: ${BASALT_KEY}" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" \
+    -d "$ant_req")"
+  log "Anthropic /v1/messages status=$c_ant"
+  if [[ "$c_ant" != "200" ]]; then
+    log "ERROR: Anthropic smoke failed: $(head -c 300 "$ant_tmp" 2>/dev/null || true)"
+    exit 9
+  fi
+  uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" anthropic "$LOG_DIR/smoke_anthropic.json" || exit 9
+
+  c_health="$(curl_endpoint -s -o "$LOG_DIR/smoke_health.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || true)"
+  log "Health /health status=$c_health"
+  [[ "$c_health" == 200 ]] || { log "ERROR: health check returned HTTP $c_health"; exit 9; }
+fi
+
+rm -f "$LOG_DIR/manual_stop"
+log "deploy success — decoupled tmux services active on $ACCOUNT/$SESSION"
+HANDOFF_OK=1
+
+KA="$KA_DIR/start-keepalive-g4.sh"
+if [[ "${COLAB_SKIP_DAEMON_KEEPALIVE:-0}" == "1" ]]; then
+  log "skipping box-side keepalive daemon (managed by caller)"
+elif [[ -x "$KA" ]]; then
+  log "ensuring 3-layer box-side keepalive for $ACCOUNT/$SESSION"
+  set +e
+  KA_OUT="$(COLAB_WORKDIR="$WORKDIR" "$KA" "$ACCOUNT" "$SESSION" 7>&- 2>&1)"
+  KA_RC=$?
+  set -e
+  while IFS= read -r l; do log "keepalive: $l"; done <<<"$KA_OUT"
+  if [[ "$KA_RC" -ne 0 ]]; then
+    log "WARNING: keepalive launcher exited with rc=$KA_RC (check $LOG_DIR/keepalive-${ACCOUNT}-${SESSION}.log)"
+  fi
+else
+  log "WARNING: keepalive launcher missing: $KA"
+fi
+
+trap - EXIT
+trap on_signal INT TERM
+colab -a "$ACCOUNT" sessions || true
+colab -a "$ACCOUNT" usage || true
+exit 0
