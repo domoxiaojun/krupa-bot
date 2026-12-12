@@ -1048,3 +1048,52 @@ func TestPanelRegistrySingletonOutOfOrderAndCrossCardCancel(t *testing.T) {
 		t.Fatalf("expected clicked card 504 refreshed in place as hardware card, got %q", edited504)
 	}
 }
+
+func TestG4AllocatedVisibilityInHomeFleetAndHardwareCardsEvenInSSHMode(t *testing.T) {
+	st := config.BotStateData{
+		ActiveAccount: "acc1",
+		SessionName:   "g4_unbound",
+		ModelPreset:   "unbound-nvfp4-q8ple",
+	}
+	snap := colab.Snapshot{
+		CollectedAt: time.Now(),
+		PublicURL:   "https://example.com",
+		HealthOK:    false,
+		ModelsOK:    false,
+		SSHRoute:    &colab.ModelRoute{URL: "http://127.0.0.1:18090", OK: false, Err: "connection refused"},
+		Accounts: []colab.AccountUsage{{
+			Account:  "acc1",
+			ActiveG4: true,
+			Balance:  1880.0,
+		}},
+	}
+	homeBody, homeKB := RenderHomeCard(snap, st)
+	if !strings.Contains(homeBody, "G4 机器已抢占") || !strings.Contains(homeBody, "已抢占 (计费中)") {
+		t.Fatalf("Home card did not clearly surface allocated G4 in SSH offline mode:\n%s", homeBody)
+	}
+	var kbTexts []string
+	for _, row := range homeKB.InlineKeyboard {
+		for _, btn := range row {
+			kbTexts = append(kbTexts, btn.Text)
+		}
+	}
+	joinedKB := strings.Join(kbTexts, " | ")
+	if !strings.Contains(joinedKB, "继续部署 (复用G4)") || !strings.Contains(joinedKB, "释放 G4") {
+		t.Fatalf("Home card missing reuse/stop buttons when G4 is kept alive: %s", joinedKB)
+	}
+
+	fleetBody, _ := RenderFleetCard([]FleetInstanceSummary{{
+		Name:    "main",
+		Snap:    snap,
+		State:   st,
+		HasSnap: true,
+	}}, snap.Accounts, 0, "webhook", time.Now())
+	if !strings.Contains(fleetBody, "G4 已抢占") {
+		t.Fatalf("Fleet card swallowed ActiveG4 under offline SSHRoute:\n%s", fleetBody)
+	}
+
+	hwBody, _ := RenderHardwareCard(snap, st)
+	if !strings.Contains(hwBody, "G4 机器资源已抢占") {
+		t.Fatalf("Hardware card falsely claimed no active G4 when ActiveG4=true:\n%s", hwBody)
+	}
+}

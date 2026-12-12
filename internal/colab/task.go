@@ -8,9 +8,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+)
+
+var (
+	reAllocAttempt = regexp.MustCompile(`G4 allocate attempt (\d+)`)
+	reBootGPUName  = regexp.MustCompile(`\[boot_g4\] GPU: name='([^']+)'`)
 )
 
 // ErrTaskRunning is returned when starting a second mutually-exclusive heavy task.
@@ -22,10 +29,13 @@ func (m *Manager) TaskState() TaskStatus {
 	defer m.taskMu.Unlock()
 	if m.current != nil {
 		return TaskStatus{
-			Running:     true,
-			Name:        m.current.name,
-			StartedAt:   m.current.startedAt,
-			RecentLines: m.current.logs.Tail(40),
+			Running:       true,
+			Name:          m.current.name,
+			StartedAt:     m.current.startedAt,
+			RecentLines:   m.current.logs.Tail(40),
+			G4Allocated:   m.current.g4Allocated,
+			G4GPUName:     m.current.g4GPUName,
+			AllocAttempts: m.current.allocAttempts,
 		}
 	}
 	return m.lastTask
@@ -256,6 +266,11 @@ func (m *Manager) StartTask(
 		for scanner.Scan() {
 			line := m.redact(scanner.Text())
 			ring.Append(line)
+			if scriptRel == "start_g4.sh" {
+				if m.observeDeployLine(cur, line) {
+					m.InvalidateAllCaches()
+				}
+			}
 		}
 
 		waitErr := cmd.Wait()
@@ -304,15 +319,66 @@ func (m *Manager) finishTask(cur *activeTask, err error) {
 		errText = err.Error()
 	}
 	m.lastTask = TaskStatus{
-		Running:     false,
-		Name:        cur.name,
-		StartedAt:   cur.startedAt,
-		FinishedAt:  time.Now(),
-		LastErr:     errText,
-		RecentLines: cur.logs.Tail(40),
+		Running:       false,
+		Name:          cur.name,
+		StartedAt:     cur.startedAt,
+		FinishedAt:    time.Now(),
+		LastErr:       errText,
+		RecentLines:   cur.logs.Tail(40),
+		G4Allocated:   cur.g4Allocated,
+		G4GPUName:     cur.g4GPUName,
+		AllocAttempts: cur.allocAttempts,
 	}
 	if m.current == cur {
 		m.current = nil
 	}
 	close(cur.done)
+}
+
+// observeDeployLine updates sticky G4 allocation/GPU milestones from start_g4.sh stdout.
+// Returns true once when G4 transitions from unallocated to allocated so caches refresh promptly.
+func (m *Manager) observeDeployLine(cur *activeTask, line string) bool {
+	if cur == nil {
+		return false
+	}
+	var (
+		gotAlloc  bool
+		gpuName   string
+		attemptNo int
+	)
+	if match := reAllocAttempt.FindStringSubmatch(line); len(match) == 2 {
+		if n, err := strconv.Atoi(match[1]); err == nil && n > 0 {
+			attemptNo = n
+		}
+	}
+	if strings.Contains(line, "G4 allocated on attempt") ||
+		strings.Contains(line, "reusing already-allocated G4") ||
+		(strings.Contains(line, "G4 session ") && strings.Contains(line, "detected live")) {
+		gotAlloc = true
+	}
+	if match := reBootGPUName.FindStringSubmatch(line); len(match) == 2 {
+		gpuName = strings.TrimSpace(match[1])
+		if strings.Contains(line, "compute_cap='12.") {
+			gotAlloc = true
+		}
+	}
+	if !gotAlloc && gpuName == "" && attemptNo == 0 {
+		return false
+	}
+	m.taskMu.Lock()
+	newlyAllocated := false
+	if attemptNo > cur.allocAttempts {
+		cur.allocAttempts = attemptNo
+	}
+	if gotAlloc {
+		if !cur.g4Allocated {
+			newlyAllocated = true
+		}
+		cur.g4Allocated = true
+	}
+	if gpuName != "" {
+		cur.g4GPUName = gpuName
+	}
+	m.taskMu.Unlock()
+	return newlyAllocated
 }

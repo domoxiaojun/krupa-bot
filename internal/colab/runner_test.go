@@ -819,3 +819,44 @@ func TestStartTaskMergesKeepG4EnvWhilePinningManagedVars(t *testing.T) {
 		t.Fatalf("expected managed vars pinned and KEEP=1 preserved, got %q", joined)
 	}
 }
+
+func TestObserveDeployLineStickyG4AllocationAcrossLogScroll(t *testing.T) {
+	tmp := t.TempDir()
+	scripts := filepath.Join(tmp, "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+echo "[start_g4] G4 allocate attempt 1"
+echo "[start_g4] G4 allocate attempt 2"
+echo "[start_g4] G4 allocated on attempt 2"
+echo "[boot_g4] GPU: name='NVIDIA RTX PRO 6000 Blackwell Server Edition' compute_cap='12.0'"
+i=1
+while [ "$i" -le 50 ]; do
+  echo "[boot_g4] downloading filler line $i"
+  i=$((i + 1))
+done
+`
+	if err := os.WriteFile(filepath.Join(scripts, "start_g4.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC, TZ: "UTC"}
+	mgr := NewManager(cfg, config.DefaultState(tmp))
+	done := make(chan struct{})
+	if err := mgr.StartTask(context.Background(), "部署模型", "start_g4.sh", nil, nil, nil, func(_ error, _ []string) {
+		close(done)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	ts := mgr.TaskState()
+	if !ts.G4Allocated {
+		t.Fatalf("expected sticky G4Allocated=true even after 50+ lines scrolled past ring tail")
+	}
+	if ts.AllocAttempts != 2 {
+		t.Fatalf("expected AllocAttempts=2, got %d", ts.AllocAttempts)
+	}
+	if ts.G4GPUName != "NVIDIA RTX PRO 6000 Blackwell Server Edition" {
+		t.Fatalf("unexpected G4GPUName: %q", ts.G4GPUName)
+	}
+}

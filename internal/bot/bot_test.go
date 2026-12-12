@@ -323,7 +323,14 @@ func TestParseUsageOutputAndCardRendering(t *testing.T) {
 		}
 	}
 
-	offHWTxt, _ := RenderHardwareCard(snap, snapData)
+	// ActiveG4=true with nil hardware telemetry must still report G4 allocated (never falsely say offline).
+	allocHWTxt, _ := RenderHardwareCard(snap, snapData)
+	if !strings.Contains(allocHWTxt, "G4 机器资源已抢占") {
+		t.Fatalf("expected allocated G4 banner in RenderHardwareCard:\n%s", allocHWTxt)
+	}
+	offSnap := snap
+	offSnap.Accounts = []colab.AccountUsage{{Account: "acc1", ActiveG4: false}}
+	offHWTxt, _ := RenderHardwareCard(offSnap, snapData)
 	if !strings.Contains(offHWTxt, "当前无活跃") {
 		t.Fatalf("expected clean offline message in RenderHardwareCard:\n%s", offHWTxt)
 	}

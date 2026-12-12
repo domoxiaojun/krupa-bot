@@ -140,12 +140,15 @@ func (r *RingLog) Tail(n int) []string {
 
 // TaskStatus describes the current or last heavy operation.
 type TaskStatus struct {
-	Running     bool
-	Name        string
-	StartedAt   time.Time
-	FinishedAt  time.Time
-	LastErr     string
-	RecentLines []string
+	Running       bool
+	Name          string
+	StartedAt     time.Time
+	FinishedAt    time.Time
+	LastErr       string
+	RecentLines   []string
+	G4Allocated   bool   // sticky: true as soon as start_g4.sh allocates or reuses a G4 runtime
+	G4GPUName     string // e.g. "NVIDIA RTX PRO 6000 Blackwell Server Edition" once verified
+	AllocAttempts int    // highest G4 allocation round seen so far
 }
 
 // BenchLevel captures metrics for one concurrency tier in bench_agent.py.
@@ -407,6 +410,9 @@ type activeTask struct {
 	cancel           context.CancelFunc
 	keepaliveAccount string
 	logs             *RingLog
+	g4Allocated      bool
+	g4GPUName        string
+	allocAttempts    int
 }
 
 type snapCall struct {

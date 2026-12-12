@@ -489,24 +489,30 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 		isRunning := isOnline || snap.HealthOK || (snap.SSHRoute != nil && snap.SSHRoute.OK) || boundAU.ActiveG4 || snap.Task.Running || (snap.Hardware != nil && snap.Hardware.OK)
 		isUnauth := hasBound && boundAU.AuthState == "unauthenticated"
 
+		hasG4 := boundAU.ActiveG4 || (snap.Hardware != nil && snap.Hardware.OK) || (snap.Task.Running && snap.Task.G4Allocated)
 		var titleBadge string
 		switch {
-		case snap.SSHRoute != nil && (!snap.Task.Running || isOnline || snap.SSHRoute.OK):
+		case snap.SSHRoute != nil && (isOnline || snap.SSHRoute.OK):
 			titleBadge = fmt.Sprintf("<b>%s</b> · %s", tgapi.Escape(it.Name), dualRouteSummary(snap))
 		case isOnline:
 			titleBadge = fmt.Sprintf("🟢 <b>%s</b> · 接口在线", tgapi.Escape(it.Name))
 			if snap.HealthLatencyMS > 0 {
 				titleBadge += fmt.Sprintf(" · 健康 <code>200 (%dms)</code>", snap.HealthLatencyMS)
 			}
+		case snap.Task.Running && snap.Task.G4Allocated:
+			titleBadge = fmt.Sprintf("🟢 <b>%s</b> · G4 已抢占 · 部署中 (<code>%s</code>)",
+				tgapi.Escape(it.Name), formatElapsed(time.Since(snap.Task.StartedAt)))
 		case snap.Task.Running:
-			titleBadge = fmt.Sprintf("🔄 <b>%s</b> · %s (<code>%s</code>)",
+			titleBadge = fmt.Sprintf("🟠 <b>%s</b> · %s (<code>%s</code>)",
 				tgapi.Escape(it.Name), tgapi.Escape(snap.Task.Name), formatElapsed(time.Since(snap.Task.StartedAt)))
 		case snap.HealthOK:
 			titleBadge = fmt.Sprintf("🟡 <b>%s</b> · 隧道就绪（模型启动中）", tgapi.Escape(it.Name))
-		case boundAU.ActiveG4 || (snap.Hardware != nil && snap.Hardware.OK):
-			titleBadge = fmt.Sprintf("🟡 <b>%s</b> · G4 实例已分配", tgapi.Escape(it.Name))
+		case hasG4:
+			titleBadge = fmt.Sprintf("🟢 <b>%s</b> · G4 已抢占（待启动服务 · 计费中）", tgapi.Escape(it.Name))
 		case isUnauth:
 			titleBadge = fmt.Sprintf("🔑 <b>%s</b> · 账号待登录", tgapi.Escape(it.Name))
+		case snap.SSHRoute != nil:
+			titleBadge = fmt.Sprintf("<b>%s</b> · %s", tgapi.Escape(it.Name), dualRouteSummary(snap))
 		case snap.HealthErr != "" || snap.HealthStatus > 0:
 			titleBadge = fmt.Sprintf("⚪ <b>%s</b> · 离线待机 (<code>%s</code>)",
 				tgapi.Escape(it.Name), probeLabel(snap.HealthStatus, snap.HealthErr))
@@ -945,26 +951,40 @@ func RenderAddInstanceGuideCard(ready []GlobalAccountEntry, hasAnyLogged bool, s
 	return body, settingsMarkup(rows...)
 }
 
+func isDeployTaskName(name string) bool {
+	low := strings.ToLower(name)
+	return strings.Contains(name, "部署") || strings.Contains(low, "regrab") || strings.Contains(low, "grab")
+}
+
 // RenderHomeCard renders the Layer-2 Instance Overview Dashboard with structured blockquote sections
 // and 4 categorized action rows.
 func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
 	boundAU, hasBound := findAccountInSnapshot(snap, st.ActiveAccount)
 	isUnauth := hasBound && boundAU.AuthState == "unauthenticated"
 
-	verdict := "⚪ <b>离线待机 · 可一键部署</b>"
+	hasG4 := boundAU.ActiveG4 || (snap.Hardware != nil && snap.Hardware.OK) || (snap.Task.Running && snap.Task.G4Allocated)
+	verdict := "⚪ <b>离线待机 · 当前无 G4 机器</b>"
 	switch {
-	case snap.SSHRoute != nil && (!snap.Task.Running || snap.HealthOK && snap.ModelsOK || snap.SSHRoute.OK):
+	case snap.SSHRoute != nil && ((snap.HealthOK && snap.ModelsOK) || snap.SSHRoute.OK):
 		verdict = "<b>" + dualRouteSummary(snap) + "</b>"
 	case snap.HealthOK && snap.ModelsOK:
-		verdict = "🟢 <b>接口在线 · 服务就绪</b>"
+		verdict = "🟢 <b>G4 在线 · 接口在线</b>"
+	case snap.Task.Running && snap.Task.G4Allocated:
+		verdict = fmt.Sprintf("🟢 <b>G4 已抢占</b> · 🔄 正在%s", tgapi.Escape(snap.Task.Name))
+	case snap.Task.Running && isDeployTaskName(snap.Task.Name):
+		verdict = fmt.Sprintf("🟠 <b>G4 抢占排队中</b> · %s", tgapi.Escape(snap.Task.Name))
 	case snap.Task.Running:
 		verdict = fmt.Sprintf("🔄 <b>任务执行中 · %s</b>", tgapi.Escape(snap.Task.Name))
 	case snap.HealthOK:
 		verdict = "🟡 <b>隧道在线 · 模型加载中</b>"
+	case hasG4:
+		verdict = "🟢 <b>G4 机器已抢占 · 待启动服务 (计费中)</b>"
 	case snap.ModelsStatus == 401:
 		verdict = "🔑 <b>模型列表鉴权失败 (401)</b>"
 	case isUnauth:
 		verdict = "🔑 <b>绑定账号待登录</b>"
+	case snap.SSHRoute != nil:
+		verdict = "<b>" + dualRouteSummary(snap) + "</b>"
 	case snap.HealthErr != "" || snap.ModelsErr != "" || snap.HealthStatus > 0 || snap.ModelsStatus > 0:
 		verdict = "🟠 <b>接口检查异常</b>"
 	}
@@ -1023,8 +1043,24 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 	if !hasBound {
 		accBadge = "⚪ 未探测"
 	}
+	g4StatusLine := "G4 机器: ⚪ <b>未分配 (无机器 · 未计费)</b>"
+	switch {
+	case hasG4:
+		gpuSuffix := ""
+		if snap.Task.G4GPUName != "" {
+			gpuSuffix = " · <code>" + tgapi.Escape(shortGPUName(snap.Task.G4GPUName)) + "</code>"
+		}
+		g4StatusLine = "G4 机器: 🟢 <b>已抢占 (计费中)</b>" + gpuSuffix
+	case snap.Task.Running && isDeployTaskName(snap.Task.Name):
+		if snap.Task.AllocAttempts > 0 {
+			g4StatusLine = fmt.Sprintf("G4 机器: 🟠 <b>抢占排队中 (第 %d 轮)</b>", snap.Task.AllocAttempts)
+		} else {
+			g4StatusLine = "G4 机器: 🟠 <b>抢占排队中</b>"
+		}
+	}
 	accLines := []string{
 		"<b>💳 绑定账号与资源</b>",
+		g4StatusLine,
 		fmt.Sprintf("账号: %s · %s", accID, accBadge),
 	}
 	if ccu := formatCCUCompact(boundAU); ccu != "" {
@@ -1114,6 +1150,12 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 			{Text: "🔄 热重启", CallbackData: "act:restart_basalt", Style: "primary"},
 			{Text: "🩺 冒烟", CallbackData: "act:smoke"},
 			{Text: "🛑 停机", CallbackData: "confirm:stop", Style: "danger"},
+		}
+	case hasG4:
+		row1 = []tgapi.InlineKeyboardButton{
+			{Text: "🚀 继续部署 (复用G4)", CallbackData: "act:deploy", Style: "success"},
+			{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+			{Text: "🔄 刷新", CallbackData: "refresh:home"},
 		}
 	default:
 		row1 = []tgapi.InlineKeyboardButton{
@@ -1238,7 +1280,43 @@ func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *t
 		formatIdentityHTML(acct, boundAU.Email, boundAU.Note), tgapi.Escape(sess)))
 
 	if hw == nil || !hw.OK {
-		reason := "当前无活跃的 Colab G4 运行实例，未获取到远端硬件信息。"
+		hasG4 := boundAU.ActiveG4 || (snap.Task.Running && snap.Task.G4Allocated)
+		var rows [][]tgapi.InlineKeyboardButton
+		if hasG4 {
+			gpuInfo := "已抢占到 Colab G4 机器资源（正在计费）。远端服务尚未完全就绪或监控采集暂未返回，稍后可点「🔄 刷新硬件」查看显存与温度。"
+			if snap.Task.G4GPUName != "" {
+				gpuInfo = fmt.Sprintf("已抢占到 <code>%s</code>（正在计费）。远端部署/初始化尚未完成或服务未启动，稍后可点「🔄 刷新硬件」查看显存与温度。", tgapi.Escape(shortGPUName(snap.Task.G4GPUName)))
+			}
+			b.WriteString(tgapi.QuoteBlock("🟢 <b>G4 机器资源已抢占</b>\n"+gpuInfo) + "\n\n")
+			b.WriteString(fmt.Sprintf("<i>🕒 采集于 %s</i>", snap.CollectedAt.Format("15:04:05 MST")))
+			if snap.Task.Running {
+				rows = [][]tgapi.InlineKeyboardButton{{
+					{Text: "📜 任务日志", CallbackData: "tab:logs:task:50", Style: "primary"},
+					{Text: "🔄 刷新硬件", CallbackData: "refresh:hw"},
+				}}
+			} else {
+				rows = [][]tgapi.InlineKeyboardButton{{
+					{Text: "🚀 继续部署 (复用G4)", CallbackData: "act:deploy", Style: "success"},
+					{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+					{Text: "🔄 刷新硬件", CallbackData: "refresh:hw", Style: "primary"},
+				}}
+			}
+			return b.String(), appendNav(rows)
+		}
+		if snap.Task.Running && isDeployTaskName(snap.Task.Name) {
+			roundMsg := ""
+			if snap.Task.AllocAttempts > 0 {
+				roundMsg = fmt.Sprintf("（第 %d 轮尝试）", snap.Task.AllocAttempts)
+			}
+			b.WriteString(tgapi.QuoteBlock("🟠 <b>正在抢占 G4 机器资源"+roundMsg+"</b>\n尚未分配到显卡，请等待部署卡片更新。") + "\n\n")
+			b.WriteString(fmt.Sprintf("<i>🕒 采集于 %s</i>", snap.CollectedAt.Format("15:04:05 MST")))
+			rows = [][]tgapi.InlineKeyboardButton{{
+				{Text: "📜 任务日志", CallbackData: "tab:logs:task:50", Style: "primary"},
+				{Text: "🔄 刷新硬件", CallbackData: "refresh:hw"},
+			}}
+			return b.String(), appendNav(rows)
+		}
+		reason := "当前无活跃的 Colab G4 运行实例（未计费），未获取到远端硬件信息。"
 		if hw != nil && hw.Error != "" {
 			diag := tgapi.DiagnoseLogError(hw.Error, nil)
 			if diag != "" {
@@ -1249,7 +1327,7 @@ func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *t
 		}
 		b.WriteString(tgapi.QuoteBlock("⚪ "+tgapi.Escape(reason)) + "\n\n")
 		b.WriteString(fmt.Sprintf("<i>🕒 采集于 %s</i>", snap.CollectedAt.Format("15:04:05 MST")))
-		rows := [][]tgapi.InlineKeyboardButton{
+		rows = [][]tgapi.InlineKeyboardButton{
 			{
 				{Text: "🚀 部署启动", CallbackData: "act:deploy", Style: "success"},
 				{Text: "📜 启动日志", CallbackData: "tab:logs:boot:50"},

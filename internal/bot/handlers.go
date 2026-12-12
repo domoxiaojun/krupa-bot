@@ -1617,7 +1617,37 @@ func (b *Bot) launchStreamTaskWithEnv(
 					stage = checks
 				}
 			}
-			txt := fmt.Sprintf("🔄 <b>%s</b> · %s\n%s", tgapi.Escape(title), formatElapsed(time.Since(startedAt)), stage)
+			var txt string
+			if scriptRel == "start_g4.sh" {
+				ts := b.mgr.TaskState()
+				elapsed := formatElapsed(time.Since(startedAt))
+				if ts.G4Allocated {
+					gpuTag := "G4 (Blackwell)"
+					if ts.G4GPUName != "" {
+						gpuTag = shortGPUName(ts.G4GPUName)
+					}
+					verifying := strings.Contains(strings.Join(lines, "\n"), "phase 2: verifying endpoint")
+					step2Icon, step3Icon := "🔄", "⏳"
+					if verifying {
+						step2Icon, step3Icon = "✅", "🔄"
+					}
+					txt = fmt.Sprintf(
+						"🔄 <b>%s</b> · %s\n🟢 <b>G4 资源：已抢占</b> (<code>%s</code> · 失败也保留)\n✅ 1. 抢占 G4 机器资源\n%s 2. 引擎与权重 · %s\n%s 3. 服务就绪与公网验收",
+						tgapi.Escape(title), elapsed, tgapi.Escape(gpuTag), step2Icon, tgapi.Escape(stage), step3Icon,
+					)
+				} else {
+					roundInfo := ""
+					if ts.AllocAttempts > 0 {
+						roundInfo = fmt.Sprintf(" (第 %d 轮)", ts.AllocAttempts)
+					}
+					txt = fmt.Sprintf(
+						"🔄 <b>%s</b> · %s\n🟠 <b>G4 资源：抢占排队中%s</b>\n🔄 当前阶段 · %s",
+						tgapi.Escape(title), elapsed, tgapi.Escape(roundInfo), tgapi.Escape(stage),
+					)
+				}
+			} else {
+				txt = fmt.Sprintf("🔄 <b>%s</b> · %s\n%s", tgapi.Escape(title), formatElapsed(time.Since(startedAt)), stage)
+			}
 			updater.Push(context.Background(), txt, cancelMarkup)
 		},
 		func(taskErr error, lines []string) {

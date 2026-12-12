@@ -337,6 +337,9 @@ cleanup() {
     return
   fi
   if (( OWNS_NEW_SESSION == 0 )); then
+    if [[ "$ec" -ne 0 && "${REUSE_SESSION:-0}" == "1" && -n "${ACCOUNT:-}" && -n "${SESSION:-}" && "$HARDWARE_FUSE_FAILED" -eq 0 && "$USER_CANCELED" -eq 0 ]]; then
+      log "KEEPING G4 session $ACCOUNT/$SESSION alive after deploy failure (exit=$ec) — retry reuses this G4 & staged files; stop manually if unneeded"
+    fi
     return 0
   fi
   if [[ -n "${ACCOUNT:-}" && -n "${SESSION:-}" && -f "$LOG_DIR/protect_session_${ACCOUNT}_${SESSION}" ]]; then
