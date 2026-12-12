@@ -42,6 +42,72 @@ type cardTracker struct {
 	seq map[cardMsgKey]uint64
 }
 
+type panelSlot struct {
+	chatID   int64
+	threadID int64
+}
+
+type panelRegistry struct {
+	mu     sync.Mutex
+	active map[panelSlot]int
+	latest map[panelSlot]int
+}
+
+func newPanelRegistry() *panelRegistry {
+	return &panelRegistry{
+		active: make(map[panelSlot]int),
+		latest: make(map[panelSlot]int),
+	}
+}
+
+func (p *panelRegistry) noteLatest(chatID, threadID int64, msgID int) {
+	if p == nil || msgID <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	slot := panelSlot{chatID: chatID, threadID: threadID}
+	if msgID > p.latest[slot] {
+		p.latest[slot] = msgID
+	}
+}
+
+func (p *panelRegistry) isBuried(chatID, threadID int64, msgID int) bool {
+	if p == nil || msgID <= 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.latest[panelSlot{chatID: chatID, threadID: threadID}] > msgID
+}
+
+// replaceActive registers newMsgID as the sole active navigation panel for (chatID, threadID)
+// using monotonic MessageID ordering, returning the older message ID to delete (or 0 if none).
+func (p *panelRegistry) replaceActive(chatID, threadID int64, newMsgID int) int {
+	if p == nil || newMsgID <= 0 {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	slot := panelSlot{chatID: chatID, threadID: threadID}
+	if newMsgID > p.latest[slot] {
+		p.latest[slot] = newMsgID
+	}
+	oldID := p.active[slot]
+	if oldID == 0 {
+		p.active[slot] = newMsgID
+		return 0
+	}
+	if newMsgID > oldID {
+		p.active[slot] = newMsgID
+		return oldID
+	}
+	if newMsgID < oldID {
+		return newMsgID
+	}
+	return 0
+}
+
 // Bot handles Telegram long-polling updates, command routing, and card callbacks.
 type Bot struct {
 	fleet          *Fleet
@@ -51,6 +117,7 @@ type Bot struct {
 	mgr            *colab.Manager
 	inputs         *cardInputs
 	cards          *cardTracker
+	panels         *panelRegistry
 	updateSem      chan struct{}
 	updateRecover  func(any)
 	updateFn       func(context.Context, tgapi.Update)
@@ -59,6 +126,9 @@ type Bot struct {
 	loginMu      sync.Mutex
 	pendingLogin map[int64]pendingLogin
 	hfLogins     *hfLoginStore
+
+	cancelUIMu  sync.Mutex
+	cancelUIFns map[int64]func()
 
 	seenMu    sync.Mutex
 	seenOrder []int64
@@ -74,11 +144,63 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 		mgr:            mgr,
 		pendingLogin:   make(map[int64]pendingLogin),
 		hfLogins:       newHFLoginStore(),
+		cancelUIFns:    make(map[int64]func()),
 		seenMap:        make(map[int64]struct{}),
 		inputs:         &cardInputs{pending: make(map[cardInputKey]cardInput)},
 		cards:          &cardTracker{seq: make(map[cardMsgKey]uint64)},
+		panels:         newPanelRegistry(),
 		updateSem:      make(chan struct{}, 32),
 		updateSettings: state.Update,
+	}
+}
+
+func (b *Bot) sendSingletonPanel(ctx context.Context, chatID, threadID int64, body string, kb *tgapi.InlineKeyboardMarkup) (*tgapi.Message, error) {
+	msg, err := b.tg.SendMessage(ctx, tgapi.SendMessageReq{
+		ChatID:          chatID,
+		MessageThreadID: threadID,
+		Text:            body,
+		ReplyMarkup:     kb,
+	})
+	if err != nil || msg == nil {
+		return msg, err
+	}
+	if delID := b.panels.replaceActive(chatID, threadID, msg.MessageID); delID != 0 {
+		b.nextCardSeq(chatID, delID)
+		_ = b.tg.DeleteMessage(ctx, chatID, delID)
+	}
+	return msg, nil
+}
+
+func (b *Bot) registerCancelUI(startedAtNano int64, fn func()) {
+	if startedAtNano == 0 || fn == nil {
+		return
+	}
+	b.cancelUIMu.Lock()
+	defer b.cancelUIMu.Unlock()
+	if b.cancelUIFns == nil {
+		b.cancelUIFns = make(map[int64]func())
+	}
+	b.cancelUIFns[startedAtNano] = fn
+}
+
+func (b *Bot) unregisterCancelUI(startedAtNano int64) {
+	if startedAtNano == 0 {
+		return
+	}
+	b.cancelUIMu.Lock()
+	defer b.cancelUIMu.Unlock()
+	delete(b.cancelUIFns, startedAtNano)
+}
+
+func (b *Bot) triggerCancelUI(startedAtNano int64) {
+	if startedAtNano == 0 {
+		return
+	}
+	b.cancelUIMu.Lock()
+	fn := b.cancelUIFns[startedAtNano]
+	b.cancelUIMu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -438,31 +560,21 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 			}
 		}
 		fallthrough
-	case "panel", "status":
+	case "panel", "status", "instances":
 		snap := b.mgr.CollectSnapshot(ctx)
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
-		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
-			ChatID:          msg.Chat.ID,
-			MessageThreadID: msg.MessageThreadID,
-			Text:            body,
-			ReplyMarkup:     kb,
-		})
+		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
 
 	case "hw":
 		snap := b.mgr.CollectHardwareSnapshot(ctx, true)
 		body, kb := RenderHardwareCard(snap, b.state.Snapshot())
-		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
-			ChatID:          msg.Chat.ID,
-			MessageThreadID: msg.MessageThreadID,
-			Text:            body,
-			ReplyMarkup:     kb,
-		})
+		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
 
 	case "choosegrab", "accounts":
 		body, kb := RenderAccountsCard(b.mgr.CollectSnapshotCached(ctx, false), b.state.Snapshot())
-		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID, Text: body, ReplyMarkup: kb})
+		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 	case "grab", "deploy":
 		if arg != "" && !strings.EqualFold(arg, b.state.Snapshot().ActiveAccount) {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "请用 /use 实例名 选择目标，再发送 /deploy。"})
@@ -624,8 +736,12 @@ func (b *Bot) logsCard(ctx context.Context, target string, lines int, expanded b
 		}
 		body, kb := renderLogsView("task", lines, logText, true, nil, time.Now().In(loc))
 		if task.Running && kb != nil {
+			cancelText := "⏹ 取消当前任务 (" + task.Name + ")"
+			if task.Name == "部署模型" {
+				cancelText = "⏹ 取消部署 (释放新机)"
+			}
 			cancelRow := []tgapi.InlineKeyboardButton{{
-				Text:         "⏹ 取消当前任务 (" + task.Name + ")",
+				Text:         cancelText,
 				CallbackData: fmt.Sprintf("cancel:task:%d", task.StartedAt.UnixNano()),
 				Style:        "danger",
 			}}
@@ -1210,20 +1326,104 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		})
 
 	case strings.HasPrefix(data, "cancel:draft:"), strings.HasPrefix(data, "cancel:task:"), data == "act:cancel":
-		var stopped bool
-		if kind, id, ok := strings.Cut(strings.TrimPrefix(data, "cancel:"), ":"); ok {
+		var (
+			stopped bool
+			kind    string
+		)
+		if k, id, ok := strings.Cut(strings.TrimPrefix(data, "cancel:"), ":"); ok {
+			kind = k
 			if n, err := strconv.ParseInt(id, 10, 64); err == nil {
 				switch kind {
 				case "draft":
 					stopped = b.tg.StopDraft(chatID, n)
 				case "task":
 					stopped = b.mgr.CancelTaskStartedAt(n)
+					if stopped {
+						b.triggerCancelUI(n)
+					}
 				}
 			}
 		}
+		if kind == "task" {
+			originText := ""
+			if cq.Message != nil {
+				originText = cq.Message.Text
+			}
+			isHWCard := strings.Contains(originText, "硬件监控")
+			isLogCard := strings.Contains(originText, "服务日志") || strings.Contains(originText, "任务:")
+			isFleetCard := b.fleet != nil && strings.Contains(originText, "实例控制台")
+			if stopped {
+				cancellingBody := "<b>⏳ 正在取消当前任务...</b>\n\n" +
+					tgapi.QuoteBlock("已发送终止信号，正在执行安全清理（部署任务如释放新分配的 G4 会话可能需要数秒），完成后将自动更新结果。")
+				cancellingKB := &tgapi.InlineKeyboardMarkup{
+					InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+						{Text: "🔄 刷新", CallbackData: "refresh:home"},
+						{Text: "📊 硬件", CallbackData: "tab:hw"},
+						{Text: "🗂 实例管理", CallbackData: "fleet:list"},
+					}},
+				}
+				editCard("正在停止本次任务...", cancellingBody, cancellingKB)
+				baseCtx := b.bgContext(ctx)
+				if baseCtx.Err() == nil {
+					go func() {
+						waitCtx, cancel := context.WithTimeout(baseCtx, 4*time.Minute+30*time.Second)
+						defer cancel()
+						ticker := time.NewTicker(400 * time.Millisecond)
+						defer ticker.Stop()
+						for b.mgr.TaskState().Running {
+							select {
+							case <-waitCtx.Done():
+								return
+							case <-ticker.C:
+							}
+						}
+						if !b.isCardSeqCurrent(chatID, msgID, seq) {
+							return
+						}
+						var newBody string
+						var newKB *tgapi.InlineKeyboardMarkup
+						switch {
+						case isFleetCard && b.fleet != nil:
+							newBody, newKB = b.fleet.card(waitCtx, 0, false)
+						case isHWCard:
+							newBody, newKB = RenderHardwareCard(b.mgr.CollectHardwareSnapshot(waitCtx, false), b.state.Snapshot())
+						case isLogCard:
+							newBody, newKB = b.logsCard(waitCtx, "task", 50, true)
+						default:
+							newBody, newKB = RenderHomeCard(b.mgr.CollectSnapshotCached(waitCtx, false), b.state.Snapshot())
+						}
+						if !b.isCardSeqCurrent(chatID, msgID, seq) || newBody == "" {
+							return
+						}
+						_ = b.tg.EditMessageText(waitCtx, tgapi.EditMessageTextReq{
+							ChatID:      chatID,
+							MessageID:   msgID,
+							Text:        newBody,
+							ReplyMarkup: newKB,
+						})
+					}()
+				}
+				return
+			}
+			// Stale cancel button on an old panel card: refresh that card in place so the stale button disappears.
+			var body string
+			var kb *tgapi.InlineKeyboardMarkup
+			switch {
+			case isFleetCard && b.fleet != nil:
+				body, kb = b.fleet.card(ctx, 0, false)
+			case isHWCard:
+				body, kb = RenderHardwareCard(b.mgr.CollectHardwareSnapshot(ctx, false), b.state.Snapshot())
+			case isLogCard:
+				body, kb = b.logsCard(ctx, "task", 50, true)
+			default:
+				body, kb = RenderHomeCard(b.mgr.CollectSnapshotCached(ctx, false), b.state.Snapshot())
+			}
+			editCard("该任务已结束，已刷新当前面板", body, kb)
+			return
+		}
 		toast := "此按钮已失效，请刷新面板"
 		if stopped {
-			toast = "正在停止本次任务"
+			toast = "正在停止本次任务，请稍候"
 		}
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
 
@@ -1361,17 +1561,36 @@ func (b *Bot) launchStreamTask(
 	args []string,
 ) {
 	updater := tgapi.NewStreamUpdater(b.tg, chatID, threadID, isPrivate)
+	cancelLabel := "⏹ 取消任务"
+	if scriptRel == "start_g4.sh" {
+		cancelLabel = "⏹ 取消部署 (释放新机)"
+	}
 	cancelMarkup := &tgapi.InlineKeyboardMarkup{
 		InlineKeyboard: [][]tgapi.InlineKeyboardButton{
-			{{Text: "⏹ 取消任务", CallbackData: fmt.Sprintf("cancel:draft:%d", updater.DraftID()), Style: "danger"}},
+			{{Text: cancelLabel, CallbackData: fmt.Sprintf("cancel:draft:%d", updater.DraftID()), Style: "danger"}},
 		},
 	}
 
 	taskCtx, cancelTask := context.WithCancel(parentCtx)
-	b.tg.RegisterDraftCancel(chatID, updater.DraftID(), cancelTask)
+	markCancelling := func() {
+		note := "正在终止任务，请稍候"
+		if scriptRel == "start_g4.sh" {
+			note = "正在终止部署并安全清理新分配的 G4 会话，请稍候"
+		}
+		updater.MarkCancelling(context.Background(), fmt.Sprintf("⏳ <b>正在取消：%s...</b>\n<i>%s</i>", tgapi.Escape(title), note))
+	}
+	b.tg.RegisterDraftCancel(chatID, updater.DraftID(), func() {
+		markCancelling()
+		cancelTask()
+	})
 	startedAt := time.Now()
 	_ = updater.Start(parentCtx, fmt.Sprintf("⏳ <b>正在启动：%s...</b>", tgapi.Escape(title)), cancelMarkup)
+	b.panels.noteLatest(chatID, threadID, updater.MessageID())
 
+	var (
+		taskStartedMu   sync.Mutex
+		taskStartedNano int64
+	)
 	err := b.mgr.StartTask(
 		taskCtx,
 		title,
@@ -1391,6 +1610,10 @@ func (b *Bot) launchStreamTask(
 		func(taskErr error, lines []string) {
 			cancelTask()
 			b.tg.UnregisterDraftCancel(chatID, updater.DraftID())
+			taskStartedMu.Lock()
+			tsNano := taskStartedNano
+			taskStartedMu.Unlock()
+			b.unregisterCancelUI(tsNano)
 			rawAll := strings.Join(lines, "\n")
 
 			diag := ""
@@ -1405,6 +1628,9 @@ func (b *Bot) launchStreamTask(
 				hdr = fmt.Sprintf("✅ <b>%s 已完成</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
 			case errors.Is(taskErr, context.Canceled):
 				hdr = fmt.Sprintf("⏹ <b>%s 已取消</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
+				if scriptRel == "start_g4.sh" {
+					hdr += "\n<i>已执行安全清理：本次新建的 G4 会话会随之释放以避免持续扣费；复用的已有会话不受影响。</i>"
+				}
 			default:
 				hdr = fmt.Sprintf("❌ <b>%s 失败</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
 				if diag != "" {
@@ -1471,7 +1697,9 @@ func (b *Bot) launchStreamTask(
 			finalKB := &tgapi.InlineKeyboardMarkup{
 				InlineKeyboard: [][]tgapi.InlineKeyboardButton{actionRow},
 			}
-			_ = updater.Finalize(context.Background(), txt, finalKB)
+			relocate := b.panels.isBuried(chatID, threadID, updater.MessageID())
+			_ = updater.FinalizeAtBottom(context.Background(), txt, finalKB, relocate)
+			b.panels.noteLatest(chatID, threadID, updater.MessageID())
 		},
 	)
 	if err != nil {
@@ -1482,6 +1710,15 @@ func (b *Bot) launchStreamTask(
 				{{Text: "🏠 返回主控面板", CallbackData: "tab:home", Style: "primary"}},
 			},
 		})
+		b.panels.noteLatest(chatID, threadID, updater.MessageID())
+		return
+	}
+	if ts := b.mgr.TaskState(); ts.Running && !ts.StartedAt.IsZero() {
+		tsNano := ts.StartedAt.UnixNano()
+		taskStartedMu.Lock()
+		taskStartedNano = tsNano
+		taskStartedMu.Unlock()
+		b.registerCancelUI(tsNano, markCancelling)
 	}
 }
 

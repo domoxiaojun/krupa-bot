@@ -462,6 +462,7 @@ type StreamUpdater struct {
 	lastSent    time.Time
 	mu          sync.Mutex
 	finalized   bool
+	cancelling  bool
 	pendingText string
 	pendingKB   *InlineKeyboardMarkup
 	hasPending  bool
@@ -485,6 +486,38 @@ func NewStreamUpdater(client *Client, chatID, threadID int64, isPrivate bool) *S
 // DraftID returns the assigned draft_id (non-zero).
 func (s *StreamUpdater) DraftID() int64 {
 	return s.draftID
+}
+
+// MessageID returns the editable Telegram message_id backing this stream, or 0 if draft-only / unsent.
+func (s *StreamUpdater) MessageID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.msgID
+}
+
+// MarkCancelling transitions the live task card into a frozen cancelling state so late progress ticks
+// cannot overwrite the notice or restore the cancel button before Finalize runs.
+func (s *StreamUpdater) MarkCancelling(ctx context.Context, htmlText string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.finalized || s.cancelling {
+		return false
+	}
+	s.cancelling = true
+	s.hasPending = false
+	s.pendingText, s.pendingKB = "", nil
+	if s.flushTimer != nil {
+		s.flushTimer.Stop()
+		s.flushTimer = nil
+	}
+	if s.msgID != 0 {
+		_ = s.client.EditMessageText(ctx, EditMessageTextReq{
+			ChatID:    s.chatID,
+			MessageID: s.msgID,
+			Text:      htmlText,
+		})
+	}
+	return true
 }
 
 // Start sends the initial streaming indicator ("Thinking..." draft or initial card).
@@ -538,7 +571,7 @@ func (s *StreamUpdater) Start(ctx context.Context, initialHTML string, kb *Inlin
 func (s *StreamUpdater) Push(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.finalized {
+	if s.finalized || s.cancelling {
 		return
 	}
 
@@ -579,7 +612,7 @@ func (s *StreamUpdater) flushPending(parentCtx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.flushTimer = nil
-	if s.finalized || !s.hasPending || parentCtx.Err() != nil {
+	if s.finalized || s.cancelling || !s.hasPending || parentCtx.Err() != nil {
 		s.hasPending = false
 		s.pendingText, s.pendingKB = "", nil
 		return
@@ -634,8 +667,15 @@ func (s *StreamUpdater) sendLocked(ctx context.Context, htmlText string, kb *Inl
 	}
 }
 
-// Finalize persists the final result message with inline keyboard controls.
+// Finalize persists the final result message in place with inline keyboard controls.
 func (s *StreamUpdater) Finalize(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup) error {
+	return s.FinalizeAtBottom(ctx, htmlText, kb, false)
+}
+
+// FinalizeAtBottom persists the final result message. When relocate is true and an older message
+// already exists (e.g. buried above newer cards), it posts a fresh result card at the bottom first
+// and best-effort deletes the buried running card; if sending fails, it falls back to editing in place.
+func (s *StreamUpdater) FinalizeAtBottom(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup, relocate bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.finalized = true
@@ -657,6 +697,23 @@ func (s *StreamUpdater) Finalize(ctx context.Context, htmlText string, kb *Inlin
 			s.msgID = msg.MessageID
 		}
 		return err
+	}
+
+	if relocate {
+		msg, err := s.client.SendMessage(ctx, SendMessageReq{
+			ChatID:          s.chatID,
+			MessageThreadID: s.threadID,
+			Text:            htmlText,
+			ReplyMarkup:     kb,
+		})
+		if err == nil {
+			oldID := s.msgID
+			s.msgID = msg.MessageID
+			if oldID != 0 && oldID != msg.MessageID {
+				_ = s.client.DeleteMessage(ctx, s.chatID, oldID)
+			}
+			return nil
+		}
 	}
 
 	return s.client.EditMessageText(ctx, EditMessageTextReq{

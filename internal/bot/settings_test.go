@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -925,5 +926,125 @@ func TestConfigApplyStatusDriftMatrix(t *testing.T) {
 	txt, drift = configApplyStatus(probeDriftSnap, stPlanB)
 	if !drift || !strings.Contains(txt, "RAG") || !strings.Contains(txt, "生图视频包") {
 		t.Fatalf("expected health-probe RAG & pack drift, got (%q, %v)", txt, drift)
+	}
+}
+
+func TestPanelRegistrySingletonOutOfOrderAndCrossCardCancel(t *testing.T) {
+	// 1. Unit-test monotonic ordering & buried task detection in panelRegistry.
+	reg := newPanelRegistry()
+	if del := reg.replaceActive(100, 0, 10); del != 0 {
+		t.Fatalf("first panel should not delete anything, got %d", del)
+	}
+	// Task card sent at msg 11 only bumps latest, does NOT replace active panel 10.
+	reg.noteLatest(100, 0, 11)
+	if reg.isBuried(100, 0, 11) {
+		t.Fatal("task msg 11 should not be buried yet")
+	}
+	// User clicks menu -> new panel at msg 12 replaces panel 10 (NOT task 11!) and buries task 11.
+	if del := reg.replaceActive(100, 0, 12); del != 10 {
+		t.Fatalf("expected old panel 10 deleted (preserving task 11), got %d", del)
+	}
+	if !reg.isBuried(100, 0, 11) {
+		t.Fatal("task msg 11 should now be buried below panel 12")
+	}
+	// Out-of-order late panel response with lower msgID 9 must delete itself (9) and preserve active 12.
+	if del := reg.replaceActive(100, 0, 9); del != 9 {
+		t.Fatalf("expected out-of-order msg 9 deleted, got %d", del)
+	}
+	if del := reg.replaceActive(100, 0, 15); del != 12 {
+		t.Fatalf("expected active panel 12 still tracked and replaced by 15, got %d", del)
+	}
+
+	// 2. Integration test: repeated menu clicks delete previous bot panel, keeping 1 panel at bottom.
+	dir := t.TempDir()
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+
+	var (
+		mu      sync.Mutex
+		nextID  = 500
+		sentIDs []int
+		delIDs  []int
+		edits   = make(map[int]string)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			nextID++
+			sentIDs = append(sentIDs, nextID)
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":` + strconv.Itoa(nextID) + `}}`))
+		case strings.HasSuffix(r.URL.Path, "/deleteMessage"):
+			if mid, ok := p["message_id"].(float64); ok {
+				delIDs = append(delIDs, int(mid))
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			if mid, ok := p["message_id"].(float64); ok {
+				if txt, _ := p["text"].(string); txt != "" {
+					edits[int(mid)] = txt
+				}
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		WorkDir:      dir,
+		SkillDir:     filepath.Join("..", "..", "skill"),
+		ColabPython:  "python3",
+		AllowedUsers: map[int64]bool{10: true},
+		Location:     time.UTC,
+		TZ:           "UTC",
+	}
+	st, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg := tgapi.NewClient(srv.URL, "token")
+	mgr := colab.NewManager(cfg, st)
+	b := New(cfg, st, tg, mgr)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := b.EnableFleet(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Click all 4 bottom menu buttons via real handleUpdate (exercising Fleet + Bot singleton panel rotation).
+	b.fleet.selectInstance(10, "main")
+	b.handleUpdate(ctx, tgapi.Update{Message: &tgapi.Message{From: &tgapi.User{ID: 10}, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: menuGrab}})
+	b.handleUpdate(ctx, tgapi.Update{Message: &tgapi.Message{From: &tgapi.User{ID: 10}, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: menuAccounts}})
+	b.handleUpdate(ctx, tgapi.Update{Message: &tgapi.Message{From: &tgapi.User{ID: 10}, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: menuHome}})
+	b.handleUpdate(ctx, tgapi.Update{Message: &tgapi.Message{From: &tgapi.User{ID: 10}, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: menuHardware}})
+
+	mu.Lock()
+	if len(sentIDs) != 4 || len(delIDs) != 3 || delIDs[0] != 501 || delIDs[1] != 502 || delIDs[2] != 503 {
+		t.Fatalf("expected singleton panel rotation deleting 501,502,503; sent=%v del=%v", sentIDs, delIDs)
+	}
+	mu.Unlock()
+
+	// 3. Stale cancel:task callback clicked on bottom Hardware Monitor card (504) refreshes THAT clicked card in place.
+	b.handleUpdate(ctx, tgapi.Update{CallbackQuery: &tgapi.CallbackQuery{
+		ID:   "cq-stale-cancel",
+		From: tgapi.User{ID: 10},
+		Data: "i:main:cancel:task:12345",
+		Message: &tgapi.Message{
+			MessageID: 504,
+			Chat:      tgapi.Chat{ID: 10, Type: "private"},
+			Text:      "实例 · main\n🗂 控制台 › 🖥 总览 › 📊 硬件监控",
+		},
+	}})
+	mu.Lock()
+	edited504 := edits[504]
+	mu.Unlock()
+	if !strings.Contains(edited504, "硬件监控") {
+		t.Fatalf("expected clicked card 504 refreshed in place as hardware card, got %q", edited504)
 	}
 }

@@ -110,6 +110,9 @@ func (f *Fleet) attach(name string, cfg *config.Config, st *config.BotState) *Bo
 	if f.root.cards != nil {
 		child.cards = f.root.cards
 	}
+	if f.root.panels != nil {
+		child.panels = f.root.panels
+	}
 	child.updateSettings = func(update func(*config.BotStateData)) error {
 		f.mu.RLock()
 		defer f.mu.RUnlock()
@@ -835,6 +838,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 
 	var body string
 	var kb *tgapi.InlineKeyboardMarkup
+	isSingletonPanel := false
 	switch {
 	case cmd == "note":
 		body, kb = f.handleNoteCommand(arg)
@@ -852,9 +856,11 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			f.selectInstance(uid, args[0])
 			body, kb = f.panel(ctx, args[0])
 			body = "✅ 已创建实例。\n\n" + body
+			isSingletonPanel = true
 		}
 	case cmd == "instance" && arg == "add":
 		body, kb = f.addGuideCard(ctx, 0)
+		isSingletonPanel = true
 	case cmd == "instance" && strings.HasPrefix(arg, "rm "):
 		targetName := strings.TrimSpace(strings.TrimPrefix(arg, "rm "))
 		if err := f.remove(targetName); err != nil {
@@ -878,43 +884,57 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		} else {
 			body, kb = f.card(ctx, 0, false)
 		}
+		isSingletonPanel = true
 	case (cmd == "start" || cmd == "menu") && m.Chat.IsPrivate():
 		_ = f.root.tg.SendPersistentKeyboard(ctx, m.Chat.ID, m.MessageThreadID,
 			"已载入快捷菜单：下方可直达实例总览、实例管理、全局账号与硬件监控。",
 			[][]string{{menuHome, menuGrab}, {menuAccounts, menuHardware}})
 		body, kb = f.card(ctx, 0, false)
+		isSingletonPanel = true
 	case cmd == "accounts" && strings.TrimSpace(arg) != "":
 		body, kb = f.searchAccounts(ctx, arg)
+		isSingletonPanel = true
 	case cmd == "accounts" || text == menuAccounts || text == "💳 账号配额":
 		body, kb = f.accountsCard(ctx, 0, false)
+		isSingletonPanel = true
 	case text == menuHome || text == "🏠 主控面板":
 		if target := f.selected(uid); target != nil {
 			target.handleMessage(ctx, m)
 			return true
 		}
 		body, kb = f.card(ctx, 0, false)
+		isSingletonPanel = true
 	case text == menuHardware || text == "📊 硬件状态":
 		if target := f.selected(uid); target != nil {
 			target.handleMessage(ctx, m)
 			return true
 		}
 		body, kb = f.card(ctx, 0, false)
+		isSingletonPanel = true
 	case cmd == "instances" || cmd == "instance" || cmd == "start" || cmd == "menu" ||
 		text == menuGrab || text == "🗂 实例列表" || text == "🚀 双号抢卡" || text == "🚀 多账号抢卡":
 		body, kb = f.card(ctx, 0, false)
+		isSingletonPanel = true
 	default:
 		if target := f.selected(uid); target != nil {
 			target.handleMessage(ctx, m)
 			return true
 		}
 		body, kb = f.card(ctx, 0, false)
+		isSingletonPanel = true
 	}
-	_, _ = f.root.tg.SendMessage(ctx, tgapi.SendMessageReq{
-		ChatID:          m.Chat.ID,
-		MessageThreadID: m.MessageThreadID,
-		Text:            body,
-		ReplyMarkup:     kb,
-	})
+	if isSingletonPanel {
+		_, _ = f.root.sendSingletonPanel(ctx, m.Chat.ID, m.MessageThreadID, body, kb)
+	} else {
+		if msg, err := f.root.tg.SendMessage(ctx, tgapi.SendMessageReq{
+			ChatID:          m.Chat.ID,
+			MessageThreadID: m.MessageThreadID,
+			Text:            body,
+			ReplyMarkup:     kb,
+		}); err == nil && msg != nil {
+			f.root.panels.noteLatest(m.Chat.ID, m.MessageThreadID, msg.MessageID)
+		}
+	}
 	return true
 }
 

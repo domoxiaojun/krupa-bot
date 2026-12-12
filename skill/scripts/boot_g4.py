@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -491,6 +492,81 @@ ALLOWED_HOSTS_RAW = (
 
 _APT_LOCK = threading.Lock()
 _HF_TOOL_LOCK = threading.Lock()
+_CHILD_PGIDS_LOCK = threading.Lock()
+_ACTIVE_CHILD_PGIDS: set[int] = set()
+_APT_BIN_MAP = {
+    "ninja-build": "ninja",
+    "openssh-client": "ssh",
+}
+HF_DOWNLOAD_STALL_SEC = _parse_positive_int("HF_DOWNLOAD_STALL_SEC", 300)
+HF_DOWNLOAD_RETRIES = _parse_positive_int("HF_DOWNLOAD_RETRIES", 3)
+HF_DOWNLOAD_PROGRESS_SEC = _parse_positive_int("HF_DOWNLOAD_PROGRESS_SEC", 20)
+HF_DOWNLOAD_MIN_DELTA_BYTES = 1024 * 1024
+
+
+def _kill_pgid(pgid: int, grace_sec: float = 3.0) -> None:
+    if pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.monotonic() + max(grace_sec, 0.1)
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except (PermissionError, OSError):
+            break
+        time.sleep(0.2)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _cleanup_active_children(*, from_signal: bool = False) -> None:
+    if from_signal:
+        pgids = list(_ACTIVE_CHILD_PGIDS)
+    else:
+        with _CHILD_PGIDS_LOCK:
+            pgids = list(_ACTIVE_CHILD_PGIDS)
+            _ACTIVE_CHILD_PGIDS.clear()
+    for pgid in pgids:
+        _kill_pgid(pgid, grace_sec=1.5)
+
+
+def _run_timed_pg(
+    cmd: list[str],
+    *,
+    timeout_sec: float,
+    env: Optional[dict[str, str]] = None,
+    check: bool = True,
+) -> int:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+    with _CHILD_PGIDS_LOCK:
+        _ACTIVE_CHILD_PGIDS.add(proc.pid)
+    try:
+        rc = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        _kill_pgid(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    finally:
+        with _CHILD_PGIDS_LOCK:
+            _ACTIVE_CHILD_PGIDS.discard(proc.pid)
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+    return rc
 _RE_SSH_HOST = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 _RE_SSH_USER = re.compile(r"^[A-Za-z0-9._-]+$")
 _RE_SSH_BIND = re.compile(r"^[A-Za-z0-9._:\[\]*-]+$")
@@ -704,19 +780,108 @@ def locate_drive_file(pattern: str, required: bool = True) -> Optional[Path]:
     return None
 
 
+def _prepend_path_dir(bin_dir: Path) -> None:
+    if not bin_dir.is_dir():
+        return
+    cur = os.environ.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    target = str(bin_dir)
+    if target not in parts:
+        os.environ["PATH"] = target + (os.pathsep + cur if cur else "")
+
+
+def _apt_binary_name(pkg: str) -> str:
+    return _APT_BIN_MAP.get(pkg, pkg)
+
+
+def _try_install_ninja_wheel() -> bool:
+    """Fast-path ninja installation via PyPI wheel (~1-2s) to bypass slow/hung apt mirrors."""
+    venv_bin = Path("/opt/envs/basalt/bin")
+    _prepend_path_dir(venv_bin)
+    if shutil.which("ninja"):
+        return True
+
+    log("[boot_g4] installing ninja wheel (fast path, skipping apt-get)...")
+    uv_bin = shutil.which("uv")
+    venv_dir = Path("/opt/envs/basalt")
+    venv_py = venv_dir / "bin" / "python"
+    try:
+        if uv_bin:
+            if not venv_py.is_file():
+                _run_timed_pg([uv_bin, "venv", str(venv_dir)], timeout_sec=60, check=False)
+            if venv_py.is_file():
+                _run_timed_pg(
+                    [uv_bin, "pip", "install", "--python", str(venv_py), "ninja"],
+                    timeout_sec=90,
+                    check=True,
+                )
+            else:
+                _run_timed_pg(
+                    [uv_bin, "pip", "install", "--system", "--break-system-packages", "ninja"],
+                    timeout_sec=90,
+                    check=True,
+                )
+        else:
+            rc = _run_timed_pg(
+                [sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "ninja"],
+                timeout_sec=90,
+                check=False,
+            )
+            if rc != 0:
+                _run_timed_pg([sys.executable, "-m", "pip", "install", "-q", "ninja"], timeout_sec=90, check=True)
+        _prepend_path_dir(venv_bin)
+        if shutil.which("ninja"):
+            log(f"[boot_g4] ninja wheel ready: {shutil.which('ninja')}")
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"[boot_g4] WARNING: ninja wheel install failed ({exc}); falling back to apt-get")
+    return False
+
+
 def _ensure_apt_packages(packages: list[str]) -> bool:
     with _APT_LOCK:
-        missing = [p for p in packages if shutil.which(p if p != "ninja-build" else "ninja") is None]
+        _prepend_path_dir(Path("/opt/envs/basalt/bin"))
+        missing = [p for p in packages if shutil.which(_apt_binary_name(p)) is None]
         if not missing:
             return True
+        if "ninja-build" in missing and _try_install_ninja_wheel():
+            missing = [p for p in packages if shutil.which(_apt_binary_name(p)) is None]
+            if not missing:
+                return True
         log(f"[boot_g4] installing apt packages: {' '.join(missing)}")
+        apt_env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+        apt_opts = [
+            "-o", "Acquire::Retries=2",
+            "-o", "Acquire::http::Timeout=20",
+            "-o", "Acquire::https::Timeout=20",
+            "-o", "DPkg::Lock::Timeout=30",
+        ]
         try:
-            subprocess.check_call(["apt-get", "update", "-qq"])
-            subprocess.check_call(["apt-get", "install", "-y", "-qq", *missing])
-            return True
+            try:
+                _run_timed_pg(
+                    ["apt-get", "update", "-qq", *apt_opts],
+                    timeout_sec=90,
+                    env=apt_env,
+                    check=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log(f"[boot_g4] WARNING: apt-get update failed/timed out ({exc}); attempting install with cached lists")
+            _run_timed_pg(
+                [
+                    "apt-get", "install", "-y", "-qq", "--no-install-recommends",
+                    *apt_opts,
+                    "-o", "Dpkg::Options::=--force-confdef",
+                    "-o", "Dpkg::Options::=--force-confold",
+                    *missing,
+                ],
+                timeout_sec=180,
+                env=apt_env,
+                check=True,
+            )
+            return all(shutil.which(_apt_binary_name(p)) is not None for p in packages)
         except Exception as exc:  # noqa: BLE001
             log(f"[boot_g4] WARNING: apt install failed ({exc})")
-            return False
+            return all(shutil.which(_apt_binary_name(p)) is not None for p in packages)
 
 
 def _find_basalt_bin_in_pkg(pkg_dir: Path) -> Optional[Path]:
@@ -771,9 +936,25 @@ def _atomic_write_targz_to_drive(src_dir: Path, archive_name: str) -> None:
     local_tmp.unlink(missing_ok=True)
 
 
+def _clear_mismatched_cmake_cache(build_dir: Path, generator: str) -> None:
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return
+    try:
+        text = cache.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return
+    m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.+)$", text, flags=re.MULTILINE)
+    if m and m.group(1).strip() != generator:
+        log(f"[boot_g4] clearing stale CMake cache ({m.group(1).strip()} -> {generator}) in {build_dir}")
+        cache.unlink(missing_ok=True)
+        shutil.rmtree(build_dir / "CMakeFiles", ignore_errors=True)
+
+
 def _build_basalt_from_source(pkg_dir: Path) -> Path:
-    if not _ensure_apt_packages(["git", "cmake", "ninja-build"]):
-        raise SystemExit("[boot_g4] git/cmake/ninja-build required to compile basalt main")
+    if not _ensure_apt_packages(["git", "cmake"]):
+        raise SystemExit("[boot_g4] git/cmake required to compile basalt main")
+    use_ninja = _ensure_apt_packages(["ninja-build"]) and shutil.which("ninja") is not None
 
     src_dir = WORK / "basalt-src"
     if (src_dir / ".git").is_dir():
@@ -801,17 +982,22 @@ def _build_basalt_from_source(pkg_dir: Path) -> Path:
     sha = subprocess.check_output(
         ["git", "-C", str(src_dir), "rev-parse", "--short", "HEAD"], text=True
     ).strip()
-    log(f"[boot_g4] building Basalt main@{sha} (qwen4exp, sm_120)...")
+    gen_name = "Ninja" if use_ninja else "Unix Makefiles"
+    _clear_mismatched_cmake_cache(src_dir / "build", gen_name)
+    log(f"[boot_g4] building Basalt main@{sha} (qwen4exp, sm_120, gen={'Ninja' if use_ninja else 'Makefiles'})...")
     t0 = time.time()
-    subprocess.check_call(
-        [
-            "cmake", "-S", str(src_dir), "-B", str(src_dir / "build"), "-G", "Ninja",
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DBASALT_MODELS=qwen4exp",
-            "-DCMAKE_CUDA_ARCHITECTURES=120",
-        ]
-    )
-    subprocess.check_call(["cmake", "--build", str(src_dir / "build")])
+    cmake_cfg = [
+        "cmake", "-S", str(src_dir), "-B", str(src_dir / "build"),
+        "-G", gen_name,
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DBASALT_MODELS=qwen4exp",
+        "-DCMAKE_CUDA_ARCHITECTURES=120",
+    ]
+    subprocess.check_call(cmake_cfg, stdin=subprocess.DEVNULL)
+    build_cmd = ["cmake", "--build", str(src_dir / "build")]
+    if not use_ninja:
+        build_cmd.append("--parallel")
+    subprocess.check_call(build_cmd, stdin=subprocess.DEVNULL)
     log(f"[boot_g4] Basalt build finished in {time.time() - t0:.1f}s")
 
     if pkg_dir.exists():
@@ -960,8 +1146,9 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
                     commit_marker.write_text("drive-cached\n", encoding="utf-8")
                 return llama_bin, llama_bin_dir
 
-    if not _ensure_apt_packages(["git", "cmake", "ninja-build"]):
-        raise SystemExit("[boot_g4] git/cmake/ninja-build required to compile llama-server")
+    if not _ensure_apt_packages(["git", "cmake"]):
+        raise SystemExit("[boot_g4] git/cmake required to compile llama-server")
+    use_ninja = _ensure_apt_packages(["ninja-build"]) and shutil.which("ninja") is not None
 
     src_dir = WORK / "llama.cpp-src"
     if (src_dir / ".git").is_dir():
@@ -977,11 +1164,14 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
     sha = subprocess.check_output(
         ["git", "-C", str(src_dir), "rev-parse", "--short", "HEAD"], text=True
     ).strip()
-    log(f"[boot_g4] building llama-server@{sha} (CUDA sm_120)...")
+    gen_name = "Ninja" if use_ninja else "Unix Makefiles"
+    _clear_mismatched_cmake_cache(src_dir / "build", gen_name)
+    log(f"[boot_g4] building llama-server@{sha} (CUDA sm_120, gen={'Ninja' if use_ninja else 'Makefiles'})...")
     t0 = time.time()
     subprocess.check_call(
         [
-            "cmake", "-S", str(src_dir), "-B", str(src_dir / "build"), "-G", "Ninja",
+            "cmake", "-S", str(src_dir), "-B", str(src_dir / "build"),
+            "-G", gen_name,
             "-DCMAKE_BUILD_TYPE=Release",
             "-DGGML_CUDA=ON",
             "-DCMAKE_CUDA_ARCHITECTURES=120",
@@ -989,9 +1179,13 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
             "-DLLAMA_BUILD_EXAMPLES=OFF",
             "-DLLAMA_BUILD_TOOLS=ON",
             "-DLLAMA_CURL=OFF",
-        ]
+        ],
+        stdin=subprocess.DEVNULL,
     )
-    subprocess.check_call(["cmake", "--build", str(src_dir / "build"), "--target", "llama-server"])
+    llama_build_cmd = ["cmake", "--build", str(src_dir / "build"), "--target", "llama-server"]
+    if not use_ninja:
+        llama_build_cmd.append("--parallel")
+    subprocess.check_call(llama_build_cmd, stdin=subprocess.DEVNULL)
     log(f"[boot_g4] llama-server build finished in {time.time() - t0:.1f}s")
 
     src_bin_dir = src_dir / "build" / "bin"
@@ -1104,13 +1298,56 @@ def _hf_expected_size(repo: str, filename: str, token: str = "") -> Optional[int
         return None
 
 
+def _resolve_script_python(cli_path: Path) -> Optional[str]:
+    """Resolve the actual Python interpreter backing a CLI wrapper script (handles #!/usr/bin/env python3)."""
+    try:
+        with open(cli_path, "rb") as fh:
+            first_line = fh.readline(512)
+        if first_line.startswith(b"#!"):
+            toks = shlex.split(first_line[2:].decode("utf-8", errors="ignore").strip())
+            if toks:
+                if Path(toks[0]).name == "env":
+                    idx = 1
+                    while idx < len(toks) and toks[idx].startswith("-"):
+                        idx += 1
+                    if idx < len(toks):
+                        found = shutil.which(toks[idx])
+                        if found and Path(found).is_file():
+                            return found
+                elif Path(toks[0]).is_file():
+                    return toks[0]
+    except OSError:
+        pass
+    for sib in ("python", "python3"):
+        cand = cli_path.parent / sib
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _python_has_hf_xet(py_bin: str) -> bool:
+    if not py_bin or not Path(py_bin).is_file():
+        return False
+    try:
+        rc = subprocess.call(
+            [py_bin, "-c", "import huggingface_hub, hf_xet"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        return rc == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _ensure_hf_tooling() -> tuple[Optional[str], str]:
-    """Return (hf_cli_path_or_None, python_with_huggingface_hub)."""
+    """Return (hf_cli_path_or_None, python_with_huggingface_hub_and_hf_xet)."""
     with _HF_TOOL_LOCK:
         for cand in ("/opt/envs/basalt/bin/hf", "/opt/envs/vllm-qwen4/bin/hf", shutil.which("hf") or ""):
             if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-                py_cand = str(Path(cand).parent / "python")
-                if Path(py_cand).is_file():
+                py_cand = _resolve_script_python(Path(cand))
+                if py_cand and _python_has_hf_xet(py_cand):
                     return cand, py_cand
 
         for py_cand in (
@@ -1119,14 +1356,7 @@ def _ensure_hf_tooling() -> tuple[Optional[str], str]:
             "/opt/envs/vllm-qwen4/bin/python",
             sys.executable,
         ):
-            if not py_cand or not Path(py_cand).is_file():
-                continue
-            rc = subprocess.call(
-                [py_cand, "-c", "import huggingface_hub, hf_xet"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if rc == 0:
+            if _python_has_hf_xet(py_cand):
                 hf_sib = Path(py_cand).parent / "hf"
                 return (str(hf_sib) if hf_sib.is_file() else None), py_cand
 
@@ -1136,20 +1366,102 @@ def _ensure_hf_tooling() -> tuple[Optional[str], str]:
         log("[boot_g4] installing huggingface_hub[hf_xet] into /opt/envs/basalt")
         if uv_bin:
             if not venv_py.is_file():
-                subprocess.run([uv_bin, "venv", str(venv_dir), "--python", "3.12"], check=False)
+                _run_timed_pg([uv_bin, "venv", str(venv_dir), "--python", "3.12"], timeout_sec=60, check=False)
                 if not venv_py.is_file():
-                    subprocess.check_call([uv_bin, "venv", str(venv_dir)])
-            subprocess.check_call(
-                [uv_bin, "pip", "install", "--python", str(venv_py), "huggingface_hub[hf_xet]"]
+                    _run_timed_pg([uv_bin, "venv", str(venv_dir)], timeout_sec=60, check=True)
+            _run_timed_pg(
+                [uv_bin, "pip", "install", "--python", str(venv_py), "huggingface_hub[hf_xet]"],
+                timeout_sec=180,
+                check=True,
             )
         else:
             if not venv_py.is_file():
-                subprocess.check_call([sys.executable, "-m", "venv", str(venv_dir)])
-            subprocess.check_call(
-                [str(venv_py), "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]"]
+                _run_timed_pg([sys.executable, "-m", "venv", str(venv_dir)], timeout_sec=60, check=True)
+            _run_timed_pg(
+                [str(venv_py), "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]"],
+                timeout_sec=180,
+                check=True,
             )
         hf_sib = venv_dir / "bin" / "hf"
         return (str(hf_sib) if hf_sib.is_file() else None), str(venv_py)
+
+
+def _file_written_bytes(path: Path) -> int:
+    """Return actual allocated disk bytes for sparse pre-allocated files (e.g. hf_xet .incomplete)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    blocks = getattr(st, "st_blocks", 0)
+    if blocks > 0:
+        return min(st.st_size, blocks * 512)
+    return st.st_size
+
+
+def _sum_dir_bytes(root: Path) -> int:
+    total = 0
+    if not root.is_dir():
+        return 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fname in filenames:
+            total += _file_written_bytes(Path(dirpath) / fname)
+    return total
+
+
+def _measure_hf_progress_bytes(target_root: Path, dst: Path, extra_cache_dirs: list[Path]) -> tuple[int, int]:
+    """Return (file_bytes_for_display, total_disk_activity_bytes) for an active HF download."""
+    file_bytes = _file_written_bytes(dst) if dst.is_file() else 0
+    dl_cache = target_root / ".cache" / "huggingface" / "download"
+    all_incomplete_bytes = 0
+    matched_incomplete_bytes = 0
+    if dl_cache.is_dir():
+        for p in dl_cache.rglob("*.incomplete"):
+            sz = _file_written_bytes(p)
+            if sz <= 0:
+                continue
+            all_incomplete_bytes += sz
+            if dst.name in p.name or dst.stem in p.name:
+                matched_incomplete_bytes += sz
+    if file_bytes == 0:
+        file_bytes = matched_incomplete_bytes if matched_incomplete_bytes > 0 else all_incomplete_bytes
+    activity_bytes = file_bytes + all_incomplete_bytes
+    for cdir in extra_cache_dirs:
+        activity_bytes += _sum_dir_bytes(cdir)
+    return file_bytes, activity_bytes
+
+
+def _read_proc_tree_write_bytes(root_pid: int) -> int:
+    """Sum Linux storage write_bytes (never rchar/wchar) across root_pid and all descendants."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return 0
+    seen: set[int] = set()
+    queue = [root_pid]
+    total = 0
+    while queue:
+        pid = queue.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        io_file = proc_root / str(pid) / "io"
+        try:
+            for line in io_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("write_bytes:"):
+                    total += int(line.split(":", 1)[1].strip())
+                    break
+        except (OSError, ValueError):
+            pass
+        task_dir = proc_root / str(pid) / "task"
+        try:
+            for child_file in task_dir.glob("*/children"):
+                for tok in child_file.read_text(encoding="utf-8", errors="ignore").split():
+                    if tok.isdigit():
+                        cpid = int(tok)
+                        if cpid not in seen:
+                            queue.append(cpid)
+        except OSError:
+            pass
+    return total
 
 
 def _has_incomplete_hf_downloads(work_dir: Path) -> bool:
@@ -1283,21 +1595,42 @@ def _download_from_hf(
     dl_env = os.environ.copy()
     # Cap hf_xet chunk cache to 2 GiB so large model pulls never double-fill 180 GB NVMe.
     dl_env.setdefault("HF_XET_CHUNK_CACHE_SIZE_BYTES", "2147483648")
+    dl_env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    dl_env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+    dl_env.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
     if hf_token:
         dl_env["HF_TOKEN"] = hf_token
 
+    xet_dirs = [
+        Path(dl_env["HF_XET_CACHE"]) if dl_env.get("HF_XET_CACHE") else (Path.home() / ".cache" / "huggingface" / "xet"),
+        target_root / ".cache" / "huggingface" / "xet",
+    ]
+    if dl_env.get("HF_HOME"):
+        xet_dirs.append(Path(dl_env["HF_HOME"]) / "xet")
     size_hint = f"{expected_size / (1024**3):.2f} GiB" if expected_size else "unknown size"
     log(f"[boot_g4] downloading {repo}/{effective_name} ({size_hint}) via HuggingFace hf_xet...")
     t0 = time.time()
+    stalled = False
+    stalled_before = False
+    last_rc = 1
+
     try:
-        if hf_cli:
-            subprocess.check_call(
-                [hf_cli, "download", repo, effective_name, "--local-dir", str(target_root)],
-                env=dl_env,
-            )
-        else:
-            subprocess.check_call(
-                [
+        for attempt in range(1, HF_DOWNLOAD_RETRIES + 1):
+            attempt_env = dl_env.copy()
+            if stalled_before and attempt == HF_DOWNLOAD_RETRIES:
+                attempt_env["HF_HUB_DISABLE_XET"] = "1"
+                attempt_env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+                log(
+                    f"[boot_g4] retrying {dst.name} (attempt {attempt}/{HF_DOWNLOAD_RETRIES}) "
+                    "with standard HTTPS range-resume fallback (HF_HUB_DISABLE_XET=1)"
+                )
+            elif attempt > 1:
+                log(f"[boot_g4] retrying {dst.name} (attempt {attempt}/{HF_DOWNLOAD_RETRIES})...")
+
+            if hf_cli:
+                cmd = [hf_cli, "download", repo, effective_name, "--local-dir", str(target_root)]
+            else:
+                cmd = [
                     hf_py,
                     "-c",
                     (
@@ -1306,23 +1639,104 @@ def _download_from_hf(
                         "filename=os.environ['_HF_FILE'], local_dir=os.environ['_HF_DIR']); "
                         "print('downloaded:', p)"
                     ),
-                ],
-                env={**dl_env, "_HF_REPO": repo, "_HF_FILE": effective_name, "_HF_DIR": str(target_root)},
+                ]
+                attempt_env.update({"_HF_REPO": repo, "_HF_FILE": effective_name, "_HF_DIR": str(target_root)})
+
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                env=attempt_env,
+                start_new_session=True,
             )
-    except subprocess.CalledProcessError as exc:
-        if "ltx-2.5" in repo.lower() or "lightricks/" in repo.lower():
-            hint = (
-                "HF_TOKEN is not set"
-                if not hf_token
-                else "check HF_TOKEN permissions and accept the repo license on HuggingFace"
-            )
+            with _CHILD_PGIDS_LOCK:
+                _ACTIVE_CHILD_PGIDS.add(proc.pid)
+
+            stalled = False
+            now_m = time.monotonic()
+            attempt_start_m = now_m
+            last_hb_m = now_m
+            last_progress_m = now_m
+            init_file_b, last_act_b = _measure_hf_progress_bytes(target_root, dst, xet_dirs)
+            last_hb_file_b = init_file_b
+            last_io_w = _read_proc_tree_write_bytes(proc.pid)
+
+            try:
+                while proc.poll() is None:
+                    time.sleep(5)
+                    if proc.poll() is not None:
+                        break
+                    now_m = time.monotonic()
+                    cur_file_b, cur_act_b = _measure_hf_progress_bytes(target_root, dst, xet_dirs)
+                    cur_io_w = _read_proc_tree_write_bytes(proc.pid)
+
+                    if (
+                        cur_act_b - last_act_b >= HF_DOWNLOAD_MIN_DELTA_BYTES
+                        or cur_io_w - last_io_w >= HF_DOWNLOAD_MIN_DELTA_BYTES
+                    ):
+                        last_act_b = max(last_act_b, cur_act_b)
+                        last_io_w = max(last_io_w, cur_io_w)
+                        last_progress_m = now_m
+
+                    if now_m - last_hb_m >= HF_DOWNLOAD_PROGRESS_SEC:
+                        dt_hb = max(now_m - last_hb_m, 1e-6)
+                        delta_file = max(cur_file_b - last_hb_file_b, 0)
+                        speed_mibs = (delta_file / (1024 * 1024)) / dt_hb
+                        cur_gib = cur_file_b / (1024**3)
+                        if expected_size:
+                            tot_gib = expected_size / (1024**3)
+                            log(
+                                f"[boot_g4] downloading {dst.name}: "
+                                f"{cur_gib:.1f}/{tot_gib:.1f} GiB ({speed_mibs:.1f} MiB/s)"
+                            )
+                        else:
+                            log(
+                                f"[boot_g4] downloading {dst.name}: "
+                                f"{cur_gib:.1f} GiB ({speed_mibs:.1f} MiB/s)"
+                            )
+                        last_hb_m = now_m
+                        last_hb_file_b = cur_file_b
+
+                    if now_m - last_progress_m >= HF_DOWNLOAD_STALL_SEC:
+                        stalled = True
+                        stalled_before = True
+                        idle_sec = int(now_m - last_progress_m)
+                        elapsed_sec = int(now_m - attempt_start_m)
+                        log(
+                            f"[boot_g4] WARNING: download stalled for {idle_sec}s "
+                            f"(elapsed={elapsed_sec}s, file={cur_file_b / (1024**3):.2f} GiB) "
+                            f"on {dst.name}; terminating stalled transfer"
+                        )
+                        _kill_pgid(proc.pid)
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        break
+                last_rc = proc.returncode if proc.returncode is not None else 1
+            finally:
+                with _CHILD_PGIDS_LOCK:
+                    _ACTIVE_CHILD_PGIDS.discard(proc.pid)
+
+            if not stalled and last_rc == 0:
+                break
+            if attempt < HF_DOWNLOAD_RETRIES:
+                time.sleep(min(5 * attempt, 15))
+
+        if last_rc != 0 or stalled:
+            if "ltx-2.5" in repo.lower() or "lightricks/" in repo.lower():
+                hint = (
+                    "HF_TOKEN is not set"
+                    if not hf_token
+                    else "check HF_TOKEN permissions and accept the repo license on HuggingFace"
+                )
+                raise SystemExit(
+                    f"[boot_g4] FATAL: failed to download gated model {repo}/{effective_name} "
+                    f"(exit={last_rc}; {hint}). You can also switch COMFYUI_PACKS=krea2 for image-only."
+                )
+            reason = f"stalled after {HF_DOWNLOAD_RETRIES} attempts" if stalled else f"exit={last_rc}"
             raise SystemExit(
-                f"[boot_g4] FATAL: failed to download gated model {repo}/{effective_name} "
-                f"(exit={exc.returncode}; {hint}). You can also switch COMFYUI_PACKS=krea2 for image-only."
-            ) from exc
-        raise SystemExit(
-            f"[boot_g4] FATAL: HuggingFace download failed for {repo}/{effective_name} (exit={exc.returncode})"
-        ) from exc
+                f"[boot_g4] FATAL: HuggingFace download failed for {repo}/{effective_name} ({reason})"
+            )
     finally:
         if clear_cache_after:
             _cleanup_hf_caches(target_root)
@@ -3221,6 +3635,31 @@ def run_dry_run() -> int:
         assert BOOT_NONCE in ready_text
         assert f'"tunnel_mode": "{mode}"' in ready_text
         assert f'"kv_dtype": "{KV_DTYPE}"' in ready_text
+        assert _apt_binary_name("ninja-build") == "ninja"
+        assert _apt_binary_name("openssh-client") == "ssh"
+        sh_env = work_dir / "fake_hf_env"
+        sh_env.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+        sh_env.chmod(0o755)
+        resolved_env_py = _resolve_script_python(sh_env)
+        assert resolved_env_py is not None and Path(resolved_env_py).is_file(), (
+            f"failed to resolve #!/usr/bin/env python3: {resolved_env_py!r}"
+        )
+        sh_dir = work_dir / "fake_hf_direct"
+        sh_dir.write_text(f"#!{sys.executable}\nprint('ok')\n", encoding="utf-8")
+        assert _resolve_script_python(sh_dir) == sys.executable
+        dl_test_root = work_dir / "hf_prog"
+        dl_inc = dl_test_root / ".cache" / "huggingface" / "download"
+        dl_inc.mkdir(parents=True, exist_ok=True)
+        (dl_inc / "model.basalt.etag123.incomplete").write_bytes(b"x" * 4096)
+        fb, ab = _measure_hf_progress_bytes(dl_test_root, dl_test_root / "model.basalt", [])
+        assert fb == 4096 and ab >= 4096, f"unexpected progress measurement: fb={fb} ab={ab}"
+        # Verify timed process-group killer cleanly reaps hung children on timeout.
+        try:
+            _run_timed_pg([sys.executable, "-c", "import time; time.sleep(10)"], timeout_sec=0.3, check=True)
+            raise AssertionError("expected TimeoutExpired")
+        except subprocess.TimeoutExpired:
+            pass
+        assert not _ACTIVE_CHILD_PGIDS, f"leaked tracked child pgids: {_ACTIVE_CHILD_PGIDS}"
         assert cfg_obj["server"]["port"] == basalt_listen_port(), (
             f"unexpected basalt port: {cfg_obj['server']['port']}"
         )
@@ -3349,6 +3788,14 @@ def main() -> int:
     mode = validate_tunnel_mode(TUNNEL_MODE)
     ssh_cfg = resolve_ssh_config(dry_run=False) if "ssh" in tunnel_kinds(mode) else None
     endpoint_url = resolve_endpoint_url(mode, ssh_cfg)
+
+    def _handle_term(signum: int, _frame: object) -> None:
+        log(f"[boot_g4] received signal {signum}; terminating active child process groups...")
+        _cleanup_active_children(from_signal=True)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGINT, _handle_term)
 
     log(
         f"[boot_g4] starting (model_source={MODEL_SOURCE} tunnel_mode={mode} "

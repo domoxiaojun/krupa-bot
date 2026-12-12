@@ -527,6 +527,21 @@ func TestTimelineStagesAndFallback(t *testing.T) {
 	if got := Timeline([]string{"[boot_g4] downloading Chroma1-HD.safetensors"}); !strings.Contains(got, "拉取模型权重") {
 		t.Fatalf("expected downloading stage, got %q", got)
 	}
+	if got := Timeline([]string{"[boot_g4] downloading Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt: 14.2/41.6 GiB (185.0 MiB/s)"}); got != "拉取权重 · 14.2/41.6 GiB (185.0 MiB/s)" {
+		t.Fatalf("expected live download progress in Timeline, got %q", got)
+	}
+	if got := Timeline([]string{"[boot_g4] downloading jesdga/Qwen4-35B-A3B-Basalt/Qwen4-35B-A3B-NVFP4.basalt (32.02 GiB) via HuggingFace hf_xet..."}); got != "拉取权重 · 32.02 GiB (连接中)" {
+		t.Fatalf("expected initial download size in Timeline, got %q", got)
+	}
+	if got := Timeline([]string{"[boot_g4] installing ninja wheel (fast path, skipping apt-get)..."}); got != "安装 Ninja 编译工具" {
+		t.Fatalf("expected ninja wheel stage, got %q", got)
+	}
+	if got := Timeline([]string{"[boot_g4] WARNING: download stalled for 300s on model.basalt"}); got != "下载卡顿，正在自动重试" {
+		t.Fatalf("expected stalled retry stage, got %q", got)
+	}
+	if got := Timeline([]string{"superseding stale boot_g4.py pid=825"}); got != "清理残留启动进程" {
+		t.Fatalf("expected supersede stage, got %q", got)
+	}
 	if got := Timeline([]string{"custom diagnostic output line"}); got != "custom diagnostic output line" {
 		t.Fatalf("expected raw last-line fallback instead of opaque placeholder, got %q", got)
 	}

@@ -689,8 +689,13 @@ fi
 noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
 
 log "configuring remote permissions, launcher, and starting boot_g4.py"
-noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 60 <<'PY'
+BOOT_SUPERSEDE_VAL="${BOOT_SUPERSEDE:-${COLAB_MANAGED_INSTANCE:-0}}"
+{
+  printf 'SUPERSEDE = %s\n' "$([[ "$BOOT_SUPERSEDE_VAL" == "1" ]] && echo True || echo False)"
+  cat <<'PY'
 import fcntl
+import os
+import signal
 import subprocess
 import textwrap
 import time
@@ -724,7 +729,92 @@ exec python3 -u /content/colab-g4-basalt/boot_g4.py \
 '''), encoding='utf-8')
 launcher.chmod(0o755)
 
+def _collect_descendants(root_pid):
+    seen, queue, order = set(), [root_pid], []
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen or pid <= 1:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        tdir = Path(f'/proc/{pid}/task')
+        if tdir.is_dir():
+            for cf in tdir.glob('*/children'):
+                try:
+                    for tok in cf.read_text(errors='ignore').split():
+                        if tok.isdigit() and int(tok) not in seen:
+                            queue.append(int(tok))
+                except OSError:
+                    pass
+    return order
+
+def _try_supersede_boot_lock(lock_path, log_path):
+    pids = []
+    for p in (lock_path, Path('/content/colab-g4-basalt/logs/boot_g4.pid')):
+        try:
+            raw = p.read_text(encoding='utf-8').strip()
+            if raw.isdigit() and int(raw) not in pids:
+                pids.append(int(raw))
+        except OSError:
+            pass
+    log_age = (time.time() - log_path.stat().st_mtime) if log_path.is_file() else 999999
+    if not SUPERSEDE and log_age < 600:
+        return False
+    killed_any = False
+    for pid in pids:
+        try:
+            cmdline = Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', errors='ignore')
+        except OSError:
+            continue
+        if 'boot_g4.py' not in cmdline:
+            continue
+        tree = _collect_descendants(pid)
+        pgids = set()
+        for tpid in tree:
+            try:
+                pgids.add(os.getpgid(tpid))
+            except OSError:
+                pass
+        print(f'superseding stale boot_g4.py pid={pid} (tree={len(tree)}, log_idle={int(log_age)}s)')
+        # Signal parent before descendants so retry loops cannot spawn fresh sessions mid-teardown.
+        for tpid in tree:
+            try:
+                os.kill(tpid, signal.SIGTERM)
+            except OSError:
+                pass
+        for pg in pgids:
+            try:
+                os.killpg(pg, signal.SIGTERM)
+            except OSError:
+                pass
+        killed_any = True
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if not any(Path(f'/proc/{tpid}').exists() for tpid in tree):
+                break
+            time.sleep(0.2)
+        tree2 = _collect_descendants(pid)
+        for tpid in tree2:
+            if tpid not in tree:
+                tree.append(tpid)
+                try:
+                    pgids.add(os.getpgid(tpid))
+                except OSError:
+                    pass
+        for tpid in tree:
+            try:
+                os.kill(tpid, signal.SIGKILL)
+            except OSError:
+                pass
+        for pg in pgids:
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except OSError:
+                pass
+    return killed_any
+
 lock_path = Path('/content/work/.boot_g4.lock')
+log_path = Path('/content/colab-g4-basalt/logs/boot_g4.log')
 lock_path.parent.mkdir(parents=True, exist_ok=True)
 lf = open(lock_path, 'a+', encoding='utf-8')
 try:
@@ -732,11 +822,26 @@ try:
     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     lf.close()
 except BlockingIOError:
-    lf.close()
-    print('BOOT_ALREADY_RUNNING (lock held)')
-    raise SystemExit(75)
+    if _try_supersede_boot_lock(lock_path, log_path):
+        acquired = False
+        for _ in range(25):
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                acquired = True
+                break
+            except BlockingIOError:
+                time.sleep(0.2)
+        lf.close()
+        if not acquired:
+            print('BOOT_ALREADY_RUNNING (lock still held after supersede)')
+            raise SystemExit(75)
+    else:
+        lf.close()
+        print('BOOT_ALREADY_RUNNING (lock held)')
+        raise SystemExit(75)
 
-log = Path('/content/colab-g4-basalt/logs/boot_g4.log')
+log = log_path
 log.parent.mkdir(parents=True, exist_ok=True)
 log.write_text('', encoding='utf-8')
 with open(log, 'ab', buffering=0) as log_fh:
@@ -750,6 +855,7 @@ Path('/content/colab-g4-basalt/logs/boot_g4.pid').write_text(str(proc.pid), enco
 time.sleep(1)
 print('boot pid', proc.pid, 'alive', proc.poll() is None)
 PY
+} | noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 60
 
 log "phase 1: waiting for remote .boot_ready (nonce=${BOOT_NONCE})..."
 BOOT_OK=0

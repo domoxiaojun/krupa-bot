@@ -396,7 +396,100 @@ cmd_restart_basalt() {
   {
     python3 -B -c 'import json, sys; print(f"extra_args = {json.dumps(sys.argv[1:])}")' "${extra_args[@]}"
     cat <<'PY'
-import shlex, subprocess, sys
+import fcntl, os, shlex, signal, subprocess, sys, time
+from pathlib import Path
+
+def _collect_descendants(root_pid):
+    seen, queue, order = set(), [root_pid], []
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen or pid <= 1:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        tdir = Path(f"/proc/{pid}/task")
+        if tdir.is_dir():
+            for cf in tdir.glob("*/children"):
+                try:
+                    for tok in cf.read_text(errors="ignore").split():
+                        if tok.isdigit() and int(tok) not in seen:
+                            queue.append(int(tok))
+                except OSError:
+                    pass
+    return order
+
+lock_path = Path("/content/work/.boot_g4.lock")
+if lock_path.exists():
+    lf = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except BlockingIOError:
+        pids = []
+        for p in (lock_path, Path("/content/colab-g4-basalt/logs/boot_g4.pid")):
+            try:
+                raw = p.read_text(encoding="utf-8").strip()
+                if raw.isdigit() and int(raw) not in pids:
+                    pids.append(int(raw))
+            except OSError:
+                pass
+        for pid in pids:
+            try:
+                cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "boot_g4.py" not in cmdline:
+                continue
+            tree = _collect_descendants(pid)
+            pgids = set()
+            for tpid in tree:
+                try:
+                    pgids.add(os.getpgid(tpid))
+                except OSError:
+                    pass
+            print(f"[ctl_g4] superseding stale boot_g4.py pid={pid} (tree={len(tree)})", flush=True)
+            for tpid in tree:
+                try:
+                    os.kill(tpid, signal.SIGTERM)
+                except OSError:
+                    pass
+            for pg in pgids:
+                try:
+                    os.killpg(pg, signal.SIGTERM)
+                except OSError:
+                    pass
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if not any(Path(f"/proc/{tpid}").exists() for tpid in tree):
+                    break
+                time.sleep(0.2)
+            for tpid in _collect_descendants(pid):
+                if tpid not in tree:
+                    tree.append(tpid)
+                    try:
+                        pgids.add(os.getpgid(tpid))
+                    except OSError:
+                        pass
+            for tpid in tree:
+                try:
+                    os.kill(tpid, signal.SIGKILL)
+                except OSError:
+                    pass
+            for pg in pgids:
+                try:
+                    os.killpg(pg, signal.SIGKILL)
+                except OSError:
+                    pass
+        for _ in range(25):
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                break
+            except BlockingIOError:
+                time.sleep(0.2)
+    finally:
+        lf.close()
+
 boot_args = " ".join(shlex.quote(a) for a in extra_args)
 cmd = (
     "mkdir -p /content/colab-g4-basalt/logs && chmod 600 /content/colab-g4-basalt/.env && "

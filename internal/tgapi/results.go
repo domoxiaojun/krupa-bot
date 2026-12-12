@@ -10,6 +10,8 @@ import (
 )
 
 var allocationRound = regexp.MustCompile(`G4 allocate attempt ([0-9]+(?:/[0-9]+)?)`)
+var downloadProgress = regexp.MustCompile(`downloading\s+([^\s:]+):\s*([0-9.]+(?:/[0-9.]+)?\s*GiB\s*\([^)]+\))`)
+var downloadStart = regexp.MustCompile(`downloading\s+[^/\s]+/([^\s]+)\s+\(([0-9.]+\s*GiB)\)`)
 var httpCheck = regexp.MustCompile(`^(OpenAI /v1/chat/completions|Anthropic /v1/messages|/v1/models|/v1/embeddings|/v1/rerank|/health): HTTP ([0-9]{3})`)
 var authCheck = regexp.MustCompile(`auth_gate: unauth=([0-9]{3}) wrong_key=([0-9]{3})`)
 
@@ -19,6 +21,12 @@ func operationStage(line string) string {
 	}
 	if m := allocationRound.FindStringSubmatch(line); m != nil {
 		return "申请 G4 · 第 " + m[1] + " 轮"
+	}
+	if m := downloadProgress.FindStringSubmatch(line); m != nil {
+		return "拉取权重 · " + m[2]
+	}
+	if m := downloadStart.FindStringSubmatch(line); m != nil {
+		return "拉取权重 · " + m[2] + " (连接中)"
 	}
 	for _, stage := range [][2]string{
 		{"[Scenario 1: prefix]", "测量冷、热缓存的首字延迟"},
@@ -35,11 +43,21 @@ func operationStage(line string) string {
 		{"preparing remote dirs", "准备实例工作目录"},
 		{"uploading boot_g4", "上传模型配置和启动程序"},
 		{"configuring remote permissions", "启动远端 boot_g4 部署"},
+		{"superseding stale boot_g4", "清理残留启动进程"},
 		{"phase 1: waiting for remote .boot_ready", "等待远端部署完成"},
 		{"phase 2: verifying endpoint", "验证公网服务入口"},
+		{"installing ninja wheel", "安装 Ninja 编译工具"},
+		{"installing apt packages", "安装系统依赖"},
+		{"installing huggingface_hub", "安装 HF 加速下载组件"},
 		{"installing ComfyUI", "安装 ComfyUI 环境"},
+		{"download stalled", "下载卡顿，正在自动重试"},
+		{"retrying ", "重试拉取模型权重"},
 		{"downloading", "拉取模型权重"},
 		{"staging", "准备模型权重"},
+		{"shallow-cloning ", "拉取组件源码"},
+		{"cloning ", "拉取引擎源码"},
+		{"building Basalt", "编译 Basalt 推理引擎"},
+		{"building llama-server", "编译 RAG 推理引擎"},
 		{"Building", "编译推理引擎"},
 		{"Linking", "链接推理引擎"},
 		{"starting basalt", "启动 Basalt 推理服务"},
