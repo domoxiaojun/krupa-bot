@@ -230,8 +230,12 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 }
 
 func (m *Manager) resolveModelDeployment(st config.BotStateData, eff config.EffectiveEnv) (preset config.ModelPreset, source, repo, fileName, alias string) {
+	presetID := st.ModelPreset
+	if migrated, ok := config.MigrateLegacyPresetID(presetID); ok {
+		presetID = migrated
+	}
 	var ok bool
-	preset, ok = config.LookupPreset(st.ModelPreset)
+	preset, ok = config.LookupPreset(presetID)
 	if !ok {
 		preset = config.BuiltinModelPresets[0]
 	}

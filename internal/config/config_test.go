@@ -365,14 +365,36 @@ func TestKVDtypeNormalizationStateAndEngineDefaults(t *testing.T) {
 }
 
 func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
+	if len(BuiltinModelPresets) != 4 {
+		t.Fatalf("expected symmetric 2x2 (4) presets, got %d", len(BuiltinModelPresets))
+	}
 	if _, ok := LookupPreset("unbound-nvfp4-q8ple"); !ok {
 		t.Fatal("missing unbound-nvfp4-q8ple preset")
 	}
-	if _, ok := LookupPreset("unbound-nvfp4"); !ok {
-		t.Fatal("missing unbound-nvfp4 preset")
+	if _, ok := LookupPreset("unbound-nvfp4"); ok {
+		t.Fatal("expected removed unbound-nvfp4 preset to be absent from LookupPreset")
+	}
+	if got, ok := MigrateLegacyPresetID("unbound-nvfp4"); !ok || got != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected MigrateLegacyPresetID(unbound-nvfp4)=(unbound-nvfp4-q8ple,true), got (%q,%v)", got, ok)
 	}
 	if _, ok := LookupPreset("official-nvfp4"); !ok {
 		t.Fatal("missing official-nvfp4 preset")
+	}
+	if !IsUnboundModel("unbound-nvfp4-q8ple", "", "") || !IsUnboundModel("", "Qwen4-35B-A3B-Unbound.basalt", "") {
+		t.Fatal("expected IsUnboundModel true for Unbound preset/file")
+	}
+	if IsUnboundModel("official-nvfp4", "Qwen4-35B-A3B-NVFP4.basalt", "jesdga/Qwen4-35B-A3B-Basalt") {
+		t.Fatal("expected IsUnboundModel false for official jesdga weights")
+	}
+	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "chroma", "illustrious", "wan22_hq", "wan22_fp8", "krea2,chroma"} {
+		if !ComfyUIPacksIsAdult(adultPack) {
+			t.Fatalf("expected ComfyUIPacksIsAdult(%q)=true", adultPack)
+		}
+	}
+	for _, officialPack := range []string{"all", "krea2", "ltx25", "none", ""} {
+		if ComfyUIPacksIsAdult(officialPack) {
+			t.Fatalf("expected ComfyUIPacksIsAdult(%q)=false", officialPack)
+		}
 	}
 	if got, ok := NormalizeKVDtype("NVFP4"); !ok || got != "nvfp4" {
 		t.Fatalf("expected NormalizeKVDtype(NVFP4)=nvfp4, got %q ok=%v", got, ok)
@@ -416,5 +438,18 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 	snap := st.Snapshot()
 	if snap.ModelPreset != "unbound-nvfp4-q8ple" || snap.KVDtype != "nvfp4" || snap.ComfyUIEnabled != "1" || snap.ComfyUIPacks != "ltx25" {
 		t.Fatalf("unexpected loaded Plan A state: %+v", snap)
+	}
+
+	// Legacy unbound-nvfp4 must migrate to unbound-nvfp4-q8ple (never fall back to official-mxfp8 and collide with ComfyUI).
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, "bot_state.json"), []byte(`{"model_preset":"unbound-nvfp4","kv_dtype":"nvfp4","comfyui_enabled":"1","comfyui_packs":"adult"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacySt, err := LoadState(legacyDir)
+	if err != nil {
+		t.Fatalf("LoadState legacy unbound-nvfp4: %v", err)
+	}
+	if got := legacySt.Snapshot().ModelPreset; got != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected legacy unbound-nvfp4 migrated to unbound-nvfp4-q8ple, got %q", got)
 	}
 }

@@ -823,9 +823,13 @@ func TestAccountFiltersAndInstanceOutputCapacity(t *testing.T) {
 		}
 	}
 	for _, window := range []int{0, 65536} {
+		homeText, _ := RenderHomeCard(colab.Snapshot{MaxContextTokens: window}, config.BotStateData{})
+		if !strings.Contains(homeText, "实例最高输出") || strings.Contains(homeText, "65536") != (window > 0) || strings.Contains(homeText, "2048") {
+			t.Fatal("incorrect engine capacity on home card", homeText)
+		}
 		text, kb := RenderModelsCard(colab.Snapshot{MaxContextTokens: window}, config.BotStateData{})
-		if !strings.Contains(text, "实例最高输出") || strings.Contains(text, "65536") != (window > 0) || strings.Contains(text, "2048") {
-			t.Fatal("incorrect engine capacity", text)
+		if strings.Contains(text, "65536") != (window > 0) || strings.Contains(text, "2048") {
+			t.Fatal("incorrect engine capacity on models card", text)
 		}
 		for _, row := range kb.InlineKeyboard {
 			for _, btn := range row {
@@ -1094,7 +1098,7 @@ func TestModelsCardRAGButtonsHomeAndLogs(t *testing.T) {
 	if tgapi.UTF16Len(body) > tgapi.MaxMessageUTF16 {
 		t.Fatalf("RenderModelsCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(body))
 	}
-	if !strings.Contains(body, "🟢 开启 (qwen3-embed + qwen3-rerank)") {
+	if !strings.Contains(body, "🟢 开启 · Q8_0 (qwen3-embed + qwen3-rerank)") {
 		t.Fatalf("expected active RAG status in RenderModelsCard, got %s", body)
 	}
 	var gotRAGSub bool
@@ -1203,7 +1207,7 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 	if tgapi.UTF16Len(body) > tgapi.MaxMessageUTF16 {
 		t.Fatalf("Plan A RenderModelsCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(body))
 	}
-	if !strings.Contains(body, "🟢 开启 (all · 同域复用 / &amp; /ws)") {
+	if !strings.Contains(body, "🟢 开启 · 官方全套 (Krea2+LTX-2.5音视频)") {
 		t.Fatalf("expected active ComfyUI line in RenderModelsCard, got %s", body)
 	}
 	if !strings.Contains(body, "自定义组合") {
@@ -1212,6 +1216,7 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 	wantL3CBs := map[string]bool{
 		"combo:plan_b_adult": false,
 		"combo:plan_a":       false,
+		"combo:pure_unbound": false,
 		"combo:pure_mxfp8":   false,
 		"tab:models:llm":     false,
 		"tab:models:comfy":   false,
@@ -1265,7 +1270,7 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 	}
 
 	homeBody, _ := RenderHomeCard(snap, st)
-	if !strings.Contains(homeBody, "ComfyUI: 🟢 <code>all</code>") {
+	if !strings.Contains(homeBody, "ComfyUI: 🟢 <code>官方全套 (Krea2+LTX-2.5音视频)</code>") {
 		t.Fatalf("expected ComfyUI online status in RenderHomeCard, got %s", homeBody)
 	}
 	manageBody, _ := renderManageCard(snap, "qwen4", st)

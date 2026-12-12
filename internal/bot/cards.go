@@ -522,17 +522,7 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 		}
 		accLine += fmt.Sprintf(" · 会话 <code>%s</code>", tgapi.Escape(st.SessionName))
 
-		modelLabel := snap.Preset.Alias
-		if modelLabel == "" {
-			modelLabel = "qwen4"
-		}
-		presetLabel := snap.Preset.Label
-		if presetLabel == "" {
-			presetLabel = st.ModelPreset
-		}
-		if len(snap.Models) > 0 && snap.ModelsOK {
-			modelLabel = strings.Join(snap.Models, ", ")
-		}
+		_, presetLabel, _, _ := resolvedModelDetail(snap, st)
 		tunnelTag := snap.Env.TunnelMode
 		if tunnelTag == "" {
 			tunnelTag = "cf"
@@ -542,7 +532,7 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 			endpoint = it.Config.EffectiveDeployment().PublicURL
 		}
 		_, comboLabel := detectActiveCombo(snap, st)
-		modelLine := fmt.Sprintf("方案: <code>%s</code> · 权重 <code>%s</code>\n入口: <code>%s</code> (<code>%s</code>)",
+		modelLine := fmt.Sprintf("方案: <code>%s</code> · <code>%s</code>\n入口: <code>%s</code> (<code>%s</code>)",
 			tgapi.Escape(comboLabel), tgapi.Escape(presetLabel), tgapi.Escape(endpoint), tgapi.Escape(tunnelTag))
 
 		dutyTag := "关"
@@ -1003,19 +993,19 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 		}
 	}
 	alias := displayModelAlias(snap)
-	modelLabel := snap.Preset.Label
-	if modelLabel == "" {
-		modelLabel = st.ModelPreset
-	}
+	_, _, modelDesc, _ := resolvedModelDetail(snap, st)
 	_, activeComboLabel := detectActiveCombo(snap, st)
 	svcLines := []string{
 		"<b>📡 服务与当前方案</b>",
-		fmt.Sprintf("当前方案: <code>%s</code> · 模型 <code>%s</code>", tgapi.Escape(activeComboLabel), tgapi.Escape(alias)),
-		fmt.Sprintf("权重与KV: <code>%s</code> · <code>%s KV</code>", tgapi.Escape(modelLabel), tgapi.Escape(activeKVDtype(snap, st))),
+		fmt.Sprintf("当前方案: <b>%s</b> · 别名 <code>%s</code>", tgapi.Escape(activeComboLabel), tgapi.Escape(alias)),
+		fmt.Sprintf("对话模型: <code>%s</code> · <code>%s KV</code>", tgapi.Escape(modelDesc), tgapi.Escape(activeKVDtype(snap, st))),
 		ragSummaryLine(snap, st),
 	}
 	if comfyLine := comfySummaryLine(snap, st); comfyLine != "" {
 		svcLines = append(svcLines, comfyLine)
+	}
+	if statusTxt, hasDrift := configApplyStatus(snap, st); hasDrift {
+		svcLines = append(svcLines, "配置状态: "+tgapi.Escape(statusTxt))
 	}
 	svcLines = append(svcLines,
 		fmt.Sprintf("入口: <code>%s</code> (<code>%s</code>)", tgapi.Escape(snap.PublicURL), tgapi.Escape(tunnelMode)),
@@ -1024,9 +1014,6 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 	)
 	if ssh := snap.SSHRoute; ssh != nil {
 		svcLines = append(svcLines, "SSH 回源: <code>"+tgapi.Escape(ssh.URL)+"</code> · "+probeLabel(ssh.Status, ssh.Err))
-	}
-	if snap.ModelName != "" {
-		svcLines = append(svcLines, fmt.Sprintf("权重: <code>%s</code>", tgapi.Escape(snap.ModelName)))
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(svcLines, "\n")) + "\n\n")
 
@@ -1364,12 +1351,26 @@ func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *t
 			fmt.Sprintf("• tmux: <code>%s</code> · 端口: %s", tgapi.Escape(tmuxTxt), portBadge),
 		}
 		if sv.BootReady != nil {
-			readySuffix := ""
+			var extras []string
+			if sv.BootReady.KVDtype != "" {
+				extras = append(extras, sv.BootReady.KVDtype+" KV")
+			}
 			if sv.BootReady.RAGEnabled {
-				readySuffix = " + RAG"
+				extras = append(extras, "RAG")
+			}
+			if sv.BootReady.ComfyUIEnabled {
+				if sv.BootReady.ComfyUIPacks != "" {
+					extras = append(extras, "ComfyUI:"+sv.BootReady.ComfyUIPacks)
+				} else {
+					extras = append(extras, "ComfyUI")
+				}
+			}
+			readySuffix := ""
+			if len(extras) > 0 {
+				readySuffix = " · " + strings.Join(extras, " · ")
 			}
 			svcLines = append(svcLines, fmt.Sprintf("• 就绪信息: <code>%s</code> · <code>%s</code> (<code>%s%s</code>)",
-				tgapi.Escape(sv.BootReady.Alias), tgapi.Escape(sv.BootReady.Model), tgapi.Escape(sv.BootReady.TunnelMode), readySuffix))
+				tgapi.Escape(sv.BootReady.Alias), tgapi.Escape(sv.BootReady.Model), tgapi.Escape(sv.BootReady.TunnelMode), tgapi.Escape(readySuffix)))
 		}
 		for _, pr := range sv.Processes {
 			svcLines = append(svcLines, fmt.Sprintf("• <code>%s</code> (pid <code>%d</code>): RSS <code>%.0f MiB</code> · CPU <code>%.1f%%</code> · <code>%s</code>",
@@ -1592,20 +1593,118 @@ func comfySummaryLine(snap colab.Snapshot, st config.BotStateData) string {
 			packs = snap.ComfyUI.Packs
 		}
 		return fmt.Sprintf("ComfyUI: %s <code>%s</code> · 同域 <code>/</code>",
-			ragStatusDot(snap.ComfyUI.OK), tgapi.Escape(packs))
+			ragStatusDot(snap.ComfyUI.OK), tgapi.Escape(comfyPackShortLabel(packs)))
 	}
 	if activeComfyUIEnabled(snap, st) {
-		return fmt.Sprintf("ComfyUI: ⚪ 已启用 (<code>%s</code> · 热重启生效)", tgapi.Escape(packs))
+		return fmt.Sprintf("ComfyUI: ⚪ 已启用 (<code>%s</code>)", tgapi.Escape(comfyPackShortLabel(packs)))
 	}
 	return ""
 }
 
-func resolvedModelPresetID(snap colab.Snapshot, st config.BotStateData) string {
-	if st.ModelPreset != "" {
-		return st.ModelPreset
+type comboSpec struct {
+	ID             string
+	Label          string
+	ButtonText     string
+	SelectedText   string
+	ModelPreset    string
+	KVDtype        string
+	RAGEnabled     string
+	ComfyUIEnabled string
+	ComfyUIPacks   string
+	Toast          string
+}
+
+func (c comboSpec) Apply(st *config.BotStateData) {
+	st.ModelPreset = c.ModelPreset
+	st.ModelPresetSelected = true
+	st.KVDtype = c.KVDtype
+	st.RAGEnabled = c.RAGEnabled
+	st.ComfyUIEnabled = c.ComfyUIEnabled
+	if c.ComfyUIEnabled == "1" {
+		st.ComfyUIPacks = c.ComfyUIPacks
 	}
-	if snap.Preset.ID != "" {
-		return snap.Preset.ID
+}
+
+func (c comboSpec) Matches(presetID, kv string, ragOn, comfyOn bool, comfyPacks string) bool {
+	wantRAG := c.RAGEnabled == "1"
+	wantComfy := c.ComfyUIEnabled == "1"
+	if presetID != c.ModelPreset || kv != c.KVDtype || ragOn != wantRAG || comfyOn != wantComfy {
+		return false
+	}
+	if wantComfy && comfyPacks != c.ComfyUIPacks {
+		return false
+	}
+	return true
+}
+
+var builtinCombos = []comboSpec{
+	{
+		ID:             "plan_b_adult",
+		Label:          "🔥 方案B · 成人全套",
+		ButtonText:     "🔥 方案B · 成人全套",
+		SelectedText:   "✅ 方案B · 成人全套",
+		ModelPreset:    "unbound-nvfp4-q8ple",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "0",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "adult",
+		Toast:          "已切到方案B成人全套（Unbound v1.3 无审查 44.6G + nvfp4 KV + Chroma/二次元/Wan2.2 FP16），点「热重启生效」",
+	},
+	{
+		ID:             "plan_a",
+		Label:          "🏛 方案A · 官方全套",
+		ButtonText:     "🏛 方案A · 官方全套",
+		SelectedText:   "✅ 方案A · 官方全套",
+		ModelPreset:    "official-nvfp4",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "1",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "all",
+		Toast:          "已切到方案A官方全套（官方 NVFP4 34.4G + nvfp4 KV + RAG Q6 + Krea2/LTX2.5），点「热重启生效」",
+	},
+	{
+		ID:             "pure_unbound",
+		Label:          "🔓 纯推理 · 无审查",
+		ButtonText:     "🔓 纯推理 · 无审查",
+		SelectedText:   "✅ 纯推理 · 无审查",
+		ModelPreset:    "unbound-mxfp8",
+		KVDtype:        "int8",
+		RAGEnabled:     "1",
+		ComfyUIEnabled: "0",
+		Toast:          "已切到纯推理无审查（Unbound v1.2 MXFP8 61.9G + int8 KV + RAG Q8），点「热重启生效」",
+	},
+	{
+		ID:             "pure_mxfp8",
+		Label:          "🏛 纯推理 · 官方",
+		ButtonText:     "🏛 纯推理 · 官方",
+		SelectedText:   "✅ 纯推理 · 官方",
+		ModelPreset:    "official-mxfp8",
+		KVDtype:        "int8",
+		RAGEnabled:     "1",
+		ComfyUIEnabled: "0",
+		Toast:          "已切到纯推理官方（官方 MXFP8 61.9G + int8 KV + RAG Q8），点「热重启生效」",
+	},
+}
+
+func lookupComboSpec(id string) (comboSpec, bool) {
+	for _, c := range builtinCombos {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return comboSpec{}, false
+}
+
+func resolvedModelPresetID(snap colab.Snapshot, st config.BotStateData) string {
+	id := st.ModelPreset
+	if id == "" {
+		id = snap.Preset.ID
+	}
+	if migrated, ok := config.MigrateLegacyPresetID(id); ok {
+		id = migrated
+	}
+	if id != "" {
+		return id
 	}
 	if len(config.BuiltinModelPresets) > 0 {
 		return config.BuiltinModelPresets[0].ID
@@ -1613,24 +1712,84 @@ func resolvedModelPresetID(snap colab.Snapshot, st config.BotStateData) string {
 	return "official-mxfp8"
 }
 
-// detectActiveCombo returns the exact matching combo ID ("plan_b_adult" | "plan_a" | "pure_mxfp8" | "")
+func isBuiltinModelFile(fileName string) bool {
+	for _, p := range config.BuiltinModelPresets {
+		if p.FileName == fileName {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCustomModelOverride(snap colab.Snapshot, st config.BotStateData) bool {
+	return !st.ModelPresetSelected && snap.ModelName != "" && !isBuiltinModelFile(snap.ModelName)
+}
+
+func resolvedModelDetail(snap colab.Snapshot, st config.BotStateData) (presetID, shortLabel, detailDesc, fileName string) {
+	presetID = resolvedModelPresetID(snap, st)
+	preset, ok := config.LookupPreset(presetID)
+	if !ok && snap.Preset.ID != "" {
+		preset = snap.Preset
+		ok = true
+	}
+	if ok {
+		shortLabel = preset.Label
+		detailDesc = preset.Desc
+		if detailDesc == "" {
+			detailDesc = preset.Label
+		}
+		fileName = preset.FileName
+	} else {
+		shortLabel = presetID
+		detailDesc = presetID
+		fileName = snap.ModelName
+	}
+	if hasCustomModelOverride(snap, st) {
+		shortLabel = snap.ModelName
+		detailDesc = snap.ModelName + " (自定义权重)"
+		fileName = snap.ModelName
+	}
+	return presetID, shortLabel, detailDesc, fileName
+}
+
+// detectActiveCombo returns the exact matching combo ID ("plan_b_adult" | "plan_a" | "pure_unbound" | "pure_mxfp8" | "")
 // and a concise Chinese label. Only exact tuple matches light up a preset combo checkmark.
 func detectActiveCombo(snap colab.Snapshot, st config.BotStateData) (id string, label string) {
+	if hasCustomModelOverride(snap, st) {
+		return "", "🧩 自定义组合"
+	}
 	presetID := resolvedModelPresetID(snap, st)
 	kv := activeKVDtype(snap, st)
 	ragOn := activeRAGEnabled(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 	comfyPacks := activeComfyUIPacks(snap, st)
 
-	switch {
-	case presetID == "official-nvfp4" && kv == "nvfp4" && !ragOn && comfyOn && comfyPacks == "adult":
-		return "plan_b_adult", "🔥 方案B · 成人满血"
-	case presetID == "official-nvfp4" && kv == "nvfp4" && ragOn && comfyOn && comfyPacks == "all":
-		return "plan_a", "⚡ 方案A · 官方全套"
-	case presetID == "official-mxfp8" && kv == "int8" && ragOn && !comfyOn:
-		return "pure_mxfp8", "⚡ 纯推理 · MXFP8"
+	for _, c := range builtinCombos {
+		if c.Matches(presetID, kv, ragOn, comfyOn, comfyPacks) {
+			return c.ID, c.Label
+		}
+	}
+	return "", "🧩 自定义组合"
+}
+
+func comfyPackShortLabel(packs string) string {
+	switch packs {
+	case "adult":
+		return "成人满血 (Chroma+二次元v15+Wan2.2 FP16)"
+	case "adult_fp8":
+		return "成人FP8双视频 (Chroma+二次元+Wan2.2 FP8)"
+	case "adult_img":
+		return "成人双生图 (Chroma+二次元v15)"
+	case "all":
+		return "官方全套 (Krea2+LTX-2.5音视频)"
+	case "krea2":
+		return "仅Krea2生图 (BF16)"
+	case "ltx25":
+		return "仅LTX-2.5音视频 (需HF)"
+	case "none":
+		return "仅空壳 (不拉权重)"
 	default:
-		return "", "🧩 自定义组合"
+		return packs
 	}
 }
 
@@ -1648,16 +1807,146 @@ func comfyPackDisplayLabel(packs string) string {
 		return "仅官方生图 (Krea2 Turbo BF16 · 35G · 免HF)"
 	case "ltx25":
 		return "仅官方视频 (LTX-2.5 INT8 音视频 · 40G · 需HF)"
+	case "none":
+		return "仅空壳 (仅启 ComfyUI 服务，不自动拉模型)"
 	default:
 		return packs
 	}
 }
 
-func modelApplyHint(snap colab.Snapshot) string {
-	if snap.HealthOK || snap.ModelsOK || (snap.SSHRoute != nil && snap.SSHRoute.OK) || (snap.Hardware != nil && snap.Hardware.OK) {
-		return "💡 修改已实时保存，点下方「🔄 热重启生效」即可在线切换（约 30–60s，不断开 G4、免重编）。"
+func isInstanceOnline(snap colab.Snapshot) bool {
+	return snap.HealthOK || snap.ModelsOK || (snap.SSHRoute != nil && snap.SSHRoute.OK) || (snap.Hardware != nil && snap.Hardware.OK)
+}
+
+// configApplyStatus compares saved configuration against live instance telemetry (.boot_ready / health)
+// so users can immediately tell whether edits are offline, in sync, or waiting for a hot restart.
+func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string, hasDrift bool) {
+	if snap.Task.Running {
+		name := strings.TrimSpace(snap.Task.Name)
+		if name == "" {
+			name = "运维任务"
+		}
+		return fmt.Sprintf("🔄 任务执行中 (%s)，完成后生效", name), false
 	}
-	return "💡 修改已实时保存，当前实例离线，下次点「🚀 部署启动」自动生效。"
+	if !isInstanceOnline(snap) {
+		return "⚪ 当前离线 · 下次「🚀 部署启动」自动生效", false
+	}
+
+	var diffs []string
+	wantKV := activeKVDtype(snap, st)
+	wantRAG := activeRAGEnabled(snap, st)
+	wantComfy := activeComfyUIEnabled(snap, st)
+	wantPacks := activeComfyUIPacks(snap, st)
+	_, _, _, wantModel := resolvedModelDetail(snap, st)
+
+	if snap.Hardware != nil && snap.Hardware.Services != nil && snap.Hardware.Services.BootReady != nil {
+		br := snap.Hardware.Services.BootReady
+		if brModel := strings.TrimSpace(br.Model); brModel != "" && wantModel != "" && brModel != wantModel {
+			diffs = append(diffs, "对话模型")
+		}
+		if brKV, ok := config.NormalizeKVDtype(br.KVDtype); ok && brKV != wantKV {
+			diffs = append(diffs, "KV精度")
+		}
+		if wantRAG != br.RAGEnabled {
+			diffs = append(diffs, "RAG")
+		}
+		if wantComfy != br.ComfyUIEnabled {
+			diffs = append(diffs, "ComfyUI")
+		} else if wantComfy && br.ComfyUIEnabled {
+			livePacks := strings.TrimSpace(br.ComfyUIPacks)
+			if norm, ok := config.NormalizeComfyUIPacks(livePacks); ok {
+				livePacks = norm
+			}
+			if livePacks != "" && wantPacks != livePacks {
+				diffs = append(diffs, "生图视频包")
+			}
+		}
+		if len(diffs) > 0 {
+			return fmt.Sprintf("🟡 有未生效改动 (%s) · 点「🔄 热重启生效」", strings.Join(diffs, "/")), true
+		}
+		return "🟢 已与运行中实例一致", false
+	}
+
+	if snap.RAG != nil && wantRAG != snap.RAG.Enabled {
+		diffs = append(diffs, "RAG")
+	}
+	if snap.ComfyUI != nil {
+		if wantComfy != snap.ComfyUI.Enabled {
+			diffs = append(diffs, "ComfyUI")
+		} else if wantComfy && snap.ComfyUI.Enabled {
+			livePacks := strings.TrimSpace(snap.ComfyUI.Packs)
+			if norm, ok := config.NormalizeComfyUIPacks(livePacks); ok {
+				livePacks = norm
+			}
+			if livePacks != "" && wantPacks != livePacks {
+				diffs = append(diffs, "生图视频包")
+			}
+		}
+	}
+	if len(diffs) > 0 {
+		return fmt.Sprintf("🟡 有未生效改动 (%s) · 点「🔄 热重启生效」", strings.Join(diffs, "/")), true
+	}
+	return "🟢 实例在线 · 修改后点「🔄 热重启生效」", false
+}
+
+func formatEngineQuotaLine(features, activeKV string) string {
+	raw := strings.TrimSpace(features)
+	if raw == "" {
+		return ""
+	}
+	dupKV := strings.ToLower(strings.TrimSpace(activeKV)) + " kv"
+	var kept []string
+	for _, part := range strings.Split(raw, " · ") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		low := strings.ToLower(p)
+		if low == dupKV || strings.HasPrefix(p, "RAG ") || p == "RAG 关" || strings.HasPrefix(p, "ComfyUI(") {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return strings.Join(kept, " · ")
+}
+
+func replaceLeadingIcon(label, icon string) string {
+	if _, rest, ok := strings.Cut(label, " "); ok && rest != "" {
+		return icon + " " + rest
+	}
+	return icon + " " + label
+}
+
+func modelOtherComponentsLine(snap colab.Snapshot, st config.BotStateData, skip string) string {
+	_, shortModel, _, _ := resolvedModelDetail(snap, st)
+	activeKV := activeKVDtype(snap, st)
+	ragOn := activeRAGEnabled(snap, st)
+	comfyOn := activeComfyUIEnabled(snap, st)
+	comfyPacks := activeComfyUIPacks(snap, st)
+
+	var parts []string
+	if skip != "llm" {
+		parts = append(parts, fmt.Sprintf("🧠 %s · %s KV", shortModel, activeKV))
+	}
+	if skip != "comfy" {
+		if comfyOn {
+			parts = append(parts, "🎨 "+comfyPackShortLabel(comfyPacks))
+		} else {
+			parts = append(parts, "🎨 媒体关")
+		}
+	}
+	if skip != "rag" {
+		if ragOn {
+			if comfyOn {
+				parts = append(parts, "🔎 RAG 开(Q6)")
+			} else {
+				parts = append(parts, "🔎 RAG 开(Q8)")
+			}
+		} else {
+			parts = append(parts, "🔎 RAG 关")
+		}
+	}
+	return strings.Join(parts, " · ")
 }
 
 // RenderModelsCard builds the Layer-3 Models & Plans Hub (6 clean rows; granular knobs live in L4 sub-pages).
@@ -1666,31 +1955,25 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	b.WriteString("<b>🗂 控制台 › 🖥 总览 › 🎛 模型与方案</b>\n\n")
 
 	comboID, comboLabel := detectActiveCombo(snap, st)
+	applyStatus, _ := configApplyStatus(snap, st)
+	_, _, modelDesc, _ := resolvedModelDetail(snap, st)
 	activeKV := activeKVDtype(snap, st)
 	ragOn := activeRAGEnabled(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 	comfyPacks := activeComfyUIPacks(snap, st)
 	embedAlias, rerankAlias := displayRAGAliases(snap)
-	presetLabel := snap.Preset.Label
-	if presetLabel == "" {
-		if p, ok := config.LookupPreset(resolvedModelPresetID(snap, st)); ok {
-			presetLabel = p.Label
-		} else {
-			presetLabel = resolvedModelPresetID(snap, st)
-		}
-	}
 
 	ragText := "⚪ 关闭"
 	if ragOn {
 		if comfyOn {
 			ragText = fmt.Sprintf("🟢 开启 · 精简 Q6_K (%s + %s, ~7.5G)", embedAlias, rerankAlias)
 		} else {
-			ragText = fmt.Sprintf("🟢 开启 (%s + %s)", embedAlias, rerankAlias)
+			ragText = fmt.Sprintf("🟢 开启 · Q8_0 (%s + %s)", embedAlias, rerankAlias)
 		}
 	}
-	comfyText := "⚪ 关闭"
+	comfyText := "⚪ 关闭（纯文字推理）"
 	if comfyOn {
-		comfyText = fmt.Sprintf("🟢 开启 (%s · 同域复用 / & /ws)", comfyPacks)
+		comfyText = "🟢 开启 · " + comfyPackShortLabel(comfyPacks)
 	}
 	hfStatusText := "⚪ 未登录（仅 LTX-2.5 需授权）"
 	if snap.Env.HasHFToken {
@@ -1701,49 +1984,44 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		}
 	}
 
-	features := strings.TrimSpace(snap.EngineFeatures)
 	statusLines := []string{
-		"<b>📋 当前已选配置</b>",
-		fmt.Sprintf("当前方案: <b>%s</b>", tgapi.Escape(comboLabel)),
-		fmt.Sprintf("对话模型: <code>%s</code> · <code>%s KV</code> · 别名 <code>%s</code>",
-			tgapi.Escape(presetLabel), tgapi.Escape(activeKV), tgapi.Escape(displayModelAlias(snap))),
-		instanceOutputInfo(snap),
-		fmt.Sprintf("RAG 检索: <code>%s</code>", tgapi.Escape(ragText)),
-		fmt.Sprintf("ComfyUI: <code>%s</code>", tgapi.Escape(comfyText)),
-		fmt.Sprintf("HF 授权: <code>%s</code>", tgapi.Escape(hfStatusText)),
+		"<b>📋 当前配置总览</b>",
+		fmt.Sprintf("方案: <b>%s</b>", tgapi.Escape(comboLabel)),
+		fmt.Sprintf("状态: <code>%s</code>", tgapi.Escape(applyStatus)),
+		fmt.Sprintf("🧠 对话: <code>%s</code> · <code>%s KV</code> · 别名 <code>%s</code>",
+			tgapi.Escape(modelDesc), tgapi.Escape(activeKV), tgapi.Escape(displayModelAlias(snap))),
+		fmt.Sprintf("🎨 媒体: <code>%s</code>", tgapi.Escape(comfyText)),
+		fmt.Sprintf("🔎 RAG: <code>%s</code>", tgapi.Escape(ragText)),
+		fmt.Sprintf("🤗 HF: <code>%s</code>", tgapi.Escape(hfStatusText)),
 	}
-	if features != "" {
-		statusLines = append(statusLines, fmt.Sprintf("引擎特性: <code>%s</code>", tgapi.Escape(features)))
+	if quota := formatEngineQuotaLine(snap.EngineFeatures, activeKV); quota != "" {
+		statusLines = append(statusLines, fmt.Sprintf("⚙️ 配额: <code>%s</code>", tgapi.Escape(quota)))
+	}
+	if snap.MaxContextTokens > 0 {
+		statusLines = append(statusLines, fmt.Sprintf("📏 引擎窗口: <code>%d tokens</code>（按请求剩余上下文输出）", snap.MaxContextTokens))
 	}
 	if snap.Hardware != nil && snap.Hardware.Host != nil && len(snap.Hardware.Host.ModelFiles) > 1 {
-		statusLines = append(statusLines, fmt.Sprintf("磁盘权重: <code>%d 个 .basalt 文件（共 %s，切换时自动清理）</code>",
+		statusLines = append(statusLines, fmt.Sprintf("💾 磁盘: <code>%d 个 .basalt 文件（共 %s，切换自动清理）</code>",
 			len(snap.Hardware.Host.ModelFiles), formatDiskG(snap.Hardware.Host.ModelBytes)))
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(statusLines, "\n")) + "\n\n")
 
 	guideLines := []string{
-		"<b>📚 一键推荐方案（第 1 步选方案，或进下方分类微调）</b>",
-		"• <b>🔥 方案B · 成人满血</b>：NVFP4 + Chroma BF16(写实) + 二次元 v15 + Wan2.2 FP16(视频)，关 RAG 留 42G 显存，<b>免 HF 授权</b>",
-		"• <b>⚡ 方案A · 官方全套</b>：NVFP4 + RAG Q6_K + Krea2 + LTX-2.5 音视频（LTX 需 <code>/hf</code> 授权）",
-		"• <b>⚡ 纯推理 · MXFP8</b>：Official MXFP8 (61.9G) + RAG Q8_0 + 16 并发，关闭生图",
-		"",
-		"<i>" + tgapi.Escape(modelApplyHint(snap)) + "</i>",
+		"<b>📚 一键切整套方案（左列=🔓无审查 · 右列=🏛官方）</b>",
+		"• <b>🔥 方案B · 成人全套</b>：Unbound v1.3 NVFP4(44.6G) + Chroma写实 + 二次元v15 + Wan2.2 FP16，关RAG留42G显存，<b>免HF</b>",
+		"• <b>🏛 方案A · 官方全套</b>：官方 NVFP4(34.4G) + RAG Q6 + Krea2 + LTX-2.5 音视频（LTX 需 <code>/hf</code>）",
+		"• <b>🔓/🏛 纯推理满血</b>：61.9G MXFP8 独享 + RAG Q8 + 16 并发，关闭生图（左无审查 / 右官方）",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 
-	planBBtn := tgapi.InlineKeyboardButton{Text: "🔥 方案B · 成人满血", CallbackData: "combo:plan_b_adult", Style: "primary"}
-	planABtn := tgapi.InlineKeyboardButton{Text: "⚡ 方案A · 官方全套", CallbackData: "combo:plan_a"}
-	pureBtn := tgapi.InlineKeyboardButton{Text: "⚡ 纯推理 · MXFP8", CallbackData: "combo:pure_mxfp8"}
-	switch comboID {
-	case "plan_b_adult":
-		planBBtn.Text = "✅ 方案B · 成人满血"
-		planBBtn.Style = "success"
-	case "plan_a":
-		planABtn.Text = "✅ 方案A · 官方全套"
-		planABtn.Style = "success"
-	case "pure_mxfp8":
-		pureBtn.Text = "✅ 纯推理 · MXFP8"
-		pureBtn.Style = "success"
+	comboBtn := func(id string, defaultStyle string) tgapi.InlineKeyboardButton {
+		spec, _ := lookupComboSpec(id)
+		btn := tgapi.InlineKeyboardButton{Text: spec.ButtonText, CallbackData: "combo:" + spec.ID, Style: defaultStyle}
+		if comboID == spec.ID {
+			btn.Text = spec.SelectedText
+			btn.Style = "success"
+		}
+		return btn
 	}
 
 	hfBtnLabel := "🤗 HF授权"
@@ -1752,8 +2030,8 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	}
 
 	rows := [][]tgapi.InlineKeyboardButton{
-		{planBBtn},
-		{planABtn, pureBtn},
+		{comboBtn("plan_b_adult", "primary"), comboBtn("plan_a", "")},
+		{comboBtn("pure_unbound", ""), comboBtn("pure_mxfp8", "")},
 		{
 			{Text: "🧠 模型/KV", CallbackData: "tab:models:llm"},
 			{Text: "🎨 生图视频", CallbackData: "tab:models:comfy"},
@@ -1774,7 +2052,9 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 
 // RenderModelsLLMCard builds Layer-4 sub-page for selecting LLM weights & KV cache precision.
 func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
-	presetID := resolvedModelPresetID(snap, st)
+	_, comboLabel := detectActiveCombo(snap, st)
+	applyStatus, _ := configApplyStatus(snap, st)
+	presetID, _, modelDesc, _ := resolvedModelDetail(snap, st)
 	activeKV := activeKVDtype(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 
@@ -1782,38 +2062,42 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 	b.WriteString("<b>🗂 控制台 › 🎛 模型方案 › 🧠 对话模型与 KV</b>\n\n")
 
 	infoLines := []string{
-		"<b>📋 当前选择</b>",
-		fmt.Sprintf("对话权重: <code>%s</code> (<code>%s</code>)", tgapi.Escape(snap.ModelName), tgapi.Escape(presetID)),
-		fmt.Sprintf("KV 缓存精度: <code>%s KV</code> · 模型别名 <code>%s</code>", tgapi.Escape(activeKV), tgapi.Escape(displayModelAlias(snap))),
+		"<b>📋 当前配置</b>",
+		fmt.Sprintf("总方案: <b>%s</b>", tgapi.Escape(comboLabel)),
+		fmt.Sprintf("状态: <code>%s</code>", tgapi.Escape(applyStatus)),
+		fmt.Sprintf("对话模型: <code>%s</code>", tgapi.Escape(modelDesc)),
+		fmt.Sprintf("KV 缓存: <code>%s KV</code> · 别名 <code>%s</code>", tgapi.Escape(activeKV), tgapi.Escape(displayModelAlias(snap))),
+		fmt.Sprintf("其他组件: <code>%s</code>", tgapi.Escape(modelOtherComponentsLine(snap, st, "llm"))),
 	}
 	if comfyOn {
-		infoLines = append(infoLines, "共卡护栏: <code>ComfyUI 已开启，切回 MXFP8 将自动关闭 ComfyUI</code>")
+		infoLines = append(infoLines, "共卡护栏: <code>ComfyUI 已开启，切到 MXFP8 将自动关闭 ComfyUI</code>")
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
 
 	guideLines := []string{
-		"<b>📖 选项说明</b>",
-		"• <b>Official (jesdga)</b>：官方原版；<b>MXFP8 (61.9G)</b> 纯推理最高精度，<b>NVFP4 (34.4G)</b> 省显存用于共卡生图",
-		"• <b>Unbound</b>：社区去约束微调版；NVFP4+Q8 (44.6G) 保留 Q8 PLE，NVFP4 (34.4G) 最轻",
-		"• <b>KV 精度</b>：<code>nvfp4</code> 最省显存（上下文最长，共卡推荐） · <code>int8</code> 均衡 · <code>fp16</code> 无损",
-		"",
-		"<i>" + tgapi.Escape(modelApplyHint(snap)) + "</i>",
+		"<b>📖 选型速查（左列=61.9G 纯推理独享 · 右列=NVFP4 共卡省显存）</b>",
+		"• <b>🔓 无审查 (Unbound)</b>：MXFP8 v1.2 (61.9G) · NVFP4+Q8 v1.3 (44.6G，显存与34G相同、内存Q8查表)",
+		"• <b>🏛 官方原版 (Official)</b>：MXFP8 (61.9G) · NVFP4 (34.4G，官方唯一共卡权重)",
+		"• <b>KV 精度</b>：<code>nvfp4</code> 上下文最长（共卡推荐） · <code>int8</code> 均衡 · <code>fp16</code> 无损",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 
-	var rows [][]tgapi.InlineKeyboardButton
-	for i := 0; i < len(config.BuiltinModelPresets); i += 2 {
-		var row []tgapi.InlineKeyboardButton
-		for j := i; j < i+2 && j < len(config.BuiltinModelPresets); j++ {
-			p := config.BuiltinModelPresets[j]
-			btn := tgapi.InlineKeyboardButton{Text: p.Label, CallbackData: "model:set:" + p.ID}
-			if p.ID == presetID {
-				btn.Text = "✅ " + p.Label
-				btn.Style = "success"
-			}
-			row = append(row, btn)
+	presetBtn := func(id string) tgapi.InlineKeyboardButton {
+		p, ok := config.LookupPreset(id)
+		if !ok {
+			return tgapi.InlineKeyboardButton{Text: id, CallbackData: "model:set:" + id}
 		}
-		rows = append(rows, row)
+		btn := tgapi.InlineKeyboardButton{Text: p.Label, CallbackData: "model:set:" + p.ID}
+		if p.ID == presetID {
+			btn.Text = replaceLeadingIcon(p.Label, "✅")
+			btn.Style = "success"
+		}
+		return btn
+	}
+
+	rows := [][]tgapi.InlineKeyboardButton{
+		{presetBtn("unbound-mxfp8"), presetBtn("unbound-nvfp4-q8ple")},
+		{presetBtn("official-mxfp8"), presetBtn("official-nvfp4")},
 	}
 	var kvRow []tgapi.InlineKeyboardButton
 	for _, opt := range config.BuiltinKVDtypes {
@@ -1830,6 +2114,8 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 
 // RenderModelsComfyCard builds Layer-4 sub-page for selecting ComfyUI image/video model packs.
 func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	_, comboLabel := detectActiveCombo(snap, st)
+	applyStatus, _ := configApplyStatus(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 	comfyPacks := activeComfyUIPacks(snap, st)
 
@@ -1845,9 +2131,12 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		hfNote = "🟢 已授权"
 	}
 	infoLines := []string{
-		"<b>📋 当前状态</b>",
+		"<b>📋 当前配置</b>",
+		fmt.Sprintf("总方案: <b>%s</b>", tgapi.Escape(comboLabel)),
+		fmt.Sprintf("状态: <code>%s</code>", tgapi.Escape(applyStatus)),
 		"ComfyUI: <code>" + tgapi.Escape(status) + "</code>",
-		"HF 授权: <code>" + tgapi.Escape(hfNote) + "</code>（启用 ComfyUI 时若当前为 MXFP8 将自动切为 NVFP4）",
+		fmt.Sprintf("其他组件: <code>%s</code>", tgapi.Escape(modelOtherComponentsLine(snap, st, "comfy"))),
+		"HF 授权: <code>" + tgapi.Escape(hfNote) + "</code>（从 MXFP8 启用时：成人包自动切无审查 NVFP4，官方包切官方 NVFP4）",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
 
@@ -1860,8 +2149,6 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		"<b>🏛 官方 SFW 系列</b>",
 		"• <b>官方全套</b> (75G)：Krea2 生图 + LTX-2.5 音视频（LTX 需 <code>/hf</code> 授权）",
 		"• <b>仅 Krea2</b> (35G，免授权) · <b>仅 LTX-2.5</b> (40G，需授权)",
-		"",
-		"<i>" + tgapi.Escape(modelApplyHint(snap)) + "</i>",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 
@@ -1909,6 +2196,8 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 
 // RenderModelsRAGCard builds Layer-4 sub-page for toggling RAG embedding & rerank sidecars.
 func RenderModelsRAGCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	_, comboLabel := detectActiveCombo(snap, st)
+	applyStatus, _ := configApplyStatus(snap, st)
 	ragOn := activeRAGEnabled(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 	embedAlias, rerankAlias := displayRAGAliases(snap)
@@ -1916,17 +2205,20 @@ func RenderModelsRAGCard(snap colab.Snapshot, st config.BotStateData) (string, *
 	var b strings.Builder
 	b.WriteString("<b>🗂 控制台 › 🎛 模型方案 › 🔎 RAG 检索组件</b>\n\n")
 
-	status := "⚪ 关闭（纯对话，省 7.5–10.5G 显存）"
+	status := "⚪ 关闭（省 7.5–10.5G 显存给对话与视频）"
 	if ragOn {
 		if comfyOn {
 			status = fmt.Sprintf("🟢 开启 · 共卡精简 Q6_K (%s + %s, ~7.5G)", embedAlias, rerankAlias)
 		} else {
-			status = fmt.Sprintf("🟢 开启 (%s + %s)", embedAlias, rerankAlias)
+			status = fmt.Sprintf("🟢 开启 · Q8_0 (%s + %s)", embedAlias, rerankAlias)
 		}
 	}
 	infoLines := []string{
-		"<b>📋 当前状态</b>",
+		"<b>📋 当前配置</b>",
+		fmt.Sprintf("总方案: <b>%s</b>", tgapi.Escape(comboLabel)),
+		fmt.Sprintf("状态: <code>%s</code>", tgapi.Escape(applyStatus)),
 		"RAG 检索: <code>" + tgapi.Escape(status) + "</code>",
+		fmt.Sprintf("其他组件: <code>%s</code>", tgapi.Escape(modelOtherComponentsLine(snap, st, "rag"))),
 		fmt.Sprintf("接口路由: <code>/v1/embeddings</code> (<code>%s</code>) · <code>/v1/rerank</code> (<code>%s</code>)",
 			tgapi.Escape(embedAlias), tgapi.Escape(rerankAlias)),
 	}
@@ -1934,10 +2226,8 @@ func RenderModelsRAGCard(snap colab.Snapshot, st config.BotStateData) (string, *
 
 	guideLines := []string{
 		"<b>📖 什么时候开 / 关？</b>",
-		"• <b>开启</b>：Agent 知识库、向量检索与语义重排时开启（纯推理模式用 Q8_0 ~10.5G；开启 ComfyUI 时自动切换精简 Q6_K ~7.5G）",
-		"• <b>关闭</b>：不使用向量检索，或跑 <b>方案B Wan2.2 FP16</b> 等重视频模型时建议关闭，把显存完整留给生图与对话",
-		"",
-		"<i>" + tgapi.Escape(modelApplyHint(snap)) + "</i>",
+		"• <b>开启</b>：需要知识库向量检索与重排时开启（纯推理用 Q8_0 ~10.5G；开启 ComfyUI 自动切精简 Q6_K ~7.5G）",
+		"• <b>关闭</b>：不使用检索，或跑 <b>方案B Wan2.2 FP16</b> 重视频时关闭，把显存完整留给生图与对话",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 

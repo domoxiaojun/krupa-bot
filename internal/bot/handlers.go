@@ -982,57 +982,27 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		go b.startLoginFlow(ctx, chatID, cq.Message.MessageThreadID, cq.From.ID, acc)
 
 	case strings.HasPrefix(data, "combo:"):
-		combo := strings.TrimPrefix(data, "combo:")
-		var toast string
-		switch combo {
-		case "plan_b_adult":
-			if err := b.updateSettings(func(st *config.BotStateData) {
-				st.ModelPreset = "official-nvfp4"
-				st.ModelPresetSelected = true
-				st.KVDtype = "nvfp4"
-				st.RAGEnabled = "0"
-				st.ComfyUIEnabled = "1"
-				st.ComfyUIPacks = "adult"
-			}); err != nil {
-				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存方案B配置失败: "+err.Error(), true)
-				return
-			}
-			toast = "已切到方案B成人满血（NVFP4+nvfp4 KV+42G预留+Chroma BF16+Illustrious v15+Wan 2.2 FP16），点「热重启生效」"
-		case "plan_a":
-			if err := b.updateSettings(func(st *config.BotStateData) {
-				st.ModelPreset = "official-nvfp4"
-				st.ModelPresetSelected = true
-				st.KVDtype = "nvfp4"
-				st.RAGEnabled = "1"
-				st.ComfyUIEnabled = "1"
-				st.ComfyUIPacks = "all"
-			}); err != nil {
-				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存方案A配置失败: "+err.Error(), true)
-				return
-			}
-			toast = "已切到方案A（jesdga NVFP4+nvfp4 KV+RAG Q6+ComfyUI全套），点「热重启生效」"
-		case "pure_mxfp8":
-			if err := b.updateSettings(func(st *config.BotStateData) {
-				st.ModelPreset = "official-mxfp8"
-				st.ModelPresetSelected = true
-				st.KVDtype = "int8"
-				st.RAGEnabled = "1"
-				st.ComfyUIEnabled = "0"
-			}); err != nil {
-				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存纯推理配置失败: "+err.Error(), true)
-				return
-			}
-			toast = "已切到纯推理满血（jesdga MXFP8+RAG），点「热重启生效」"
-		default:
+		comboID := strings.TrimPrefix(data, "combo:")
+		spec, ok := lookupComboSpec(comboID)
+		if !ok {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "未知组合模式", true)
+			return
+		}
+		if err := b.updateSettings(func(st *config.BotStateData) {
+			spec.Apply(st)
+		}); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存方案失败: "+err.Error(), true)
 			return
 		}
 		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsCard(snap, b.state.Snapshot())
-		editCard(toast, body, kb)
+		editCard(spec.Toast, body, kb)
 
 	case strings.HasPrefix(data, "model:set:"):
 		presetID := strings.TrimPrefix(data, "model:set:")
+		if migrated, ok := config.MigrateLegacyPresetID(presetID); ok {
+			presetID = migrated
+		}
 		preset, ok := config.LookupPreset(presetID)
 		if !ok {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "未知模型预设", true)
@@ -1052,7 +1022,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		}
 		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsLLMCard(snap, b.state.Snapshot())
-		msg := "已切换预设，热重启 Basalt 后生效"
+		msg := "已切换至 " + preset.Label + "，热重启后生效"
 		if autoDisabledComfy {
 			msg = "MXFP8 需独享显存，已自动关闭 ComfyUI，热重启后生效"
 		}
@@ -1111,22 +1081,35 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的 ComfyUI 套餐", true)
 				return
 			}
-			autoSwitchedNVFP4 := false
+			autoSwitchedTarget := ""
+			_, _, curRepo, curName, _ := b.mgr.ModelDeployment()
 			if err := b.updateSettings(func(st *config.BotStateData) {
 				st.ComfyUIEnabled = "1"
 				st.ComfyUIPacks = packs
-				curPreset, found := config.LookupPreset(st.ModelPreset)
-				if !found || config.IsMXFP8Model(curPreset.FileName, curPreset.HFRepo) {
-					st.ModelPreset = "official-nvfp4"
+				curID := st.ModelPreset
+				if migrated, mOK := config.MigrateLegacyPresetID(curID); mOK {
+					curID = migrated
+					st.ModelPreset = migrated
+				}
+				curPreset, found := config.LookupPreset(curID)
+				isCurMXFP8 := !found || config.IsMXFP8Model(curPreset.FileName, curPreset.HFRepo) ||
+					(!st.ModelPresetSelected && config.IsMXFP8Model(curName, curRepo))
+				if isCurMXFP8 {
+					if config.ComfyUIPacksIsAdult(packs) || config.IsUnboundModel(curID, curName, curRepo) {
+						st.ModelPreset = "unbound-nvfp4-q8ple"
+						autoSwitchedTarget = "无审查 NVFP4 (44.6G)"
+					} else {
+						st.ModelPreset = "official-nvfp4"
+						autoSwitchedTarget = "官方 NVFP4 (34.4G)"
+					}
 					st.ModelPresetSelected = true
-					autoSwitchedNVFP4 = true
 				}
 			}); err != nil {
 				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存 ComfyUI 设置失败: "+err.Error(), true)
 				return
 			}
-			if autoSwitchedNVFP4 {
-				toast = "已启用 ComfyUI(" + packs + ") 并自动切至 jesdga NVFP4，热重启生效"
+			if autoSwitchedTarget != "" {
+				toast = "已启用 ComfyUI(" + packs + ") 并自动切至" + autoSwitchedTarget + "，热重启生效"
 			} else {
 				toast = "已启用 ComfyUI(" + packs + ")，热重启后生效"
 			}
@@ -1257,7 +1240,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "接入 SSH 副入口", "ctl_g4.sh", []string{"attach-ssh", st.ActiveAccount, st.SessionName})
 	case data == "act:restart_basalt":
 		if _, _, mRepo, mName, _ := b.mgr.ModelDeployment(); b.mgr.ComfyUIEnabled() && config.IsMXFP8Model(mName, mRepo) {
-			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "MXFP8 与 ComfyUI 不能同时开启，请先点「方案A全开」或切换至 NVFP4 预设", true)
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "MXFP8 与 ComfyUI 不能同时开启，请先点「方案B/方案A」或切换至 NVFP4 权重", true)
 			return
 		}
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "开始热重启服务...", false)
@@ -1266,7 +1249,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "act:rebuild_basalt":
 		if _, _, mRepo, mName, _ := b.mgr.ModelDeployment(); b.mgr.ComfyUIEnabled() && config.IsMXFP8Model(mName, mRepo) {
-			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "MXFP8 与 ComfyUI 不能同时开启，请先点「方案A全开」或切换至 NVFP4 预设", true)
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "MXFP8 与 ComfyUI 不能同时开启，请先点「方案B/方案A」或切换至 NVFP4 权重", true)
 			return
 		}
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "开始重编 Basalt main...", false)

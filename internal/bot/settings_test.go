@@ -118,7 +118,7 @@ esac
 	f, cards := settingsFixture(t, dir)
 	cards.click(10, 7, "fleet:add")
 	cards.click(10, 7, cards.button("选择 acc2"))
-	preset := cards.buttonContaining("Official MXFP8")
+	preset := cards.buttonContaining("官方 MXFP8")
 	cards.click(20, 7, preset)
 	if len(f.list()) != 1 {
 		t.Fatal("another admin used the draft")
@@ -173,7 +173,7 @@ esac
 	}
 	cards.click(10, 7, "fleet:add")
 	cards.click(10, 7, cards.button("选择 acc3"))
-	cards.click(10, 7, cards.buttonContaining("Unbound-v1.2-MXFP8"))
+	cards.click(10, 7, cards.buttonContaining("无审查 MXFP8"))
 	cards.click(10, 7, cards.button("反向 SSH"))
 	cards.click(10, 7, cards.button("输入端口"))
 	promptID := cards.replyPrompt()
@@ -383,7 +383,7 @@ func TestComboAndComfyUICallbackAutoSwitchGuards(t *testing.T) {
 	b := f.get("main")
 	const scope = "i:main:"
 
-	// 1. Clicking comfy:set:krea2 while on default MXFP8 must auto-switch preset to official-nvfp4.
+	// 1. Clicking comfy:set:krea2 while on default official MXFP8 must auto-switch preset to official-nvfp4.
 	cards.click(10, 7, scope+"comfy:set:krea2")
 	st := b.state.Snapshot()
 	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "krea2" || st.ModelPreset != "official-nvfp4" {
@@ -397,18 +397,65 @@ func TestComboAndComfyUICallbackAutoSwitchGuards(t *testing.T) {
 		t.Fatalf("expected MXFP8 switch to auto-disable ComfyUI, got %+v", st)
 	}
 
-	// 3. Clicking combo:plan_a atomically applies full Plan A (jesdga official-nvfp4).
+	// 2b. Clicking comfy:set:adult while on official-mxfp8 must auto-switch to uncensored unbound-nvfp4-q8ple.
+	cards.click(10, 7, scope+"comfy:set:adult")
+	st = b.state.Snapshot()
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "adult" || st.ModelPreset != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected adult pack from official-mxfp8 to auto-switch to unbound-nvfp4-q8ple, got %+v", st)
+	}
+
+	// 2c. Starting from unbound-mxfp8 and enabling an official pack (krea2) must preserve Unbound preference -> unbound-nvfp4-q8ple.
+	cards.click(10, 7, scope+"model:set:unbound-mxfp8")
+	if b.state.Snapshot().ComfyUIEnabled != "0" {
+		t.Fatalf("expected unbound-mxfp8 switch to disable ComfyUI")
+	}
+	cards.click(10, 7, scope+"comfy:set:krea2")
+	st = b.state.Snapshot()
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "krea2" || st.ModelPreset != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected unbound-mxfp8 + krea2 to preserve uncensored unbound-nvfp4-q8ple, got %+v", st)
+	}
+
+	// 2d. Stale Telegram button callback for removed unbound-nvfp4 must transparently migrate to unbound-nvfp4-q8ple.
+	cards.click(10, 7, scope+"model:set:unbound-nvfp4")
+	if got := b.state.Snapshot().ModelPreset; got != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected stale model:set:unbound-nvfp4 callback to migrate to unbound-nvfp4-q8ple, got %q", got)
+	}
+
+	// 3. Clicking all 4 one-click combos atomically applies state and round-trips through detectActiveCombo.
+	cards.click(10, 7, scope+"combo:plan_b_adult")
+	st = b.state.Snapshot()
+	if st.ModelPreset != "unbound-nvfp4-q8ple" || st.KVDtype != "nvfp4" || st.RAGEnabled != "0" || st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "adult" {
+		t.Fatalf("expected combo:plan_b_adult uncensored full state, got %+v", st)
+	}
+	if id, _ := detectActiveCombo(b.mgr.QuickSnapshot(), st); id != "plan_b_adult" {
+		t.Fatalf("combo:plan_b_adult failed detectActiveCombo round-trip: %q", id)
+	}
+
 	cards.click(10, 7, scope+"combo:plan_a")
 	st = b.state.Snapshot()
 	if st.ModelPreset != "official-nvfp4" || st.KVDtype != "nvfp4" || st.RAGEnabled != "1" || st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "all" {
 		t.Fatalf("expected combo:plan_a full Plan A state, got %+v", st)
 	}
+	if id, _ := detectActiveCombo(b.mgr.QuickSnapshot(), st); id != "plan_a" {
+		t.Fatalf("combo:plan_a failed detectActiveCombo round-trip: %q", id)
+	}
 
-	// 4. Clicking combo:pure_mxfp8 atomically restores pure MXFP8 (jesdga official-mxfp8) + RAG with ComfyUI off.
+	cards.click(10, 7, scope+"combo:pure_unbound")
+	st = b.state.Snapshot()
+	if st.ModelPreset != "unbound-mxfp8" || st.KVDtype != "int8" || st.RAGEnabled != "1" || st.ComfyUIEnabled != "0" {
+		t.Fatalf("expected combo:pure_unbound state, got %+v", st)
+	}
+	if id, _ := detectActiveCombo(b.mgr.QuickSnapshot(), st); id != "pure_unbound" {
+		t.Fatalf("combo:pure_unbound failed detectActiveCombo round-trip: %q", id)
+	}
+
 	cards.click(10, 7, scope+"combo:pure_mxfp8")
 	st = b.state.Snapshot()
 	if st.ModelPreset != "official-mxfp8" || st.KVDtype != "int8" || st.RAGEnabled != "1" || st.ComfyUIEnabled != "0" {
 		t.Fatalf("expected combo:pure_mxfp8 state, got %+v", st)
+	}
+	if id, _ := detectActiveCombo(b.mgr.QuickSnapshot(), st); id != "pure_mxfp8" {
+		t.Fatalf("combo:pure_mxfp8 failed detectActiveCombo round-trip: %q", id)
 	}
 }
 
@@ -434,9 +481,9 @@ func TestPlanBAdultComboAndPacksValidation(t *testing.T) {
 		t.Fatal("expected unknown pack to be rejected")
 	}
 
-	// Simulate combo:plan_b_adult state transition and verify EngineFeaturesSummary reflects heavy-video VRAM reserve.
+	// Simulate combo:plan_b_adult state transition (uncensored Unbound v1.3 NVFP4+Q8) and verify EngineFeaturesSummary.
 	if err := b.updateSettings(func(d *config.BotStateData) {
-		d.ModelPreset = "official-nvfp4"
+		d.ModelPreset = "unbound-nvfp4-q8ple"
 		d.ModelPresetSelected = true
 		d.KVDtype = "nvfp4"
 		d.RAGEnabled = "0"
@@ -509,23 +556,33 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 	now := time.Now()
 
 	// 1. Exact combo detection: Unbound NVFP4 + ComfyUI(all) must NOT falsely match Plan A.
-	snapUnbound := colab.Snapshot{ModelName: "nokeepai_Qwen4-35B-A3B-Unbound-NVFP4-Q8PLE.basalt", KVDtype: "nvfp4", RAGEnabled: true, ComfyUIEnabled: true, ComfyUIPacks: "all"}
+	snapUnbound := colab.Snapshot{ModelName: "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt", KVDtype: "nvfp4", RAGEnabled: true, ComfyUIEnabled: true, ComfyUIPacks: "all"}
 	stUnbound := config.BotStateData{ModelPreset: "unbound-nvfp4-q8ple", KVDtype: "nvfp4", RAGEnabled: "1", ComfyUIEnabled: "1", ComfyUIPacks: "all"}
 	if id, label := detectActiveCombo(snapUnbound, stUnbound); id != "" || !strings.Contains(label, "自定义") {
-		t.Fatalf("expected unbound NVFP4 combo to be custom, got (%q, %q)", id, label)
+		t.Fatalf("expected unbound NVFP4 + all combo to be custom, got (%q, %q)", id, label)
 	}
 
-	// Exact Plan B match.
-	stPlanB := config.BotStateData{ModelPreset: "official-nvfp4", KVDtype: "nvfp4", RAGEnabled: "0", ComfyUIEnabled: "1", ComfyUIPacks: "adult"}
+	// Exact Plan B (uncensored Unbound v1.3 NVFP4+Q8) match.
+	stPlanB := config.BotStateData{ModelPreset: "unbound-nvfp4-q8ple", KVDtype: "nvfp4", RAGEnabled: "0", ComfyUIEnabled: "1", ComfyUIPacks: "adult"}
 	if id, _ := detectActiveCombo(colab.Snapshot{}, stPlanB); id != "plan_b_adult" {
 		t.Fatalf("expected plan_b_adult exact match, got %q", id)
+	}
+	// Official NVFP4 + adult pack must NOT match Plan B (censored LLM!).
+	stCensoredAdult := config.BotStateData{ModelPreset: "official-nvfp4", KVDtype: "nvfp4", RAGEnabled: "0", ComfyUIEnabled: "1", ComfyUIPacks: "adult"}
+	if id, label := detectActiveCombo(colab.Snapshot{}, stCensoredAdult); id != "" || !strings.Contains(label, "自定义") {
+		t.Fatalf("expected official-nvfp4 + adult to be custom (not plan_b_adult), got (%q, %q)", id, label)
 	}
 	// Exact Plan A match.
 	stPlanA := config.BotStateData{ModelPreset: "official-nvfp4", KVDtype: "nvfp4", RAGEnabled: "1", ComfyUIEnabled: "1", ComfyUIPacks: "all"}
 	if id, _ := detectActiveCombo(colab.Snapshot{}, stPlanA); id != "plan_a" {
 		t.Fatalf("expected plan_a exact match, got %q", id)
 	}
-	// Exact Pure MXFP8 match.
+	// Exact Pure Unbound MXFP8 match.
+	stPureUnbound := config.BotStateData{ModelPreset: "unbound-mxfp8", KVDtype: "int8", RAGEnabled: "1", ComfyUIEnabled: "0"}
+	if id, _ := detectActiveCombo(colab.Snapshot{}, stPureUnbound); id != "pure_unbound" {
+		t.Fatalf("expected pure_unbound exact match, got %q", id)
+	}
+	// Exact Pure Official MXFP8 match.
 	stPure := config.BotStateData{ModelPreset: "official-mxfp8", KVDtype: "int8", RAGEnabled: "1", ComfyUIEnabled: "0"}
 	if id, _ := detectActiveCombo(colab.Snapshot{}, stPure); id != "pure_mxfp8" {
 		t.Fatalf("expected pure_mxfp8 exact match, got %q", id)
@@ -533,7 +590,7 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 
 	// Empty st with live snap must resolve from snap without misclassifying.
 	livePlanBSnap := colab.Snapshot{
-		Preset:         config.BuiltinModelPresets[1], // official-nvfp4
+		Preset:         config.BuiltinModelPresets[3], // unbound-nvfp4-q8ple
 		KVDtype:        "nvfp4",
 		RAG:            &colab.RAGHealthInfo{Enabled: false},
 		ComfyUIEnabled: true,
@@ -548,7 +605,7 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 		t.Fatalf("expected pure_mxfp8 match despite stale ComfyUIPacks when ComfyUI=0, got %q", id)
 	}
 	// Staged st override over running snap immediately flips to custom combo.
-	stOverride := config.BotStateData{ModelPreset: "unbound-nvfp4-q8ple", KVDtype: "nvfp4", RAGEnabled: "0", ComfyUIEnabled: "1", ComfyUIPacks: "adult"}
+	stOverride := config.BotStateData{ModelPreset: "official-nvfp4", KVDtype: "nvfp4", RAGEnabled: "0", ComfyUIEnabled: "1", ComfyUIPacks: "adult"}
 	if id, label := detectActiveCombo(livePlanBSnap, stOverride); id != "" || !strings.Contains(label, "自定义") {
 		t.Fatalf("expected staged override over running snap to show custom combo, got (%q, %q)", id, label)
 	}
@@ -649,7 +706,7 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 	checks := []cardCheck{
 		makeCheck("L2-Home", bHome, kHome, 5),
 		makeCheck("L3-Models", bModels, kModels, 6),
-		makeCheck("L4-LLM", bLLM, kLLM, 7),
+		makeCheck("L4-LLM", bLLM, kLLM, 5),
 		makeCheck("L4-Comfy", bComfy, kComfy, 6),
 		makeCheck("L4-RAG", bRAG, kRAG, 4),
 		makeCheck("L3-Schedule", bSched, kSched, 7),
@@ -725,5 +782,148 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 	cards.click(10, 7, scope+"rag:set:0")
 	if !strings.Contains(cards.lastText(), "RAG 检索组件") {
 		t.Fatalf("expected rag:set to stay on L4 RAG page, got %q", cards.lastText())
+	}
+}
+
+func TestConfigApplyStatusDriftMatrix(t *testing.T) {
+	stPlanB := config.BotStateData{
+		ModelPreset:         "unbound-nvfp4-q8ple",
+		ModelPresetSelected: true,
+		KVDtype:             "nvfp4",
+		RAGEnabled:          "0",
+		ComfyUIEnabled:      "1",
+		ComfyUIPacks:        "adult",
+	}
+
+	// 1. Running task must not claim synced or drift.
+	txt, drift := configApplyStatus(colab.Snapshot{
+		HealthOK: true,
+		Task:     colab.TaskStatus{Running: true, Name: "热重启服务"},
+	}, stPlanB)
+	if drift || !strings.Contains(txt, "任务执行中") {
+		t.Fatalf("expected running task status, got (%q, %v)", txt, drift)
+	}
+
+	// 2. Offline instance.
+	txt, drift = configApplyStatus(colab.Snapshot{}, stPlanB)
+	if drift || !strings.Contains(txt, "当前离线") {
+		t.Fatalf("expected offline status, got (%q, %v)", txt, drift)
+	}
+
+	// 3. Online + matching .boot_ready (including kv_dtype) -> synced.
+	syncedSnap := colab.Snapshot{
+		HealthOK: true,
+		Hardware: &colab.HardwareTelemetry{
+			OK: true,
+			Services: &colab.ServiceMetrics{
+				BootReady: &colab.BootReadyInfo{
+					Model:          "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+					KVDtype:        "nvfp4",
+					RAGEnabled:     false,
+					ComfyUIEnabled: true,
+					ComfyUIPacks:   "adult",
+				},
+			},
+		},
+	}
+	txt, drift = configApplyStatus(syncedSnap, stPlanB)
+	if drift || !strings.Contains(txt, "已与运行中实例一致") {
+		t.Fatalf("expected synced status, got (%q, %v)", txt, drift)
+	}
+
+	// 4. Online + kv_dtype-only drift -> flagged accurately.
+	stKVDrift := stPlanB
+	stKVDrift.KVDtype = "int8"
+	txt, drift = configApplyStatus(syncedSnap, stKVDrift)
+	if !drift || !strings.Contains(txt, "KV精度") {
+		t.Fatalf("expected KV drift status, got (%q, %v)", txt, drift)
+	}
+
+	// 5. Legacy .boot_ready without kv_dtype must NOT cause false drift.
+	legacyBRSnap := syncedSnap
+	legacyBRSnap.Hardware = &colab.HardwareTelemetry{
+		OK: true,
+		Services: &colab.ServiceMetrics{
+			BootReady: &colab.BootReadyInfo{
+				Model:          "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+				KVDtype:        "",
+				RAGEnabled:     false,
+				ComfyUIEnabled: true,
+				ComfyUIPacks:   "adult",
+			},
+		},
+	}
+	txt, drift = configApplyStatus(legacyBRSnap, stKVDrift)
+	if drift || !strings.Contains(txt, "已与运行中实例一致") {
+		t.Fatalf("expected legacy .boot_ready missing kv_dtype not to trigger false drift, got (%q, %v)", txt, drift)
+	}
+
+	// 6. ComfyUI disabled on both sides with stale remembered ComfyUIPacks must NOT cause false drift.
+	stPureStale := config.BotStateData{
+		ModelPreset:         "official-mxfp8",
+		ModelPresetSelected: true,
+		KVDtype:             "int8",
+		RAGEnabled:          "1",
+		ComfyUIEnabled:      "0",
+		ComfyUIPacks:        "adult",
+	}
+	pureLiveSnap := colab.Snapshot{
+		HealthOK: true,
+		Hardware: &colab.HardwareTelemetry{
+			OK: true,
+			Services: &colab.ServiceMetrics{
+				BootReady: &colab.BootReadyInfo{
+					Model:          "Qwen4-35B-A3B-MXFP8.basalt",
+					KVDtype:        "int8",
+					RAGEnabled:     true,
+					ComfyUIEnabled: false,
+					ComfyUIPacks:   "",
+				},
+			},
+		},
+	}
+	txt, drift = configApplyStatus(pureLiveSnap, stPureStale)
+	if drift || !strings.Contains(txt, "已与运行中实例一致") {
+		t.Fatalf("expected ComfyUI=0 with stale ComfyUIPacks not to trigger false drift, got (%q, %v)", txt, drift)
+	}
+
+	// 7. Normalized pack alias equivalence ("krea2,ltx25" == "all") must NOT cause false drift.
+	planASnap := colab.Snapshot{
+		HealthOK: true,
+		Hardware: &colab.HardwareTelemetry{
+			OK: true,
+			Services: &colab.ServiceMetrics{
+				BootReady: &colab.BootReadyInfo{
+					Model:          "Qwen4-35B-A3B-NVFP4.basalt",
+					KVDtype:        "nvfp4",
+					RAGEnabled:     true,
+					ComfyUIEnabled: true,
+					ComfyUIPacks:   "krea2,ltx25",
+				},
+			},
+		},
+	}
+	stPlanA := config.BotStateData{
+		ModelPreset:         "official-nvfp4",
+		ModelPresetSelected: true,
+		KVDtype:             "nvfp4",
+		RAGEnabled:          "1",
+		ComfyUIEnabled:      "1",
+		ComfyUIPacks:        "all",
+	}
+	txt, drift = configApplyStatus(planASnap, stPlanA)
+	if drift {
+		t.Fatalf("expected krea2,ltx25 == all with no false drift, got (%q, %v)", txt, drift)
+	}
+
+	// 8. Online without BootReady uses health probes to detect RAG/ComfyUI drift.
+	probeDriftSnap := colab.Snapshot{
+		HealthOK: true,
+		RAG:      &colab.RAGHealthInfo{Enabled: true},
+		ComfyUI:  &colab.ComfyUIHealthInfo{Enabled: true, OK: true, Packs: "all"},
+	}
+	txt, drift = configApplyStatus(probeDriftSnap, stPlanB)
+	if !drift || !strings.Contains(txt, "RAG") || !strings.Contains(txt, "生图视频包") {
+		t.Fatalf("expected health-probe RAG & pack drift, got (%q, %v)", txt, drift)
 	}
 }

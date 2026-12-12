@@ -53,6 +53,7 @@ var reWebhookSecret = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
 type ModelPreset struct {
 	ID       string
 	Label    string
+	Desc     string
 	HFRepo   string
 	FileName string
 	Alias    string
@@ -61,37 +62,34 @@ type ModelPreset struct {
 var BuiltinModelPresets = []ModelPreset{
 	{
 		ID:       "official-mxfp8",
-		Label:    "Official MXFP8 · jesdga (默认)",
+		Label:    "🏛 官方 MXFP8 (61.9G)",
+		Desc:     "官方原版 · MXFP8 (61.9G · 纯推理独享)",
 		HFRepo:   "jesdga/Qwen4-35B-A3B-Basalt",
 		FileName: "Qwen4-35B-A3B-MXFP8.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "official-nvfp4",
-		Label:    "Official NVFP4 · jesdga (方案A)",
+		Label:    "🏛 官方 NVFP4 (34.4G)",
+		Desc:     "官方原版 · NVFP4 (34.4G · 可共卡)",
 		HFRepo:   "jesdga/Qwen4-35B-A3B-Basalt",
 		FileName: "Qwen4-35B-A3B-NVFP4.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "unbound-mxfp8",
-		Label:    "Unbound-v1.2-MXFP8 (61.9G)",
+		Label:    "🔓 无审查 MXFP8 (61.9G)",
+		Desc:     "Unbound v1.2 无审查 · MXFP8 (61.9G · 纯推理独享)",
 		HFRepo:   "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt",
 		FileName: "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "unbound-nvfp4-q8ple",
-		Label:    "Unbound NVFP4+Q8 (44.6G)",
+		Label:    "🔓 无审查 NVFP4 (44.6G)",
+		Desc:     "Unbound v1.3 无审查 · NVFP4+Q8 PLE (44.6G · 可共卡)",
 		HFRepo:   "nokeepai/Qwen4-35B-A3B-Unbound-Basalt",
 		FileName: "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
-		Alias:    "qwen4",
-	},
-	{
-		ID:       "unbound-nvfp4",
-		Label:    "Unbound NVFP4 (34.4G)",
-		HFRepo:   "nokeepai/Qwen4-35B-A3B-Unbound-Basalt",
-		FileName: "Qwen4-35B-A3B-Unbound-NVFP4.basalt",
 		Alias:    "qwen4",
 	},
 }
@@ -108,23 +106,25 @@ var BuiltinKVDtypes = []KVDtypeOption{
 	{ID: "nvfp4", Label: "KV: nvfp4"},
 }
 
-// ComfyUIPackOption defines a selectable ComfyUI model bundle.
-type ComfyUIPackOption struct {
-	ID    string
-	Label string
-}
-
-var BuiltinComfyUIPacks = []ComfyUIPackOption{
-	{ID: "all", Label: "全套(Krea2+LTX2.5)"},
-	{ID: "krea2", Label: "仅 Krea2 生图"},
-	{ID: "ltx25", Label: "仅 LTX2.5 视频"},
-	{ID: "none", Label: "仅空壳"},
-}
-
 // IsMXFP8Model reports whether the configured model weight/repo uses full 8-bit MXFP8.
 func IsMXFP8Model(modelName, hfRepo string) bool {
 	return strings.Contains(strings.ToLower(modelName), "mxfp8") ||
 		strings.Contains(strings.ToLower(hfRepo), "mxfp8")
+}
+
+// IsUnboundModel reports whether the preset ID, model filename, or HF repo belongs to the uncensored Unbound family.
+func IsUnboundModel(presetID, modelName, hfRepo string) bool {
+	return strings.Contains(strings.ToLower(presetID), "unbound") ||
+		strings.Contains(strings.ToLower(modelName), "unbound") ||
+		strings.Contains(strings.ToLower(hfRepo), "unbound")
+}
+
+// MigrateLegacyPresetID upgrades removed legacy preset IDs to their direct replacement.
+func MigrateLegacyPresetID(id string) (string, bool) {
+	if strings.EqualFold(strings.TrimSpace(id), "unbound-nvfp4") {
+		return "unbound-nvfp4-q8ple", true
+	}
+	return id, false
 }
 
 // NormalizeKVDtype validates and canonicalizes supported KV cache precision options.
@@ -201,6 +201,17 @@ func ComfyUIPacksHasHeavyVideo(raw string) bool {
 	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
 		p = strings.TrimSpace(p)
 		if p == "adult" || p == "wan22_hq" {
+			return true
+		}
+	}
+	return false
+}
+
+// ComfyUIPacksIsAdult reports whether any selected ComfyUI pack belongs to the uncensored Plan B adult suite.
+func ComfyUIPacksIsAdult(raw string) bool {
+	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
+		switch strings.TrimSpace(p) {
+		case "adult", "adult_fp8", "adult_img", "chroma", "illustrious", "wan22_hq", "wan22_fp8":
 			return true
 		}
 	}
@@ -386,6 +397,9 @@ func LoadState(workDir string) (*BotState, error) {
 	}
 	if st.data.ScheduleStopHHMM == "" {
 		st.data.ScheduleStopHHMM = "02:00"
+	}
+	if migrated, ok := MigrateLegacyPresetID(st.data.ModelPreset); ok {
+		st.data.ModelPreset = migrated
 	}
 	if _, ok := LookupPreset(st.data.ModelPreset); !ok {
 		st.data.ModelPreset = BuiltinModelPresets[0].ID

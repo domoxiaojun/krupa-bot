@@ -468,7 +468,8 @@ def validate_comfyui_config() -> None:
     if (not COMFYUI_ALLOW_MXFP8) and ("mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()):
         raise SystemExit(
             "[boot_g4] FATAL: COMFYUI_ENABLED=1 is incompatible with MXFP8 weights (~40+ GiB VRAM). "
-            "Switch to NVFP4 (e.g. jesdga/Qwen4-35B-A3B-Basalt / "
+            "Switch to NVFP4 (e.g. nokeepai/Qwen4-35B-A3B-Unbound-Basalt / "
+            "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt or jesdga/Qwen4-35B-A3B-Basalt / "
             "Qwen4-35B-A3B-NVFP4.basalt) or set COMFYUI_ALLOW_MXFP8=1 to override."
         )
 
@@ -2982,6 +2983,7 @@ def write_boot_ready(
         "alias": MODEL_ALIAS,
         "model": MODEL_NAME,
         "model_source": MODEL_SOURCE,
+        "kv_dtype": KV_DTYPE,
         "port": PORT,
         "basalt_port": basalt_listen_port(),
         "rag_enabled": LLAMA_RAG_ENABLED,
@@ -3153,6 +3155,7 @@ def run_dry_run() -> int:
             "alias": MODEL_ALIAS,
             "model": MODEL_NAME,
             "model_source": MODEL_SOURCE,
+            "kv_dtype": KV_DTYPE,
             "port": PORT,
             "basalt_port": basalt_listen_port(),
             "rag_enabled": LLAMA_RAG_ENABLED,
@@ -3217,6 +3220,7 @@ def run_dry_run() -> int:
             assert cfg_obj["engine"]["ram-reserve-mib"] == BASALT_RAM_RESERVE_MIB
         assert BOOT_NONCE in ready_text
         assert f'"tunnel_mode": "{mode}"' in ready_text
+        assert f'"kv_dtype": "{KV_DTYPE}"' in ready_text
         assert cfg_obj["server"]["port"] == basalt_listen_port(), (
             f"unexpected basalt port: {cfg_obj['server']['port']}"
         )

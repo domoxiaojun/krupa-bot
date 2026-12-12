@@ -320,6 +320,7 @@ type ComfyUIHealthInfo struct {
 type BootReadyInfo struct {
 	Alias          string `json:"alias"`
 	Model          string `json:"model"`
+	KVDtype        string `json:"kv_dtype,omitempty"`
 	TunnelMode     string `json:"tunnel_mode"`
 	RAGEnabled     bool   `json:"rag_enabled,omitempty"`
 	RAGProfile     string `json:"rag_profile,omitempty"`

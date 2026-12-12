@@ -818,6 +818,7 @@ if br_path.is_file():
         boot_ready = {
             "alias": br.get("alias", ""),
             "model": br.get("model", ""),
+            "kv_dtype": br.get("kv_dtype", ""),
             "tunnel_mode": br.get("tunnel_mode", ""),
             "rag_enabled": bool(br.get("rag_enabled", False)),
             "rag_profile": br.get("rag_profile", ""),
