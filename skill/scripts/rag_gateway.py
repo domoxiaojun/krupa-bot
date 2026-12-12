@@ -1146,6 +1146,9 @@ def enrich_basalt_model_entry(
         iv = _positive_int(m_obj.get(src_key))
         if iv is not None:
             b_block[dst_key] = iv
+    kv_pool_val = str(m_obj.get("kv_pool") or "").strip()
+    if kv_pool_val:
+        b_block["kv_pool"] = kv_pool_val
     conv_mib = _positive_int(e_obj.get("conversation_cache_mib")) or _positive_int(m_obj.get("conversation_cache_mib"))
     if conv_mib is not None:
         b_block["conversation_cache_mib"] = conv_mib
@@ -1438,6 +1441,98 @@ def resolve_video_backend(requested_model: str, active_packs: list[str]) -> tupl
         if pack in active_packs:
             return (pack, cid)
     return ("ltx25", "ltx-2.5")
+
+
+def validate_requested_comfy_pack(
+    family: str,
+    model_id: str,
+    active_packs: list[str],
+    *,
+    media_kind: str,
+) -> None:
+    """Fail fast with HTTP 400 (ValueError) if the requested ComfyUI model family is not installed.
+
+    When `active_packs` is empty (e.g. standalone gateway without pack metadata), degrade gracefully.
+    """
+    if not active_packs or family in active_packs:
+        return
+    if media_kind == "image":
+        valid_packs = ("chroma", "illustrious", "krea2")
+    else:
+        valid_packs = ("wan22_hq", "wan22_fp8", "ltx25")
+    installed = [_COMFY_PACK_TO_MODEL_ID[p] for p in valid_packs if p in active_packs]
+    installed_desc = ", ".join(installed) if installed else "(none)"
+    raise ValueError(
+        f"{media_kind.capitalize()} model '{model_id}' (pack '{family}') is not installed on this instance "
+        f"(active packs: {', '.join(active_packs)}; installed {media_kind} models: {installed_desc}). "
+        f"Use model='auto' or one of the installed models."
+    )
+
+
+def _extract_comfy_torch_vram_bytes(sys_stats: Any) -> int:
+    """Return max PyTorch reserved VRAM bytes (`torch_vram_total`) reported by ComfyUI /system_stats."""
+    if not isinstance(sys_stats, dict):
+        return 0
+    devices = sys_stats.get("devices")
+    if not isinstance(devices, list):
+        return 0
+    peak = 0
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        raw = dev.get("torch_vram_total")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > peak:
+            peak = int(raw)
+    return peak
+
+
+class _ComfyIdleReaperState:
+    """Anti-spam idle-VRAM state machine for reaping idle ComfyUI weights (including direct Web UI runs)."""
+
+    def __init__(
+        self,
+        *,
+        threshold_bytes: int = 512 * 1024 * 1024,
+        growth_rearm_bytes: int = 256 * 1024 * 1024,
+    ) -> None:
+        self.threshold_bytes = max(1, int(threshold_bytes))
+        self.growth_rearm_bytes = max(1, int(growth_rearm_bytes))
+        self.idle_since: Optional[float] = None
+        self.freed_baseline: Optional[int] = None
+
+    def reset(self) -> None:
+        self.idle_since = None
+        self.freed_baseline = None
+
+    def mark_freed(self, post_free_bytes: int) -> None:
+        self.idle_since = None
+        self.freed_baseline = max(0, int(post_free_bytes))
+
+    def observe(
+        self,
+        now: float,
+        *,
+        queue_idle: bool,
+        torch_reserved_bytes: int,
+        idle_unload_sec: int,
+    ) -> bool:
+        if idle_unload_sec <= 0 or not queue_idle:
+            self.reset()
+            return False
+        if torch_reserved_bytes < self.threshold_bytes:
+            self.reset()
+            return False
+        if self.freed_baseline is not None:
+            if torch_reserved_bytes <= self.freed_baseline + self.growth_rearm_bytes:
+                return False
+            # New model weights were loaded after the previous reap; re-arm timer from now.
+            self.freed_baseline = None
+            self.idle_since = now
+            return False
+        if self.idle_since is None:
+            self.idle_since = now
+            return False
+        return (now - self.idle_since) >= float(idle_unload_sec)
 
 
 def merge_models_payload(
@@ -1957,8 +2052,30 @@ def build_web_app(args: argparse.Namespace) -> Any:
         except Exception:  # noqa: BLE001
             pass
 
+    async def comfy_queue_is_idle(session: "aiohttp.ClientSession") -> bool:
+        st, qdata = await probe_json(session, f"{comfy_base}/queue", timeout_sec=5.0)
+        if st != 200 or not isinstance(qdata, dict):
+            return False
+        running = qdata.get("queue_running")
+        pending = qdata.get("queue_pending")
+        return (not running) and (not pending)
+
+    async def comfy_free_if_idle(
+        session: "aiohttp.ClientSession",
+        *,
+        unload_models: bool = True,
+    ) -> bool:
+        """Unload ComfyUI models only when ComfyUI's own /queue has no running or pending prompts."""
+        if not await comfy_queue_is_idle(session):
+            return False
+        await comfy_free_memory(session, unload_models=unload_models)
+        if unload_models:
+            comfy_state["last_family"] = ""
+        return True
+
     comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "60")))
     comfy_state: dict[str, Any] = {"last_family": "", "idle_task": None, "idle_gen": 0}
+    reaper_state = _ComfyIdleReaperState()
 
     def _cancel_idle_unload() -> None:
         comfy_state["idle_gen"] = int(comfy_state.get("idle_gen") or 0) + 1
@@ -1980,18 +2097,60 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     # Re-check generation after acquiring comfy_sem so a newly arrived job is never interrupted.
                     if int(comfy_state.get("idle_gen") or 0) != my_gen:
                         return
-                    await comfy_free_memory(session, unload_models=True)
-                    comfy_state["last_family"] = ""
-                    print(
-                        f"[rag_gateway] idle-unloaded ComfyUI models after {comfy_idle_unload_sec}s",
-                        flush=True,
-                    )
+                    if await comfy_free_if_idle(session, unload_models=True):
+                        _, post_stats = await check_comfy_status(session, timeout_sec=3.0)
+                        reaper_state.mark_freed(_extract_comfy_torch_vram_bytes(post_stats))
+                        print(
+                            f"[rag_gateway] idle-unloaded ComfyUI models after {comfy_idle_unload_sec}s",
+                            flush=True,
+                        )
             except asyncio.CancelledError:
                 return
             except Exception:  # noqa: BLE001
                 return
 
         comfy_state["idle_task"] = asyncio.create_task(_delayed())
+
+    async def _comfy_idle_reaper_loop(app_ref: "web.Application") -> None:
+        """Periodic safety reaper: unloads idle ComfyUI VRAM even after direct Web UI /prompt runs."""
+        poll_interval = float(min(30, max(5, comfy_idle_unload_sec // 2)))
+        try:
+            while True:
+                await asyncio.sleep(poll_interval)
+                sem: asyncio.Semaphore = app_ref["comfy_sem"]
+                if sem.locked():
+                    reaper_state.reset()
+                    continue
+                session_ref: aiohttp.ClientSession = app_ref["http_client"]
+                async with sem:
+                    queue_idle = await comfy_queue_is_idle(session_ref)
+                    if not queue_idle:
+                        reaper_state.reset()
+                        continue
+                    ok_stats, sys_stats = await check_comfy_status(session_ref, timeout_sec=3.0)
+                    if not ok_stats:
+                        continue
+                    reserved_b = _extract_comfy_torch_vram_bytes(sys_stats)
+                    if reaper_state.observe(
+                        time.monotonic(),
+                        queue_idle=True,
+                        torch_reserved_bytes=reserved_b,
+                        idle_unload_sec=comfy_idle_unload_sec,
+                    ):
+                        if await comfy_free_if_idle(session_ref, unload_models=True):
+                            _, post_stats = await check_comfy_status(session_ref, timeout_sec=3.0)
+                            post_b = _extract_comfy_torch_vram_bytes(post_stats)
+                            reaper_state.mark_freed(post_b)
+                            print(
+                                f"[rag_gateway] idle-reaped ComfyUI VRAM "
+                                f"({reserved_b / (1024**2):.0f} MiB -> {post_b / (1024**2):.0f} MiB "
+                                f"after {comfy_idle_unload_sec}s idle)",
+                                flush=True,
+                            )
+        except asyncio.CancelledError:
+            return
+        except Exception:  # noqa: BLE001
+            return
 
     async def comfy_submit_workflow(
         session: "aiohttp.ClientSession",
@@ -2073,14 +2232,16 @@ def build_web_app(args: argparse.Namespace) -> Any:
         sem: asyncio.Semaphore = app["comfy_sem"]
         is_video_family = family in ("ltx25", "wan22_hq", "wan22_fp8")
         async with sem:
+            reaper_state.reset()
             prompt_id = await comfy_submit_workflow(session, workflow, family=family)
             try:
                 outputs = await comfy_wait_prompt(session, prompt_id, timeout_sec=timeout_sec)
             finally:
                 if free_vram or is_video_family:
-                    await comfy_free_memory(session, unload_models=is_video_family)
                     if is_video_family:
-                        comfy_state["last_family"] = ""
+                        await comfy_free_if_idle(session, unload_models=True)
+                    else:
+                        await comfy_free_memory(session, unload_models=False)
                 elif family in ("krea2", "chroma", "illustrious"):
                     _schedule_idle_unload(session)
             return outputs
@@ -2219,6 +2380,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
             if not prompt:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
             family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
+            validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="image")
             default_size = (896, 1152) if family == "illustrious" else (1024, 1024)
             step_align = 8 if family == "illustrious" else 16
             w, h = comfy_workflows.parse_size(
@@ -2306,6 +2468,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
 
             family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
+            validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="image")
             img_bytes: Optional[bytes] = None
             img_fname = "input.png"
             if "image" in files:
@@ -2451,6 +2614,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
         tmp_name: Optional[str] = None
         async with app["comfy_sem"]:
+            reaper_state.reset()
             try:
                 if job_record is not None:
                     job_record["phase"] = "generating_keyframe"
@@ -2506,8 +2670,35 @@ def build_web_app(args: argparse.Namespace) -> Any:
             finally:
                 _cleanup_temp_comfy_input(tmp_name)
                 if free_vram:
-                    await comfy_free_memory(session, unload_models=True)
-                    comfy_state["last_family"] = ""
+                    await comfy_free_if_idle(session, unload_models=True)
+
+    async def _run_direct_video_bg(
+        session: "aiohttp.ClientSession",
+        *,
+        workflow: dict[str, Any],
+        family: str,
+        free_vram: bool,
+        job_record: dict[str, Any],
+    ) -> None:
+        """Background runner for async direct video jobs: serializes via comfy_sem and guarantees /free."""
+        async with app["comfy_sem"]:
+            reaper_state.reset()
+            try:
+                job_record["phase"] = "generating_video"
+                pid = await comfy_submit_workflow(session, workflow, family=family)
+                job_record["prompt_id"] = pid
+                outputs = await comfy_wait_prompt(session, pid, timeout_sec=1200.0)
+                job_record["status"] = "completed"
+                job_record["phase"] = "completed"
+                job_record["outputs"] = outputs
+            except Exception as exc:  # noqa: BLE001
+                job_record["status"] = "failed"
+                job_record["phase"] = "failed"
+                job_record["error"] = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            finally:
+                if free_vram:
+                    await comfy_free_if_idle(session, unload_models=True)
+                    job_record["freed"] = True
 
     async def handle_videos_gen(
         request: "web.Request",
@@ -2521,6 +2712,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
 
             family, model_id = resolve_video_backend(str(fields.get("model") or "auto"), active_comfy_packs)
+            validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="video")
             is_wan = family in ("wan22_hq", "wan22_fp8")
 
             img_bytes: Optional[bytes] = None
@@ -2573,6 +2765,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 style = str(fields.get("style") or "").strip().lower()
                 ff_req = str(fields.get("first_frame_model") or ("illustrious" if style == "anime" else "auto"))
                 ff_family, ff_model_id = resolve_image_backend(ff_req, active_comfy_packs)
+                validate_requested_comfy_pack(ff_family, ff_model_id, active_comfy_packs, media_kind="image")
                 ff_prompt = str(fields.get("first_frame_prompt") or "")
 
                 job_id = f"vid_{secrets.token_hex(8)}"
@@ -2720,14 +2913,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 )
 
             if async_mode:
-                async with app["comfy_sem"]:
-                    prompt_id = await comfy_submit_workflow(session, wf, family=family)
+                job_id = f"vid_{secrets.token_hex(8)}"
                 jobs = app["video_jobs"]
                 if len(jobs) > 200:
                     for old_k in list(jobs.keys())[:50]:
                         jobs.pop(old_k, None)
-                jobs[prompt_id] = {
-                    "kind": "direct",
+                rec = {
+                    "kind": "direct_bg",
+                    "status": "running",
+                    "phase": "queued",
                     "model": model_id,
                     "seed": used_seed,
                     "meta": meta,
@@ -2736,12 +2930,31 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "created": int(time.time()),
                     "freed": False,
                 }
+                jobs[job_id] = rec
+                task = asyncio.create_task(
+                    _run_direct_video_bg(
+                        session,
+                        workflow=wf,
+                        family=family,
+                        free_vram=free_vram,
+                        job_record=rec,
+                    )
+                )
+
+                def _on_direct_bg_done(t: asyncio.Task[Any]) -> None:
+                    app["bg_tasks"].discard(t)
+                    if not t.cancelled():
+                        _ = t.exception()
+
+                app["bg_tasks"].add(task)
+                task.add_done_callback(_on_direct_bg_done)
                 log_access(request.method, request.path, f"videos_gen({family}_async)", 202, t0)
                 return web.json_response(
                     {
-                        "id": prompt_id,
+                        "id": job_id,
                         "status": "queued",
-                        "poll_url": f"/v1/videos/generations/{prompt_id}",
+                        "phase": "queued",
+                        "poll_url": f"/v1/videos/generations/{job_id}",
                         "model": model_id,
                         "seed": used_seed,
                         **meta,
@@ -2803,8 +3016,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
             or str(job_meta.get("response_format") or "b64_json")
         )
         try:
-            # Handle 2-stage pipeline jobs (T2I -> Wan 2.2 I2V FP16)
-            if job_meta.get("kind") == "pipeline":
+            # Handle gateway-managed background video jobs (2-stage pipeline or async direct video)
+            if job_meta.get("kind") in ("pipeline", "direct_bg"):
                 pstatus = str(job_meta.get("status") or "running")
                 if pstatus == "failed":
                     return web.json_response(
@@ -2812,23 +3025,22 @@ def build_web_app(args: argparse.Namespace) -> Any:
                             "id": prompt_id,
                             "status": "failed",
                             "phase": job_meta.get("phase", "failed"),
-                            "error": {"message": str(job_meta.get("error") or "pipeline failed")},
+                            "error": {"message": str(job_meta.get("error") or "video generation failed")},
                         },
                         status=200,
                     )
                 if pstatus != "completed":
-                    return web.json_response(
-                        {
-                            "id": prompt_id,
-                            "status": "running",
-                            "phase": job_meta.get("phase", "running"),
-                            "model": job_meta.get("model", "wan2.2-hq"),
-                            "first_frame_model": job_meta.get("first_frame_model"),
-                            "seed": job_meta.get("seed"),
-                            **(job_meta.get("meta") or {}),
-                        },
-                        status=200,
-                    )
+                    running_payload: dict[str, Any] = {
+                        "id": prompt_id,
+                        "status": "running",
+                        "phase": job_meta.get("phase", "running"),
+                        "model": job_meta.get("model", "wan2.2-hq"),
+                        "seed": job_meta.get("seed"),
+                        **(job_meta.get("meta") or {}),
+                    }
+                    if job_meta.get("first_frame_model"):
+                        running_payload["first_frame_model"] = job_meta["first_frame_model"]
+                    return web.json_response(running_payload, status=200)
                 outputs = job_meta.get("outputs") or []
             else:
                 st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
@@ -2846,6 +3058,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 entry = hdata[prompt_id]
                 status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
                 if str(status_obj.get("status_str") or "").lower() == "error":
+                    if job_meta.get("free_vram", True) and not job_meta.get("freed"):
+                        await comfy_free_if_idle(session, unload_models=True)
+                        if prompt_id in jobs:
+                            jobs[prompt_id]["freed"] = True
                     msgs = status_obj.get("messages") or []
                     return web.json_response(
                         {
@@ -2860,8 +3076,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     return web.json_response({"id": prompt_id, "status": "running"}, status=200)
 
                 if job_meta.get("free_vram", True) and not job_meta.get("freed"):
-                    await comfy_free_memory(session, unload_models=True)
-                    comfy_state["last_family"] = ""
+                    await comfy_free_if_idle(session, unload_models=True)
                     if prompt_id in jobs:
                         jobs[prompt_id]["freed"] = True
 
@@ -3280,14 +3495,20 @@ def build_web_app(args: argparse.Namespace) -> Any:
         app["comfy_sem"] = asyncio.Semaphore(1)
         app["video_jobs"] = {}
         app["bg_tasks"] = set()
+        if comfy_enabled and comfy_idle_unload_sec > 0:
+            reaper_task = asyncio.create_task(_comfy_idle_reaper_loop(app))
+            app["bg_tasks"].add(reaper_task)
+            reaper_task.add_done_callback(lambda t: app["bg_tasks"].discard(t))
 
     async def on_cleanup(app: "web.Application") -> None:
         _cancel_idle_unload()
         for cache in (basalt_aux_cache, embed_props_cache, rerank_props_cache, comfy_aux_cache):
             cache.cancel_all()
-        for t in list(app.get("bg_tasks") or ()):
-            if not t.done():
-                t.cancel()
+        pending_tasks = [t for t in list(app.get("bg_tasks") or ()) if not t.done()]
+        for t in pending_tasks:
+            t.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
         client = app.get("http_client")
         if client is not None:
             await client.close()
@@ -3557,6 +3778,38 @@ def run_self_test() -> int:
     assert resolve_video_backend("auto", _expand_comfy_packs("adult_fp8")) == ("wan22_fp8", "wan2.2-fp8")
     assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25", "ltx-2.5")
 
+    # Installed-pack validation checks (prevents broken LTX-2.5 workflows on Plan B instances)
+    validate_requested_comfy_pack("wan22_hq", "wan2.2-hq", _expand_comfy_packs("adult"), media_kind="video")
+    validate_requested_comfy_pack("chroma", "chroma1-hd", _expand_comfy_packs("adult"), media_kind="image")
+    validate_requested_comfy_pack("ltx25", "ltx-2.5", [], media_kind="video")  # standalone graceful degrade
+    try:
+        validate_requested_comfy_pack("ltx25", "ltx-2.5", _expand_comfy_packs("adult"), media_kind="video")
+        raise AssertionError("expected ValueError for uninstalled ltx25 on Plan B")
+    except ValueError as exc:
+        assert "wan2.2-hq" in str(exc) and "ltx-2.5" in str(exc)
+    try:
+        validate_requested_comfy_pack("krea2", "krea2-turbo", _expand_comfy_packs("adult"), media_kind="image")
+        raise AssertionError("expected ValueError for uninstalled krea2 on Plan B")
+    except ValueError as exc:
+        assert "chroma1-hd" in str(exc) and "krea2-turbo" in str(exc)
+
+    # Idle-VRAM reaper state machine & /system_stats parser checks
+    assert _extract_comfy_torch_vram_bytes({"devices": [{"torch_vram_total": 28_000_000_000}]}) == 28_000_000_000
+    assert _extract_comfy_torch_vram_bytes({"devices": []}) == 0
+    r_state = _ComfyIdleReaperState(threshold_bytes=512 * 1024 * 1024, growth_rearm_bytes=256 * 1024 * 1024)
+    gb = 1024 * 1024 * 1024
+    assert not r_state.observe(100.0, queue_idle=False, torch_reserved_bytes=28 * gb, idle_unload_sec=60)
+    assert not r_state.observe(110.0, queue_idle=True, torch_reserved_bytes=28 * gb, idle_unload_sec=60)
+    assert not r_state.observe(169.0, queue_idle=True, torch_reserved_bytes=28 * gb, idle_unload_sec=60)
+    assert r_state.observe(170.0, queue_idle=True, torch_reserved_bytes=28 * gb, idle_unload_sec=60)
+    # Post-free residual above threshold (e.g. 600 MiB custom node cache) must NOT spam /free.
+    r_state.mark_freed(600 * 1024 * 1024)
+    assert not r_state.observe(240.0, queue_idle=True, torch_reserved_bytes=600 * 1024 * 1024, idle_unload_sec=60)
+    assert not r_state.observe(300.0, queue_idle=True, torch_reserved_bytes=700 * 1024 * 1024, idle_unload_sec=60)
+    # A new model load (+5 GiB) re-arms cleanly and triggers after idle_unload_sec.
+    assert not r_state.observe(310.0, queue_idle=True, torch_reserved_bytes=6 * gb, idle_unload_sec=60)
+    assert r_state.observe(371.0, queue_idle=True, torch_reserved_bytes=6 * gb, idle_unload_sec=60)
+
     # /v1/models trailing slash, HEAD, and /v1/models/{id} routing (without colliding with ComfyUI /models/*)
     assert resolve_route("GET", "/v1/models/") == ("models", "/v1/models")
     assert resolve_route("HEAD", "/v1/models") == ("models", "/v1/models")
@@ -3658,6 +3911,7 @@ def run_self_test() -> int:
             "answer_room": 0,
             "more_samplers": True,
             "vram_reserve_mib": 43008,
+            "kv_pool": "1048576",
             "ram_reserve_mib": 24576,
             "checkpoint_pool_mib": 12288,
             "conversation_cache_mib": 16384,
@@ -3820,6 +4074,7 @@ def run_self_test() -> int:
     assert q["basalt"]["expert_slots"] == 10240 and q["basalt"]["expert_spill"] == 0
     assert q["basalt"]["gpu_vram_total_mib"] == 97887 and q["basalt"]["cuda_version"] == "13.0"
     assert q["basalt"]["vram_reserve_mib"] == 43008
+    assert q["basalt"]["kv_pool"] == "1048576"
 
     emb = by_id["qwen3-embed"]
     assert emb["task"] == "embedding" and emb["dimensions"] == 2560 and emb["context_length"] == 4096

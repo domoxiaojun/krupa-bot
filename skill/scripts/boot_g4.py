@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Colab G4 runtime bootstrapper for Basalt (main >= fc721dec2, v0.7.3+) + multi-tunnel mode (cf | ssh | both).
+"""Colab G4 runtime bootstrapper for Basalt (main >= e9273b75d, v0.7.3+ with qwen4exp --kv-pool floor) + multi-tunnel mode (cf | ssh | both).
 
 Features:
   - Hardware fuse verifying RTX PRO 6000 / Blackwell (sm_120)
   - Single-instance flock guard preventing duplicate parallel boots
-  - Parallel Basalt `main` (>= fc721dec2, v0.7.3+) source build + HuggingFace hf_xet model download
+  - Parallel Basalt `main` (>= e9273b75d, v0.7.3+) source build + HuggingFace hf_xet model download
   - Zero mandatory Google Drive dependency (optional Drive cache / MODEL_SOURCE=drive fallback)
   - Tuned Basalt inference & cache settings (strictly WITHOUT --image-remote-only)
   - Decoupled tmux sessions (`basalt-server` and `cf-tunnel` / `ssh-tunnel`) enabling hot restarts
@@ -410,6 +410,104 @@ COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
 )
 BASALT_GATEWAY_ENABLED = _parse_bool_env("BASALT_GATEWAY_ENABLED", True)
 
+_RE_BASALT_KV_POOL = re.compile(r"^(?:on|off|full|[1-9][0-9]{0,11}[kKM]?)$")
+
+
+def resolve_default_kv_pool(
+    *,
+    comfy_enabled: bool,
+    heavy_video: bool,
+    rag_enabled: bool,
+    kv_dtype: str,
+    max_context: int,
+    max_running: int,
+) -> str:
+    """Resolve the pre-held Basalt `--kv-pool` floor (KvReservoir) for co-residency safety.
+
+    When ComfyUI is co-resident, ComfyUI legitimately consumes VRAM inside Basalt's
+    `vram-reserve-mib` headroom during image/video generation, driving Basalt's signed
+    `live_free - vram_reserve_mib` deeply negative. Without a pre-held KV floor
+    (`--kv-pool N`, Basalt >= 61136cc / e9273b75d), every elastic KV grow fails with HTTP 400.
+    Pre-holding a floor out of the idle surplus ABOVE `vram-reserve-mib` lets `kv_fit_side`
+    satisfy grows with `add == 0` while leaving all 10,240 GPU experts and ComfyUI's reserve intact.
+    """
+    if not comfy_enabled:
+        return "on"
+    kv = (kv_dtype or "int8").strip().lower()
+    if kv in ("nvfp4", "q4_0"):
+        tier = "q4"
+    elif kv in ("k8v4", "k8v5"):
+        tier = "k8v"
+    elif kv == "int8":
+        tier = "int8"
+    else:
+        tier = "fp16"
+
+    if heavy_video:
+        table = (
+            {"q4": 786432, "k8v": 524288, "int8": 393216, "fp16": 196608}
+            if rag_enabled
+            else {"q4": 1048576, "k8v": 786432, "int8": 524288, "fp16": 262144}
+        )
+    else:
+        table = (
+            {"q4": 1048576, "k8v": 1048576, "int8": 786432, "fp16": 393216}
+            if rag_enabled
+            else {"q4": 1048576, "k8v": 1048576, "int8": 1048576, "fp16": 524288}
+        )
+    target = table[tier]
+    slots = max(1, int(max_running))
+    ctx = max(256, int(max_context))
+    cap = slots * ctx
+    clamped = min(target, cap)
+    # Align down to Basalt's 256-cell KV page grid (minimum 256).
+    aligned = max(256, (clamped // 256) * 256)
+    return str(aligned)
+
+
+def parse_kv_pool_setting(
+    raw: Optional[str],
+    *,
+    comfy_enabled: bool = COMFYUI_ENABLED,
+    heavy_video: bool = COMFYUI_HEAVY_VIDEO,
+    rag_enabled: bool = LLAMA_RAG_ENABLED,
+    kv_dtype: str = KV_DTYPE,
+    max_context: int = MAX_CONTEXT,
+    max_running: int = 2,
+) -> str:
+    """Validate explicit BASALT_KV_POOL override or resolve the calibrated auto default."""
+    s = (raw or "").strip()
+    if not s or s.lower() == "auto":
+        return resolve_default_kv_pool(
+            comfy_enabled=comfy_enabled,
+            heavy_video=heavy_video,
+            rag_enabled=rag_enabled,
+            kv_dtype=kv_dtype,
+            max_context=max_context,
+            max_running=max_running,
+        )
+    if s.lower() in ("on", "off", "full"):
+        return s.lower()
+    if not _RE_BASALT_KV_POOL.match(s):
+        raise SystemExit(
+            f"[boot_g4] FATAL: invalid BASALT_KV_POOL={raw!r} "
+            "(expected 'auto', 'on', 'full', 'off', or a token count like 524288, 512k, 1M)"
+        )
+    return s
+
+
+_DEFAULT_MAX_RUNNING_INT = 2 if COMFYUI_HEAVY_VIDEO else (4 if COMFYUI_ENABLED else 16)
+_EFFECTIVE_MAX_RUNNING_INT = _parse_positive_int("BASALT_MAX_RUNNING", _DEFAULT_MAX_RUNNING_INT)
+BASALT_KV_POOL = parse_kv_pool_setting(
+    os.environ.get("BASALT_KV_POOL"),
+    comfy_enabled=COMFYUI_ENABLED,
+    heavy_video=COMFYUI_HEAVY_VIDEO,
+    rag_enabled=LLAMA_RAG_ENABLED,
+    kv_dtype=KV_DTYPE,
+    max_context=MAX_CONTEXT,
+    max_running=_EFFECTIVE_MAX_RUNNING_INT,
+)
+
 
 def gateway_enabled(
     rag_enabled: bool = LLAMA_RAG_ENABLED,
@@ -575,7 +673,7 @@ _RE_SSH_USER = re.compile(r"^[A-Za-z0-9._-]+$")
 _RE_SSH_BIND = re.compile(r"^[A-Za-z0-9._:\[\]*-]+$")
 
 BASALT_REPO = os.environ.get("BASALT_REPO", "https://github.com/jesdga95/basalt")
-BASALT_MIN_COMMIT = os.environ.get("BASALT_MIN_COMMIT", "fc721dec2")
+BASALT_MIN_COMMIT = os.environ.get("BASALT_MIN_COMMIT", "e9273b75d")
 BASALT_BUILD_MODE = os.environ.get("BASALT_BUILD_MODE", "auto")  # auto|source|drive-only
 BASALT_V071_TGZ = "basalt-v0.7.1-linux-x64.tar.gz"
 BASALT_PKG_ITEMS = ("bin", "serve", "tools", "data", "requirements.txt")
@@ -1050,7 +1148,7 @@ def _build_basalt_from_source(pkg_dir: Path) -> Path:
             ["git", "clone", "--filter=blob:none", BASALT_REPO, str(src_dir)]
         )
 
-    # Verify commit >= BASALT_MIN_COMMIT (fc721dec2 = v0.7.3: parked KV page-lock, DFlash2 batched CUDA graphs, long-ctx top-k, C=8 deadlock fix)
+    # Verify commit >= BASALT_MIN_COMMIT (e9273b75d: includes fc721dec2 v0.7.3+ fixes AND qwen4exp --kv-pool full|N floor)
     rc = subprocess.call(
         ["git", "-C", str(src_dir), "merge-base", "--is-ancestor", BASALT_MIN_COMMIT, "HEAD"]
     )
@@ -1108,8 +1206,29 @@ def _build_basalt_from_source(pkg_dir: Path) -> Path:
     return built_bin
 
 
+def _basalt_help_supports_kv_pool_floor(help_txt: str) -> bool:
+    """Return True when Basalt --help advertises `--kv-pool on|full|N` (pre-held KvReservoir floor)."""
+    if "--kv-pool" not in help_txt:
+        return False
+    return any(tok in help_txt for tok in ("on|full|N", "full|N", "count of tokens"))
+
+
+def _basalt_bin_supports_kv_pool_floor(basalt_bin: Path) -> bool:
+    """Probe the compiled C++ basalt binary directly for `--kv-pool on|full|N` support."""
+    try:
+        out = subprocess.check_output(
+            [str(basalt_bin), "--help"],
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=15,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    return _basalt_help_supports_kv_pool_floor(out)
+
+
 def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
-    """Return (basalt_bin, pkg_root). Prefers main >= fc721dec2 (v0.7.3+)."""
+    """Return (basalt_bin, pkg_root). Prefers main >= e9273b75d (v0.7.3+ with qwen4exp --kv-pool floor)."""
     pkg = WORK / "basalt_pkg"
     commit_marker = pkg / ".basalt_commit"
 
@@ -1124,6 +1243,14 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
             )
             if rc != 0:
                 log(f"[boot_g4] staged Basalt {commit_val} is older than {BASALT_MIN_COMMIT}; rebuilding")
+                commit_ok = False
+        if existing and commit_ok and BASALT_BUILD_MODE != "drive-only":
+            _chmod_basalt_bins(existing)
+            if not _basalt_bin_supports_kv_pool_floor(existing):
+                log(
+                    f"[boot_g4] staged Basalt binary ({commit_val}) lacks `--kv-pool on|full|N` support "
+                    f"(requires >= {BASALT_MIN_COMMIT}); rebuilding from source"
+                )
                 commit_ok = False
         if existing and commit_ok:
             pkg_root = existing.parent.parent
@@ -1165,6 +1292,12 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                         if rc != 0:
                             log(f"[boot_g4] Drive archive commit {cached_commit} < {BASALT_MIN_COMMIT}; rebuilding")
                             b = None
+                    if b is not None and BASALT_BUILD_MODE != "drive-only" and not _basalt_bin_supports_kv_pool_floor(b):
+                        log(
+                            f"[boot_g4] Drive archive binary ({cached_commit or 'unknown'}) lacks "
+                            f"`--kv-pool on|full|N` (requires >= {BASALT_MIN_COMMIT}); rebuilding"
+                        )
+                        b = None
                     if b is not None:
                         if not commit_marker.is_file():
                             commit_marker.write_text("drive-cached\n", encoding="utf-8")
@@ -2557,6 +2690,7 @@ def _effective_basalt_defaults() -> dict[str, str]:
             if BASALT_CONVERSATION_CACHE_MIN_FREE_MIB > 0
             else ""
         ),
+        "kv_pool": BASALT_KV_POOL,
     }
 
 
@@ -2576,7 +2710,7 @@ def discover_basalt_cmd(
             "--prompt-cache-root --prompt-cache-every --conversation-cache-mib "
             "--conversation-cache-slots --conversation-cache-eviction "
             "--conversation-cache-min-free-mib --vram-reserve-mib --ram-reserve-mib "
-            "--request-lines --vision"
+            "--kv-pool on|full|N --request-lines --vision"
         )
     else:
         chunks: list[str] = []
@@ -2636,6 +2770,16 @@ def discover_basalt_cmd(
             cmd += ["--max-concurrent", val]
         elif flag == "--vision" and not help_txt:
             cmd += [flag, val]
+
+    kv_pool_val = eff.get("kv_pool", "on")
+    if kv_pool_val and kv_pool_val != "on":
+        if _basalt_help_supports_kv_pool_floor(help_txt):
+            cmd += ["--kv-pool", kv_pool_val]
+        else:
+            log(
+                f"[boot_g4] WARNING: staged basalt binary does not support `--kv-pool on|full|N`; "
+                f"skipping --kv-pool {kv_pool_val} (rebuild Basalt >= {BASALT_MIN_COMMIT} for ComfyUI co-residency KV floor)"
+            )
 
     if os.environ.get("BASALT_REQUEST_LINES", "1") == "1" and "--request-lines" in help_txt:
         cmd += ["--request-lines"]
@@ -2870,6 +3014,7 @@ def write_instance_meta(
             "conversation_cache_min_free_mib": _to_int_or_none(eff["conversation_cache_min_free_mib"]),
             "vram_reserve_mib": BASALT_VRAM_RESERVE_MIB,
             "ram_reserve_mib": BASALT_RAM_RESERVE_MIB,
+            "kv_pool": eff["kv_pool"],
         },
         "rag": {
             "enabled": bool(rag_enabled),
@@ -3901,6 +4046,53 @@ def run_dry_run() -> int:
         for flag, val in expected_flags:
             if val:
                 assert f"{flag} {val}" in cmd_str, f"missing {flag} {val} in {cmd_str}"
+        if eff["kv_pool"] and eff["kv_pool"] != "on":
+            assert f"--kv-pool {eff['kv_pool']}" in cmd_str, f"missing --kv-pool {eff['kv_pool']} in {cmd_str}"
+        else:
+            assert "--kv-pool" not in cmd_str, f"unexpected --kv-pool in pure-LLM cmd: {cmd_str}"
+        # Exhaustive unit checks for resolve_default_kv_pool / parse_kv_pool_setting / binary help probe.
+        assert resolve_default_kv_pool(
+            comfy_enabled=False, heavy_video=False, rag_enabled=True, kv_dtype="nvfp4", max_context=1048576, max_running=16
+        ) == "on"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=False, kv_dtype="nvfp4", max_context=1048576, max_running=2
+        ) == "1048576"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=True, kv_dtype="nvfp4", max_context=1048576, max_running=2
+        ) == "786432"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=False, kv_dtype="int8", max_context=1048576, max_running=2
+        ) == "524288"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=True, kv_dtype="int8", max_context=1048576, max_running=2
+        ) == "393216"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=False, kv_dtype="fp16", max_context=1048576, max_running=2
+        ) == "262144"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=True, kv_dtype="fp16", max_context=1048576, max_running=2
+        ) == "196608"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=False, rag_enabled=True, kv_dtype="nvfp4", max_context=1048576, max_running=4
+        ) == "1048576"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=False, rag_enabled=True, kv_dtype="int8", max_context=1048576, max_running=4
+        ) == "786432"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=False, rag_enabled=False, kv_dtype="int8", max_context=1048576, max_running=4
+        ) == "1048576"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=False, rag_enabled=True, kv_dtype="fp16", max_context=1048576, max_running=4
+        ) == "393216"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=False, kv_dtype="nvfp4", max_context=65536, max_running=2
+        ) == "131072"
+        assert parse_kv_pool_setting("on", comfy_enabled=True) == "on"
+        assert parse_kv_pool_setting("full", comfy_enabled=True) == "full"
+        assert parse_kv_pool_setting("512k", comfy_enabled=True) == "512k"
+        assert parse_kv_pool_setting("1M", comfy_enabled=True) == "1M"
+        assert _basalt_help_supports_kv_pool_floor("  --kv-pool on|full|N  back every slot's KV")
+        assert not _basalt_help_supports_kv_pool_floor("  --no-kv-pool  give every slot fixed context")
         assert cfg_obj["models"][0]["vision"] == _vision_json_value(VISION_MODE), (
             f"unexpected JSON vision: {cfg_obj['models'][0]['vision']!r}"
         )
@@ -3997,6 +4189,7 @@ def run_dry_run() -> int:
         expected_hf_repo = MODEL_HF_REPO if MODEL_SOURCE != "drive" else ""
         assert meta_obj["basalt"]["hf_repo"] == expected_hf_repo
         assert meta_obj["basalt"]["kv_dtype"] == KV_DTYPE
+        assert meta_obj["basalt"]["kv_pool"] == eff["kv_pool"]
         if gateway_enabled():
             g_txt = runners_by_name["run_rag_gateway.sh"]
             assert f"--port {PORT}" in g_txt and f"127.0.0.1:{BASALT_INTERNAL_PORT}" in g_txt
