@@ -643,12 +643,14 @@ def _run_timed_pg(
     *,
     timeout_sec: float,
     env: Optional[dict[str, str]] = None,
+    cwd: Optional[str] = None,
     check: bool = True,
 ) -> int:
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         env=env,
+        cwd=cwd,
         start_new_session=True,
     )
     with _CHILD_PGIDS_LOCK:
@@ -676,7 +678,7 @@ BASALT_REPO = os.environ.get("BASALT_REPO", "https://github.com/jesdga95/basalt"
 BASALT_MIN_COMMIT = os.environ.get("BASALT_MIN_COMMIT", "e9273b75d")
 BASALT_BUILD_MODE = os.environ.get("BASALT_BUILD_MODE", "auto")  # auto|source|drive-only
 BASALT_V071_TGZ = "basalt-v0.7.1-linux-x64.tar.gz"
-BASALT_PKG_ITEMS = ("bin", "serve", "tools", "data", "requirements.txt")
+BASALT_PKG_ITEMS = ("bin", "serve", "tools", "data", "pyproject.toml", "uv.lock", "requirements.txt")
 CF_BIN_NAME = "cloudflared-linux-amd64"
 CF_RELEASE_URL = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download/"
@@ -1084,7 +1086,7 @@ def _chmod_basalt_bins(basalt_bin: Path) -> None:
 
 
 def _basalt_pkg_complete(pkg_root: Path) -> bool:
-    """Verify staged Basalt package contains serve/ and tools/ (model_file.py + tokenizer.py)."""
+    """Verify staged Basalt package contains serve/, tools/ (model_file.py + tokenizer.py), and uv.lock when doctor.py exists."""
     if not (pkg_root / "serve").is_dir():
         return False
     tools_dir = pkg_root / "tools"
@@ -1092,7 +1094,27 @@ def _basalt_pkg_complete(pkg_root: Path) -> bool:
         return False
     has_mf = (tools_dir / "model_file.py").is_file() or any(tools_dir.rglob("model_file.py"))
     has_tok = (tools_dir / "tokenizer.py").is_file() or any(tools_dir.rglob("tokenizer.py"))
-    return has_mf and has_tok
+    if not (has_mf and has_tok):
+        return False
+    # Basalt main >= e9273b75d runs `python -m serve.doctor` on `basalt serve`, which requires uv.lock + pyproject.toml.
+    if (pkg_root / "serve" / "doctor.py").is_file():
+        if not ((pkg_root / "uv.lock").is_file() and (pkg_root / "pyproject.toml").is_file()):
+            return False
+    return True
+
+
+def _backfill_basalt_pkg_metadata(pkg_root: Path, src_dir: Path) -> None:
+    """Backfill missing tools/ or pyproject.toml/uv.lock from basalt-src so already-compiled binaries need no rebuild."""
+    src_tools = src_dir / "tools"
+    if src_tools.is_dir() and not (pkg_root / "tools").exists():
+        log(f"[boot_g4] backfilling missing tools/ from {src_tools} -> {pkg_root / 'tools'}")
+        shutil.copytree(src_tools, pkg_root / "tools")
+    for fname in ("pyproject.toml", "uv.lock", "requirements.txt"):
+        src_f = src_dir / fname
+        dst_f = pkg_root / fname
+        if src_f.is_file() and not dst_f.is_file():
+            log(f"[boot_g4] backfilling missing {fname} from {src_f} -> {dst_f}")
+            shutil.copy2(src_f, dst_f)
 
 
 def _atomic_write_targz_to_drive(src_dir: Path, archive_name: str) -> None:
@@ -1254,21 +1276,15 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                 commit_ok = False
         if existing and commit_ok:
             pkg_root = existing.parent.parent
-            src_tools = src_dir / "tools"
-            if (
-                (not _basalt_pkg_complete(pkg_root))
-                and src_tools.is_dir()
-                and not (pkg_root / "tools").exists()
-            ):
-                log(f"[boot_g4] backfilling missing tools/ from {src_tools} -> {pkg_root / 'tools'}")
-                shutil.copytree(src_tools, pkg_root / "tools")
+            if not _basalt_pkg_complete(pkg_root):
+                _backfill_basalt_pkg_metadata(pkg_root, src_dir)
             if _basalt_pkg_complete(pkg_root):
                 _chmod_basalt_bins(existing)
                 log(f"[boot_g4] reusing staged Basalt main ({commit_val}): {existing}")
                 return existing, pkg_root
             log(
                 f"[boot_g4] staged Basalt at {pkg_root} is incomplete "
-                "(missing tools/model_file.py); discarding stale package"
+                "(missing tools/ or uv.lock/pyproject.toml); discarding stale package"
             )
 
     if not rebuild:
@@ -1419,30 +1435,116 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
     return llama_bin, llama_bin_dir
 
 
+def _find_uv_binary() -> Optional[str]:
+    """Locate `uv` on PATH, common user bins, or Basalt's cmake build cache."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    for cand in (Path("/root/.local/bin/uv"), Path("/usr/local/bin/uv")):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    build_uv_root = WORK / "basalt-src" / "build" / "uv"
+    if build_uv_root.is_dir():
+        for p in sorted(build_uv_root.rglob("uv")):
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+    return None
+
+
+def _python_passes_basalt_env(py_bin: str, pkg_root: Path) -> bool:
+    """Return True if `py_bin` can import serve.server AND satisfies serve.doctor uv.lock checks (when present)."""
+    has_doctor = (pkg_root / "serve" / "doctor.py").is_file() and (pkg_root / "uv.lock").is_file()
+    if has_doctor:
+        probe = (
+            "import sys; sys.path.insert(0, '.'); "
+            "import serve.doctor as d, serve.server; "
+            "probs = d.environment_problems(); "
+            "raise SystemExit(1 if probs else 0)"
+        )
+    else:
+        probe = "import sys; sys.path.insert(0, '.'); import serve.server"
+    return (
+        subprocess.call(
+            [py_bin, "-c", probe],
+            cwd=str(pkg_root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        == 0
+    )
+
+
 def ensure_basalt_python(pkg_root: Path) -> str:
-    """Pick a Python interpreter with basalt serve dependencies installed."""
+    """Pick or sync a Python interpreter satisfying Basalt `serve.doctor` (uv.lock) and `serve.server`."""
+    pkg_venv_py = pkg_root / ".venv" / "bin" / "python"
     candidates = [
+        str(pkg_venv_py),
         os.environ.get("BASALT_PYTHON", "").strip(),
         "/opt/envs/basalt/bin/python",
         "/opt/envs/vllm-qwen4/bin/python",
         sys.executable,
     ]
+    seen: set[str] = set()
     for cand in candidates:
-        if not cand or not Path(cand).is_file():
+        if not cand or cand in seen or not Path(cand).is_file():
             continue
-        rc = subprocess.call(
-            [cand, "-c", "import sys; sys.path.insert(0, '.'); import serve.server"],
-            cwd=str(pkg_root),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if rc == 0:
+        seen.add(cand)
+        if _python_passes_basalt_env(cand, pkg_root):
             log(f"[boot_g4] basalt python ready: {cand}")
             return cand
 
+    # Modern Basalt (`uv.lock` + `pyproject.toml`): sync locked `.venv` inside `pkg_root` via `uv sync`.
+    if (pkg_root / "uv.lock").is_file() and (pkg_root / "pyproject.toml").is_file():
+        uv_bin = _find_uv_binary()
+        if uv_bin:
+            log(f"[boot_g4] syncing locked Basalt .venv via {uv_bin} in {pkg_root}")
+            uv_env = os.environ.copy()
+            uv_env.pop("UV_PROJECT_ENVIRONMENT", None)
+            uv_env.pop("VIRTUAL_ENV", None)
+            if sys.version_info >= (3, 12):
+                uv_env.setdefault("UV_PYTHON", sys.executable)
+            _run_timed_pg(
+                [uv_bin, "sync", "--locked", "--inexact", "--no-dev", "--project", str(pkg_root)],
+                timeout_sec=300,
+                check=True,
+                cwd=str(pkg_root),
+                env=uv_env,
+            )
+            if pkg_venv_py.is_file() and _python_passes_basalt_env(str(pkg_venv_py), pkg_root):
+                log(f"[boot_g4] basalt python ready (uv.lock synced): {pkg_venv_py}")
+                return str(pkg_venv_py)
+        # Fallback without uv: create pkg_root/.venv and pip-install the exact versions pinned in uv.lock.
+        log(f"[boot_g4] syncing Basalt .venv via pip from uv.lock in {pkg_root}")
+        if not pkg_venv_py.is_file():
+            _create_venv(pkg_root / ".venv", system_site_packages=False, with_pip=True, preferred_python="3.12")
+        locked_out = subprocess.check_output(
+            [
+                str(pkg_venv_py),
+                "-c",
+                "import json, sys; from pathlib import Path; sys.path.insert(0, '.'); "
+                "import serve.doctor as d; print(json.dumps(d.locked_versions(Path('uv.lock').read_text(encoding='utf-8'))))",
+            ],
+            cwd=str(pkg_root),
+            text=True,
+        ).strip()
+        locked_map = json.loads(locked_out)
+        specs = [f"{name}=={ver}" if ver else name for name, ver in sorted(locked_map.items())]
+        if specs:
+            _run_timed_pg(
+                [str(pkg_venv_py), "-m", "pip", "install", "--no-input", "-q", *specs],
+                timeout_sec=300,
+                check=True,
+            )
+        if pkg_venv_py.is_file() and _python_passes_basalt_env(str(pkg_venv_py), pkg_root):
+            log(f"[boot_g4] basalt python ready (pip locked): {pkg_venv_py}")
+            return str(pkg_venv_py)
+        raise SystemExit(
+            f"[boot_g4] FATAL: failed to provision Basalt Python environment matching {pkg_root / 'uv.lock'}"
+        )
+
     req = pkg_root / "requirements.txt"
     if req.is_file():
-        uv_bin = shutil.which("uv")
+        uv_bin = _find_uv_binary()
         venv_dir = Path("/opt/envs/basalt")
         venv_py = venv_dir / "bin" / "python"
         if uv_bin:
@@ -2715,12 +2817,12 @@ def discover_basalt_cmd(
     else:
         chunks: list[str] = []
         probe_cmds = [
-            [str(basalt_bin), "serve", "--help"],
+            [str(basalt_bin), "serve", "--python", python_bin, "--help"]
+            if python_bin
+            else [str(basalt_bin), "serve", "--help"],
             [str(basalt_bin), "--help"],
             [str(basalt_bin), "--list-flags"],
         ]
-        if python_bin:
-            probe_cmds.insert(0, [str(basalt_bin), "serve", "--python", python_bin, "--help"])
         for pcmd in probe_cmds:
             try:
                 out = subprocess.check_output(
@@ -4016,6 +4118,9 @@ def run_dry_run() -> int:
 
         assert "--image-remote-only" not in cmd_str, "unexpected --image-remote-only"
         assert "tools" in BASALT_PKG_ITEMS, "BASALT_PKG_ITEMS missing tools"
+        assert "uv.lock" in BASALT_PKG_ITEMS and "pyproject.toml" in BASALT_PKG_ITEMS, (
+            "BASALT_PKG_ITEMS missing uv.lock/pyproject.toml"
+        )
         pkg_chk = work_dir / "pkg_chk"
         (pkg_chk / "serve").mkdir(parents=True, exist_ok=True)
         assert not _basalt_pkg_complete(pkg_chk), "expected incomplete without tools/"
@@ -4024,6 +4129,15 @@ def run_dry_run() -> int:
         assert not _basalt_pkg_complete(pkg_chk), "expected incomplete without tokenizer.py"
         (pkg_chk / "tools" / "tokenizer.py").write_text("# placeholder\n", encoding="utf-8")
         assert _basalt_pkg_complete(pkg_chk), "expected complete with serve/ + tools/model_file.py + tokenizer.py"
+        # Modern Basalt with serve/doctor.py must require uv.lock + pyproject.toml and backfill cleanly.
+        (pkg_chk / "serve" / "doctor.py").write_text("# doctor\n", encoding="utf-8")
+        assert not _basalt_pkg_complete(pkg_chk), "expected incomplete with doctor.py but missing uv.lock/pyproject.toml"
+        fake_src = work_dir / "fake_basalt_src"
+        fake_src.mkdir(parents=True, exist_ok=True)
+        (fake_src / "pyproject.toml").write_text("[project]\nname='basalt'\n", encoding="utf-8")
+        (fake_src / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        _backfill_basalt_pkg_metadata(pkg_chk, fake_src)
+        assert _basalt_pkg_complete(pkg_chk), "expected complete after backfilling pyproject.toml + uv.lock"
         assert "dry-run-placeholder-key" not in cfg_text, "API key leaked into JSON"
         assert "--answer-room 0" in cmd_str
         assert "--more-samplers on" in cmd_str
