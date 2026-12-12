@@ -335,6 +335,48 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             1_225_000_000,
         ),
     ),
+    # Plan C — Anima Turbo v1.2 (public HF, Comfy-native 2B anime DiT)
+    "anima": (
+        (
+            "circlestone-labs/Anima",
+            "split_files/diffusion_models/anima-turbo-v1.2.safetensors",
+            "models/diffusion_models/anima-turbo-v1.2.safetensors",
+            4_182_230_656,
+        ),
+        (
+            "circlestone-labs/Anima",
+            "split_files/text_encoders/qwen_3_06b_base.safetensors",
+            "models/text_encoders/qwen_3_06b_base.safetensors",
+            1_192_135_096,
+        ),
+        (
+            "circlestone-labs/Anima",
+            "split_files/vae/qwen_image_vae.safetensors",
+            "models/vae/qwen_image_vae.safetensors",
+            253_806_246,
+        ),
+    ),
+    # Plan D — Z-Image Base BF16 (Apache 2.0 photoreal; same ae.safetensors as Chroma)
+    "zimage": (
+        (
+            "Comfy-Org/Z-Image",
+            "split_files/diffusion_models/z_image_bf16.safetensors",
+            "models/diffusion_models/z_image_bf16.safetensors",
+            12_309_866_400,
+        ),
+        (
+            "Comfy-Org/Z-Image",
+            "split_files/text_encoders/qwen_3_4b.safetensors",
+            "models/text_encoders/qwen_3_4b.safetensors",
+            8_044_982_048,
+        ),
+        (
+            "Comfy-Org/Z-Image",
+            "split_files/vae/ae.safetensors",
+            "models/vae/ae.safetensors",
+            335_304_388,
+        ),
+    ),
 }
 
 COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
@@ -342,6 +384,9 @@ COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
     "adult": ("chroma", "illustrious", "wan22_hq"),
     "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
     "adult_img": ("chroma", "illustrious"),
+    # Plan C / D share Wan 2.2 FP16 with Plan B. They do not download a second video stack.
+    "anime": ("anima", "wan22_hq"),
+    "photo": ("zimage", "wan22_hq"),
 }
 
 # Optional comma-separated HuggingFace LoRAs to stage into ComfyUI/models/loras/
@@ -386,14 +431,39 @@ def _is_heavy_video_pack(raw: str = COMFYUI_PACKS) -> bool:
         return False
 
 
+def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
+    """Plan C/D: Anima or Z-Image plus Wan FP16, without Plan A/B image models.
+
+    The LLM weights stay resident (~34 GiB NVFP4). A dedicated 80 GiB no-offload
+    Wan process does not fit beside them, so this profile raises the Comfy slice
+    to 52 GiB and defaults video to 720x1280 instead.
+    """
+    if not COMFYUI_ENABLED:
+        return False
+    try:
+        packs = resolve_comfyui_packs(raw)
+    except SystemExit:
+        return False
+    if "wan22_hq" not in packs:
+        return False
+    if any(p in packs for p in ("chroma", "illustrious", "krea2", "ltx25")):
+        return False
+    return "anima" in packs or "zimage" in packs
+
+
 COMFYUI_HEAVY_VIDEO = _is_heavy_video_pack(COMFYUI_PACKS)
+COMFYUI_WAN_720 = _is_wan_720_profile(COMFYUI_PACKS)
 
 # Empirically calibrated on RTX PRO 6000 Blackwell (94.97 GiB VRAM):
 # - Plan A (Krea-2 + LTX-2.5): reserve 28672 MiB (28 GiB w/ RAG; 32768 w/o RAG) -> 10240/10240 GPU experts + 4M nvfp4 KV
 # - Plan B (Adult Max-Quality w/ full FP16 Wan 2.2 14B): Basalt yields extra VRAM floor -> 43008 MiB (42 GiB w/o RAG;
 #   36864 w/ RAG) + max-running 2 so FP16 14B video never OOMs even under active long-context LLM sessions.
+# - Plan C/D (Anima or Z-Image + Wan FP16 720p): 53248 MiB (52 GiB) with RAG off and max-running 1.
+#   80 GiB no-offload is the dedicated-GPU figure; the 34 GiB LLM stays loaded on this card.
 if not COMFYUI_ENABLED:
     _DEFAULT_VRAM_RESERVE_MIB = 0
+elif COMFYUI_WAN_720:
+    _DEFAULT_VRAM_RESERVE_MIB = 43008 if LLAMA_RAG_ENABLED else 53248
 elif COMFYUI_HEAVY_VIDEO:
     _DEFAULT_VRAM_RESERVE_MIB = 36864 if LLAMA_RAG_ENABLED else 43008
 else:
@@ -406,7 +476,9 @@ BASALT_CONVERSATION_CACHE_MIN_FREE_MIB = _parse_nonneg_int(
 )
 COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
     "COMFYUI_RESERVE_VRAM",
-    ("6" if LLAMA_RAG_ENABLED else "4") if COMFYUI_HEAVY_VIDEO else ("6" if LLAMA_RAG_ENABLED else "8"),
+    ("4" if LLAMA_RAG_ENABLED else "2")
+    if COMFYUI_WAN_720
+    else (("6" if LLAMA_RAG_ENABLED else "4") if COMFYUI_HEAVY_VIDEO else ("6" if LLAMA_RAG_ENABLED else "8")),
 )
 BASALT_GATEWAY_ENABLED = _parse_bool_env("BASALT_GATEWAY_ENABLED", True)
 
@@ -421,6 +493,7 @@ def resolve_default_kv_pool(
     kv_dtype: str,
     max_context: int,
     max_running: int,
+    wan_720: bool = False,
 ) -> str:
     """Resolve the pre-held Basalt `--kv-pool` floor (KvReservoir) for co-residency safety.
 
@@ -443,7 +516,14 @@ def resolve_default_kv_pool(
     else:
         tier = "fp16"
 
-    if heavy_video:
+    if heavy_video and wan_720:
+        # Half of the Plan B floor so the extra GiB can sit in the 52 GiB Comfy slice.
+        table = (
+            {"q4": 393216, "k8v": 262144, "int8": 196608, "fp16": 131072}
+            if rag_enabled
+            else {"q4": 524288, "k8v": 393216, "int8": 262144, "fp16": 131072}
+        )
+    elif heavy_video:
         table = (
             {"q4": 786432, "k8v": 524288, "int8": 393216, "fp16": 196608}
             if rag_enabled
@@ -470,6 +550,7 @@ def parse_kv_pool_setting(
     *,
     comfy_enabled: bool = COMFYUI_ENABLED,
     heavy_video: bool = COMFYUI_HEAVY_VIDEO,
+    wan_720: bool = COMFYUI_WAN_720,
     rag_enabled: bool = LLAMA_RAG_ENABLED,
     kv_dtype: str = KV_DTYPE,
     max_context: int = MAX_CONTEXT,
@@ -481,6 +562,7 @@ def parse_kv_pool_setting(
         return resolve_default_kv_pool(
             comfy_enabled=comfy_enabled,
             heavy_video=heavy_video,
+            wan_720=wan_720,
             rag_enabled=rag_enabled,
             kv_dtype=kv_dtype,
             max_context=max_context,
@@ -496,12 +578,13 @@ def parse_kv_pool_setting(
     return s
 
 
-_DEFAULT_MAX_RUNNING_INT = 2 if COMFYUI_HEAVY_VIDEO else (4 if COMFYUI_ENABLED else 16)
+_DEFAULT_MAX_RUNNING_INT = 1 if COMFYUI_WAN_720 else (2 if COMFYUI_HEAVY_VIDEO else (4 if COMFYUI_ENABLED else 16))
 _EFFECTIVE_MAX_RUNNING_INT = _parse_positive_int("BASALT_MAX_RUNNING", _DEFAULT_MAX_RUNNING_INT)
 BASALT_KV_POOL = parse_kv_pool_setting(
     os.environ.get("BASALT_KV_POOL"),
     comfy_enabled=COMFYUI_ENABLED,
     heavy_video=COMFYUI_HEAVY_VIDEO,
+    wan_720=COMFYUI_WAN_720,
     rag_enabled=LLAMA_RAG_ENABLED,
     kv_dtype=KV_DTYPE,
     max_context=MAX_CONTEXT,
@@ -2758,7 +2841,12 @@ def write_config_and_key(
 
 def _effective_basalt_defaults() -> dict[str, str]:
     """Resolve Basalt runtime flag defaults (Plan A or heavier Plan B Wan 2.2 FP16 co-residency)."""
-    if COMFYUI_HEAVY_VIDEO:
+    if COMFYUI_WAN_720:
+        def_max_running = "1"
+        def_ckpt_pool = "12288"
+        def_conv_cache = "12288"
+        def_conv_slots = "8"
+    elif COMFYUI_HEAVY_VIDEO:
         def_max_running = "2"
         def_ckpt_pool = "12288"
         def_conv_cache = "16384"
@@ -4201,6 +4289,10 @@ def run_dry_run() -> int:
         assert resolve_default_kv_pool(
             comfy_enabled=True, heavy_video=True, rag_enabled=False, kv_dtype="nvfp4", max_context=65536, max_running=2
         ) == "131072"
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, wan_720=True, rag_enabled=False, kv_dtype="nvfp4",
+            max_context=1048576, max_running=1,
+        ) == "524288"
         assert parse_kv_pool_setting("on", comfy_enabled=True) == "on"
         assert parse_kv_pool_setting("full", comfy_enabled=True) == "full"
         assert parse_kv_pool_setting("512k", comfy_enabled=True) == "512k"

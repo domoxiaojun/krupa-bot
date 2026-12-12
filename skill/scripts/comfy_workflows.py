@@ -51,6 +51,20 @@ DEFAULT_ILLUSTRIOUS_NEGATIVE = (
     "username, blurry, bad feet, ugly, duplicate, morbid, mutilated"
 )
 
+# Plan C — Anima Turbo v1.2 (2B anime DiT, Qwen3-0.6B, Qwen-Image VAE)
+DEFAULT_ANIMA_UNET = "anima-turbo-v1.2.safetensors"
+DEFAULT_ANIMA_CLIP = "qwen_3_06b_base.safetensors"
+DEFAULT_ANIMA_VAE = "qwen_image_vae.safetensors"
+DEFAULT_ANIMA_NEGATIVE = "lowres, bad anatomy, bad hands, extra fingers, watermark, signature, text, blurry"
+
+# Plan D — Z-Image Base BF16 (6B undistilled photoreal, Lumina2 CLIP, Flux VAE)
+DEFAULT_ZIMAGE_UNET = "z_image_bf16.safetensors"
+DEFAULT_ZIMAGE_CLIP = "qwen_3_4b.safetensors"
+DEFAULT_ZIMAGE_VAE = "ae.safetensors"
+DEFAULT_ZIMAGE_NEGATIVE = (
+    "low quality, blurry, deformed, bad anatomy, extra limbs, mutated hands, watermark, signature, text"
+)
+
 DEFAULT_WAN22_I2V_HIGH_FP16 = "wan2.2_i2v_high_noise_14B_fp16.safetensors"
 DEFAULT_WAN22_I2V_LOW_FP16 = "wan2.2_i2v_low_noise_14B_fp16.safetensors"
 DEFAULT_WAN22_I2V_HIGH_FP8 = "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"
@@ -620,6 +634,243 @@ def build_chroma_edit_workflow(
             "sampler": ["700", 0],
             "sigmas": ["734", 0],
             "latent_image": latent_ref,
+        },
+    }
+    return wf, used_seed
+
+
+# ==============================================================================
+# 2b. Plan C — Anima Turbo v1.2 (anime DiT, 8-step CFG 1)
+# ==============================================================================
+
+def _anima_negative_node(wf: dict[str, Any], *, positive_id: str, clip_ref: list[Any], cfg_val: float, negative: str) -> list[Any]:
+    """Turbo is distilled at CFG 1, so the negative branch is a zeroed conditioning unless CFG is raised."""
+    if cfg_val <= 1.0:
+        wf["anima_neg"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": [positive_id, 0]}}
+        return ["anima_neg", 0]
+    wf["anima_neg"] = {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": clip_ref}}
+    return ["anima_neg", 0]
+
+
+def build_anima_t2i_workflow(
+    prompt: str,
+    *,
+    width: int = 1024,
+    height: int = 1280,
+    batch_size: int = 1,
+    steps: int = 8,
+    cfg: float = 1.0,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    unet_name: str = DEFAULT_ANIMA_UNET,
+    clip_name: str = DEFAULT_ANIMA_CLIP,
+    vae_name: str = DEFAULT_ANIMA_VAE,
+    filename_prefix: str = "api_anima_t2i",
+) -> tuple[dict[str, Any], int]:
+    """Anima Turbo v1.2: UNETLoader + CLIPLoader(stable_diffusion) + Qwen-Image VAE + AuraFlow shift 3.
+
+    Official sampling is 8 steps, CFG 1, euler / simple. Do not prepend quality tags.
+    """
+    used_seed = resolve_seed(seed)
+    w = align_multiple(width, 16, minimum=512, maximum=1536)
+    h = align_multiple(height, 16, minimum=512, maximum=1536)
+    n = max(1, min(4, int(batch_size)))
+    st = max(4, min(20, int(steps)))
+    cfg_val = max(1.0, min(6.0, float(cfg)))
+    neg = negative_prompt.strip() or DEFAULT_ANIMA_NEGATIVE
+
+    wf: dict[str, Any] = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "stable_diffusion", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt.strip(), "clip": ["2", 0]}},
+        "5": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": n}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref = _chain_model_only_loras(wf, ["1", 0], normalize_loras(loras), id_prefix="anima_lora")
+    wf["4"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model_ref, "shift": 3.0}}
+    neg_ref = _anima_negative_node(wf, positive_id="6", clip_ref=["2", 0], cfg_val=cfg_val, negative=neg)
+    wf["7"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "positive": ["6", 0],
+            "negative": neg_ref,
+            "model": ["4", 0],
+            "latent_image": ["5", 0],
+            "denoise": 1.0,
+        },
+    }
+    return wf, used_seed
+
+
+def build_anima_edit_workflow(
+    prompt: str,
+    image_filename: str,
+    *,
+    mask_filename: Optional[str] = None,
+    mask_from_alpha: bool = True,
+    denoise: float = 0.6,
+    steps: int = 8,
+    cfg: float = 1.0,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    unet_name: str = DEFAULT_ANIMA_UNET,
+    clip_name: str = DEFAULT_ANIMA_CLIP,
+    vae_name: str = DEFAULT_ANIMA_VAE,
+    filename_prefix: str = "api_anima_edit",
+) -> tuple[dict[str, Any], int]:
+    used_seed = resolve_seed(seed)
+    dn = max(0.05, min(1.0, float(denoise)))
+    st = max(4, min(20, int(steps)))
+    cfg_val = max(1.0, min(6.0, float(cfg)))
+    neg = negative_prompt.strip() or DEFAULT_ANIMA_NEGATIVE
+    wf: dict[str, Any] = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "stable_diffusion", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt.strip(), "clip": ["2", 0]}},
+        "20": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
+        "21": {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": ["3", 0]}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref = _chain_model_only_loras(wf, ["1", 0], normalize_loras(loras), id_prefix="anima_lora")
+    wf["4"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model_ref, "shift": 3.0}}
+    neg_ref = _anima_negative_node(wf, positive_id="6", clip_ref=["2", 0], cfg_val=cfg_val, negative=neg)
+    latent_ref = _attach_edit_mask(wf, ["21", 0], mask_filename, mask_from_alpha)
+    wf["7"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "positive": ["6", 0],
+            "negative": neg_ref,
+            "model": ["4", 0],
+            "latent_image": latent_ref,
+            "denoise": dn,
+        },
+    }
+    return wf, used_seed
+
+
+# ==============================================================================
+# 2c. Plan D — Z-Image Base BF16 (photoreal, CFG + negative prompt)
+# ==============================================================================
+
+def build_zimage_t2i_workflow(
+    prompt: str,
+    *,
+    width: int = 1024,
+    height: int = 1536,
+    batch_size: int = 1,
+    steps: int = 30,
+    cfg: float = 4.0,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    unet_name: str = DEFAULT_ZIMAGE_UNET,
+    clip_name: str = DEFAULT_ZIMAGE_CLIP,
+    vae_name: str = DEFAULT_ZIMAGE_VAE,
+    filename_prefix: str = "api_zimage_t2i",
+) -> tuple[dict[str, Any], int]:
+    """Official Z-Image Base template: CLIPLoader(lumina2) + AuraFlow shift 3 + res_multistep / simple, CFG 4."""
+    used_seed = resolve_seed(seed)
+    w = align_multiple(width, 16, minimum=512, maximum=2048)
+    h = align_multiple(height, 16, minimum=512, maximum=2048)
+    n = max(1, min(4, int(batch_size)))
+    st = max(8, min(50, int(steps)))
+    cfg_val = max(3.0, min(7.0, float(cfg)))
+    neg = negative_prompt.strip() or DEFAULT_ZIMAGE_NEGATIVE
+    wf: dict[str, Any] = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "lumina2", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt.strip(), "clip": ["2", 0]}},
+        "7n": {"class_type": "CLIPTextEncode", "inputs": {"text": neg, "clip": ["2", 0]}},
+        "5": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": n}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref = _chain_model_only_loras(wf, ["1", 0], normalize_loras(loras), id_prefix="zimage_lora")
+    wf["4"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model_ref, "shift": 3.0}}
+    wf["7"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "res_multistep",
+            "scheduler": "simple",
+            "positive": ["6", 0],
+            "negative": ["7n", 0],
+            "model": ["4", 0],
+            "latent_image": ["5", 0],
+            "denoise": 1.0,
+        },
+    }
+    return wf, used_seed
+
+
+def build_zimage_edit_workflow(
+    prompt: str,
+    image_filename: str,
+    *,
+    mask_filename: Optional[str] = None,
+    mask_from_alpha: bool = True,
+    denoise: float = 0.6,
+    steps: int = 30,
+    cfg: float = 4.0,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    unet_name: str = DEFAULT_ZIMAGE_UNET,
+    clip_name: str = DEFAULT_ZIMAGE_CLIP,
+    vae_name: str = DEFAULT_ZIMAGE_VAE,
+    filename_prefix: str = "api_zimage_edit",
+) -> tuple[dict[str, Any], int]:
+    used_seed = resolve_seed(seed)
+    dn = max(0.05, min(1.0, float(denoise)))
+    st = max(8, min(50, int(steps)))
+    cfg_val = max(3.0, min(7.0, float(cfg)))
+    neg = negative_prompt.strip() or DEFAULT_ZIMAGE_NEGATIVE
+    wf: dict[str, Any] = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "lumina2", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt.strip(), "clip": ["2", 0]}},
+        "7n": {"class_type": "CLIPTextEncode", "inputs": {"text": neg, "clip": ["2", 0]}},
+        "20": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
+        "21": {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": ["3", 0]}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref = _chain_model_only_loras(wf, ["1", 0], normalize_loras(loras), id_prefix="zimage_lora")
+    wf["4"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model_ref, "shift": 3.0}}
+    latent_ref = _attach_edit_mask(wf, ["21", 0], mask_filename, mask_from_alpha)
+    wf["7"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "res_multistep",
+            "scheduler": "simple",
+            "positive": ["6", 0],
+            "negative": ["7n", 0],
+            "model": ["4", 0],
+            "latent_image": latent_ref,
+            "denoise": dn,
         },
     }
     return wf, used_seed
@@ -1217,6 +1468,25 @@ def run_self_test() -> int:
     assert wf_il["14"]["class_type"] == "CLIPSetLastLayer" and wf_il["14"]["inputs"]["stop_at_clip_layer"] == -2
     assert wf_il["ilxl_lora_0"]["class_type"] == "LoraLoader"
     assert "masterpiece" in wf_il["6"]["inputs"]["text"]
+
+    # Plan C Anima Turbo v1.2 (CFG 1 zeros the negative; no quality-tag prefix)
+    wf_an, s_an = build_anima_t2i_workflow("1girl, moonlit balcony", seed=11)
+    assert s_an == 11 and wf_an["1"]["inputs"]["unet_name"] == DEFAULT_ANIMA_UNET
+    assert wf_an["2"]["inputs"]["type"] == "stable_diffusion"
+    assert wf_an["4"]["inputs"]["shift"] == 3.0
+    assert wf_an["7"]["inputs"]["steps"] == 8 and wf_an["7"]["inputs"]["cfg"] == 1.0
+    assert wf_an["anima_neg"]["class_type"] == "ConditioningZeroOut"
+    assert "masterpiece" not in wf_an["6"]["inputs"]["text"]
+    wf_an_ed, _ = build_anima_edit_workflow("same character, red dress", "src.png", cfg=3.0, seed=12)
+    assert wf_an_ed["anima_neg"]["class_type"] == "CLIPTextEncode"
+
+    # Plan D Z-Image Base (lumina2 CLIP, real negative, CFG 4, 30 steps)
+    wf_zi, _ = build_zimage_t2i_workflow("photoreal portrait, 50mm", seed=13)
+    assert wf_zi["1"]["inputs"]["unet_name"] == DEFAULT_ZIMAGE_UNET
+    assert wf_zi["2"]["inputs"]["type"] == "lumina2"
+    assert wf_zi["7"]["inputs"]["sampler_name"] == "res_multistep"
+    assert wf_zi["7"]["inputs"]["cfg"] == 4.0 and wf_zi["7"]["inputs"]["steps"] == 30
+    assert wf_zi["5"]["inputs"]["height"] == 1536
 
     # Plan B Wan 2.2 14B MoE (Full FP16 I2V 20-step CFG 3.5 + Fast 4-step LightX2V CFG 1.0 + T2V FP8)
     wf_wan_hq, _, m_hq = build_wan22_video_workflow(

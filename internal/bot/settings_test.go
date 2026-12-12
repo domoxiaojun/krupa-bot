@@ -473,7 +473,7 @@ func TestPlanBAdultComboAndPacksValidation(t *testing.T) {
 	b := New(cfg, st, nil, colab.NewManager(cfg, st))
 
 	// Verify NormalizeComfyUIPacks accepts Plan B packs & combinations and rejects garbage.
-	for _, valid := range []string{"adult", "adult_fp8", "adult_img", "chroma", "illustrious", "wan22_hq", "wan22_fp8", "chroma,illustrious"} {
+	for _, valid := range []string{"adult", "adult_fp8", "adult_img", "anime", "photo", "anima", "zimage", "chroma", "illustrious", "wan22_hq", "wan22_fp8", "chroma,illustrious"} {
 		if got, ok := config.NormalizeComfyUIPacks(valid); !ok || got != valid {
 			t.Fatalf("NormalizeComfyUIPacks(%q) = (%q, %v), want (%q, true)", valid, got, ok, valid)
 		}

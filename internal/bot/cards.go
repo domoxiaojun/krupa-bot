@@ -1729,6 +1729,30 @@ var builtinCombos = []comboSpec{
 		Toast:          "已切到方案B成人全套（Unbound v1.3 无审查 44.6G + nvfp4 KV + Chroma/二次元/Wan2.2 FP16），点「热重启生效」",
 	},
 	{
+		ID:             "plan_c_anime",
+		Label:          "🌸 方案C · 二次元",
+		ButtonText:     "🌸 方案C · 二次元",
+		SelectedText:   "✅ 方案C · 二次元",
+		ModelPreset:    "unbound-nvfp4-q8ple",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "0",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "anime",
+		Toast:          "已切到方案C二次元（Anima Turbo v1.2 + Wan2.2 FP16 720p，预留 52G），点「热重启生效」",
+	},
+	{
+		ID:             "plan_d_photo",
+		Label:          "📷 方案D · 写实",
+		ButtonText:     "📷 方案D · 写实",
+		SelectedText:   "✅ 方案D · 写实",
+		ModelPreset:    "unbound-nvfp4-q8ple",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "0",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "photo",
+		Toast:          "已切到方案D写实（Z-Image Base BF16 + Wan2.2 FP16 720p，预留 52G），点「热重启生效」",
+	},
+	{
 		ID:             "plan_a",
 		Label:          "🏛 方案A · 官方全套",
 		ButtonText:     "🏛 方案A · 官方全套",
@@ -1858,6 +1882,10 @@ func comfyPackShortLabel(packs string) string {
 		return "成人FP8双视频 (Chroma+二次元+Wan2.2 FP8)"
 	case "adult_img":
 		return "成人双生图 (Chroma+二次元v15)"
+	case "anime":
+		return "方案C 二次元 (Anima Turbo v1.2 + Wan 720p)"
+	case "photo":
+		return "方案D 写实 (Z-Image Base + Wan 720p)"
 	case "all":
 		return "官方全套 (Krea2+LTX-2.5音视频)"
 	case "krea2":
@@ -1879,6 +1907,10 @@ func comfyPackDisplayLabel(packs string) string {
 		return "成人 FP8 双视频 (Chroma + 二次元 + Wan2.2 T2V/I2V FP8 · 免HF)"
 	case "adult_img":
 		return "仅成人双生图 (Chroma BF16 + 二次元 v15 · 28G · 免HF)"
+	case "anime":
+		return "方案C 二次元 (Anima Turbo v1.2 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
+	case "photo":
+		return "方案D 写实 (Z-Image Base BF16 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
 	case "all":
 		return "官方全套 (Krea2 + LTX-2.5 音视频 · 75G · LTX 需HF)"
 	case "krea2":
@@ -2108,8 +2140,8 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	}
 
 	rows := [][]tgapi.InlineKeyboardButton{
-		{comboBtn("plan_b_adult", "primary"), comboBtn("plan_a", "")},
-		{comboBtn("pure_unbound", ""), comboBtn("pure_mxfp8", "")},
+		{comboBtn("plan_b_adult", "primary"), comboBtn("plan_c_anime", ""), comboBtn("plan_d_photo", "")},
+		{comboBtn("plan_a", ""), comboBtn("pure_unbound", ""), comboBtn("pure_mxfp8", "")},
 		{
 			{Text: "🧠 模型/KV", CallbackData: "tab:models:llm"},
 			{Text: "🎨 生图视频", CallbackData: "tab:models:comfy"},
@@ -2223,6 +2255,8 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		"• <b>成人满血</b> (90G)：Chroma1-HD BF16 写实 + 二次元 v15 + Wan2.2 14B FP16 视频",
 		"• <b>成人 FP8</b> (92G)：同上双生图 + Wan2.2 T2V/I2V 双模型 FP8",
 		"• <b>仅成人双生图</b> (28G)：仅 Chroma1-HD + 二次元 v15（无视频，最省盘）",
+		"• <b>方案C 二次元</b>：Anima Turbo v1.2 + Wan 720p，推理让出到 52G",
+		"• <b>方案D 写实</b>：Z-Image Base BF16 + Wan 720p，配额与方案C相同",
 		"",
 		"<b>🏛 官方 SFW 系列</b>",
 		"• <b>官方全套</b> (75G)：Krea2 生图 + LTX-2.5 音视频（LTX 需 <code>/hf</code> 授权）",
@@ -2234,6 +2268,8 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 	comfyAdultBtn := tgapi.InlineKeyboardButton{Text: "🔞 成人满血 (FP16)", CallbackData: "comfy:set:adult"}
 	comfyAdultFP8Btn := tgapi.InlineKeyboardButton{Text: "🔞 成人 FP8 双视频", CallbackData: "comfy:set:adult_fp8"}
 	comfyAdultImgBtn := tgapi.InlineKeyboardButton{Text: "🔞 仅成人双生图", CallbackData: "comfy:set:adult_img"}
+	comfyAnimeBtn := tgapi.InlineKeyboardButton{Text: "🌸 方案C 二次元", CallbackData: "comfy:set:anime"}
+	comfyPhotoBtn := tgapi.InlineKeyboardButton{Text: "📷 方案D 写实", CallbackData: "comfy:set:photo"}
 	comfyAllBtn := tgapi.InlineKeyboardButton{Text: "🏛 官方全套", CallbackData: "comfy:set:all"}
 	comfyKreaBtn := tgapi.InlineKeyboardButton{Text: "仅 Krea2", CallbackData: "comfy:set:krea2"}
 	comfyLtxBtn := tgapi.InlineKeyboardButton{Text: "仅 LTX2.5", CallbackData: "comfy:set:ltx25"}
@@ -2251,6 +2287,12 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		case "adult_img":
 			comfyAdultImgBtn.Text = "✅ 仅成人双生图"
 			comfyAdultImgBtn.Style = "success"
+		case "anime":
+			comfyAnimeBtn.Text = "✅ 方案C 二次元"
+			comfyAnimeBtn.Style = "success"
+		case "photo":
+			comfyPhotoBtn.Text = "✅ 方案D 写实"
+			comfyPhotoBtn.Style = "success"
 		case "krea2":
 			comfyKreaBtn.Text = "✅ 仅 Krea2"
 			comfyKreaBtn.Style = "success"
@@ -2264,8 +2306,8 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 	}
 
 	rows := [][]tgapi.InlineKeyboardButton{
-		{comfyAdultBtn, comfyAdultFP8Btn},
-		{comfyAdultImgBtn, comfyOffBtn},
+		{comfyAdultBtn, comfyAnimeBtn, comfyPhotoBtn},
+		{comfyAdultFP8Btn, comfyAdultImgBtn, comfyOffBtn},
 		{comfyAllBtn, comfyKreaBtn, comfyLtxBtn},
 		{{Text: "🤗 HF 授权管理 (LTX-2.5)", CallbackData: "hf:panel"}},
 	}

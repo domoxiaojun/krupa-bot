@@ -625,7 +625,7 @@ def load_instance_meta(meta_path: str) -> dict[str, Any]:
 
 def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     """Return canonical real-parameter specification for a ComfyUI media pack (derived from comfy_workflows)."""
-    has_t2i = any(p in active_packs for p in ("chroma", "illustrious", "krea2"))
+    has_t2i = any(p in active_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage"))
     def_img_fam, def_img_id = resolve_image_backend("auto", active_packs) if has_t2i else ("", "")
     has_vid = any(p in active_packs for p in ("wan22_hq", "wan22_fp8", "ltx25"))
     def_vid_fam, def_vid_id = resolve_video_backend("auto", active_packs) if has_vid else ("", "")
@@ -750,6 +750,88 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             "_primary_asset_kind": "diffusion_models",
             "_primary_assets": [comfy_workflows.DEFAULT_KREA2_UNET],
         }
+    if pack == "anima":
+        return {
+            "id": "anima-turbo",
+            "task": "image_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "aliases": ["anima", "anima-v1.2", "anima-turbo-v1.2"],
+            "default_for": ["image"] if def_img_id == "anima-turbo" else [],
+            "capabilities": {
+                "text_to_image": True,
+                "image_to_image": True,
+                "inpainting": True,
+                "negative_prompt": True,
+                "loras": True,
+                "lora_targets": ["model"],
+            },
+            "parameters": {
+                "precision": "BF16",
+                "sampler": "euler",
+                "scheduler": "simple",
+                "shift": 3.0,
+                "default_size": "1024x1280",
+                "default_width": 1024,
+                "default_height": 1280,
+                "size_step": 16,
+                "min_size": 512,
+                "max_size": 1536,
+                "default_steps": 8,
+                "default_cfg": 1.0,
+                "default_denoise": 0.6,
+                "default_inpaint_denoise": 0.75,
+                "max_loras": 6,
+            },
+            "weights": {
+                "backbone": comfy_workflows.DEFAULT_ANIMA_UNET,
+                "text_encoder": comfy_workflows.DEFAULT_ANIMA_CLIP,
+                "vae": comfy_workflows.DEFAULT_ANIMA_VAE,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [comfy_workflows.DEFAULT_ANIMA_UNET],
+        }
+    if pack == "zimage":
+        return {
+            "id": "z-image",
+            "task": "image_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "aliases": ["zimage", "z-image-base", "zimage-base"],
+            "default_for": ["image"] if def_img_id == "z-image" else [],
+            "capabilities": {
+                "text_to_image": True,
+                "image_to_image": True,
+                "inpainting": True,
+                "negative_prompt": True,
+                "loras": True,
+                "lora_targets": ["model"],
+            },
+            "parameters": {
+                "precision": "BF16",
+                "sampler": "res_multistep",
+                "scheduler": "simple",
+                "shift": 3.0,
+                "default_size": "1024x1536",
+                "default_width": 1024,
+                "default_height": 1536,
+                "size_step": 16,
+                "min_size": 512,
+                "max_size": 2048,
+                "default_steps": 30,
+                "default_cfg": 4.0,
+                "default_denoise": 0.6,
+                "default_inpaint_denoise": 0.75,
+                "max_loras": 6,
+            },
+            "weights": {
+                "backbone": comfy_workflows.DEFAULT_ZIMAGE_UNET,
+                "text_encoder": comfy_workflows.DEFAULT_ZIMAGE_CLIP,
+                "vae": comfy_workflows.DEFAULT_ZIMAGE_VAE,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [comfy_workflows.DEFAULT_ZIMAGE_UNET],
+        }
     if pack == "wan22_hq":
         params: dict[str, Any] = {
             "precision": "FP16",
@@ -772,6 +854,10 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
         }
         if has_t2i and def_img_id:
             params["default_first_frame_model"] = def_img_id
+        if _wan_portrait_720(active_packs):
+            params["default_size"] = "720x1280"
+            params["default_width"] = 720
+            params["default_height"] = 1280
         return {
             "id": "wan2.2-hq",
             "task": "video_generation",
@@ -1369,6 +1455,8 @@ _COMFY_META_PACKS: dict[str, tuple[str, ...]] = {
     "adult": ("chroma", "illustrious", "wan22_hq"),
     "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
     "adult_img": ("chroma", "illustrious"),
+    "anime": ("anima", "wan22_hq"),
+    "photo": ("zimage", "wan22_hq"),
 }
 
 _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
@@ -1378,6 +1466,8 @@ _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
     "wan22_fp8": "wan2.2-fp8",
     "krea2": "krea2-turbo",
     "ltx25": "ltx-2.5",
+    "anima": "anima-turbo",
+    "zimage": "z-image",
 }
 
 
@@ -1401,11 +1491,24 @@ def _comfy_model_ids_for_packs(comfy_packs: str) -> list[str]:
     return [_COMFY_PACK_TO_MODEL_ID[p] for p in _expand_comfy_packs(comfy_packs)]
 
 
+def _wan_portrait_720(active_packs: list[str]) -> bool:
+    """Plan C/D default Wan canvas is 720x1280. Plan B keeps 832x480."""
+    if "wan22_hq" not in active_packs:
+        return False
+    if any(p in active_packs for p in ("chroma", "illustrious", "krea2", "ltx25")):
+        return False
+    return "anima" in active_packs or "zimage" in active_packs
+
+
 def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tuple[str, str]:
     """Resolve requested image model string to (family, canonical_model_id)."""
     m = (requested_model or "").strip().lower()
     if m in ("chroma", "chroma1", "chroma1-hd", "chroma-hd", "realistic"):
         return ("chroma", "chroma1-hd")
+    if m in ("anima", "anima-turbo", "anima-v1.2", "anima-turbo-v1.2"):
+        return ("anima", "anima-turbo")
+    if m in ("zimage", "z-image", "z-image-base", "zimage-base"):
+        return ("zimage", "z-image")
     if m in ("illustrious", "wai-illustrious", "wai", "anime", "sdxl", "noobai"):
         return ("illustrious", "wai-illustrious")
     if m in ("krea2", "krea2-turbo", "krea"):
@@ -1413,6 +1516,8 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
     # Default / "auto" / generic OpenAI aliases (e.g. dall-e-3 / gpt-image-1): pick best installed image family.
     for pack, fam, cid in (
         ("chroma", "chroma", "chroma1-hd"),
+        ("zimage", "zimage", "z-image"),
+        ("anima", "anima", "anima-turbo"),
         ("illustrious", "illustrious", "wai-illustrious"),
         ("krea2", "krea2", "krea2-turbo"),
     ):
@@ -1457,7 +1562,7 @@ def validate_requested_comfy_pack(
     if not active_packs or family in active_packs:
         return
     if media_kind == "image":
-        valid_packs = ("chroma", "illustrious", "krea2")
+        valid_packs = ("chroma", "illustrious", "krea2", "anima", "zimage")
     else:
         valid_packs = ("wan22_hq", "wan22_fp8", "ltx25")
     installed = [_COMFY_PACK_TO_MODEL_ID[p] for p in valid_packs if p in active_packs]
@@ -2381,14 +2486,21 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
             family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
             validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="image")
-            default_size = (896, 1152) if family == "illustrious" else (1024, 1024)
-            step_align = 8 if family == "illustrious" else 16
+            if family == "illustrious":
+                default_size, step_align, size_max = (896, 1152), 8, 2048
+            elif family == "anima":
+                default_size, step_align, size_max = (1024, 1280), 16, 1536
+            elif family == "zimage":
+                default_size, step_align, size_max = (1024, 1536), 16, 2048
+            else:
+                default_size, step_align, size_max = (1024, 1024), 16, 2048
             w, h = comfy_workflows.parse_size(
                 fields.get("size"),
                 width=_opt_int(fields, "width"),
                 height=_opt_int(fields, "height"),
                 default=default_size,
                 step=step_align,
+                maximum=size_max,
             )
             n = _opt_int(fields, "n", 1) or 1
             seed = _opt_int(fields, "seed")
@@ -2401,6 +2513,20 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 steps = _opt_int(fields, "steps", 26) or 26
                 cfg_val = _opt_float(fields, "cfg", 3.5)
                 wf, used_seed = comfy_workflows.build_chroma_t2i_workflow(
+                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
+                    seed=seed, negative_prompt=neg, loras=loras,
+                )
+            elif family == "anima":
+                steps = _opt_int(fields, "steps", 8) or 8
+                cfg_val = _opt_float(fields, "cfg", 1.0)
+                wf, used_seed = comfy_workflows.build_anima_t2i_workflow(
+                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
+                    seed=seed, negative_prompt=neg, loras=loras,
+                )
+            elif family == "zimage":
+                steps = _opt_int(fields, "steps", 30) or 30
+                cfg_val = _opt_float(fields, "cfg", 4.0)
+                wf, used_seed = comfy_workflows.build_zimage_t2i_workflow(
                     prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
                     seed=seed, negative_prompt=neg, loras=loras,
                 )
@@ -2520,6 +2646,20 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
                     denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
                 )
+            elif family == "anima":
+                steps = _opt_int(fields, "steps", 8) or 8
+                cfg_val = _opt_float(fields, "cfg", 1.0)
+                wf, used_seed = comfy_workflows.build_anima_edit_workflow(
+                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
+                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
+                )
+            elif family == "zimage":
+                steps = _opt_int(fields, "steps", 30) or 30
+                cfg_val = _opt_float(fields, "cfg", 4.0)
+                wf, used_seed = comfy_workflows.build_zimage_edit_workflow(
+                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
+                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
+                )
             elif family == "illustrious":
                 steps = _opt_int(fields, "steps", 28) or 28
                 cfg_val = _opt_float(fields, "cfg", 5.5)
@@ -2601,6 +2741,14 @@ def build_web_app(args: argparse.Namespace) -> Any:
         kf_prompt = first_frame_prompt.strip() or prompt
         if ff_family == "illustrious":
             kf_wf, kf_seed = comfy_workflows.build_illustrious_t2i_workflow(
+                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
+            )
+        elif ff_family == "anima":
+            kf_wf, kf_seed = comfy_workflows.build_anima_t2i_workflow(
+                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
+            )
+        elif ff_family == "zimage":
+            kf_wf, kf_seed = comfy_workflows.build_zimage_t2i_workflow(
                 kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
             )
         elif ff_family == "krea2":
@@ -2737,7 +2885,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
             # Wan 2.2 HQ (full FP16 I2V) without an input image automatically runs 2-stage T2I -> I2V!
             if family == "wan22_hq" and not uploaded_img:
-                if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2")):
+                if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage")):
                     return web.json_response(
                         {
                             "error": {
@@ -2753,7 +2901,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     fields.get("size"),
                     width=_opt_int(fields, "width"),
                     height=_opt_int(fields, "height"),
-                    default=(832, 480),
+                    default=(720, 1280) if _wan_portrait_720(active_comfy_packs) else (832, 480),
                     step=16,
                     minimum=320,
                     maximum=1280,
@@ -2763,7 +2911,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 steps = _opt_int(fields, "steps")
                 cfg_val = float(fields["cfg"]) if fields.get("cfg") not in (None, "") else None
                 style = str(fields.get("style") or "").strip().lower()
-                ff_req = str(fields.get("first_frame_model") or ("illustrious" if style == "anime" else "auto"))
+                if fields.get("first_frame_model"):
+                    ff_default = str(fields.get("first_frame_model"))
+                elif style == "anime" and "anima" in active_comfy_packs:
+                    ff_default = "anima"
+                elif style == "anime":
+                    ff_default = "illustrious"
+                else:
+                    ff_default = "auto"
+                ff_req = ff_default
                 ff_family, ff_model_id = resolve_image_backend(ff_req, active_comfy_packs)
                 validate_requested_comfy_pack(ff_family, ff_model_id, active_comfy_packs, media_kind="image")
                 ff_prompt = str(fields.get("first_frame_prompt") or "")
@@ -2855,7 +3011,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     fields.get("size"),
                     width=_opt_int(fields, "width"),
                     height=_opt_int(fields, "height"),
-                    default=(832, 480),
+                    default=(720, 1280) if _wan_portrait_720(active_comfy_packs) else (832, 480),
                     step=16,
                     minimum=320,
                     maximum=1280,
@@ -3777,6 +3933,16 @@ def run_self_test() -> int:
     assert resolve_video_backend("auto", _expand_comfy_packs("adult")) == ("wan22_hq", "wan2.2-hq")
     assert resolve_video_backend("auto", _expand_comfy_packs("adult_fp8")) == ("wan22_fp8", "wan2.2-fp8")
     assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25", "ltx-2.5")
+    assert _comfy_model_ids_for_packs("anime") == ["anima-turbo", "wan2.2-hq"]
+    assert _comfy_model_ids_for_packs("photo") == ["z-image", "wan2.2-hq"]
+    assert resolve_image_backend("auto", _expand_comfy_packs("anime")) == ("anima", "anima-turbo")
+    assert resolve_image_backend("auto", _expand_comfy_packs("photo")) == ("zimage", "z-image")
+    assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("illustrious", "wai-illustrious")
+    wan_c = build_comfy_model_entry("wan22_hq", ["anima", "wan22_hq"])
+    assert wan_c["parameters"]["default_width"] == 720 and wan_c["parameters"]["default_height"] == 1280
+    assert wan_c["parameters"]["default_first_frame_model"] == "anima-turbo"
+    wan_b = build_comfy_model_entry("wan22_hq", ["chroma", "illustrious", "wan22_hq"])
+    assert wan_b["parameters"]["default_width"] == 832 and wan_b["parameters"]["default_height"] == 480
 
     # Installed-pack validation checks (prevents broken LTX-2.5 workflows on Plan B instances)
     validate_requested_comfy_pack("wan22_hq", "wan2.2-hq", _expand_comfy_packs("adult"), media_kind="video")

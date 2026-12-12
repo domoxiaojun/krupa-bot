@@ -1222,6 +1222,8 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 	}
 	wantL3CBs := map[string]bool{
 		"combo:plan_b_adult": false,
+		"combo:plan_c_anime": false,
+		"combo:plan_d_photo": false,
 		"combo:plan_a":       false,
 		"combo:pure_unbound": false,
 		"combo:pure_mxfp8":   false,

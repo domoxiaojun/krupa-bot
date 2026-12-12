@@ -14,6 +14,8 @@ description: >-
 | :--- | :--- | :--- |
 | **`chroma1-hd`** | **方案 B · 无审查写实摄影 & 复杂自然语言**（满血 BF16） | 26 步 `euler/beta` CFG 3.5（真实负向提示词生效），自然语言长 Prompt 遵循度极强，支持 `--lora` 与蒙版重绘 |
 | **`wai-illustrious`** | **方案 B · 无审查二次元 / 动漫写实**（满血 FP16 SDXL） | 28 步 `euler_ancestral` CFG 5.5 + `CLIPSetLastLayer -2`，支持 Danbooru 标签 + 全功能 `LoraLoader`（同时 patch UNet+CLIP），默认 `896x1152` 竖图 |
+| **`anima-turbo`** | **方案 C · 二次元**（Anima Turbo v1.2） | 8 步 `euler/simple` CFG 1，AuraFlow shift 3，默认 `1024x1280`。不要加 `masterpiece`。视频默认 `720x1280` |
+| **`z-image`** | **方案 D · 三次元写实**（Z-Image Base BF16） | 30 步 `res_multistep/simple` CFG 4，CLIP 类型 `lumina2`，负面词生效，默认 `1024x1536`。视频默认 `720x1280` |
 | **`wan2.2-hq`** | **方案 B · 无审查影视级视频**（Wan 2.2 14B 满血 FP16 MoE） | 默认 20 步 CFG 3.5 最高画质（`--fast` 可切 4 步 LightX2V LoRA `cfg=1.0` 极速预览），16fps `4k+1` 帧，内置 `VAEDecodeTiled`；无输入图时网关自动两段式 **T2I(Chroma/Illustrious ~1MP) → 卸载显存 → Wan 2.2 FP16 I2V** |
 | **`wan2.2-fp8`** | **方案 B 可选 · 原生 T2V + I2V 双全 FP8_scaled** | 原生支持文生视频与图生视频 + 4 步 LightX2V LoRA |
 | **`krea2-turbo`** | **方案 A · 官方极速写实生图/改图**（BF16 8 步） | 5–6 秒极速出图，适合常规 SFW 摄影/平面设计 |

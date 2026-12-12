@@ -386,7 +386,7 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 	if IsUnboundModel("official-nvfp4", "Qwen4-35B-A3B-NVFP4.basalt", "jesdga/Qwen4-35B-A3B-Basalt") {
 		t.Fatal("expected IsUnboundModel false for official jesdga weights")
 	}
-	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "chroma", "illustrious", "wan22_hq", "wan22_fp8", "krea2,chroma"} {
+	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "wan22_hq", "wan22_fp8", "krea2,chroma"} {
 		if !ComfyUIPacksIsAdult(adultPack) {
 			t.Fatalf("expected ComfyUIPacksIsAdult(%q)=true", adultPack)
 		}
