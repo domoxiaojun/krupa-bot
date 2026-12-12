@@ -490,19 +490,19 @@ func (s *BotState) saveLocked() error {
 
 // EffectiveEnv holds merged deployment settings from process env and optional WORKDIR/.env.
 type EffectiveEnv struct {
-	PublicHost     string
-	PublicURL      string
-	BasaltKey      string
-	ModelSource    string
-	ModelHFRepo    string
-	ModelName      string
-	ModelAlias     string
-	KeepalivePeers []string
-	TunnelMode     string
-	HasHFToken     bool
-	HFUsername     string
-	HFTokenSource  string
-	AllowedHosts   string
+	PublicHost              string
+	PublicURL               string
+	BasaltKey               string
+	ModelSource             string
+	ModelHFRepo             string
+	ModelName               string
+	ModelAlias              string
+	KeepalivePeers          []string
+	TunnelMode              string
+	HasHFToken              bool
+	HFUsername              string
+	HFTokenSource           string
+	AllowedHosts            string
 	SSHTunnelHost           string
 	SSHTunnelURL            string
 	BasaltKVCache           string
@@ -957,19 +957,19 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		hfUser = hfMeta.Username
 	}
 	return EffectiveEnv{
-		PublicHost:     host,
-		PublicURL:      strings.TrimRight(url, "/"),
-		BasaltKey:      get("BASALT_KEY", ""),
-		ModelSource:    get("MODEL_SOURCE", "hf"),
-		ModelHFRepo:    get("MODEL_HF_REPO", "jesdga/Qwen4-35B-A3B-Basalt"),
-		ModelName:      get("MODEL_NAME", "Qwen4-35B-A3B-MXFP8.basalt"),
-		ModelAlias:     get("MODEL_ALIAS", "qwen4"),
-		KeepalivePeers: peers,
-		TunnelMode:     tunnelMode,
-		HasHFToken:     hfTok != "",
-		HFUsername:     hfUser,
-		HFTokenSource:  hfSrc,
-		AllowedHosts:   get("ALLOWED_HOSTS", ""),
+		PublicHost:              host,
+		PublicURL:               strings.TrimRight(url, "/"),
+		BasaltKey:               get("BASALT_KEY", ""),
+		ModelSource:             get("MODEL_SOURCE", "hf"),
+		ModelHFRepo:             get("MODEL_HF_REPO", "jesdga/Qwen4-35B-A3B-Basalt"),
+		ModelName:               get("MODEL_NAME", "Qwen4-35B-A3B-MXFP8.basalt"),
+		ModelAlias:              get("MODEL_ALIAS", "qwen4"),
+		KeepalivePeers:          peers,
+		TunnelMode:              tunnelMode,
+		HasHFToken:              hfTok != "",
+		HFUsername:              hfUser,
+		HFTokenSource:           hfSrc,
+		AllowedHosts:            get("ALLOWED_HOSTS", ""),
 		SSHTunnelHost:           get("SSH_TUNNEL_HOST", ""),
 		SSHTunnelURL:            sshURL,
 		BasaltKVCache:           getFirst("int8", "BASALT_KV_DTYPE", "BASALT_KV_CACHE"),
