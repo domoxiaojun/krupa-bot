@@ -492,6 +492,7 @@ ALLOWED_HOSTS_RAW = (
 
 _APT_LOCK = threading.Lock()
 _HF_TOOL_LOCK = threading.Lock()
+_VENV_LOCK = threading.Lock()
 _CHILD_PGIDS_LOCK = threading.Lock()
 _ACTIVE_CHILD_PGIDS: set[int] = set()
 _APT_BIN_MAP = {
@@ -794,6 +795,83 @@ def _apt_binary_name(pkg: str) -> str:
     return _APT_BIN_MAP.get(pkg, pkg)
 
 
+def _venv_has_pip(venv_py: Path) -> bool:
+    if not venv_py.is_file():
+        return False
+    try:
+        rc = subprocess.call(
+            [str(venv_py), "-m", "pip", "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        return rc == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _create_venv(
+    venv_dir: Path,
+    *,
+    system_site_packages: bool = False,
+    with_pip: bool = True,
+    preferred_python: Optional[str] = None,
+    recreate: bool = False,
+) -> Path:
+    """Create a Python venv resiliently across Debian/Ubuntu images that omit ensurepip/python3-venv."""
+    with _VENV_LOCK:
+        venv_py = venv_dir / "bin" / "python"
+        if not recreate and venv_py.is_file() and (not with_pip or _venv_has_pip(venv_py)):
+            return venv_py
+        uv_bin = shutil.which("uv")
+        sys_flags = ["--system-site-packages"] if system_site_packages else []
+
+        attempts: list[tuple[str, list[str]]] = []
+        if uv_bin:
+            py_sel = sys.executable if system_site_packages else (preferred_python or "")
+            py_args = ["--python", py_sel] if py_sel else []
+            if with_pip:
+                attempts.append(("uv venv --seed", [uv_bin, "venv", *sys_flags, *py_args, "--seed", str(venv_dir)]))
+            attempts.append(("uv venv", [uv_bin, "venv", *sys_flags, *py_args, str(venv_dir)]))
+            if not system_site_packages and py_sel:
+                attempts.append(("uv venv (default py)", [uv_bin, "venv", *(["--seed"] if with_pip else []), str(venv_dir)]))
+
+        attempts.append(("python -m venv", [sys.executable, "-m", "venv", *sys_flags, str(venv_dir)]))
+        attempts.append(("python -m venv --without-pip", [sys.executable, "-m", "venv", *sys_flags, "--without-pip", str(venv_dir)]))
+
+        last_err = ""
+        for label, cmd in attempts:
+            if venv_dir.exists():
+                shutil.rmtree(venv_dir, ignore_errors=True)
+            try:
+                _run_timed_pg(cmd, timeout_sec=90, check=True)
+            except Exception as exc:  # noqa: BLE001
+                last_err = f"{label}: {exc}"
+                log(f"[boot_g4] WARNING: venv attempt failed ({last_err})")
+                continue
+            if not venv_py.is_file():
+                last_err = f"{label}: missing {venv_py}"
+                continue
+            if with_pip and not _venv_has_pip(venv_py):
+                if uv_bin:
+                    try:
+                        _run_timed_pg(
+                            [uv_bin, "pip", "install", "--python", str(venv_py), "pip"],
+                            timeout_sec=90,
+                            check=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[boot_g4] WARNING: uv pip bootstrap failed ({exc})")
+                if not _venv_has_pip(venv_py):
+                    last_err = f"{label}: pip unavailable in {venv_dir}"
+                    continue
+            log(f"[boot_g4] venv ready at {venv_dir} (via {label}, system_site_packages={system_site_packages})")
+            return venv_py
+
+        raise SystemExit(f"[boot_g4] FATAL: failed to create venv at {venv_dir} ({last_err})")
+
+
 def _try_install_ninja_wheel() -> bool:
     """Fast-path ninja installation via PyPI wheel (~1-2s) to bypass slow/hung apt mirrors."""
     venv_bin = Path("/opt/envs/basalt/bin")
@@ -808,7 +886,7 @@ def _try_install_ninja_wheel() -> bool:
     try:
         if uv_bin:
             if not venv_py.is_file():
-                _run_timed_pg([uv_bin, "venv", str(venv_dir)], timeout_sec=60, check=False)
+                _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
             if venv_py.is_file():
                 _run_timed_pg(
                     [uv_bin, "pip", "install", "--python", str(venv_py), "ninja"],
@@ -1234,14 +1312,12 @@ def ensure_basalt_python(pkg_root: Path) -> str:
         venv_py = venv_dir / "bin" / "python"
         if uv_bin:
             if not venv_py.is_file():
-                subprocess.run([uv_bin, "venv", str(venv_dir), "--python", "3.12"], check=False)
-                if not venv_py.is_file():
-                    subprocess.check_call([uv_bin, "venv", str(venv_dir)])
-            subprocess.check_call([uv_bin, "pip", "install", "--python", str(venv_py), "-r", str(req)])
+                _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
+            _run_timed_pg([uv_bin, "pip", "install", "--python", str(venv_py), "-r", str(req)], timeout_sec=300, check=True)
             return str(venv_py)
         if not venv_py.is_file():
-            subprocess.check_call([sys.executable, "-m", "venv", str(venv_dir)])
-        subprocess.check_call([str(venv_py), "-m", "pip", "install", "-q", "-r", str(req)])
+            _create_venv(venv_dir, system_site_packages=False, with_pip=True)
+        _run_timed_pg([str(venv_py), "-m", "pip", "install", "-q", "-r", str(req)], timeout_sec=300, check=True)
         return str(venv_py)
     return sys.executable
 
@@ -1366,9 +1442,7 @@ def _ensure_hf_tooling() -> tuple[Optional[str], str]:
         log("[boot_g4] installing huggingface_hub[hf_xet] into /opt/envs/basalt")
         if uv_bin:
             if not venv_py.is_file():
-                _run_timed_pg([uv_bin, "venv", str(venv_dir), "--python", "3.12"], timeout_sec=60, check=False)
-                if not venv_py.is_file():
-                    _run_timed_pg([uv_bin, "venv", str(venv_dir)], timeout_sec=60, check=True)
+                _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
             _run_timed_pg(
                 [uv_bin, "pip", "install", "--python", str(venv_py), "huggingface_hub[hf_xet]"],
                 timeout_sec=180,
@@ -1376,7 +1450,7 @@ def _ensure_hf_tooling() -> tuple[Optional[str], str]:
             )
         else:
             if not venv_py.is_file():
-                _run_timed_pg([sys.executable, "-m", "venv", str(venv_dir)], timeout_sec=60, check=True)
+                _create_venv(venv_dir, system_site_packages=False, with_pip=True)
             _run_timed_pg(
                 [str(venv_py), "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]"],
                 timeout_sec=180,
@@ -2039,7 +2113,7 @@ def ensure_comfyui_install() -> tuple[Path, str]:
             need_venv = True
 
     if need_venv:
-        subprocess.check_call([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)])
+        _create_venv(venv_dir, system_site_packages=True, with_pip=True)
 
     probe_py = (
         "import importlib.metadata, importlib.util, json, torch; "
@@ -2089,7 +2163,7 @@ def ensure_comfyui_install() -> tuple[Path, str]:
         )
         # Use pip (NOT uv pip with -c torch==x.y+cu130) because pip respects --system-site-packages
         # local-version CUDA wheels without trying to fetch +cu128/+cu130 from PyPI.
-        subprocess.check_call(
+        _run_timed_pg(
             [
                 str(venv_py),
                 "-m",
@@ -2101,7 +2175,9 @@ def ensure_comfyui_install() -> tuple[Path, str]:
                 "only-if-needed",
                 "-r",
                 str(filtered_req),
-            ]
+            ],
+            timeout_sec=600,
+            check=True,
         )
         subprocess.check_call(
             [str(venv_py), "-c", "import torch, av, soundfile; assert torch.cuda.is_available()"]
@@ -3660,6 +3736,9 @@ def run_dry_run() -> int:
         except subprocess.TimeoutExpired:
             pass
         assert not _ACTIVE_CHILD_PGIDS, f"leaked tracked child pgids: {_ACTIVE_CHILD_PGIDS}"
+        # Verify resilient venv creation with --system-site-packages (works even without python3-venv/ensurepip).
+        test_venv_py = _create_venv(work_dir / "test_comfy_venv", system_site_packages=True, with_pip=True)
+        assert test_venv_py.is_file() and _venv_has_pip(test_venv_py), f"venv missing pip: {test_venv_py}"
         assert cfg_obj["server"]["port"] == basalt_listen_port(), (
             f"unexpected basalt port: {cfg_obj['server']['port']}"
         )
