@@ -2,13 +2,16 @@
 """Universal zero-dependency ComfyUI media client: CLI + MCP stdio server.
 
 Talks to the unified G4 gateway (`rag_gateway.py`) over your shared CF or SSH tunnel domain:
-  - POST /v1/images/generations  (Krea-2 Turbo BF16 Text-to-Image)
-  - POST /v1/images/edits        (Krea-2 Img2Img / Masked Inpainting)
-  - POST /v1/videos/generations  (LTX-2.5 INT8 T2V / I2V with synced audio & Tiled VAE)
-  - Native ComfyUI /upload/image + /prompt + /history + /view (arbitrary custom workflows)
+  - GET  /v1/models & /v1/models/{id}  (Live enriched Basalt LLM, RAG & ComfyUI model metadata)
+  - GET  /v1/loras                     (Installed .safetensors LoRAs in ComfyUI/models/loras)
+  - POST /v1/images/generations        (Plan B: chroma1-hd BF16, wai-illustrious FP16; Plan A: krea2-turbo BF16)
+  - POST /v1/images/edits              (Img2Img / Masked Inpainting across chroma1-hd, wai-illustrious, krea2-turbo)
+  - POST /v1/videos/generations        (Plan B: wan2.2-hq 14B FP16 / wan2.2-fp8; Plan A: ltx-2.5 INT8 w/ audio; async polling)
+  - Multi-segment last-frame chaining  (CLI `extend` / MCP `comfy_extend_video` for 15s–30s+ seamless videos)
+  - Native ComfyUI /upload/image + /prompt + /history + /view (arbitrary custom API workflows)
 
 Works identically across Pi, Claude Code, Codex, Cursor, Windsurf, Cline, OpenCode, and shell scripts.
-Requires ONLY Python 3.9+ standard library (zero pip installs).
+Requires ONLY Python 3.9+ standard library (zero pip installs; optional local `ffmpeg` for multi-segment `extend`).
 
 Configuration (checked in priority order):
   1. CLI flags: --base-url, --api-key, --env-file
@@ -36,8 +39,36 @@ from pathlib import Path
 from typing import Any, Optional
 
 SERVER_NAME = "comfy-media"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 DEFAULT_OUTPUT_DIR = "comfy_outputs"
+
+_MODEL_SUMMARY_KEYS = (
+    "id",
+    "owned_by",
+    "task",
+    "default_for",
+    "aliases",
+    "max_model_len",
+    "context_length",
+    "dimensions",
+    "architecture",
+    "capabilities",
+    "parameters",
+    "weights",
+    "basalt",
+    "llamacpp",
+    "comfyui",
+    "endpoints",
+)
+
+
+def _summarize_model_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Keep rich non-secret metadata fields returned by gateway /v1/models."""
+    summary: dict[str, Any] = {}
+    for k in _MODEL_SUMMARY_KEYS:
+        if k in entry and entry[k] is not None:
+            summary[k] = entry[k]
+    return summary
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -261,7 +292,9 @@ class ComfyMediaClient:
         self.base_url, self.api_key = _require_connection(base_url, api_key)
         self.comfy_key = comfy_key or self.api_key
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, model_id: Optional[str] = None) -> dict[str, Any]:
+        if model_id and model_id.strip():
+            return self.get_model(model_id.strip())
         health: Optional[dict[str, Any]] = None
         for ep in ("/health", "/v1/health"):
             try:
@@ -270,11 +303,18 @@ class ComfyMediaClient:
             except RuntimeError:
                 continue
         models = _http_json("GET", f"{self.base_url}/v1/models", api_key=self.api_key, timeout=15.0)
+        raw_items = [m for m in (models.get("data") or []) if isinstance(m, dict)]
         return {
             "base_url": self.base_url,
             "health": health or {"note": "health endpoint not proxied on this host; /v1/models reachable"},
-            "models": [m.get("id") for m in (models.get("data") or []) if isinstance(m, dict)],
+            "models": [m.get("id") for m in raw_items if m.get("id")],
+            "model_details": [_summarize_model_entry(m) for m in raw_items],
         }
+
+    def get_model(self, model_id: str) -> dict[str, Any]:
+        encoded = urllib.parse.quote(model_id, safe="")
+        res = _http_json("GET", f"{self.base_url}/v1/models/{encoded}", api_key=self.api_key, timeout=15.0)
+        return {"base_url": self.base_url, "model": res}
 
     def list_loras(self) -> dict[str, Any]:
         res = _http_json("GET", f"{self.base_url}/v1/loras", api_key=self.api_key, timeout=15.0)
@@ -365,6 +405,7 @@ class ComfyMediaClient:
         *,
         model: str = "auto",
         mask_path: Optional[str] = None,
+        mask_channel: str = "",
         denoise: Optional[float] = None,
         steps: Optional[int] = None,
         cfg: Optional[float] = None,
@@ -383,6 +424,8 @@ class ComfyMediaClient:
         }
         if mask_path:
             payload["mask_b64"] = _encode_file_b64(mask_path)
+        if mask_channel:
+            payload["mask_channel"] = mask_channel
         if denoise is not None:
             payload["denoise"] = denoise
         if steps is not None:
@@ -791,8 +834,21 @@ class ComfyMediaClient:
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_status",
-        "description": "Check G4 server health (Basalt LLM, RAG, ComfyUI) and available model IDs (e.g. chroma1-hd, wai-illustrious, wan2.2-hq, krea2-turbo, ltx-2.5).",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": (
+            "Check G4 server health (Basalt LLM, RAG, ComfyUI) and live enriched /v1/models metadata "
+            "(model IDs, default_for, parameters, comfyui.assets_ready, weights, basalt runtime). "
+            "Optionally pass model_id to inspect one model in full via GET /v1/models/{id}."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model_id": {
+                    "type": "string",
+                    "description": "Optional canonical model ID, alias, or weight filename to retrieve full details from GET /v1/models/{id}.",
+                }
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "comfy_list_loras",
@@ -811,6 +867,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "prompt": {"type": "string", "description": "Detailed English image generation prompt (or booru tags for wai-illustrious)."},
                 "model": {"type": "string", "description": "Target model: 'auto' (default), 'chroma1-hd' (realistic), 'wai-illustrious' (anime), or 'krea2-turbo'."},
                 "size": {"type": "string", "description": "WIDTHxHEIGHT or preset ('1024x1024', '3:4', '9:16', '16:9', 'portrait', 'landscape')."},
+                "width": {"type": "integer", "description": "Optional explicit output width (overrides size width)."},
+                "height": {"type": "integer", "description": "Optional explicit output height (overrides size height)."},
                 "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum: Chroma 26, Illustrious 28, Krea-2 8)."},
                 "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum: Chroma 3.5, Illustrious 5.5, Krea-2 1.0)."},
                 "seed": {"type": "integer", "description": "Optional deterministic seed (>=0)."},
@@ -841,6 +899,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "prompt": {"type": "string", "description": "Detailed English prompt describing the desired edited result."},
                 "model": {"type": "string", "description": "Target model: 'auto' (default), 'chroma1-hd', 'wai-illustrious', or 'krea2-turbo'."},
                 "mask_path": {"type": "string", "description": "Optional mask PNG (transparent alpha=0 or white pixels mark edit area)."},
+                "mask_channel": {"type": "string", "description": "Optional mask interpretation: 'auto' (default), 'alpha', or 'red'/'grayscale'."},
                 "denoise": {"type": "number", "description": "Edit strength 0.05..1.0 (default 0.60 img2img / 0.75 inpaint)."},
                 "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum)."},
                 "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum)."},
@@ -872,13 +931,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "duration_sec": {"type": "number", "description": "Target clip duration in seconds (default 5.0; up to 10s Wan 2.2 / 20s LTX-2.5)."},
                 "frames": {"type": "integer", "description": "Optional explicit frame count (4k+1 for Wan 2.2; 8k+1 for LTX-2.5)."},
                 "fps": {"type": "integer", "description": "Optional FPS (omitted uses model native: 16 for Wan 2.2, 24 for LTX-2.5)."},
+                "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum: Wan 2.2 20 full / 4 fast)."},
+                "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum: Wan 2.2 3.5 full / 1.0 fast)."},
                 "fast": {"type": "boolean", "description": "Wan 2.2 fast 4-step LightX2V LoRA mode (default false = 20-step full quality)."},
                 "style": {"type": "string", "description": "For wan2.2-hq auto T2I->I2V: 'realistic' (Chroma1-HD) or 'anime' (WAI-Illustrious)."},
                 "first_frame_prompt": {"type": "string", "description": "Optional dedicated prompt for Step-1 keyframe generation."},
+                "first_frame_model": {"type": "string", "description": "Optional explicit Step-1 T2I model ('chroma1-hd', 'wai-illustrious', or 'krea2-turbo')."},
                 "loras": {"type": "array", "description": "Optional LoRA specs (e.g. ['motion.safetensors:0.8:both']).", "items": {"type": "string"}},
                 "strength": {"type": "number", "description": "LTX-2.5 I2V conditioning strength 0..1 (default 0.7)."},
                 "seed": {"type": "integer", "description": "Optional deterministic seed."},
                 "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
+                "video_vae": {"type": "string", "description": "Optional LTX-2.5 video VAE override filename."},
                 "output_path": {"type": "string", "description": "Optional local path to save the MP4."},
                 "free_vram": {"type": "boolean", "description": "Unload video weights after render (default true)."},
             },
@@ -903,10 +966,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "image_path": {"type": "string", "description": "Optional starting first-frame image for segment 1."},
                 "model": {"type": "string", "description": "Target model: 'auto' (default), 'wan2.2-hq', 'wan2.2-fp8', or 'ltx-2.5'."},
                 "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or aspect preset."},
+                "width": {"type": "integer", "description": "Optional output width."},
+                "height": {"type": "integer", "description": "Optional output height."},
                 "segment_duration": {"type": "number", "description": "Seconds per segment (default 5.0)."},
+                "fps": {"type": "integer", "description": "Optional FPS (omitted uses model native: 16 for Wan 2.2, 24 for LTX-2.5)."},
                 "fast": {"type": "boolean", "description": "Wan 2.2 fast 4-step mode (default false = max quality)."},
                 "style": {"type": "string", "description": "Optional 'realistic' or 'anime' for segment 1 keyframe."},
+                "first_frame_model": {"type": "string", "description": "Optional explicit T2I model for segment 1 keyframe."},
                 "loras": {"type": "array", "description": "Optional LoRA specs.", "items": {"type": "string"}},
+                "negative_prompt": {"type": "string", "description": "Optional negative prompt applied to all segments."},
                 "seed": {"type": "integer", "description": "Optional base seed."},
                 "output_path": {"type": "string", "description": "Optional local path for the stitched MP4."},
             },
@@ -988,7 +1056,7 @@ def dispatch_mcp_request(
             client: ComfyMediaClient = client_factory()
             content: list[dict[str, Any]] = []
             if name == "comfy_status":
-                res = client.status()
+                res = client.status(model_id=args.get("model_id"))
                 content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
             elif name == "comfy_list_loras":
                 res = client.list_loras()
@@ -998,6 +1066,8 @@ def dispatch_mcp_request(
                     str(args["prompt"]),
                     model=str(args.get("model") or "auto"),
                     size=args.get("size"),
+                    width=int(args["width"]) if args.get("width") is not None else None,
+                    height=int(args["height"]) if args.get("height") is not None else None,
                     steps=int(args["steps"]) if args.get("steps") is not None else None,
                     cfg=float(args["cfg"]) if args.get("cfg") is not None else None,
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
@@ -1021,6 +1091,7 @@ def dispatch_mcp_request(
                     str(args["prompt"]),
                     model=str(args.get("model") or "auto"),
                     mask_path=args.get("mask_path"),
+                    mask_channel=str(args.get("mask_channel") or ""),
                     denoise=float(args["denoise"]) if args.get("denoise") is not None else None,
                     steps=int(args["steps"]) if args.get("steps") is not None else None,
                     cfg=float(args["cfg"]) if args.get("cfg") is not None else None,
@@ -1049,9 +1120,12 @@ def dispatch_mcp_request(
                     duration_sec=float(args.get("duration_sec", 5.0)),
                     frames=int(args["frames"]) if args.get("frames") is not None else None,
                     fps=int(args["fps"]) if args.get("fps") is not None else None,
+                    steps=int(args["steps"]) if args.get("steps") is not None else None,
+                    cfg=float(args["cfg"]) if args.get("cfg") is not None else None,
                     fast=bool(args.get("fast", False)),
                     style=str(args.get("style") or ""),
                     first_frame_prompt=str(args.get("first_frame_prompt") or ""),
+                    first_frame_model=str(args.get("first_frame_model") or ""),
                     loras=args.get("loras"),
                     strength=float(args.get("strength", 0.7)),
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
@@ -1067,10 +1141,15 @@ def dispatch_mcp_request(
                     image_path=args.get("image_path"),
                     model=str(args.get("model") or "auto"),
                     size=args.get("size"),
+                    width=int(args["width"]) if args.get("width") is not None else None,
+                    height=int(args["height"]) if args.get("height") is not None else None,
                     segment_duration=float(args.get("segment_duration", 5.0)),
+                    fps=int(args["fps"]) if args.get("fps") is not None else None,
                     fast=bool(args.get("fast", False)),
                     style=str(args.get("style") or ""),
+                    first_frame_model=str(args.get("first_frame_model") or ""),
                     loras=args.get("loras"),
+                    negative_prompt=str(args.get("negative_prompt") or ""),
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
                     output_path=args.get("output_path"),
                 )
@@ -1169,30 +1248,81 @@ def run_self_test() -> int:
                 if v_env is not None:
                     os.environ[k_env] = v_env
 
-        # MCP protocol handshake + tools/list + mock tools/call with inline image verification
+        # MCP protocol handshake + tools/list + mock tools/call with inline image & enriched status verification
         tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        recorded_calls: list[tuple[str, dict[str, Any]]] = []
 
         class _FakeClient:
-            def status(self) -> dict[str, Any]:
-                return {"base_url": "https://demo.example.com", "models": ["qwen4", "krea2-turbo", "ltx-2.5"]}
+            def status(self, *, model_id: Optional[str] = None) -> dict[str, Any]:
+                recorded_calls.append(("status", {"model_id": model_id}))
+                if model_id:
+                    return {
+                        "base_url": "https://demo.example.com",
+                        "model": {"id": model_id, "task": "video", "comfyui": {"assets_ready": True}},
+                    }
+                return {
+                    "base_url": "https://demo.example.com",
+                    "models": ["qwen4", "chroma1-hd", "wan2.2-hq"],
+                    "model_details": [
+                        _summarize_model_entry(
+                            {
+                                "id": "qwen4",
+                                "max_model_len": 1048576,
+                                "weights": {"quantization": "NVFP4", "ple_quantization": "Q8_0"},
+                                "basalt": {"kv": "nvfp4"},
+                                "ignored_internal": "drop-me",
+                            }
+                        ),
+                        _summarize_model_entry(
+                            {
+                                "id": "wan2.2-hq",
+                                "task": "video",
+                                "default_for": ["video"],
+                                "comfyui": {"assets_ready": True},
+                            }
+                        ),
+                    ],
+                }
 
             def generate_image(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+                recorded_calls.append(("generate_image", {"prompt": prompt, **kwargs}))
                 p = Path(td) / "out.png"
                 p.write_bytes(base64.b64decode(tiny_png))
                 return {
-                    "model": "krea2-turbo",
-                    "width": 1024,
-                    "height": 1024,
+                    "model": "chroma1-hd",
+                    "width": kwargs.get("width") or 1024,
+                    "height": kwargs.get("height") or 1024,
                     "seed": 42,
                     "prompt": prompt,
                     "files": [{"path": str(p), "bytes": 12, "b64_json": tiny_png, "mime_type": "image/png"}],
                 }
+
+            def edit_image(self, image_path: str, prompt: str, **kwargs: Any) -> dict[str, Any]:
+                recorded_calls.append(("edit_image", {"image_path": image_path, "prompt": prompt, **kwargs}))
+                p = Path(td) / "edit.png"
+                p.write_bytes(base64.b64decode(tiny_png))
+                return {
+                    "model": "chroma1-hd",
+                    "seed": 7,
+                    "denoise": 0.6,
+                    "prompt": prompt,
+                    "files": [{"path": str(p), "bytes": 12, "b64_json": tiny_png, "mime_type": "image/png"}],
+                }
+
+            def generate_video(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+                recorded_calls.append(("generate_video", {"prompt": prompt, **kwargs}))
+                return {"model": "wan2.2-hq", "mode": "t2i->i2v", "files": [{"path": str(Path(td) / "v.mp4"), "bytes": 99}]}
+
+            def extend_video(self, prompts: list[str], **kwargs: Any) -> dict[str, Any]:
+                recorded_calls.append(("extend_video", {"prompts": prompts, **kwargs}))
+                return {"model": "wan2.2-hq", "total_segments": len(prompts), "files": [{"path": str(Path(td) / "ext.mp4"), "bytes": 199}]}
 
         init_resp = dispatch_mcp_request(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
             client_factory=_FakeClient,
         )
         assert init_resp and init_resp["result"]["protocolVersion"] == "2025-03-26"
+        assert init_resp["result"]["serverInfo"]["version"] == SERVER_VERSION
         assert dispatch_mcp_request({"jsonrpc": "2.0", "method": "notifications/initialized"}, client_factory=_FakeClient) is None
 
         list_resp = dispatch_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, client_factory=_FakeClient)
@@ -1207,12 +1337,27 @@ def run_self_test() -> int:
             "comfy_run_workflow",
         ]
 
+        st_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "comfy_status", "arguments": {}}},
+            client_factory=_FakeClient,
+        )
+        st_json = json.loads(st_resp["result"]["content"][0]["text"])
+        assert st_json["models"] == ["qwen4", "chroma1-hd", "wan2.2-hq"]
+        assert st_json["model_details"][0]["weights"]["ple_quantization"] == "Q8_0"
+        assert "ignored_internal" not in st_json["model_details"][0]
+
+        st_one = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "comfy_status", "arguments": {"model_id": "wan2.2-hq"}}},
+            client_factory=_FakeClient,
+        )
+        assert json.loads(st_one["result"]["content"][0]["text"])["model"]["comfyui"]["assets_ready"] is True
+
         call_resp = dispatch_mcp_request(
             {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "comfy_generate_image", "arguments": {"prompt": "a red panda"}},
+                "params": {"name": "comfy_generate_image", "arguments": {"prompt": "a red panda", "width": 896, "height": 1152}},
             },
             client_factory=_FakeClient,
         )
@@ -1221,6 +1366,70 @@ def run_self_test() -> int:
         assert len(blocks) == 2 and blocks[0]["type"] == "text" and blocks[1]["type"] == "image"
         assert "b64_json" not in blocks[0]["text"]
         assert blocks[1]["data"] == tiny_png
+
+        edit_resp = dispatch_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "comfy_edit_image",
+                    "arguments": {"image_path": "a.png", "prompt": "refine lighting", "mask_channel": "red"},
+                },
+            },
+            client_factory=_FakeClient,
+        )
+        assert not edit_resp["result"]["isError"]
+        assert recorded_calls[-1][1]["mask_channel"] == "red"
+
+        vid_resp = dispatch_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "comfy_generate_video",
+                    "arguments": {
+                        "prompt": "slow dolly shot",
+                        "steps": 24,
+                        "cfg": 4.0,
+                        "first_frame_model": "wai-illustrious",
+                        "video_vae": "custom_vae.safetensors",
+                    },
+                },
+            },
+            client_factory=_FakeClient,
+        )
+        assert not vid_resp["result"]["isError"]
+        assert recorded_calls[-1][1]["steps"] == 24
+        assert recorded_calls[-1][1]["cfg"] == 4.0
+        assert recorded_calls[-1][1]["first_frame_model"] == "wai-illustrious"
+        assert recorded_calls[-1][1]["video_vae"] == "custom_vae.safetensors"
+
+        ext_resp = dispatch_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "comfy_extend_video",
+                    "arguments": {
+                        "prompts": ["part 1", "part 2"],
+                        "fps": 16,
+                        "negative_prompt": "blurry",
+                        "first_frame_model": "chroma1-hd",
+                        "width": 480,
+                        "height": 832,
+                    },
+                },
+            },
+            client_factory=_FakeClient,
+        )
+        assert not ext_resp["result"]["isError"]
+        assert recorded_calls[-1][1]["fps"] == 16
+        assert recorded_calls[-1][1]["negative_prompt"] == "blurry"
+        assert recorded_calls[-1][1]["first_frame_model"] == "chroma1-hd"
+        assert recorded_calls[-1][1]["width"] == 480 and recorded_calls[-1][1]["height"] == 832
 
     print("COMFY_MEDIA_SELF_TEST_OK")
     return 0
@@ -1237,7 +1446,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("mcp", help="Run as an MCP stdio server for Pi / Claude Code / Codex / Cursor / Cline")
-    sub.add_parser("status", help="Inspect server /health and /v1/models")
+    p_st = sub.add_parser("status", help="Inspect server /health and enriched /v1/models (or single /v1/models/{id})")
+    p_st.add_argument("--model", default=None, help="Optional model ID / alias to retrieve full metadata via /v1/models/{id}")
     sub.add_parser("loras", help="List available .safetensors LoRAs on ComfyUI server")
 
     p_t2i = sub.add_parser("t2i", help="Text-to-Image (auto / chroma1-hd / wai-illustrious / krea2-turbo)")
@@ -1245,6 +1455,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_t2i.add_argument("-o", "--output", default=None)
     p_t2i.add_argument("--model", default="auto", help="auto | chroma1-hd | wai-illustrious | krea2-turbo")
     p_t2i.add_argument("--size", default=None, help="WIDTHxHEIGHT or preset (3:4, 9:16, 16:9, portrait, landscape)")
+    p_t2i.add_argument("--width", type=int, default=None)
+    p_t2i.add_argument("--height", type=int, default=None)
     p_t2i.add_argument("--steps", type=int, default=None)
     p_t2i.add_argument("--cfg", type=float, default=None)
     p_t2i.add_argument("--seed", type=int, default=-1)
@@ -1259,6 +1471,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_i2i.add_argument("-o", "--output", default=None)
     p_i2i.add_argument("--model", default="auto", help="auto | chroma1-hd | wai-illustrious | krea2-turbo")
     p_i2i.add_argument("--mask", default=None, help="Optional mask PNG path")
+    p_i2i.add_argument("--mask-channel", default="", help="Optional mask channel: auto | alpha | red | grayscale")
     p_i2i.add_argument("--denoise", type=float, default=None)
     p_i2i.add_argument("--steps", type=int, default=None)
     p_i2i.add_argument("--cfg", type=float, default=None)
@@ -1282,6 +1495,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_t2v.add_argument("--fast", action="store_true", help="Wan 2.2 fast 4-step LightX2V LoRA mode")
     p_t2v.add_argument("--style", default="", help="Key-frame style for wan2.2-hq T2V: realistic | anime")
     p_t2v.add_argument("--first-frame-prompt", default="", help="Optional separate prompt for Step-1 keyframe")
+    p_t2v.add_argument("--first-frame-model", default="", help="Optional explicit Step-1 T2I model (chroma1-hd | wai-illustrious | krea2-turbo)")
     p_t2v.add_argument("--lora", action="append", default=[], help="LoRA spec e.g. motion.safetensors:0.8:both")
     p_t2v.add_argument("--seed", type=int, default=-1)
     p_t2v.add_argument("--negative", default="")
@@ -1313,10 +1527,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("-o", "--output", default=None)
     p_ext.add_argument("--model", default="auto")
     p_ext.add_argument("--size", default=None)
+    p_ext.add_argument("--width", type=int, default=None)
+    p_ext.add_argument("--height", type=int, default=None)
     p_ext.add_argument("--segment-duration", type=float, default=5.0)
     p_ext.add_argument("--fps", type=int, default=None)
     p_ext.add_argument("--fast", action="store_true")
     p_ext.add_argument("--style", default="")
+    p_ext.add_argument("--first-frame-model", default="", help="Optional explicit T2I model for segment 1 keyframe")
     p_ext.add_argument("--lora", action="append", default=[])
     p_ext.add_argument("--seed", type=int, default=-1)
     p_ext.add_argument("--negative", default="")
@@ -1350,7 +1567,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     client = ComfyMediaClient(url, key, ckey)
 
     if args.cmd == "status":
-        res = client.status()
+        res = client.status(model_id=args.model)
     elif args.cmd == "loras":
         res = client.list_loras()
     elif args.cmd == "t2i":
@@ -1359,6 +1576,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.prompt,
                 model=args.model,
                 size=args.size,
+                width=args.width,
+                height=args.height,
                 steps=args.steps,
                 cfg=args.cfg,
                 seed=args.seed if args.seed >= 0 else None,
@@ -1376,6 +1595,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.prompt,
                 model=args.model,
                 mask_path=args.mask,
+                mask_channel=args.mask_channel,
                 denoise=args.denoise,
                 steps=args.steps,
                 cfg=args.cfg,
@@ -1402,6 +1622,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 fast=args.fast,
                 style=args.style,
                 first_frame_prompt=args.first_frame_prompt,
+                first_frame_model=args.first_frame_model,
                 loras=args.lora or None,
                 seed=args.seed if args.seed >= 0 else None,
                 negative_prompt=args.negative,
@@ -1439,10 +1660,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 image_path=args.image,
                 model=args.model,
                 size=args.size,
+                width=args.width,
+                height=args.height,
                 segment_duration=args.segment_duration,
                 fps=args.fps,
                 fast=args.fast,
                 style=args.style,
+                first_frame_model=args.first_frame_model,
                 loras=args.lora or None,
                 negative_prompt=args.negative,
                 seed=args.seed if args.seed >= 0 else None,

@@ -9,7 +9,7 @@ description: >-
 本 Skill 固化了 Google Colab G4（`sm_120`，`95.6 GiB` VRAM）上 `Qwen4-35B-A3B` 1M 原生上下文服务的全链路自动化部署与运维规范：
 
 - **默认 HF `hf_xet` + 并行编译（零 Drive 依赖）**：默认从 HuggingFace（`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-MXFP8.basalt`，官方原版全 8-bit MXFP8 + `Q8_0` PLE，`61.87 GB`）下载模型，同时并行编译 `Basalt main >= fc721dec2`（`v0.7.3+`，`qwen4exp`, `sm_120`），无需挂载 Google Drive（可选 `MODEL_SOURCE=drive|auto` 回落）。
-- **推理配置（不加 `--image-remote-only`）**：`1,048,576` 原生上下文、弹性 KV（支持 `int8` 默认 / `fp16` 切换）、`dflash2` 投机解码、`--vision 0`（GPU 0 视觉常驻，支持回切 `dynamic`）、`--answer-room 0 --more-samplers on --max-running 16` 与 `64 GiB / 32 槽 / value 淘汰` 会话缓存 + `32 GiB` 检查点池 + `prompt-cache=32` / `root=2048` / `every=2048` 前缀缓存全套调优，**明确不启用 `--image-remote-only`**。
+- **推理配置（不加 `--image-remote-only`）**：`1,048,576` 原生上下文、弹性 KV（支持 `int8` 默认 / `fp16` / `nvfp4` 切换）、`dflash2` 投机解码、`--vision 0`（GPU 0 视觉常驻，支持回切 `dynamic`）、`--answer-room 0 --more-samplers on --max-running 16` 与 `64 GiB / 32 槽 / value 淘汰` 会话缓存 + `32 GiB` 检查点池 + `prompt-cache=32` / `root=2048` / `every=2048` 前缀缓存全套调优，**明确不启用 `--image-remote-only`**。
 - **统一单入口网关与 `/v1/models` 真实参数自动补全（全模式常驻 `18060` + RAG / ComfyUI 方案 A / 方案 B 热切换）**：无论是否开启 RAG 或 ComfyUI，`rag_gateway.py` 始终常驻 `18060` 负责单端口分流、`allowed-host` 校验与 `/v1/models`（及 `/v1/models/{id}`）真实实例参数自动补全——非破坏性融合 Basalt `/props` + `/v1/status` + `/metrics` + `.basalt` v2 文件头 + `boot_g4.py` 写入的非敏感 `/content/work/instance_meta.json` + llama.cpp RAG `/props` + ComfyUI 资产探测（带单飞 TTL 缓存与超时 fail-open，绝不泄漏宿主机路径或密钥），后端 `Basalt` 固定监听 `18069`、RAG `llama-server` 监听 `18061`/`18062`；当设置 `COMFYUI_ENABLED=1` 时按套餐自动套用对应隔离配额：
   - **方案 B 成人全套**（`COMFYUI_PACKS=adult` + `LLAMA_RAG_ENABLED=0` + `nokeepai/Qwen4-35B-A3B-Unbound-Basalt` / `Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt` v1.3 无审查 44.6G + `nvfp4` KV）：Basalt 自动加 `vram-reserve-mib: 43008`、`ram-reserve-mib: 24576`、`--vision dynamic`、`--max-running 2`，ComfyUI `--reserve-vram 4` 拉取全 16-bit 无审查套件（Chroma1-HD BF16 + WAI-Nsfw-Illustrious v15 FP16 + Wan 2.2 14B FP16，100% 公开仓库免 HF 授权）；
   - **方案 A 官方全套**（`COMFYUI_PACKS=all` + `jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-NVFP4.basalt` 34.4G + `nvfp4` KV）：RAG 切精简 `Q6_K`（`ctx 8192 / parallel 2`, `~7.5 GiB`），Basalt 自动加 `vram-reserve-mib: 28672`、`ram-reserve-mib: 20480`、`--vision dynamic`、`--max-running 4`，ComfyUI 以 `--reserve-vram 6`（严禁 `--highvram`）在 `127.0.0.1:8188` 运行 Krea2 BF16 + LTX-2.5 INT8；
@@ -80,11 +80,11 @@ COLAB_WORKDIR="$PWD" COLAB_ACCOUNT=acc1 COLAB_SESSION=g4_unbound \
   .agents/skills/colab-g4-basalt/scripts/start_g4.sh
 ```
 
-`start_g4.sh` 会依次完成：核验配额并申请/复用 G4 → 上传 [scripts/boot_g4.py](./scripts/boot_g4.py) / 隧道凭据（`cf-tunnel.token` 或 `ssh-tunnel.key` + 可选 `ssh-tunnel.known_hosts`） / `.env` 并单次 `colab exec` 加锁启动 → 远端并行编译 `Basalt main` 与 `hf_xet` 拉取模型 → 等待 `.boot_ready`（匹配 `BOOT_NONCE`）→ 验证对应端点（`PUBLIC_URL` 或 `http://127.0.0.1:18060`）`401/200` + OpenAI + Anthropic + `/health` → 清除 `logs/manual_stop` 并拉起三层保活。
+`start_g4.sh` 会依次完成：核验配额并申请/复用 G4 → 上传 [scripts/boot_g4.py](./scripts/boot_g4.py) / 隧道凭据（`cf-tunnel.token` 或 `ssh-tunnel.key` + 可选 `ssh-tunnel.known_hosts`） / `.env` 并单次 `colab exec` 加锁启动 → 远端并行编译 `Basalt main` 与 `hf_xet` 拉取模型 → 等待 `.boot_ready`（匹配 `BOOT_NONCE`）→ 验证对应端点（`PUBLIC_URL` 或 `http://127.0.0.1:18060`）`401/200` + OpenAI + Anthropic + `/health` → 清除 `logs/manual_stop` 并拉起三层保活。若已抢到 G4 但后续远端启动失败，默认 `COLAB_KEEP_G4_ON_BOOT_FAIL=1` 会保留该 G4 会话避免浪费抢卡，可用 `COLAB_REUSE_SESSION=1` 原机直接重试。
 
 ### 管理多个实例
 
-在 Telegram 中用 `/instance add beta acc2 official-mxfp8 ssh:18061` 创建实例，再发送 `/deploy`。每个实例单独绑定账号、会话、模型、工作目录与隧道入口。用 `/instances` 选择其他实例。直接运行脚本时请传入对应的 `COLAB_ACCOUNT`、`COLAB_SESSION`、`COLAB_WORKDIR` 和 `COLAB_MANAGED_INSTANCE=1`。
+在 Telegram 中用 `/instance add beta acc2 official-mxfp8 ssh:18095` 创建实例（容器 SSH 接收端预留端口池为 `18095–18099`，主实例占用 `18090`），再发送 `/deploy`。每个实例单独绑定账号、会话、模型、工作目录与隧道入口。用 `/instances` 选择其他实例。直接运行脚本时请传入对应的 `COLAB_ACCOUNT`、`COLAB_SESSION`、`COLAB_WORKDIR` 和 `COLAB_MANAGED_INSTANCE=1`。
 
 ---
 
@@ -99,20 +99,25 @@ COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh status
 # 2) 修改 .env 后不断隧道热重启 Basalt（保留 cf-tunnel 或 ssh-tunnel 在线）
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh restart-basalt
 
-# 3) 拉取远端或本地日志（支持 basalt | rag | rag-gateway | llama-embed | llama-rerank | tunnel | cf-tunnel | ssh-tunnel | boot | keepalive；tunnel 自动匹配当前 TUNNEL_MODE）
+# 3) 拉取远端或本地日志（支持 basalt | rag | comfyui | rag-gateway | llama-embed | llama-rerank | tunnel | cf-tunnel | ssh-tunnel | boot | keepalive；tunnel 自动匹配当前 TUNNEL_MODE）
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs basalt 60
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs comfyui 60
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs rag 60
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs tunnel 60
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs keepalive 30
 
-# 4) 强制重编最新 Basalt main 并热重启
+# 4) 查看远端 GPU / 显存 / 磁盘实时硬件指标，或按需清理未激活旧权重
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh hw
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh prune-models --dry-run
+
+# 5) 强制重编最新 Basalt main 并热重启
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh rebuild-basalt
 
-# 5) 在已运行的 Cloudflare 实例上动态接入 SSH 副入口并验收（需 TUNNEL_MODE=both）
+# 6) 在已运行的 Cloudflare 实例上动态接入 SSH 副入口并验收（需 TUNNEL_MODE=both）
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh attach-ssh acc1 g4_unbound
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh verify-ssh
 
-# 6) 随时执行端到端安全与协议冒烟验收
+# 7) 随时执行端到端安全与协议冒烟验收
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh smoke
 ```
 

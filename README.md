@@ -54,7 +54,7 @@ colab-g4-tgbot/
 │   ├── scheduler/scheduler.go    # 三层保活协程、20h 自动重抢、每日定时启停、CCU 低水位告警
 │   └── bot/                      # 白名单鉴权、6 大交互卡片、命令与回调路由
 ├── skill/                        # 自包含内置 G4 部署/运维 Skill（与 ../colab-g4-basalt-skill 同步）
-├── comfy-media-skill/            # 跨 Agent 通用多模态 Skill + 零依赖 MCP stdio Server（Krea-2 生图/改图 + LTX-2.5 视频）
+├── comfy-media-skill/            # 跨 Agent 通用多模态 Skill + 零依赖 MCP stdio Server（方案 B Chroma1-HD/WAI-Illustrious/Wan 2.2 FP16 + 方案 A Krea-2/LTX-2.5）
 ├── deploy/                       # 生产 Nginx 反代模板（含 ComfyUI WebSocket 与 /v1/ 900s 超时）与 SSH 接收端脚本
 ├── Dockerfile                    # 多阶段构建（Go 静态编译 + Debian + uv + colab-ext）
 ├── docker-compose.yml            # 一键持久化部署配置
@@ -105,7 +105,7 @@ docker compose logs -f g4bot
 
 ## 5. 独立实例与常用命令
 
-在 Telegram 实例列表点「新建实例」，依次选账号、模型、SSH 或 CF 入口，再确认保存。实例总览的「⚙️ 设置」可打开模型、连接、值班与保活设置。值班页支持点选启停时刻、开关值班和自动重抢，并修改保活周期及 CCU 预警阈值。修改时段后可在同一页开启值班。账号池支持点按搜索、登录、自定义别名和编辑备注。需要自由输入时，直接回复对应设置提示。
+在 Telegram 实例列表点「新建实例」，依次选账号、模型、SSH 或 CF 入口，再确认保存。实例总览采用 4 层控制面板结构，可直接进入「🎛 模型方案」（含 LLM / ComfyUI / RAG 三个 L4 子页）、「⏰ 值班计划」、「🔌 连接运维」与「📊 硬件 / 日志 / 压测」视图。值班页支持点选启停时刻、开关值班和自动重抢，并修改保活周期及 CCU 预警阈值。修改时段后可在同一页开启值班。账号池支持点按搜索、登录、自定义别名和编辑备注。需要自由输入时，直接回复对应设置提示。
 
 `/instances` 打开实例列表。每个实例独占账号、Colab 会话、模型预设、入口、任务锁、保活和定时配置。升级时已有工作目录的服务显示为 `main`，沿用已保存的活动账号与会话。新安装可以从空列表创建第一个实例。各管理员单独选择操作目标，按钮始终指向创建卡片的实例。
 
@@ -124,7 +124,7 @@ docker compose logs -f g4bot
 - `/bench` 完成后直接展示功能检查结果、冷/热首字延迟和并发吞吐。完整 JSON 位于该实例的 `logs/bench_quick.json`。`/smoke` 展示逐项 HTTP 检查，`/logs` 展示近期诊断事件。
 - `/restart`：不断隧道热重启 Basalt（切换模型预设后使用）
 - `/stop`：打开停机释放二次确认卡
-- `/logs [basalt|tunnel|boot|keepalive]`：打开可折叠日志卡片
+- `/logs [task|basalt|comfyui|rag|tunnel|boot|keepalive]`：打开可折叠日志卡片（`task` 查看当前/最近抢卡与部署任务流）
 - 实例总览和模型页显示 `/health` 返回的实时上下文窗口。API 单次最高输出受该窗口扣除输入与引擎预留后的余额约束；客户端可在请求中指定更小的输出预算。
 - 账号卡片展示 CCU 余额、已知消耗速率及预计可用时长。只有硬件用量展示百分比。
 - `/login <acc>`：无头 OAuth2 账号授权 / 续签
@@ -154,16 +154,16 @@ docker compose logs -f g4bot
   - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `chroma1-hd` / `wai-illustrious` / `krea2-turbo`，支持 `loras`、`size` 比例预设）
   - `POST https://<域名>/v1/images/edits`（支持 `multipart/form-data` 与 JSON `image_b64`，透明 Alpha / 灰度蒙版自动识别）
   - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `wan2.2-fp8` / `ltx-2.5`，支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
-  - `GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`
+  - `GET https://<域名>/v1/models`、`GET https://<域名>/v1/models/{id}`（全模式自动补全真实上下文/量化/显存/默认参数与 ComfyUI 权重就绪状态）、`GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`
 - **跨全 Agent 通用 Skill + MCP Server**（见 [comfy-media-skill/](./comfy-media-skill/)）：
-  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`，既是 CLI 又是标准 **MCP stdio Server**（7 个工具，新增 `comfy_list_loras` 与多段尾帧无损无缝长视频续写 `comfy_extend_video`）。
+  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`（v2.1.0），既是 CLI 又是标准 **MCP stdio Server**（7 个工具：支持 `/v1/models` 富元数据与单模型详查 `comfy_status`、`comfy_list_loras`、生图/改图/视频全参数透传与多段尾帧无损无缝长视频续写 `comfy_extend_video`）。
   - 安装全局 Skill 到本机（Pi / Claude Code / Codex / OpenCode 自动发现）：
     ```bash
     mkdir -p ~/.agents/skills/comfy-media
     cp -r comfy-media-skill/* ~/.agents/skills/comfy-media/
     chmod +x ~/.agents/skills/comfy-media/scripts/comfy_media.py
     ```
-  - 写入一次全局凭据（`~/.config/comfy-media/.env`，权限 `0600`），随后即可在 **Claude Code**（`claude mcp add comfy-media -- python3 ~/.agents/skills/comfy-media/scripts/comfy_media.py mcp`）、**Codex**、**Cursor / Windsurf / Cline**、**Pi** 及 **OpenWebUI / Cherry Studio** 统一调用。详细配置模板见 [comfy-media-skill/SKILL.md](./comfy-media-skill/SKILL.md)。
+  - 写入一次全局凭据（`~/.config/comfy-media/.env`，权限 `0600`），随后即可在 **Claude Code**（`claude mcp add --scope user comfy-media -- python3 ~/.agents/skills/comfy-media/scripts/comfy_media.py mcp`）、**Codex**、**Cursor / Windsurf / Cline**、**Pi** 及 **OpenWebUI / Cherry Studio** 统一调用。详细配置模板见 [comfy-media-skill/SKILL.md](./comfy-media-skill/SKILL.md)。
 
 ---
 

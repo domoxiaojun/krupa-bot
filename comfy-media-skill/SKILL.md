@@ -6,7 +6,7 @@ description: >-
 
 # ComfyUI 跨 Agent 多模态生成 Skill（方案 A + 方案 B 成人满血）
 
-本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)，直接对接同域 G4 统一网关（`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/loras` 与原生 ComfyUI `/prompt` + `/view`）。
+本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)（v2.1.0），直接对接同域 G4 统一网关（`/v1/models`、`/v1/models/{id}`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/loras` 与原生 ComfyUI `/prompt` + `/view`）。
 
 ## 模型能力矩阵（网关自动按已安装套餐暴露并智能选默认）
 
@@ -47,8 +47,9 @@ chmod 600 ~/.config/comfy-media/.env
 ```bash
 SCRIPT=~/.agents/skills/comfy-media/scripts/comfy_media.py
 
-# 1) 检查网关、当前激活方案与已安装模型 / 可用 LoRA
+# 1) 检查网关、当前激活方案、实时 /v1/models 富元数据（权重就绪态 / 默认参数 / 量化）与可用 LoRA
 python3 "$SCRIPT" status
+python3 "$SCRIPT" status --model wan2.2-hq
 python3 "$SCRIPT" loras
 
 # 2) 写实生图（方案 B 默认自动用 chroma1-hd 满血 BF16；支持 3:4 / 9:16 / 16:9 等预设）
@@ -93,17 +94,17 @@ python3 "$SCRIPT" workflow ./my_api_workflow.json --upload __INPUT_IMG__=./ref.p
 ## 3. MCP Server 接入（Pi / Claude Code / Codex / Cursor / Windsurf / Cline 通吃）
 
 同一份脚本加 `mcp` 子命令即启动标准 **MCP stdio Server**（同时兼容 NDJSON 与 `Content-Length` 帧协议），暴露 **7 个原生工具**：
-- `comfy_status`
+- `comfy_status`（返回 `/health`、模型列表及 `/v1/models` 富元数据 `model_details`；传 `model_id` 时调用 `GET /v1/models/{id}` 详查单模型）
 - `comfy_list_loras`
-- `comfy_generate_image`（自动落盘 + 内联回传 `image` base64 视觉块）
-- `comfy_edit_image`（自动落盘 + 内联回传 `image` base64 视觉块）
-- `comfy_generate_video`（自动走 `async` 轮询防 CF 524；`wan2.2-hq` 无图自动两段式 T2I→I2V）
-- `comfy_extend_video`（多段尾帧无缝长视频续写，15s–30s+）
+- `comfy_generate_image`（支持 `size`/`width`/`height`/`steps`/`cfg`/`loras`，自动落盘 + 内联回传 `image` base64 视觉块）
+- `comfy_edit_image`（支持 `mask_path`/`mask_channel`/`denoise`/`loras`，自动落盘 + 内联回传 `image` base64 视觉块）
+- `comfy_generate_video`（支持 `steps`/`cfg`/`fast`/`style`/`first_frame_prompt`/`first_frame_model`/`loras`/`video_vae`；自动走 `async` 轮询防 CF 524；`wan2.2-hq` 无图自动两段式 T2I→I2V）
+- `comfy_extend_video`（多段尾帧无缝长视频续写，15s–30s+；支持 `width`/`height`/`fps`/`fast`/`style`/`first_frame_model`/`negative_prompt`/`loras`）
 - `comfy_run_workflow`（任意自定义 ComfyUI API JSON）
 
-**Claude Code 一行注册**：
+**Claude Code 一行注册（全局 user scope）**：
 ```bash
-claude mcp add comfy-media -- python3 ~/.agents/skills/comfy-media/scripts/comfy_media.py mcp
+claude mcp add --scope user comfy-media -- python3 ~/.agents/skills/comfy-media/scripts/comfy_media.py mcp
 ```
 
 **Codex CLI (`~/.codex/config.toml`)**：
@@ -129,7 +130,7 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
 
 ## 4. Agent 最佳实践（如何把画质拉满）
 
-1. **先查 `status` 再选模型**：确认当前服务器运行的是方案 B（`chroma1-hd` / `wai-illustrious` / `wan2.2-hq`）还是方案 A（`krea2-turbo` / `ltx-2.5`）。
+1. **先查 `status` 再选模型**：确认当前服务器运行的是方案 B（`chroma1-hd` / `wai-illustrious` / `wan2.2-hq`）还是方案 A（`krea2-turbo` / `ltx-2.5`），并通过 `model_details` 核对 `comfyui.assets_ready`、`default_for` 与推荐参数（或传 `--model <id>` / `model_id` 查 `/v1/models/{id}` 详情）。
 2. **画幅务必显式匹配 Prompt**：竖屏人物务必传 `--size 3:4`（图）或 `--size 480x832` / `--size 576x768`（视频）；横屏传 `--size 16:9` 或 `--size 832x480`——切忌写着 `vertical` 却用横屏画布！
 3. **写实与二次元分别选对提示词风格**：
    - `chroma1-hd`：使用完整自然的英文摄影描述（主体、姿势、服装/皮肤质感、光影、镜头焦段、构图），无需堆砌 `masterpiece` 咒语；
