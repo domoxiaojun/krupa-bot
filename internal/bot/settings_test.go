@@ -458,3 +458,49 @@ func TestPlanBAdultComboAndPacksValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderFleetCardShowsScheduleRegrabAndTaskControls(t *testing.T) {
+	now := time.Now()
+	items := []FleetInstanceSummary{
+		{
+			Name: "main",
+			State: config.BotStateData{
+				ActiveAccount:     "acc1",
+				SessionName:       "g4_unbound",
+				ScheduleEnabled:   true,
+				ScheduleStartHHMM: "08:50",
+				ScheduleStopHHMM:  "02:00",
+				AutoRegrab:        true,
+			},
+			Snap: colab.Snapshot{
+				PublicURL: "https://example.test",
+				Task: colab.TaskStatus{
+					Running:     true,
+					Name:        "scheduled_grab",
+					StartedAt:   now.Add(-5 * time.Minute),
+					RecentLines: []string{"[start_g4] G4 allocate attempt 2"},
+				},
+			},
+		},
+	}
+	body, kb := RenderFleetCard(items, nil, 0, "webhook", now)
+	for _, want := range []string{"08:50→02:00", "自动重抢", "申请 G4 · 第 2 轮"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("RenderFleetCard missing %q in body:\n%s", want, body)
+		}
+	}
+	var hasTaskLog, hasCancel bool
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if btn.CallbackData == "i:main:tab:logs:task:50" {
+				hasTaskLog = true
+			}
+			if strings.HasPrefix(btn.CallbackData, "i:main:cancel:task:") {
+				hasCancel = true
+			}
+		}
+	}
+	if !hasTaskLog || !hasCancel {
+		t.Fatalf("expected fleet card running-task buttons (taskLog=%v cancel=%v)", hasTaskLog, hasCancel)
+	}
+}

@@ -593,6 +593,46 @@ func (b *Bot) logsCard(ctx context.Context, target string, lines int, expanded b
 	if loc == nil {
 		loc = time.UTC
 	}
+	if target == "task" {
+		task := b.mgr.TaskState()
+		var rawLines []string
+		if task.Name == "" {
+			rawLines = append(rawLines, "当前暂无运行中或最近完成的抢占/部署任务。")
+		} else {
+			statusLine := "状态: "
+			if task.Running {
+				statusLine += fmt.Sprintf("运行中 (%s) · 当前阶段: %s", formatElapsed(time.Since(task.StartedAt)), tgapi.Timeline(task.RecentLines))
+			} else if task.LastErr != "" {
+				statusLine += fmt.Sprintf("已失败 (%s)", task.LastErr)
+			} else {
+				statusLine += fmt.Sprintf("已完成 (%s)", task.FinishedAt.In(loc).Format("15:04:05"))
+			}
+			rawLines = append(rawLines, "任务: "+task.Name, statusLine, "----------------------------------------")
+			if len(task.RecentLines) == 0 {
+				rawLines = append(rawLines, "(尚无标准输出)")
+			} else {
+				start := 0
+				if len(task.RecentLines) > lines {
+					start = len(task.RecentLines) - lines
+				}
+				rawLines = append(rawLines, task.RecentLines[start:]...)
+			}
+		}
+		logText := strings.Join(rawLines, "\n")
+		if b.cfg.WorkDir != "" {
+			logText = strings.ReplaceAll(logText, b.cfg.WorkDir, "$WORKDIR")
+		}
+		body, kb := renderLogsView("task", lines, logText, true, nil, time.Now().In(loc))
+		if task.Running && kb != nil {
+			cancelRow := []tgapi.InlineKeyboardButton{{
+				Text:         "⏹ 取消当前任务 (" + task.Name + ")",
+				CallbackData: fmt.Sprintf("cancel:task:%d", task.StartedAt.UnixNano()),
+				Style:        "danger",
+			}}
+			kb.InlineKeyboard = append([][]tgapi.InlineKeyboardButton{cancelRow}, kb.InlineKeyboard...)
+		}
+		return body, kb
+	}
 	for _, src := range logSources {
 		if src.id == target {
 			logText, err := b.mgr.FetchLogs(ctx, target, lines)

@@ -431,7 +431,10 @@ cmd_logs() {
 
   if [[ "$target" == "keepalive" ]]; then
     local f="$KA_RUN_DIR/keepalive-${acc}-${sess}.log"
-    [[ -f "$f" ]] || { echo "missing $f" >&2; exit 1; }
+    if [[ ! -f "$f" ]]; then
+      echo "[keepalive] 尚未生成保活日志（部署就绪后自动启动三层保活）"
+      return 0
+    fi
     tail -n "$lines" "$f"
     return 0
   fi

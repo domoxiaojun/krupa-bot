@@ -27,6 +27,12 @@ noproxy_colab() {
   env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
 }
 
+noproxy_colab_timeout() {
+  local secs="$1"
+  shift
+  run_with_timeout "$secs" env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
+}
+
 curl_endpoint() {
   case "${ENDPOINT_URL:-}" in
     http://127.0.0.1[:/]*|https://127.0.0.1[:/]*|http://localhost[:/]*|https://localhost[:/]*|http://\[::1\][:/]*|https://\[::1\][:/]*)
@@ -396,12 +402,12 @@ if [[ "$TUNNEL_MODE" != "cf" ]]; then
 fi
 
 log "preflight usage ($ACCOUNT):"
-colab -a "$ACCOUNT" usage
+run_with_timeout 30 colab -a "$ACCOUNT" usage || true
 
 REUSE_SESSION="${COLAB_REUSE_SESSION:-0}"
 
 log "preflight sessions ($ACCOUNT):"
-SESS_OUT="$(colab -a "$ACCOUNT" sessions 2>&1)" || { log "ERROR: 会话查询失败"; exit 2; }
+SESS_OUT="$(run_with_timeout 30 colab -a "$ACCOUNT" sessions 2>&1)" || { log "ERROR: 会话查询失败"; exit 2; }
 printf '%s\n' "$SESS_OUT"
 if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
   if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$SESS_OUT"; then
@@ -442,8 +448,9 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-15}}"
-    if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ ]]; then
-      log "ERROR: allocation time limits and retry delay must be nonnegative integer seconds"; exit 2
+    attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-120}"
+    if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ ]]; then
+      log "ERROR: allocation time limits and retry delay must be valid integer seconds"; exit 2
     fi
   fi
   while true; do
@@ -455,10 +462,12 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     log "G4 allocate attempt $attempt"
     set +e
     OWNS_NEW_SESSION=1
-    if (( wall_limit > 0 )); then
-      run_with_timeout "$remaining" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
-    elif [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
-      colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+      call_timeout="$attempt_timeout"
+      if (( wall_limit > 0 && remaining < call_timeout )); then
+        call_timeout="$remaining"
+      fi
+      run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
     else
       run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
     fi
@@ -470,8 +479,12 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       OWNS_NEW_SESSION=0
     fi
     if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 && $NEW_RC != 0 ]]; then
-      listing="$(run_with_timeout 20 colab -a "$ACCOUNT" sessions)" || { log "ERROR: GPU 分配状态未确认"; exit 6; }
+      if [[ $NEW_RC -eq 124 ]]; then
+        log "G4 allocate attempt $attempt timed out after ${call_timeout}s; reconciling sessions..."
+      fi
+      listing="$(run_with_timeout 30 colab -a "$ACCOUNT" sessions)" || { log "ERROR: GPU 分配状态未确认"; exit 6; }
       if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$listing"; then
+        log "G4 session $SESSION detected live after timeout/non-zero rc; proceeding"
         NEW_RC=0
       elif grep -qE '^(\[colab\] )?No active sessions' <<<"$listing"; then
         OWNS_NEW_SESSION=0
@@ -493,7 +506,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       delay=$retry_delay
       if (( wall_limit > 0 )); then
         remaining=$((wall_limit - (SECONDS - retry_start)))
-        if (( remaining <= 0 || NEW_RC == 124 )); then break; fi
+        if (( remaining <= 0 )); then break; fi
         if (( delay > remaining )); then delay=$remaining; fi
       fi
       log "G4 allocate failed (rc=$NEW_RC); sleeping ${delay}s then retry"
@@ -658,22 +671,22 @@ out_path.chmod(0o600)
 print("remote.env ready (keys:", len(lines), ")")
 PY
 
-noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$BOOT_PY" /content/colab-g4-basalt/boot_g4.py
-noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
-noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
+noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$BOOT_PY" /content/colab-g4-basalt/boot_g4.py
+noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
+noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
 if [[ "$TUNNEL_MODE" != "ssh" ]]; then
-  noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/work/cf-tunnel.token
-  noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/colab-g4-basalt/cf-tunnel.token
+  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/work/cf-tunnel.token
+  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/colab-g4-basalt/cf-tunnel.token
 fi
 if [[ "$TUNNEL_MODE" != "cf" ]]; then
-  noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KEY_FILE" /content/work/ssh-tunnel.key
-  noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KEY_FILE" /content/colab-g4-basalt/ssh-tunnel.key
+  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KEY_FILE" /content/work/ssh-tunnel.key
+  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KEY_FILE" /content/colab-g4-basalt/ssh-tunnel.key
   if [[ -s "$SSH_TUNNEL_KNOWN_HOSTS_FILE" ]]; then
-    noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KNOWN_HOSTS_FILE" /content/work/ssh-tunnel.known_hosts
-    noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KNOWN_HOSTS_FILE" /content/colab-g4-basalt/ssh-tunnel.known_hosts
+    noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KNOWN_HOSTS_FILE" /content/work/ssh-tunnel.known_hosts
+    noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KNOWN_HOSTS_FILE" /content/colab-g4-basalt/ssh-tunnel.known_hosts
   fi
 fi
-noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
+noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
 
 log "configuring remote permissions, launcher, and starting boot_g4.py"
 noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 60 <<'PY'

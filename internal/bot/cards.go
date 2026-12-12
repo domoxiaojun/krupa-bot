@@ -530,7 +530,20 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 		modelLine := fmt.Sprintf("模型: <code>%s</code> · <code>%s</code>\n入口: <code>%s</code> (<code>%s</code>)",
 			tgapi.Escape(modelLabel), tgapi.Escape(presetLabel), tgapi.Escape(endpoint), tgapi.Escape(tunnelTag))
 
-		cardLines := []string{titleBadge, accLine, modelLine}
+		dutyTag := "关"
+		if st.ScheduleEnabled {
+			dutyTag = fmt.Sprintf("%s→%s", st.ScheduleStartHHMM, st.ScheduleStopHHMM)
+		}
+		regrabTag := "关"
+		if st.AutoRegrab {
+			regrabTag = "开"
+		}
+		if snap.Env.ManualStopLocked {
+			regrabTag += "·🔒停机锁"
+		}
+		schedSummaryLine := fmt.Sprintf("⏰ 值班 <code>%s</code> · ♻️ 自动重抢 <code>%s</code>", tgapi.Escape(dutyTag), tgapi.Escape(regrabTag))
+
+		cardLines := []string{titleBadge, accLine, modelLine, schedSummaryLine}
 		if isRunning {
 			if hw := snap.Hardware; hw != nil && hw.OK {
 				if g := hw.GPU; g != nil && g.Name != "" && g.MemTotalMiB > 0 {
@@ -584,10 +597,18 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 
 		var instRow []tgapi.InlineKeyboardButton
 		manageBtn := tgapi.InlineKeyboardButton{Text: "🎛 管理 " + it.Name, CallbackData: "fleet:use:" + it.Name}
-		if isRunning {
+		if snap.Task.Running {
+			manageBtn.Style = "primary"
+			instRow = append(instRow,
+				manageBtn,
+				tgapi.InlineKeyboardButton{Text: "📜 任务日志", CallbackData: "i:" + it.Name + ":tab:logs:task:50", Style: "primary"},
+				tgapi.InlineKeyboardButton{Text: "⏹ 取消任务", CallbackData: fmt.Sprintf("i:%s:cancel:task:%d", it.Name, snap.Task.StartedAt.UnixNano()), Style: "danger"},
+			)
+		} else if isRunning {
 			manageBtn.Style = "primary"
 			instRow = append(instRow, manageBtn,
 				tgapi.InlineKeyboardButton{Text: "📊 硬件", CallbackData: "i:" + it.Name + ":tab:hw"},
+				tgapi.InlineKeyboardButton{Text: "⏰ 保活重抢", CallbackData: "i:" + it.Name + ":tab:schedule"},
 				tgapi.InlineKeyboardButton{Text: "📜 日志", CallbackData: "i:" + it.Name + ":tab:logs:basalt:50"},
 			)
 		} else if isUnauth {
@@ -597,6 +618,7 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 		} else {
 			instRow = append(instRow, manageBtn,
 				tgapi.InlineKeyboardButton{Text: "🚀 部署", CallbackData: "i:" + it.Name + ":act:deploy", Style: "success"},
+				tgapi.InlineKeyboardButton{Text: "⏰ 保活重抢", CallbackData: "i:" + it.Name + ":tab:schedule"},
 			)
 		}
 		rows = append(rows, instRow)
@@ -1066,8 +1088,9 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 	switch {
 	case snap.Task.Running:
 		row1 = []tgapi.InlineKeyboardButton{
+			{Text: "📜 任务日志", CallbackData: "tab:logs:task:50", Style: "primary"},
 			{Text: "⏹ 取消任务", CallbackData: fmt.Sprintf("cancel:task:%d", snap.Task.StartedAt.UnixNano()), Style: "danger"},
-			{Text: "🔄 刷新", CallbackData: "refresh:home", Style: "primary"},
+			{Text: "🔄 刷新", CallbackData: "refresh:home"},
 		}
 	case isUnauth:
 		row1 = []tgapi.InlineKeyboardButton{
@@ -1728,7 +1751,10 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	return b.String(), appendNav(presetRows)
 }
 
-var logSources = []struct{ id, label string }{{"basalt", "推理"}, {"rag", "RAG"}, {"comfyui", "生图"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"}}
+var logSources = []struct{ id, label string }{
+	{"task", "任务"}, {"basalt", "推理"}, {"rag", "RAG"}, {"comfyui", "生图"},
+	{"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"},
+}
 
 func RenderLogsCard(target string, lines int, logBody string) (string, *tgapi.InlineKeyboardMarkup) {
 	return renderLogsView(target, lines, logBody, false, nil, time.Now())
@@ -1739,7 +1765,7 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 		now = time.Now()
 	}
 	loc := now.Location()
-	var sources []tgapi.InlineKeyboardButton
+	var srcRow1, srcRow2 []tgapi.InlineKeyboardButton
 	label := target
 	callback := func(src string, n int, details bool) string {
 		cb := fmt.Sprintf("tab:logs:%s:%d", src, n)
@@ -1748,13 +1774,17 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 		}
 		return cb
 	}
-	for _, src := range logSources {
+	for idx, src := range logSources {
 		btn := tgapi.InlineKeyboardButton{Text: src.label, CallbackData: callback(src.id, lines, false)}
 		if src.id == target {
 			label = src.label
 			btn.Style = "primary"
 		}
-		sources = append(sources, btn)
+		if idx < 4 {
+			srcRow1 = append(srcRow1, btn)
+		} else {
+			srcRow2 = append(srcRow2, btn)
+		}
 	}
 	header := fmt.Sprintf("<b>‹ 实例总览 › 📜 %s日志</b> · 最近 %d 行", tgapi.Escape(label), lines)
 	if fetchErr != nil {
@@ -1765,10 +1795,13 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 	footer := fmt.Sprintf("<i>🕒 采集于 %s</i>", now.Format("15:04:05 MST"))
 	var body string
 	toggle := "查看明细"
-	if expanded {
+	if expanded || target == "task" {
 		cleaned := tgapi.LocalizeLogTimestamps(tgapi.CleanLogOutput(raw, ""), loc)
 		body = tgapi.SafeExpandableLog(header, cleaned, footer, 3850)
 		toggle = "查看摘要"
+		if target == "task" && !expanded {
+			toggle = "查看明细"
+		}
 	} else {
 		maxEvents := 12
 		if lines >= 100 {
@@ -1781,7 +1814,7 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 	if lines == 100 {
 		window = 50
 	}
-	return body, appendNav([][]tgapi.InlineKeyboardButton{sources, {
+	return body, appendNav([][]tgapi.InlineKeyboardButton{srcRow1, srcRow2, {
 		{Text: toggle, CallbackData: callback(target, lines, !expanded)},
 		{Text: fmt.Sprintf("最近 %d 行", window), CallbackData: callback(target, window, expanded)},
 		{Text: "🔄 刷新", CallbackData: callback(target, lines, expanded)},

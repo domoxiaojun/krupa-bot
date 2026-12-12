@@ -1031,8 +1031,8 @@ func TestRenderLogsCardExpandableFormattedAndTimestamp(t *testing.T) {
 	if strings.Count(sumBody, "• ") != 10 {
 		t.Fatalf("expected 10 formatted request lines (>4), got %d:\n%s", strings.Count(sumBody, "• "), sumBody)
 	}
-	if sumKB.InlineKeyboard[1][1].Text != "最近 100 行" {
-		t.Fatalf("expected toggle to 100 lines from 50, got %+v", sumKB.InlineKeyboard[1])
+	if sumKB.InlineKeyboard[2][1].Text != "最近 100 行" {
+		t.Fatalf("expected toggle to 100 lines from 50, got %+v", sumKB.InlineKeyboard[2])
 	}
 
 	cst := time.FixedZone("CST", 8*3600)
@@ -1046,8 +1046,8 @@ func TestRenderLogsCardExpandableFormattedAndTimestamp(t *testing.T) {
 			t.Fatalf("expanded logs card missing %q:\n%s", want, rawBody)
 		}
 	}
-	if rawKB.InlineKeyboard[1][1].Text != "最近 50 行" {
-		t.Fatalf("expected toggle to 50 lines from 100, got %+v", rawKB.InlineKeyboard[1])
+	if rawKB.InlineKeyboard[2][1].Text != "最近 50 行" {
+		t.Fatalf("expected toggle to 50 lines from 100, got %+v", rawKB.InlineKeyboard[2])
 	}
 }
 

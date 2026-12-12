@@ -516,3 +516,21 @@ func TestDiagnosePlanAAndComfyUIErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestTimelineStagesAndFallback(t *testing.T) {
+	if got := Timeline([]string{"[start_g4] G4 allocate attempt 3 timed out after 120s; reconciling sessions..."}); !strings.Contains(got, "超时") {
+		t.Fatalf("expected timeout reconciliation stage, got %q", got)
+	}
+	if got := Timeline([]string{"[start_g4] G4 allocated on attempt 2"}); !strings.Contains(got, "已抢到 G4") {
+		t.Fatalf("expected allocated stage, got %q", got)
+	}
+	if got := Timeline([]string{"[boot_g4] downloading Chroma1-HD.safetensors"}); !strings.Contains(got, "拉取模型权重") {
+		t.Fatalf("expected downloading stage, got %q", got)
+	}
+	if got := Timeline([]string{"custom diagnostic output line"}); got != "custom diagnostic output line" {
+		t.Fatalf("expected raw last-line fallback instead of opaque placeholder, got %q", got)
+	}
+	if got := Timeline(nil); got != "等待本阶段结果" {
+		t.Fatalf("expected empty fallback, got %q", got)
+	}
+}

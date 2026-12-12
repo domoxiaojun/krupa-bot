@@ -14,10 +14,44 @@ var httpCheck = regexp.MustCompile(`^(OpenAI /v1/chat/completions|Anthropic /v1/
 var authCheck = regexp.MustCompile(`auth_gate: unauth=([0-9]{3}) wrong_key=([0-9]{3})`)
 
 func operationStage(line string) string {
+	if strings.Contains(line, "G4 allocate attempt") && strings.Contains(line, "timed out") {
+		return "分配请求超时，正在核对会话状态"
+	}
 	if m := allocationRound.FindStringSubmatch(line); m != nil {
 		return "申请 G4 · 第 " + m[1] + " 轮"
 	}
-	for _, stage := range [][2]string{{"[Scenario 1: prefix]", "测量冷、热缓存的首字延迟"}, {"[Scenario 2: trajectory]", "测试多轮对话"}, {"[Scenario 3: burst]", "测试并发吞吐与会话隔离"}, {"[Scenario 4: quality]", "检查工具调用、参数与长上下文检索"}, {"warmup request", "预热模型"}, {"G4 allocate failed", "分配失败，等待重试"}, {"preflight sessions", "检查账号会话"}, {"preparing remote dirs", "准备实例工作目录"}, {"uploading boot_g4", "上传模型配置和启动程序"}, {"waiting for", "等待实例就绪"}, {"verified release", "已确认释放会话"}, {"already absent", "会话已释放"}, {"handoff OK", "服务已就绪"}, {"running boot_g4.py", "正在重启模型服务"}, {"smoke target:", "开始检查接口"}, {"stopping Colab session", "正在释放会话"}} {
+	for _, stage := range [][2]string{
+		{"[Scenario 1: prefix]", "测量冷、热缓存的首字延迟"},
+		{"[Scenario 2: trajectory]", "测试多轮对话"},
+		{"[Scenario 3: burst]", "测试并发吞吐与会话隔离"},
+		{"[Scenario 4: quality]", "检查工具调用、参数与长上下文检索"},
+		{"warmup request", "预热模型"},
+		{"G4 session", "已检测到 G4 在线，继续部署"},
+		{"G4 allocated on attempt", "已抢到 G4，准备部署环境"},
+		{"reusing already-allocated G4", "复用已在线 G4 会话"},
+		{"G4 allocate failed", "分配失败，等待重试"},
+		{"preflight sessions", "检查账号会话"},
+		{"preflight usage", "检查账号余额"},
+		{"preparing remote dirs", "准备实例工作目录"},
+		{"uploading boot_g4", "上传模型配置和启动程序"},
+		{"configuring remote permissions", "启动远端 boot_g4 部署"},
+		{"phase 1: waiting for remote .boot_ready", "等待远端部署完成"},
+		{"phase 2: verifying endpoint", "验证公网服务入口"},
+		{"installing ComfyUI", "安装 ComfyUI 环境"},
+		{"downloading", "拉取模型权重"},
+		{"staging", "准备模型权重"},
+		{"Building", "编译推理引擎"},
+		{"Linking", "链接推理引擎"},
+		{"starting basalt", "启动 Basalt 推理服务"},
+		{"starting comfyui", "启动 ComfyUI 生图服务"},
+		{"waiting for", "等待实例就绪"},
+		{"verified release", "已确认释放会话"},
+		{"already absent", "会话已释放"},
+		{"handoff OK", "服务已就绪"},
+		{"running boot_g4.py", "正在重启模型服务"},
+		{"smoke target:", "开始检查接口"},
+		{"stopping Colab session", "正在释放会话"},
+	} {
 		if strings.Contains(line, stage[0]) {
 			return stage[1]
 		}
@@ -29,6 +63,17 @@ func Timeline(lines []string) string {
 		if stage := operationStage(lines[i]); stage != "" {
 			return stage
 		}
+	}
+	// Fall back to the latest non-empty trimmed log line so operators never fly blind.
+	for i := len(lines) - 1; i >= 0; i-- {
+		s := strings.TrimSpace(lines[i])
+		if s == "" || strings.HasPrefix(s, "---") || strings.HasPrefix(s, "===") {
+			continue
+		}
+		if r := []rune(s); len(r) > 48 {
+			return string(r[:45]) + "..."
+		}
+		return s
 	}
 	return "等待本阶段结果"
 }
