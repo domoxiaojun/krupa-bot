@@ -50,6 +50,15 @@
 - `boot_g4.py` 在确认本机 `127.0.0.1:18060/health` `loaded=true` 且隧道进程（`cf-tunnel` 存活或 `ssh-tunnel` 连续 3s 稳定建连）就绪后，才原子写入含当前 `nonce` 与 `tunnel_mode` 的 `/content/work/.boot_ready`；
 - `start_g4.sh` **Phase 1** 先核对远端 `.boot_ready` 中的 `nonce` 与本次一致，**Phase 2** 再探测 `${ENDPOINT_URL}/v1/models` 并运行 `401/200` + OpenAI + Anthropic 端到端冒烟测试。
 
+### 3.1 常驻网关与 `/v1/models` 真实参数自动补全
+
+- `boot_g4.py` 在所有模式（纯 LLM / 仅 RAG / 方案 A / 方案 B）下均将 `Basalt` 固定在 `127.0.0.1:18069`，并将 `rag_gateway.py` 常驻于对外端口 `127.0.0.1:18060`，同时原子写入非敏感元数据 `/content/work/instance_meta.json`（仅记录模型来源、权重文件名、上下文/KV/预留配额、RAG 配置与 ComfyUI 套餐，绝不包含任何密钥）。
+- `rag_gateway.py` 对 `GET/HEAD /v1/models` 与 `GET/HEAD /v1/models/{id}` 实施非破坏性自动补全：
+  - **Basalt 主模型**：保留原始 `id`/`created`/`status`/`meta`/`architecture`/`reasoning`/`basalt`，补充 `max_model_len`、`context_length`、`default_sampling`、`capabilities`、`endpoints`、`weights`（`name`/`architecture`/`file` 仅基名/`hf_repo`/`quantization`/`ple_quantization`/`variant`/`size_bytes`，由 `.basalt` v2 头部与 `/props`+`/metrics` 自动解析）以及 `basalt` 运行时参数（`elastic_kv_ceiling`、`expert_slots`/`expert_total`/`expert_spill`、`spec_max_tokens`、`vram_reserve_mib`/`ram_reserve_mib`、`gpu_name`/`gpu_vram_total_mib`/`cuda_version`）；
+  - **RAG 模型（`qwen3-embed` / `qwen3-rerank`）**：融合 llama.cpp `/v1/models` + `/props` + `instance_meta.json`，补充 `task`、`dimensions`（仅 embed）、`context_length`/`max_model_len`、`weights`、`llamacpp`（`slots`/`pooling`/`profile`/`batch_size`/`ubatch_size`）；
+  - **ComfyUI 媒体模型**：基于当前激活套餐与实时 `/system_stats` + `/models/*` 探测补充 `task`、`default_for`、`aliases`、`architecture`（如 `wan2.2-hq` 无 T2I 协同包时自动降级为仅 `image` 输入）、`capabilities`、`parameters`（默认分辨率/步数/CFG/FPS/帧规则）、`comfyui`（`assets_ready`/`loras_available`/`reserve_vram_gib`/`idle_unload_sec`）；
+  - **性能与安全边界**：同步维护顶层 `models` 与 `data` 一致；使用单飞 TTL 缓存（按 Basalt `(id, created, loaded)` 键控，热重启立即失效）；当 Basalt 处于 `loading`/`asleep` 时跳过 `/props` 防阻塞；每个辅助探测独立限时 fail-open（`1.2s`/`1.4s`）；严格过滤宿主机完整路径与密钥。
+
 ---
 
 ## 4. Colab 三层独立保活与沙盒冻结监测

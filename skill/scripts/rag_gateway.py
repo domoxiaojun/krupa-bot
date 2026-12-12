@@ -3,8 +3,8 @@
 
 Listens on a single loopback port (default 18060) behind Cloudflare and/or SSH tunnels,
 enabling shared-domain access across both CF and SSH tunnel domains:
-  - `GET /health`                                    -> aggregated Basalt + RAG + ComfyUI health
-  - `GET /v1/models`                                 -> merged model list (Basalt + embed/rerank aliases)
+  - `GET /health`, `GET /v1/health`                  -> aggregated Basalt + RAG + ComfyUI health
+  - `GET /v1/models`, `GET /v1/models/{id}`          -> auto-enriched model catalog (real Basalt/RAG/ComfyUI parameters)
   - `POST /v1/embeddings`, `POST /embeddings`, `POST /embedding`
                                                      -> llama-embed (when RAG enabled)
   - `POST /v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`
@@ -32,8 +32,11 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
+import struct
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -308,8 +311,10 @@ def resolve_route(
 
     if clean in ("/health", "/v1/health"):
         return ("health", "/health")
-    if clean == "/v1/models" and m == "GET":
+    if clean in ("/v1/models", "/v1/models/") and m in ("GET", "HEAD"):
         return ("models", "/v1/models")
+    if clean.startswith("/v1/models/") and len(clean) > len("/v1/models/") and m in ("GET", "HEAD"):
+        return ("model_retrieve", clean)
 
     if comfy_enabled and clean in ("/_comfy_auth/login", "/_comfy_auth/logout"):
         return ("comfy_auth", clean)
@@ -375,7 +380,985 @@ def _pick_model_entry(payload: Any, alias: str) -> dict[str, Any]:
         for item in payload["data"]:
             if isinstance(item, dict) and item.get("id") == alias:
                 return dict(item)
+        if len(payload["data"]) == 1 and isinstance(payload["data"][0], dict):
+            entry = dict(payload["data"][0])
+            entry["id"] = alias
+            return entry
     return {"id": alias, "object": "model", "owned_by": "llama.cpp"}
+
+
+_BASALT_FILE_MAGIC = b"BASALTMF"
+_BASALT_FILE_VERSION = 2
+_BASALT_HEADER_BYTES = 64 << 10
+_BASALT_HEADER_STRUCT = struct.Struct("<8sIIQ40s")
+_BASALT_ENTRY_STRUCT = struct.Struct("<64sQQ32s16s")
+_BASALT_MAX_SECTIONS = (_BASALT_HEADER_BYTES - _BASALT_HEADER_STRUCT.size) // _BASALT_ENTRY_STRUCT.size
+_BASALT_META_MAX_BYTES = 8 << 20
+_BASALT_FILE_META_CACHE: dict[tuple[str, int, int, int], dict[str, Any]] = {}
+_BASALT_FILE_META_LOCK = threading.Lock()
+_INSTANCE_META_CACHE: dict[str, tuple[int, int, int, dict[str, Any]]] = {}
+
+_QUANT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:^|[-_.])MXFP8(?:$|[-_.])", re.IGNORECASE), "MXFP8"),
+    (re.compile(r"(?:^|[-_.])NVFP4(?:$|[-_.])", re.IGNORECASE), "NVFP4"),
+    (re.compile(r"(?:^|[-_.])MXFP4(?:$|[-_.])", re.IGNORECASE), "MXFP4"),
+    (re.compile(r"(?:^|[-_.])FP8[-_.]SCALED(?:$|[-_.])", re.IGNORECASE), "FP8_SCALED"),
+    (re.compile(r"(?:^|[-_.])BF16(?:$|[-_.])", re.IGNORECASE), "BF16"),
+    (re.compile(r"(?:^|[-_.])FP16(?:$|[-_.])", re.IGNORECASE), "FP16"),
+    (re.compile(r"(?:^|[-_.])FP8(?:$|[-_.])", re.IGNORECASE), "FP8"),
+    (re.compile(r"(?:^|[-_.])INT8(?:$|[-_.])", re.IGNORECASE), "INT8"),
+    (re.compile(r"(?:^|[-_.])INT4(?:$|[-_.])", re.IGNORECASE), "INT4"),
+    (re.compile(r"(?:^|[-_.])(Q8_0|Q6_K_L|Q6_K|Q5_K_M|Q5_K_S|Q5_K|Q4_K_M|Q4_K_S|Q4_K|IQ4_NL|IQ4_XS)(?:$|[-_.])", re.IGNORECASE), ""),
+)
+_PLE_QUANT_RE = re.compile(
+    r"(?:^|[-_.])PLE[-_.]?(Q8_0|Q6_K|Q5_K|Q4_K|F16|BF16|FP16|NVFP4|MXFP8)(?:$|[-_.])",
+    re.IGNORECASE,
+)
+
+
+def _safe_basename(raw_path: Any) -> str:
+    if not isinstance(raw_path, str):
+        return ""
+    s = raw_path.strip().replace("\\", "/")
+    if not s:
+        return ""
+    return s.rsplit("/", 1)[-1]
+
+
+def _sanitize_host_path_fields(entry: dict[str, Any]) -> None:
+    """Strip host filesystem directory prefixes from preserved upstream fields (`root`, `meta.model_path`, `meta.path`)."""
+    raw_root = entry.get("root")
+    if isinstance(raw_root, str) and (raw_root.startswith("/") or "\\" in raw_root):
+        entry["root"] = _safe_basename(raw_root)
+    raw_meta = entry.get("meta")
+    if isinstance(raw_meta, dict):
+        changed = False
+        sanitized_meta = dict(raw_meta)
+        for pkey in ("model_path", "path"):
+            pval = sanitized_meta.get(pkey)
+            if isinstance(pval, str) and (pval.startswith("/") or "\\" in pval):
+                sanitized_meta[pkey] = _safe_basename(pval)
+                changed = True
+        if changed:
+            entry["meta"] = sanitized_meta
+
+
+def _positive_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, float) and val.is_integer():
+        iv = int(val)
+        return iv if iv > 0 else None
+    if isinstance(val, str) and val.strip().isdigit():
+        iv = int(val.strip())
+        return iv if iv > 0 else None
+    return None
+
+
+def _nonneg_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, float) and val.is_integer():
+        iv = int(val)
+        return iv if iv >= 0 else None
+    if isinstance(val, str) and val.strip().isdigit():
+        iv = int(val.strip())
+        return iv if iv >= 0 else None
+    return None
+
+
+def _infer_quant_from_filename(name: str) -> str:
+    if not name:
+        return ""
+    stem = _safe_basename(name)
+    for ext in (".basalt", ".gguf", ".safetensors"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    # Strip trailing PLE suffix before detecting main weight quantization so PLE-Q8_0 never masks NVFP4.
+    stem_no_ple = _PLE_QUANT_RE.sub("", stem)
+    for pat, label in _QUANT_PATTERNS:
+        m = pat.search(stem_no_ple)
+        if m:
+            return label or m.group(1).upper()
+    return ""
+
+
+def _infer_ple_quant_from_filename(name: str) -> str:
+    if not name:
+        return ""
+    m = _PLE_QUANT_RE.search(_safe_basename(name))
+    return m.group(1).upper() if m else ""
+
+
+def _infer_model_variant(weight_file: str, hf_repo: str) -> str:
+    combined = f"{weight_file} {hf_repo}".lower()
+    if "unbound" in combined:
+        return "unbound"
+    if (hf_repo or "").strip().lower() == "jesdga/qwen4-35b-a3b-basalt":
+        return "official"
+    return ""
+
+
+def read_basalt_file_meta(model_path: str) -> dict[str, Any]:
+    """Read scalar architecture metadata from a local `.basalt` v2 file header + `meta` section (fail-open, stat-cached)."""
+    if not model_path or not isinstance(model_path, str):
+        return {}
+    p = Path(model_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return {}
+    if not p.is_file() or st.st_size < _BASALT_HEADER_BYTES:
+        return {}
+
+    cache_key = (str(p), st.st_ino, st.st_mtime_ns, st.st_size)
+    with _BASALT_FILE_META_LOCK:
+        cached = _BASALT_FILE_META_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    try:
+        with p.open("rb") as fh:
+            head = fh.read(_BASALT_HEADER_BYTES)
+            if len(head) < _BASALT_HEADER_BYTES:
+                return {}
+            magic, version, n_sections, file_bytes, _reserved = _BASALT_HEADER_STRUCT.unpack_from(head, 0)
+            if (
+                magic != _BASALT_FILE_MAGIC
+                or version != _BASALT_FILE_VERSION
+                or n_sections == 0
+                or n_sections > _BASALT_MAX_SECTIONS
+                or file_bytes > st.st_size
+            ):
+                return {}
+            sections: dict[str, tuple[int, int]] = {}
+            for i in range(n_sections):
+                raw_name, off, size, _digest, _pad = _BASALT_ENTRY_STRUCT.unpack_from(
+                    head, _BASALT_HEADER_STRUCT.size + i * _BASALT_ENTRY_STRUCT.size
+                )
+                sec_name = raw_name.split(b"\0", 1)[0].decode("utf-8", "ignore")
+                if sec_name:
+                    sections[sec_name] = (off, size)
+            meta_entry = sections.get("meta")
+            meta_obj: dict[str, Any] = {}
+            if meta_entry is not None:
+                meta_off, meta_size = meta_entry
+                if 0 < meta_size <= _BASALT_META_MAX_BYTES and meta_off + meta_size <= st.st_size:
+                    fh.seek(meta_off)
+                    raw_meta = fh.read(meta_size)
+                    parsed = json.loads(raw_meta.decode("utf-8", "replace"))
+                    if isinstance(parsed, dict):
+                        meta_obj = parsed
+    except Exception:  # noqa: BLE001
+        return {}
+
+    gguf_kv = meta_obj.get("gguf_kv") if isinstance(meta_obj.get("gguf_kv"), dict) else {}
+    arch = str(gguf_kv.get("general.architecture") or "").strip()
+    model_name = str(meta_obj.get("name") or gguf_kv.get("general.name") or "").strip()
+
+    out: dict[str, Any] = {
+        "file_size_bytes": int(st.st_size),
+        "format_version": _BASALT_FILE_VERSION,
+        "has_vision_mmproj": any(s.startswith("vision/") for s in sections),
+        "has_dflash2": "dflash2" in sections,
+        "has_dmtp": "dmtp" in sections,
+        "has_mtp": any(s.startswith("mtp/") for s in sections),
+    }
+    if model_name:
+        out["model_name"] = model_name
+    if arch:
+        out["architecture"] = arch
+        for suffix, out_key in (
+            ("context_length", "n_ctx_train"),
+            ("block_count", "n_layer"),
+            ("embedding_length", "n_embd"),
+            ("attention.head_count", "n_head"),
+            ("attention.head_count_kv", "n_head_kv"),
+            ("expert_count", "n_expert"),
+            ("expert_used_count", "n_expert_used"),
+            ("vocab_size", "n_vocab"),
+        ):
+            val = _positive_int(gguf_kv.get(f"{arch}.{suffix}"))
+            if val is not None:
+                out[out_key] = val
+    if "n_vocab" not in out:
+        gen_vocab = _positive_int(gguf_kv.get("general.vocab_size"))
+        if gen_vocab is not None:
+            out["n_vocab"] = gen_vocab
+
+    with _BASALT_FILE_META_LOCK:
+        if len(_BASALT_FILE_META_CACHE) >= 16:
+            _BASALT_FILE_META_CACHE.clear()
+        _BASALT_FILE_META_CACHE[cache_key] = dict(out)
+    return out
+
+
+def load_instance_meta(meta_path: str) -> dict[str, Any]:
+    """Load non-secret instance metadata JSON written by boot_g4.py (stat-cached; reloads on change)."""
+    if not meta_path or not isinstance(meta_path, str):
+        return {}
+    p = Path(meta_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return {}
+    if not p.is_file() or st.st_size <= 0 or st.st_size > (2 << 20):
+        return {}
+    key = str(p)
+    prev = _INSTANCE_META_CACHE.get(key)
+    if prev is not None and prev[0] == st.st_ino and prev[1] == st.st_mtime_ns and prev[2] == st.st_size:
+        return prev[3]
+    try:
+        parsed = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            return {}
+    except Exception:  # noqa: BLE001
+        return {}
+    _INSTANCE_META_CACHE[key] = (st.st_ino, st.st_mtime_ns, st.st_size, parsed)
+    return parsed
+
+
+def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
+    """Return canonical real-parameter specification for a ComfyUI media pack (derived from comfy_workflows)."""
+    has_t2i = any(p in active_packs for p in ("chroma", "illustrious", "krea2"))
+    def_img_fam, def_img_id = resolve_image_backend("auto", active_packs) if has_t2i else ("", "")
+    has_vid = any(p in active_packs for p in ("wan22_hq", "wan22_fp8", "ltx25"))
+    def_vid_fam, def_vid_id = resolve_video_backend("auto", active_packs) if has_vid else ("", "")
+    _ = (def_img_fam, def_vid_fam)
+
+    if pack == "chroma":
+        return {
+            "id": "chroma1-hd",
+            "task": "image_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "aliases": ["chroma", "chroma1", "chroma-hd", "realistic"],
+            "default_for": ["image"] if def_img_id == "chroma1-hd" else [],
+            "capabilities": {
+                "text_to_image": True,
+                "image_to_image": True,
+                "inpainting": True,
+                "negative_prompt": True,
+                "loras": True,
+                "lora_targets": ["model"],
+            },
+            "parameters": {
+                "precision": "BF16",
+                "sampler": "euler",
+                "scheduler": "beta",
+                "default_size": "1024x1024",
+                "default_width": 1024,
+                "default_height": 1024,
+                "size_step": 16,
+                "min_size": 256,
+                "max_size": 2048,
+                "default_steps": 26,
+                "default_cfg": 3.5,
+                "default_denoise": 0.6,
+                "default_inpaint_denoise": 0.75,
+                "max_loras": 6,
+            },
+            "weights": {
+                "backbone": comfy_workflows.DEFAULT_CHROMA_UNET,
+                "text_encoder": comfy_workflows.DEFAULT_CHROMA_CLIP,
+                "vae": comfy_workflows.DEFAULT_CHROMA_VAE,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [comfy_workflows.DEFAULT_CHROMA_UNET],
+        }
+    if pack == "illustrious":
+        return {
+            "id": "wai-illustrious",
+            "task": "image_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "aliases": ["illustrious", "wai", "anime", "sdxl", "noobai"],
+            "default_for": ["image"] if def_img_id == "wai-illustrious" else [],
+            "capabilities": {
+                "text_to_image": True,
+                "image_to_image": True,
+                "inpainting": True,
+                "negative_prompt": True,
+                "loras": True,
+                "lora_targets": ["model", "clip"],
+            },
+            "parameters": {
+                "precision": "FP16",
+                "sampler": "euler_ancestral",
+                "scheduler": "normal",
+                "clip_skip": -2,
+                "default_size": "896x1152",
+                "default_width": 896,
+                "default_height": 1152,
+                "size_step": 8,
+                "min_size": 512,
+                "max_size": 2048,
+                "default_steps": 28,
+                "default_cfg": 5.5,
+                "default_denoise": 0.6,
+                "default_inpaint_denoise": 0.75,
+                "max_loras": 6,
+            },
+            "weights": {
+                "checkpoint": comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT,
+            },
+            "_primary_asset_kind": "checkpoints",
+            "_primary_assets": [comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT],
+        }
+    if pack == "krea2":
+        return {
+            "id": "krea2-turbo",
+            "task": "image_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "aliases": ["krea2", "krea"],
+            "default_for": ["image"] if def_img_id == "krea2-turbo" else [],
+            "capabilities": {
+                "text_to_image": True,
+                "image_to_image": True,
+                "inpainting": True,
+                "negative_prompt": True,
+                "loras": True,
+                "lora_targets": ["model"],
+            },
+            "parameters": {
+                "precision": "BF16",
+                "sampler": "euler",
+                "scheduler": "simple",
+                "default_size": "1024x1024",
+                "default_width": 1024,
+                "default_height": 1024,
+                "size_step": 16,
+                "min_size": 256,
+                "max_size": 2048,
+                "default_steps": 8,
+                "default_cfg": 1.0,
+                "default_denoise": 0.6,
+                "default_inpaint_denoise": 0.75,
+                "max_loras": 6,
+            },
+            "weights": {
+                "backbone": comfy_workflows.DEFAULT_KREA2_UNET,
+                "text_encoder": comfy_workflows.DEFAULT_KREA2_CLIP,
+                "vae": comfy_workflows.DEFAULT_KREA2_VAE,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [comfy_workflows.DEFAULT_KREA2_UNET],
+        }
+    if pack == "wan22_hq":
+        params: dict[str, Any] = {
+            "precision": "FP16",
+            "default_size": "832x480",
+            "default_width": 832,
+            "default_height": 480,
+            "size_step": 16,
+            "min_size": 320,
+            "max_size": 1280,
+            "default_fps": 16,
+            "default_duration_sec": 5.0,
+            "min_frames": 17,
+            "max_frames": 161,
+            "frame_rule": "4k+1",
+            "default_steps": 20,
+            "default_cfg": 3.5,
+            "fast_steps": 4,
+            "fast_cfg": 1.0,
+            "max_loras": 6,
+        }
+        if has_t2i and def_img_id:
+            params["default_first_frame_model"] = def_img_id
+        return {
+            "id": "wan2.2-hq",
+            "task": "video_generation",
+            "architecture": {
+                "input_modalities": ["text", "image"] if has_t2i else ["image"],
+                "output_modalities": ["video"],
+            },
+            "endpoints": ["/v1/videos/generations"],
+            "aliases": ["wan22-hq", "wan22_hq", "wan-hq", "wan", "wan2.2", "wan22", "wan2.2-i2v"],
+            "default_for": ["video"] if def_vid_id == "wan2.2-hq" else [],
+            "capabilities": {
+                "image_to_video": True,
+                "text_to_video": has_t2i,
+                "t2i_to_i2v_chain": has_t2i,
+                "audio": False,
+                "fast_mode": True,
+                "async": True,
+                "tiled_vae": True,
+                "loras": True,
+                "lora_targets": ["both", "high", "low"],
+            },
+            "parameters": params,
+            "weights": {
+                "high_noise": comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP16,
+                "low_noise": comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP16,
+                "text_encoder": comfy_workflows.DEFAULT_WAN22_CLIP,
+                "vae": comfy_workflows.DEFAULT_WAN22_VAE,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [
+                comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP16,
+                comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP16,
+            ],
+        }
+    if pack == "wan22_fp8":
+        return {
+            "id": "wan2.2-fp8",
+            "task": "video_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video"]},
+            "endpoints": ["/v1/videos/generations"],
+            "aliases": (
+                ["wan22-fp8", "wan22_fp8", "wan-fp8", "wan2.2-t2v"]
+                + (["wan", "wan2.2", "wan22", "wan2.2-i2v"] if "wan22_hq" not in active_packs else [])
+            ),
+            "default_for": ["video"] if def_vid_id == "wan2.2-fp8" else [],
+            "capabilities": {
+                "image_to_video": True,
+                "text_to_video": True,
+                "native_t2v": True,
+                "audio": False,
+                "fast_mode": True,
+                "async": True,
+                "tiled_vae": True,
+                "loras": True,
+                "lora_targets": ["both", "high", "low"],
+            },
+            "parameters": {
+                "precision": "FP8_scaled",
+                "default_size": "832x480",
+                "default_width": 832,
+                "default_height": 480,
+                "size_step": 16,
+                "min_size": 320,
+                "max_size": 1280,
+                "default_fps": 16,
+                "default_duration_sec": 5.0,
+                "min_frames": 17,
+                "max_frames": 161,
+                "frame_rule": "4k+1",
+                "default_steps": 20,
+                "default_cfg": 3.5,
+                "fast_steps": 4,
+                "fast_cfg": 1.0,
+                "max_loras": 6,
+            },
+            "weights": {
+                "i2v_high_noise": comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP8,
+                "i2v_low_noise": comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP8,
+                "t2v_high_noise": comfy_workflows.DEFAULT_WAN22_T2V_HIGH_FP8,
+                "t2v_low_noise": comfy_workflows.DEFAULT_WAN22_T2V_LOW_FP8,
+                "text_encoder": comfy_workflows.DEFAULT_WAN22_CLIP,
+                "vae": comfy_workflows.DEFAULT_WAN22_VAE,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [
+                comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP8,
+                comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP8,
+                comfy_workflows.DEFAULT_WAN22_T2V_HIGH_FP8,
+                comfy_workflows.DEFAULT_WAN22_T2V_LOW_FP8,
+            ],
+        }
+    return {
+        "id": "ltx-2.5",
+        "task": "video_generation",
+        "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video", "audio"]},
+        "endpoints": ["/v1/videos/generations"],
+        "aliases": ["ltx", "ltx2.5", "ltx25"],
+        "default_for": ["video"] if def_vid_id == "ltx-2.5" else [],
+        "capabilities": {
+            "text_to_video": True,
+            "image_to_video": True,
+            "audio": True,
+            "async": True,
+            "tiled_vae": True,
+            "loras": False,
+        },
+        "parameters": {
+            "precision": "INT8",
+            "default_size": "1280x704",
+            "default_width": 1280,
+            "default_height": 704,
+            "size_step": 64,
+            "min_size": 512,
+            "max_size": 1920,
+            "default_fps": 24,
+            "default_duration_sec": 5.0,
+            "max_duration_sec": 20.0,
+            "min_frames": 25,
+            "max_frames": 481,
+            "frame_rule": "8k+1",
+            "default_strength": 0.7,
+        },
+        "weights": {
+            "backbone": comfy_workflows.DEFAULT_LTX25_UNET,
+            "text_encoder": comfy_workflows.DEFAULT_LTX25_CLIP,
+            "video_vae": comfy_workflows.DEFAULT_LTX25_VIDEO_VAE,
+            "audio_vae": comfy_workflows.DEFAULT_LTX25_AUDIO_VAE,
+            "upscaler": comfy_workflows.DEFAULT_LTX25_UPSCALER,
+        },
+        "_primary_asset_kind": "diffusion_models",
+        "_primary_assets": [comfy_workflows.DEFAULT_LTX25_UNET],
+    }
+
+
+def enrich_basalt_model_entry(
+    item: dict[str, Any],
+    *,
+    props: Optional[dict[str, Any]] = None,
+    status: Optional[dict[str, Any]] = None,
+    metrics: Optional[dict[str, Any]] = None,
+    instance_meta: Optional[dict[str, Any]] = None,
+    file_meta: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Non-destructively enrich a Basalt `/v1/models` row with live runtime & weight parameters."""
+    entry = dict(item)
+    _sanitize_host_path_fields(entry)
+    model_id = str(entry.get("id") or "")
+
+    b_meta = (
+        instance_meta.get("basalt")
+        if isinstance(instance_meta, dict) and isinstance(instance_meta.get("basalt"), dict)
+        else {}
+    )
+    props_ok = isinstance(props, dict) and (not props.get("model_alias") or props.get("model_alias") == model_id)
+    status_ok = isinstance(status, dict) and (not status.get("model") or status.get("model") == model_id)
+    eng = (
+        metrics.get("engine")
+        if isinstance(metrics, dict) and isinstance(metrics.get("engine"), dict)
+        else {}
+    )
+    metrics_ok = bool(eng) and (not eng.get("model") or eng.get("model") == model_id)
+    meta_matches = bool(b_meta) and (not b_meta.get("alias") or b_meta.get("alias") == model_id)
+
+    p_obj = props if props_ok else {}
+    s_obj = status if status_ok else {}
+    e_obj = eng if metrics_ok else {}
+    m_obj = b_meta if meta_matches else {}
+    has_primary_alias = bool(
+        (isinstance(props, dict) and props.get("model_alias"))
+        or b_meta.get("alias")
+    )
+    file_meta_ok = isinstance(file_meta, dict) and (
+        (props_ok and bool(p_obj))
+        or meta_matches
+        or not has_primary_alias
+    )
+    f_obj = file_meta if file_meta_ok else {}
+
+    # Real context length & elastic KV ceiling
+    cur_meta = dict(entry["meta"]) if isinstance(entry.get("meta"), dict) else {}
+    n_ctx = (
+        _positive_int(entry.get("context_length"))
+        or _positive_int(cur_meta.get("n_ctx"))
+        or _positive_int((s_obj.get("context") or {}).get("native") if isinstance(s_obj.get("context"), dict) else None)
+        or _positive_int(
+            (p_obj.get("default_generation_settings") or {}).get("n_ctx")
+            if isinstance(p_obj.get("default_generation_settings"), dict)
+            else None
+        )
+        or _positive_int(e_obj.get("max_context"))
+        or _positive_int(m_obj.get("max_context"))
+    )
+    elastic_kv = (
+        _positive_int((s_obj.get("context") or {}).get("elastic_kv_ceiling") if isinstance(s_obj.get("context"), dict) else None)
+        or _positive_int(e_obj.get("elastic_kv_ceiling"))
+    )
+    if n_ctx is not None:
+        cur_meta["n_ctx"] = n_ctx
+        entry["context_length"] = n_ctx
+        entry["max_model_len"] = n_ctx
+    if elastic_kv is not None:
+        cur_meta["elastic_kv_ceiling"] = elastic_kv
+    for k in ("n_ctx_train", "n_vocab", "n_layer", "n_embd", "n_head", "n_head_kv", "n_expert", "n_expert_used"):
+        v = _positive_int(f_obj.get(k))
+        if v is not None:
+            cur_meta.setdefault(k, v)
+    if "n_vocab" not in cur_meta:
+        lb_vocab = _positive_int(e_obj.get("logit_bias"))
+        if lb_vocab is not None:
+            cur_meta["n_vocab"] = lb_vocab
+    f_size = _positive_int(f_obj.get("file_size_bytes"))
+    if f_size is not None:
+        cur_meta["size_bytes"] = f_size
+    if cur_meta:
+        entry["meta"] = cur_meta
+
+    entry.setdefault("task", "chat")
+
+    # Supported API endpoints
+    dialects_raw = s_obj.get("dialects") if isinstance(s_obj.get("dialects"), list) else None
+    endpoints = [str(d) for d in dialects_raw if isinstance(d, str) and d] if dialects_raw else [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+    ]
+    if "/v1/completions" not in endpoints:
+        endpoints.append("/v1/completions")
+    entry["endpoints"] = endpoints
+
+    # Capabilities grounded in live /props, /v1/status, and /v1/models
+    arch_obj = entry.get("architecture") if isinstance(entry.get("architecture"), dict) else {}
+    in_mods = [str(x) for x in (arch_obj.get("input_modalities") or [])] if isinstance(arch_obj.get("input_modalities"), list) else []
+    p_mods = p_obj.get("modalities") if isinstance(p_obj.get("modalities"), dict) else {}
+    s_vis = s_obj.get("vision") if isinstance(s_obj.get("vision"), dict) else {}
+    tpl_caps = p_obj.get("chat_template_caps") if isinstance(p_obj.get("chat_template_caps"), dict) else {}
+    so_obj = s_obj.get("structured_output") if isinstance(s_obj.get("structured_output"), dict) else {}
+    p_basalt = p_obj.get("basalt") if isinstance(p_obj.get("basalt"), dict) else {}
+    p_b_caps = [str(x) for x in (p_basalt.get("capabilities") or [])] if isinstance(p_basalt.get("capabilities"), list) else []
+    reasoning_obj = entry.get("reasoning") if isinstance(entry.get("reasoning"), dict) else {}
+    efforts = reasoning_obj.get("supported_efforts") if isinstance(reasoning_obj.get("supported_efforts"), list) else []
+
+    vision_on = bool(p_mods.get("vision")) if "vision" in p_mods else (
+        bool(s_vis.get("available")) if "available" in s_vis else ("image" in in_mods)
+    )
+    video_on = bool(p_mods.get("video")) if "video" in p_mods else ("video" in in_mods)
+    caps: dict[str, Any] = {
+        "chat": True,
+        "completions": True,
+        "streaming": True,
+        "vision": vision_on,
+        "video": video_on,
+    }
+    if "supports_tool_calls" in tpl_caps:
+        caps["tools"] = bool(tpl_caps["supports_tool_calls"])
+    if "supports_parallel_tool_calls" in tpl_caps:
+        caps["parallel_tool_calls"] = bool(tpl_caps["supports_parallel_tool_calls"])
+    if efforts or "supports_reasoning_effort" in tpl_caps:
+        caps["reasoning"] = True
+        if "supports_reasoning_effort" in tpl_caps:
+            caps["reasoning_effort"] = bool(tpl_caps["supports_reasoning_effort"])
+    if "supports_preserve_reasoning" in tpl_caps:
+        caps["preserve_reasoning"] = bool(tpl_caps["supports_preserve_reasoning"])
+    if "supports_system_role" in tpl_caps:
+        caps["system_role"] = bool(tpl_caps["supports_system_role"])
+    if so_obj:
+        fmts = [str(x) for x in (so_obj.get("formats") or [])] if isinstance(so_obj.get("formats"), list) else []
+        caps["structured_outputs"] = bool(fmts)
+        if fmts:
+            caps["structured_output_formats"] = fmts
+        if "constrained_decoding" in so_obj:
+            caps["constrained_decoding"] = bool(so_obj["constrained_decoding"])
+    for flag in ("logprobs", "documents", "answer_now"):
+        if flag in p_b_caps:
+            caps[flag] = True
+    entry["capabilities"] = caps
+
+    # Real sampling defaults from Basalt /props
+    dgs = p_obj.get("default_generation_settings") if isinstance(p_obj.get("default_generation_settings"), dict) else {}
+    raw_params = dgs.get("params") if isinstance(dgs.get("params"), dict) else {}
+    sampling: dict[str, Any] = {}
+    for sk, sv in raw_params.items():
+        if sk == "n_predict" and sv == -1:
+            continue
+        if sv is not None:
+            sampling[sk] = sv
+    if sampling:
+        entry["default_sampling"] = sampling
+
+    # Weight provenance (strictly basenames — never leak internal host filesystem paths)
+    weight_file = _safe_basename(p_obj.get("model_path")) or _safe_basename(m_obj.get("weight_file"))
+    hf_repo = str(m_obj.get("hf_repo") or "").strip()
+    quant = str(e_obj.get("quant") or "").strip() or _infer_quant_from_filename(weight_file)
+    ple_quant = _infer_ple_quant_from_filename(weight_file)
+    variant = _infer_model_variant(weight_file, hf_repo)
+    weights: dict[str, Any] = {}
+    if f_obj.get("model_name"):
+        weights["name"] = f_obj["model_name"]
+    if f_obj.get("architecture"):
+        weights["architecture"] = f_obj["architecture"]
+    if weight_file:
+        weights["file"] = weight_file
+    if hf_repo:
+        weights["hf_repo"] = hf_repo
+    if m_obj.get("model_source"):
+        weights["source"] = str(m_obj["model_source"])
+    if quant:
+        weights["quantization"] = quant
+    if ple_quant:
+        weights["ple_quantization"] = ple_quant
+    if variant:
+        weights["variant"] = variant
+    if f_size is not None:
+        weights["size_bytes"] = f_size
+    if weights:
+        entry["weights"] = weights
+
+    # Extend Basalt runtime block non-destructively with real engine + instance parameters
+    b_block = dict(entry["basalt"]) if isinstance(entry.get("basalt"), dict) else {}
+    kv_val = str(e_obj.get("kv") or b_block.get("kv") or m_obj.get("kv_dtype") or "").strip()
+    if kv_val:
+        b_block["kv"] = kv_val
+    slots_val = (
+        _positive_int(e_obj.get("batch_slots"))
+        or _positive_int((s_obj.get("concurrency") or {}).get("serving") if isinstance(s_obj.get("concurrency"), dict) else None)
+        or _positive_int(p_obj.get("total_slots"))
+        or _positive_int(b_block.get("slots"))
+        or _positive_int(m_obj.get("max_running"))
+    )
+    if slots_val is not None:
+        b_block["slots"] = slots_val
+    eng_ver = str(e_obj.get("version") or s_obj.get("engine") or p_basalt.get("version") or "").strip()
+    if eng_ver:
+        b_block["version"] = eng_ver
+    eng_commit = str(e_obj.get("commit") or "").strip()
+    if eng_commit:
+        b_block["commit"] = eng_commit
+    if m_obj.get("vision_mode"):
+        b_block["vision_mode"] = str(m_obj["vision_mode"])
+    if m_obj.get("drafter"):
+        b_block["drafter"] = str(m_obj["drafter"])
+    spec_val = _positive_int(e_obj.get("spec")) or _positive_int(e_obj.get("mtp_max"))
+    if spec_val is not None:
+        b_block["spec_max_tokens"] = spec_val
+    if elastic_kv is not None:
+        b_block["elastic_kv_ceiling"] = elastic_kv
+    if "fit_max_tokens" in m_obj:
+        b_block["fit_max_tokens"] = bool(m_obj["fit_max_tokens"])
+    ans_room = _nonneg_int(m_obj.get("answer_room"))
+    if ans_room is not None:
+        b_block["answer_room"] = ans_room
+    if "more_samplers" in m_obj:
+        b_block["more_samplers"] = bool(m_obj["more_samplers"])
+    exp_slots = _nonneg_int(e_obj.get("expert_slots"))
+    exp_total = _nonneg_int(e_obj.get("expert_total"))
+    if exp_slots is not None:
+        b_block["expert_slots"] = exp_slots
+    if exp_total is not None:
+        b_block["expert_total"] = exp_total
+        if "spill" in e_obj:
+            spill_obj = e_obj.get("spill")
+            if isinstance(spill_obj, dict) and _nonneg_int(spill_obj.get("experts")) is not None:
+                b_block["expert_spill"] = _nonneg_int(spill_obj.get("experts"))
+            elif spill_obj is None:
+                b_block["expert_spill"] = max(0, exp_total - exp_slots) if exp_slots is not None else 0
+        elif exp_slots is not None:
+            b_block["expert_spill"] = max(0, exp_total - exp_slots)
+    for src_key, dst_key in (
+        ("vram_reserve_mib", "vram_reserve_mib"),
+        ("ram_reserve_mib", "ram_reserve_mib"),
+        ("checkpoint_pool_mib", "checkpoint_pool_mib"),
+    ):
+        iv = _positive_int(m_obj.get(src_key))
+        if iv is not None:
+            b_block[dst_key] = iv
+    conv_mib = _positive_int(e_obj.get("conversation_cache_mib")) or _positive_int(m_obj.get("conversation_cache_mib"))
+    if conv_mib is not None:
+        b_block["conversation_cache_mib"] = conv_mib
+    conv_slots = _positive_int(e_obj.get("conversation_cache_slots")) or _positive_int(m_obj.get("conversation_cache_slots"))
+    if conv_slots is not None:
+        b_block["conversation_cache_slots"] = conv_slots
+
+    hw_static = (
+        metrics.get("hardware_static")
+        if isinstance(metrics, dict) and isinstance(metrics.get("hardware_static"), dict)
+        else {}
+    )
+    hw_gpus = hw_static.get("gpus") if isinstance(hw_static.get("gpus"), list) else []
+    s_gpu = (
+        (s_obj.get("machine") or {}).get("gpu")
+        if isinstance(s_obj.get("machine"), dict) and isinstance((s_obj.get("machine") or {}).get("gpu"), dict)
+        else {}
+    )
+    gpu_name = (
+        str(hw_gpus[0].get("name") or "").strip()
+        if hw_gpus and isinstance(hw_gpus[0], dict)
+        else str(s_gpu.get("name") or "").strip()
+    )
+    if gpu_name:
+        b_block["gpu_name"] = gpu_name
+    raw_vram = s_gpu.get("total_mib")
+    if isinstance(raw_vram, (int, float)) and not isinstance(raw_vram, bool) and raw_vram > 0:
+        b_block["gpu_vram_total_mib"] = int(round(raw_vram))
+    cuda_ver = str(hw_static.get("cuda") or "").strip()
+    if cuda_ver:
+        b_block["cuda_version"] = cuda_ver
+    if b_block:
+        entry["basalt"] = b_block
+
+    return entry
+
+
+def enrich_llama_model_entry(
+    entry: dict[str, Any],
+    *,
+    role: str,
+    props: Optional[dict[str, Any]] = None,
+    instance_meta: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Enrich a llama.cpp embed/rerank model row with live `/v1/models` + `/props` + manifest parameters."""
+    out = dict(entry)
+    _sanitize_host_path_fields(out)
+    out.setdefault("object", "model")
+    out.setdefault("owned_by", "llamacpp")
+
+    rag_meta = (
+        instance_meta.get("rag")
+        if isinstance(instance_meta, dict) and isinstance(instance_meta.get("rag"), dict)
+        else {}
+    )
+    role_meta = rag_meta.get(role) if isinstance(rag_meta.get(role), dict) else {}
+    p_obj = props if isinstance(props, dict) else {}
+    raw_meta = dict(out["meta"]) if isinstance(out.get("meta"), dict) else {}
+
+    total_ctx = _positive_int(rag_meta.get("ctx_size"))
+    slots = _positive_int(p_obj.get("total_slots")) or _positive_int(rag_meta.get("parallel"))
+    dgs = p_obj.get("default_generation_settings") if isinstance(p_obj.get("default_generation_settings"), dict) else {}
+    slot_ctx = (
+        _positive_int(raw_meta.get("n_ctx"))
+        or _positive_int(dgs.get("n_ctx"))
+        or (total_ctx // slots if (total_ctx and slots) else total_ctx)
+    )
+    if slot_ctx is not None:
+        raw_meta.setdefault("n_ctx", slot_ctx)
+        out["context_length"] = slot_ctx
+        out["max_model_len"] = slot_ctx
+    if raw_meta:
+        out["meta"] = raw_meta
+
+    is_embed = role == "embed"
+    out["task"] = "embedding" if is_embed else "rerank"
+    out["architecture"] = {
+        "input_modalities": ["text"],
+        "output_modalities": ["embedding" if is_embed else "scores"],
+    }
+    out["endpoints"] = (
+        ["/v1/embeddings", "/embeddings", "/embedding"]
+        if is_embed
+        else ["/v1/rerank", "/v1/reranking", "/rerank", "/reranking"]
+    )
+    out["capabilities"] = {"embeddings": True} if is_embed else {"rerank": True}
+
+    n_embd = _positive_int(raw_meta.get("n_embd"))
+    if is_embed and n_embd is not None:
+        out["dimensions"] = n_embd
+
+    weight_file = _safe_basename(p_obj.get("model_path")) or _safe_basename(role_meta.get("weight_file"))
+    hf_repo = str(role_meta.get("hf_repo") or "").strip()
+    quant = _infer_quant_from_filename(weight_file)
+    weights: dict[str, Any] = {}
+    if weight_file:
+        weights["file"] = weight_file
+    if hf_repo:
+        weights["hf_repo"] = hf_repo
+    if quant:
+        weights["quantization"] = quant
+    sz = _positive_int(raw_meta.get("size"))
+    if sz is not None:
+        weights["size_bytes"] = sz
+    n_params = _positive_int(raw_meta.get("n_params"))
+    if n_params is not None:
+        weights["n_params"] = n_params
+    if weights:
+        out["weights"] = weights
+
+    rt: dict[str, Any] = {}
+    if slots is not None:
+        rt["slots"] = slots
+    if slot_ctx is not None:
+        rt["slot_ctx"] = slot_ctx
+    if total_ctx is not None:
+        rt["total_ctx"] = total_ctx
+    n_ctx_train = _positive_int(raw_meta.get("n_ctx_train"))
+    if n_ctx_train is not None:
+        rt["n_ctx_train"] = n_ctx_train
+    for rk in ("batch_size", "ubatch_size"):
+        v = _positive_int(rag_meta.get(rk))
+        if v is not None:
+            rt[rk] = v
+    pooling = str(role_meta.get("pooling") or ("last" if is_embed else "rank")).strip()
+    if pooling:
+        rt["pooling"] = pooling
+    if rag_meta.get("profile"):
+        rt["profile"] = str(rag_meta["profile"])
+    if rt:
+        out["llamacpp"] = rt
+    return out
+
+
+def build_comfy_model_entry(
+    pack: str,
+    active_packs: list[str],
+    *,
+    comfy_probe: Optional[dict[str, Any]] = None,
+    instance_meta: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Build an enriched ComfyUI media model row grounded in active packs and live ComfyUI probes."""
+    spec = _comfy_pack_spec(pack, active_packs)
+    asset_kind = str(spec.pop("_primary_asset_kind", ""))
+    primary_assets = list(spec.pop("_primary_assets", ()))
+
+    entry: dict[str, Any] = {
+        "id": spec["id"],
+        "object": "model",
+        "owned_by": "comfyui",
+        "task": spec["task"],
+        "architecture": spec["architecture"],
+        "endpoints": spec["endpoints"],
+        "aliases": spec["aliases"],
+        "capabilities": spec["capabilities"],
+        "parameters": spec["parameters"],
+        "weights": dict(spec["weights"]),
+    }
+    if spec.get("default_for"):
+        entry["default_for"] = spec["default_for"]
+
+    c_meta = (
+        instance_meta.get("comfyui")
+        if isinstance(instance_meta, dict) and isinstance(instance_meta.get("comfyui"), dict)
+        else {}
+    )
+    c_probe = comfy_probe if isinstance(comfy_probe, dict) else {}
+    c_info: dict[str, Any] = {"pack": pack}
+
+    if isinstance(c_probe.get(asset_kind), list):
+        installed_set = {_safe_basename(str(x)) for x in c_probe[asset_kind] if isinstance(x, str)}
+        if primary_assets:
+            c_info["assets_ready"] = all(_safe_basename(a) in installed_set for a in primary_assets)
+    if spec["capabilities"].get("loras") and isinstance(c_probe.get("loras"), list):
+        c_info["loras_available"] = sum(
+            1 for x in c_probe["loras"] if isinstance(x, str) and x.lower().endswith(".safetensors")
+        )
+    sys_stats = c_probe.get("system_stats") if isinstance(c_probe.get("system_stats"), dict) else {}
+    sys_block = sys_stats.get("system") if isinstance(sys_stats.get("system"), dict) else {}
+    if sys_block.get("comfyui_version"):
+        c_info["version"] = str(sys_block["comfyui_version"])
+    raw_reserve = c_meta.get("reserve_vram_gib")
+    if isinstance(raw_reserve, (int, float)) and not isinstance(raw_reserve, bool) and raw_reserve >= 0:
+        c_info["reserve_vram_gib"] = raw_reserve
+    idle_sec = _nonneg_int(c_meta.get("idle_unload_sec"))
+    if idle_sec is not None:
+        c_info["idle_unload_sec"] = idle_sec
+    entry["comfyui"] = c_info
+    return entry
+
+
+def find_model_entry(models_payload: Mapping[str, Any], raw_model_id: str) -> Optional[dict[str, Any]]:
+    """Locate a single model object in a merged `/v1/models` payload by canonical ID, alias, or weight file."""
+    target = urllib.parse.unquote(raw_model_id or "").strip("/")
+    if not target:
+        return None
+    items = models_payload.get("data")
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if isinstance(item, dict) and str(item.get("id") or "") == target:
+            return item
+    target_low = target.lower()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        aliases = item.get("aliases")
+        if isinstance(aliases, list) and any(isinstance(a, str) and a.lower() == target_low for a in aliases):
+            return item
+        weights = item.get("weights")
+        if isinstance(weights, dict) and isinstance(weights.get("file"), str) and weights["file"] == target:
+            return item
+    return None
 
 
 _COMFY_META_PACKS: dict[str, tuple[str, ...]] = {
@@ -468,36 +1451,79 @@ def merge_models_payload(
     *,
     comfy_ok: bool = False,
     comfy_packs: str = "",
+    basalt_props: Optional[dict[str, Any]] = None,
+    basalt_status: Optional[dict[str, Any]] = None,
+    basalt_metrics: Optional[dict[str, Any]] = None,
+    basalt_file_meta: Optional[dict[str, Any]] = None,
+    embed_props: Optional[dict[str, Any]] = None,
+    rerank_props: Optional[dict[str, Any]] = None,
+    comfy_probe: Optional[dict[str, Any]] = None,
+    instance_meta: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Merge Basalt /v1/models list (first/primary) with healthy embed/rerank and ComfyUI media aliases."""
+    """Merge and enrich Basalt /v1/models list (first/primary) with healthy embed/rerank and ComfyUI media models."""
     merged: dict[str, Any] = {}
     if isinstance(basalt_payload, dict):
         merged.update(basalt_payload)
     merged.setdefault("object", "list")
 
     raw_data = merged.get("data")
-    data: list[Any] = list(raw_data) if isinstance(raw_data, list) else []
+    data: list[Any] = []
+    if isinstance(raw_data, list):
+        for item in raw_data:
+            if isinstance(item, dict):
+                data.append(
+                    enrich_basalt_model_entry(
+                        item,
+                        props=basalt_props,
+                        status=basalt_status,
+                        metrics=basalt_metrics,
+                        instance_meta=instance_meta,
+                        file_meta=basalt_file_meta,
+                    )
+                )
+            else:
+                data.append(item)
     seen_ids = {
         str(item["id"])
         for item in data
         if isinstance(item, dict) and item.get("id") is not None
     }
 
-    for ok, alias, src_payload in (
-        (embed_ok, embed_alias, embed_payload),
-        (rerank_ok, rerank_alias, rerank_payload),
+    for ok, alias, src_payload, role, role_props in (
+        (embed_ok, embed_alias, embed_payload, "embed", embed_props),
+        (rerank_ok, rerank_alias, rerank_payload, "rerank", rerank_props),
     ):
         if ok and alias and alias not in seen_ids:
-            data.append(_pick_model_entry(src_payload, alias))
+            picked = _pick_model_entry(src_payload, alias)
+            data.append(
+                enrich_llama_model_entry(
+                    picked,
+                    role=role,
+                    props=role_props,
+                    instance_meta=instance_meta,
+                )
+            )
             seen_ids.add(alias)
 
     if comfy_ok:
-        for mid in _comfy_model_ids_for_packs(comfy_packs):
+        active_packs = _expand_comfy_packs(comfy_packs)
+        for pack in active_packs:
+            mid = _COMFY_PACK_TO_MODEL_ID[pack]
             if mid not in seen_ids:
-                data.append({"id": mid, "object": "model", "owned_by": "comfyui"})
+                data.append(
+                    build_comfy_model_entry(
+                        pack,
+                        active_packs,
+                        comfy_probe=comfy_probe,
+                        instance_meta=instance_meta,
+                    )
+                )
                 seen_ids.add(mid)
 
     merged["data"] = data
+    # Keep Basalt's top-level `models` array (used by newer Codex clients) strictly synced with `data`.
+    if "models" in merged:
+        merged["models"] = list(data)
     return merged
 
 
@@ -590,7 +1616,8 @@ def _read_api_key(path_str: str) -> str:
     return key
 
 
-def run_server(args: argparse.Namespace) -> int:
+def build_web_app(args: argparse.Namespace) -> Any:
+    """Build and configure the aiohttp web.Application for the unified gateway."""
     try:
         import aiohttp
         from aiohttp import web
@@ -610,14 +1637,15 @@ def run_server(args: argparse.Namespace) -> int:
     comfy_enabled = bool(args.comfy_url and args.comfy_url.strip())
     comfy_base = (args.comfy_url or "").strip().rstrip("/")
     comfy_packs = (args.comfy_packs or "all").strip()
+    instance_meta_file = (getattr(args, "instance_meta_file", "") or "").strip()
 
-    async def probe_json(
+    async def probe_json_any(
         session: "aiohttp.ClientSession",
         url: str,
         *,
         headers: Optional[dict[str, str]] = None,
         timeout_sec: float = 3.0,
-    ) -> tuple[int, Optional[dict[str, Any]]]:
+    ) -> tuple[int, Any]:
         try:
             async with session.get(
                 url,
@@ -629,9 +1657,97 @@ def run_server(args: argparse.Namespace) -> int:
                     parsed = json.loads(raw.decode("utf-8", "replace"))
                 except ValueError:
                     parsed = None
-                return resp.status, (parsed if isinstance(parsed, dict) else None)
+                return resp.status, parsed
         except Exception:  # noqa: BLE001
             return 503, None
+
+    async def probe_json(
+        session: "aiohttp.ClientSession",
+        url: str,
+        *,
+        headers: Optional[dict[str, str]] = None,
+        timeout_sec: float = 3.0,
+    ) -> tuple[int, Optional[dict[str, Any]]]:
+        st, parsed = await probe_json_any(session, url, headers=headers, timeout_sec=timeout_sec)
+        return st, (parsed if isinstance(parsed, dict) else None)
+
+    async def probe_json_list(
+        session: "aiohttp.ClientSession",
+        url: str,
+        *,
+        headers: Optional[dict[str, str]] = None,
+        timeout_sec: float = 2.0,
+    ) -> Optional[list[Any]]:
+        st, parsed = await probe_json_any(session, url, headers=headers, timeout_sec=timeout_sec)
+        return parsed if (st == 200 and isinstance(parsed, list)) else None
+
+    class _SingleflightTTLCache:
+        """Coalesce concurrent loopback metadata probes via shared inflight Tasks with stale/partial handling."""
+
+        def __init__(self, ttl_sec: float = 15.0) -> None:
+            self.ttl_sec = ttl_sec
+            self._ts: float = 0.0
+            self._active_ttl: float = ttl_sec
+            self._key: Any = None
+            self._val: Any = None
+            self._inflight: dict[Any, asyncio.Task[Any]] = {}
+
+        async def get(
+            self,
+            key: Any,
+            fetcher: Any,
+            *,
+            is_complete: Optional[Any] = None,
+            partial_ttl_sec: float = 2.0,
+        ) -> Any:
+            now = time.monotonic()
+            if self._val is not None and self._key == key and (now - self._ts) < self._active_ttl:
+                return self._val
+
+            task = self._inflight.get(key)
+            if task is None or task.done():
+                async def _run_refresh() -> Any:
+                    fresh = await fetcher()
+                    if isinstance(fresh, dict) and fresh:
+                        merged_val = (
+                            {**self._val, **fresh}
+                            if (isinstance(self._val, dict) and self._key == key)
+                            else fresh
+                        )
+                        complete = bool(is_complete(merged_val)) if callable(is_complete) else True
+                        self._key = key
+                        self._val = merged_val
+                        self._ts = time.monotonic()
+                        self._active_ttl = self.ttl_sec if complete else min(self.ttl_sec, partial_ttl_sec)
+                        return merged_val
+                    if self._val is not None and self._key == key:
+                        return self._val
+                    return {}
+
+                task = asyncio.create_task(_run_refresh())
+                self._inflight[key] = task
+
+                def _cleanup(done_task: asyncio.Task[Any], k: Any = key) -> None:
+                    if self._inflight.get(k) is done_task:
+                        self._inflight.pop(k, None)
+                    if not done_task.cancelled():
+                        _ = done_task.exception()
+
+                task.add_done_callback(_cleanup)
+
+            # Shield shared refresh so one timed-out caller never cancels an in-flight probe for other waiters.
+            return await asyncio.shield(task)
+
+        def cancel_all(self) -> None:
+            for t in list(self._inflight.values()):
+                if not t.done():
+                    t.cancel()
+            self._inflight.clear()
+
+    basalt_aux_cache = _SingleflightTTLCache(ttl_sec=15.0)
+    embed_props_cache = _SingleflightTTLCache(ttl_sec=30.0)
+    rerank_props_cache = _SingleflightTTLCache(ttl_sec=30.0)
+    comfy_aux_cache = _SingleflightTTLCache(ttl_sec=15.0)
 
     async def check_llama_health(
         session: "aiohttp.ClientSession",
@@ -647,11 +1763,21 @@ def run_server(args: argparse.Namespace) -> int:
             return False
         return True
 
-    async def check_comfy_health(session: "aiohttp.ClientSession") -> bool:
+    async def check_comfy_status(
+        session: "aiohttp.ClientSession",
+        *,
+        timeout_sec: float = 2.0,
+    ) -> tuple[bool, Optional[dict[str, Any]]]:
         if not comfy_enabled:
-            return False
-        status, parsed = await probe_json(session, f"{comfy_base}/system_stats", timeout_sec=3.0)
-        return status == 200 and isinstance(parsed, dict)
+            return False, None
+        status, parsed = await probe_json(session, f"{comfy_base}/system_stats", timeout_sec=timeout_sec)
+        if status == 200 and isinstance(parsed, dict):
+            return True, parsed
+        return False, None
+
+    async def check_comfy_health(session: "aiohttp.ClientSession") -> bool:
+        ok, _ = await check_comfy_status(session, timeout_sec=3.0)
+        return ok
 
     def log_access(method: str, path: str, route: str, status: int, start_ns: int) -> None:
         ms = (time.monotonic_ns() - start_ns) / 1_000_000.0
@@ -1817,7 +2943,7 @@ def run_server(args: argparse.Namespace) -> int:
                 log_access(method, path, "health", status_code, t0)
             return web.json_response(payload, status=status_code)
 
-        if route in ("models", "loras_list", "embed", "rerank", "images_gen", "images_edit", "videos_gen", "videos_poll"):
+        if route in ("models", "model_retrieve", "loras_list", "embed", "rerank", "images_gen", "images_edit", "videos_gen", "videos_poll"):
             if not check_auth(request.headers, expected_key):
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
@@ -1854,45 +2980,226 @@ def run_server(args: argparse.Namespace) -> int:
             if ws_req:
                 return await proxy_comfy_ws(request, session, upstream_path, t0)
 
-        if route == "models":
+        if route in ("models", "model_retrieve"):
             b_hdrs = {"Authorization": f"Bearer {expected_key}"}
             if host_hdr := request.headers.get("Host"):
                 b_hdrs["Host"] = host_hdr
+            llama_hdrs = {"Authorization": f"Bearer {expected_key}"} if expected_key else None
             if rag_enabled:
-                llama_hdrs = {"Authorization": f"Bearer {expected_key}"}
-                (b_res, e_res, r_res, comfy_ok) = await asyncio.gather(
+                (b_res, e_res, r_res, comfy_res) = await asyncio.gather(
                     probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0),
-                    probe_json(session, f"{embed_base}/v1/models", headers=llama_hdrs, timeout_sec=3.0),
-                    probe_json(session, f"{rerank_base}/v1/models", headers=llama_hdrs, timeout_sec=3.0),
-                    check_comfy_health(session),
+                    probe_json(session, f"{embed_base}/v1/models", headers=llama_hdrs, timeout_sec=2.0),
+                    probe_json(session, f"{rerank_base}/v1/models", headers=llama_hdrs, timeout_sec=2.0),
+                    check_comfy_status(session, timeout_sec=1.5),
                 )
             else:
-                (b_res, comfy_ok) = await asyncio.gather(
+                (b_res, comfy_res) = await asyncio.gather(
                     probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0),
-                    check_comfy_health(session),
+                    check_comfy_status(session, timeout_sec=1.5),
                 )
                 e_res = (503, None)
                 r_res = (503, None)
             b_status, b_payload = b_res
             e_status, e_payload = e_res
             r_status, r_payload = r_res
+            comfy_ok, comfy_sys_stats = comfy_res
             if b_status != 200 or b_payload is None:
                 err_status = b_status if b_status != 200 else 502
                 err_body = b_payload if b_payload is not None else {"error": {"message": "basalt /v1/models unavailable"}}
-                log_access(method, path, "models", err_status, t0)
+                log_access(method, path, route, err_status, t0)
                 return web.json_response(err_body, status=err_status)
+
+            inst_meta = load_instance_meta(instance_meta_file)
+            inst_meta_basalt_path = (
+                inst_meta["basalt"]["model_path"]
+                if isinstance(inst_meta.get("basalt"), dict) and isinstance(inst_meta["basalt"].get("model_path"), str)
+                else ""
+            )
+            inst_meta_updated = str(inst_meta.get("updated_at") or "")
+
+            raw_items = b_payload.get("data") if isinstance(b_payload.get("data"), list) else []
+            first_item = raw_items[0] if raw_items and isinstance(raw_items[0], dict) else {}
+            st_obj = first_item.get("status") if isinstance(first_item.get("status"), dict) else {}
+            st_val = str(st_obj.get("value") or ("loaded" if (first_item and not first_item.get("asleep")) else "unloaded"))
+            primary_loaded = bool(first_item) and st_val == "loaded" and not bool(first_item.get("asleep"))
+            basalt_cache_key = (
+                str(first_item.get("id") or ""),
+                first_item.get("created"),
+                primary_loaded,
+                inst_meta_basalt_path,
+                inst_meta_updated,
+            )
+
+            async def _read_file_meta_bounded(path_str: str) -> dict[str, Any]:
+                if not path_str:
+                    return {}
+                try:
+                    return await asyncio.wait_for(asyncio.to_thread(read_basalt_file_meta, path_str), timeout=0.8)
+                except Exception:  # noqa: BLE001
+                    return {}
+
+            async def _fetch_basalt_aux() -> dict[str, Any]:
+                # /v1/status, /metrics, and .basalt header read run concurrently; only probe /props when loaded.
+                coros: list[Any] = [
+                    probe_json(session, f"{basalt_base}/v1/status", headers=b_hdrs, timeout_sec=1.2),
+                    probe_json(session, f"{basalt_base}/metrics", headers=b_hdrs, timeout_sec=1.2),
+                    _read_file_meta_bounded(inst_meta_basalt_path),
+                ]
+                if primary_loaded:
+                    coros.append(probe_json(session, f"{basalt_base}/props", headers=b_hdrs, timeout_sec=1.2))
+                res = await asyncio.gather(*coros, return_exceptions=True)
+                out: dict[str, Any] = {}
+                if len(res) >= 1 and isinstance(res[0], tuple) and res[0][0] == 200 and isinstance(res[0][1], dict):
+                    out["status"] = res[0][1]
+                if len(res) >= 2 and isinstance(res[1], tuple) and res[1][0] == 200 and isinstance(res[1][1], dict):
+                    out["metrics"] = res[1][1]
+                if len(res) >= 3 and isinstance(res[2], dict) and res[2]:
+                    out["file_meta"] = res[2]
+                if len(res) >= 4 and isinstance(res[3], tuple) and res[3][0] == 200 and isinstance(res[3][1], dict):
+                    out["props"] = res[3][1]
+                # If /props reports a different model_path than instance_meta.json, read its header too.
+                props_mpath = (
+                    out["props"]["model_path"]
+                    if isinstance(out.get("props"), dict) and isinstance(out["props"].get("model_path"), str)
+                    else ""
+                )
+                if props_mpath and (props_mpath != inst_meta_basalt_path or "file_meta" not in out):
+                    fmeta = await _read_file_meta_bounded(props_mpath)
+                    if fmeta:
+                        out["file_meta"] = fmeta
+                return out
+
+            async def _fetch_llama_props(base_url: str) -> dict[str, Any]:
+                st_p, p_data = await probe_json(session, f"{base_url}/props", headers=llama_hdrs, timeout_sec=1.2)
+                return p_data if (st_p == 200 and isinstance(p_data, dict)) else {}
+
+            async def _fetch_comfy_aux() -> dict[str, Any]:
+                d_res, c_res, l_res = await asyncio.gather(
+                    probe_json_list(session, f"{comfy_base}/models/diffusion_models", timeout_sec=1.2),
+                    probe_json_list(session, f"{comfy_base}/models/checkpoints", timeout_sec=1.2),
+                    probe_json_list(session, f"{comfy_base}/models/loras", timeout_sec=1.2),
+                    return_exceptions=True,
+                )
+                out: dict[str, Any] = {}
+                if isinstance(d_res, list):
+                    out["diffusion_models"] = d_res
+                if isinstance(c_res, list):
+                    out["checkpoints"] = c_res
+                if isinstance(l_res, list):
+                    out["loras"] = l_res
+                return out
+
+            aux_names: list[str] = ["basalt"]
+            aux_tasks: list[Any] = [
+                basalt_aux_cache.get(
+                    basalt_cache_key,
+                    _fetch_basalt_aux,
+                    is_complete=lambda d: ("status" in d and "metrics" in d and (not primary_loaded or "props" in d)),
+                    partial_ttl_sec=2.0,
+                )
+            ]
+            embed_healthy = rag_enabled and e_status == 200
+            rerank_healthy = rag_enabled and r_status == 200
+            comfy_healthy = comfy_enabled and comfy_ok
+
+            if embed_healthy:
+                e_first = (
+                    e_payload["data"][0]
+                    if isinstance(e_payload, dict) and isinstance(e_payload.get("data"), list) and e_payload["data"]
+                    and isinstance(e_payload["data"][0], dict)
+                    else {}
+                )
+                e_key = (args.embed_alias, e_first.get("created"))
+                aux_names.append("embed")
+                aux_tasks.append(embed_props_cache.get(e_key, lambda: _fetch_llama_props(embed_base)))
+            if rerank_healthy:
+                r_first = (
+                    r_payload["data"][0]
+                    if isinstance(r_payload, dict) and isinstance(r_payload.get("data"), list) and r_payload["data"]
+                    and isinstance(r_payload["data"][0], dict)
+                    else {}
+                )
+                r_key = (args.rerank_alias, r_first.get("created"))
+                aux_names.append("rerank")
+                aux_tasks.append(rerank_props_cache.get(r_key, lambda: _fetch_llama_props(rerank_base)))
+            if comfy_healthy:
+                c_ver = ""
+                if isinstance(comfy_sys_stats, dict) and isinstance(comfy_sys_stats.get("system"), dict):
+                    c_ver = str(comfy_sys_stats["system"].get("comfyui_version") or "")
+                aux_names.append("comfy")
+                aux_tasks.append(
+                    comfy_aux_cache.get(
+                        (comfy_packs, c_ver),
+                        _fetch_comfy_aux,
+                        is_complete=lambda d: all(k in d for k in ("diffusion_models", "checkpoints", "loras")),
+                        partial_ttl_sec=2.0,
+                    )
+                )
+
+            aux_map: dict[str, dict[str, Any]] = {}
+            if aux_tasks:
+                bounded_tasks = [asyncio.wait_for(t, timeout=1.8) for t in aux_tasks]
+                aux_results = await asyncio.gather(*bounded_tasks, return_exceptions=True)
+                for aname, aval in zip(aux_names, aux_results):
+                    if isinstance(aval, dict):
+                        aux_map[aname] = aval
+
+            b_aux = aux_map.get("basalt") or {}
+            b_props = b_aux.get("props") if isinstance(b_aux.get("props"), dict) else None
+            b_status_obj = b_aux.get("status") if isinstance(b_aux.get("status"), dict) else None
+            b_metrics_obj = b_aux.get("metrics") if isinstance(b_aux.get("metrics"), dict) else None
+            b_file_meta = b_aux.get("file_meta") if isinstance(b_aux.get("file_meta"), dict) else None
+
+            c_probe_obj: Optional[dict[str, Any]] = None
+            if comfy_healthy:
+                c_probe_obj = dict(aux_map.get("comfy") or {})
+                if isinstance(comfy_sys_stats, dict):
+                    c_probe_obj["system_stats"] = comfy_sys_stats
 
             merged = merge_models_payload(
                 b_payload,
-                rag_enabled and e_status == 200,
+                embed_healthy,
                 args.embed_alias,
-                rag_enabled and r_status == 200,
+                rerank_healthy,
                 args.rerank_alias,
                 embed_payload=e_payload,
                 rerank_payload=r_payload,
-                comfy_ok=comfy_enabled and comfy_ok,
+                comfy_ok=comfy_healthy,
                 comfy_packs=comfy_packs,
+                basalt_props=b_props,
+                basalt_status=b_status_obj,
+                basalt_metrics=b_metrics_obj,
+                basalt_file_meta=b_file_meta,
+                embed_props=aux_map.get("embed"),
+                rerank_props=aux_map.get("rerank"),
+                comfy_probe=c_probe_obj,
+                instance_meta=inst_meta,
             )
+            if route == "model_retrieve":
+                # Use raw_path (pre-decoding) so model IDs containing `%` are percent-decoded exactly once.
+                raw_wire_path = (request.raw_path or "").split("?", 1)[0]
+                if raw_wire_path.startswith("/v1/models/"):
+                    raw_mid = raw_wire_path[len("/v1/models/"):]
+                else:
+                    raw_mid = upstream_path[len("/v1/models/"):]
+                row = find_model_entry(merged, raw_mid)
+                if row is None:
+                    decoded = urllib.parse.unquote(raw_mid).strip("/")
+                    log_access(method, path, route, 404, t0)
+                    return web.json_response(
+                        {
+                            "error": {
+                                "type": "invalid_request_error",
+                                "param": "model",
+                                "code": "model_not_found",
+                                "message": f"The model '{decoded}' does not exist",
+                            }
+                        },
+                        status=404,
+                    )
+                log_access(method, path, route, 200, t0)
+                return web.json_response(row, status=200)
+
             log_access(method, path, "models", 200, t0)
             return web.json_response(merged, status=200)
 
@@ -1976,6 +3283,8 @@ def run_server(args: argparse.Namespace) -> int:
 
     async def on_cleanup(app: "web.Application") -> None:
         _cancel_idle_unload()
+        for cache in (basalt_aux_cache, embed_props_cache, rerank_props_cache, comfy_aux_cache):
+            cache.cancel_all()
         for t in list(app.get("bg_tasks") or ()):
             if not t.done():
                 t.cancel()
@@ -1989,6 +3298,27 @@ def run_server(args: argparse.Namespace) -> int:
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_route("*", "/{tail:.*}", handle_all)
+    return app
+
+
+def run_server(args: argparse.Namespace) -> int:
+    try:
+        from aiohttp import web
+    except ImportError as exc:
+        raise SystemExit(
+            "[rag_gateway] FATAL: aiohttp is required to run the gateway server "
+            f"(install via `uv pip install aiohttp`): {exc}"
+        ) from exc
+
+    app = build_web_app(args)
+    basalt_base = args.basalt_url.rstrip("/")
+    rag_enabled = not args.disable_rag
+    embed_base = args.embed_url.rstrip("/")
+    rerank_base = args.rerank_url.rstrip("/")
+    comfy_enabled = bool(args.comfy_url and args.comfy_url.strip())
+    comfy_base = (args.comfy_url or "").strip().rstrip("/")
+    comfy_packs = (args.comfy_packs or "all").strip()
+    meta_desc = f", meta={args.instance_meta_file}" if getattr(args, "instance_meta_file", "") else ""
 
     rag_desc = (
         f"embed={embed_base}[{args.embed_alias}], rerank={rerank_base}[{args.rerank_alias}]"
@@ -1998,7 +3328,7 @@ def run_server(args: argparse.Namespace) -> int:
     comfy_desc = f"comfyui={comfy_base}[{comfy_packs}]" if comfy_enabled else "comfyui=off"
     print(
         f"[rag-gateway] listening on http://{args.host}:{args.port} "
-        f"(basalt={basalt_base}, {rag_desc}, {comfy_desc})",
+        f"(basalt={basalt_base}, {rag_desc}, {comfy_desc}{meta_desc})",
         flush=True,
     )
     web.run_app(app, host=args.host, port=args.port, print=None, access_log=None)
@@ -2227,6 +3557,347 @@ def run_self_test() -> int:
     assert resolve_video_backend("auto", _expand_comfy_packs("adult_fp8")) == ("wan22_fp8", "wan2.2-fp8")
     assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25", "ltx-2.5")
 
+    # /v1/models trailing slash, HEAD, and /v1/models/{id} routing (without colliding with ComfyUI /models/*)
+    assert resolve_route("GET", "/v1/models/") == ("models", "/v1/models")
+    assert resolve_route("HEAD", "/v1/models") == ("models", "/v1/models")
+    assert resolve_route("GET", "/v1/models/qwen4") == ("model_retrieve", "/v1/models/qwen4")
+    assert resolve_route("HEAD", "/v1/models/qwen4") == ("model_retrieve", "/v1/models/qwen4")
+    assert resolve_route("GET", "/v1/models/org%2Fmodel") == ("model_retrieve", "/v1/models/org%2Fmodel")
+    assert resolve_route("GET", "/v1/models/qwen4", rag_enabled=False, comfy_enabled=True) == (
+        "model_retrieve",
+        "/v1/models/qwen4",
+    )
+    assert resolve_route("GET", "/models/loras", rag_enabled=False, comfy_enabled=True) == ("comfyui", "/models/loras")
+
+    # Filename quant / PLE / variant inference
+    assert _infer_quant_from_filename("Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt") == "NVFP4"
+    assert _infer_ple_quant_from_filename("Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt") == "Q8_0"
+    assert _infer_quant_from_filename("Qwen4-35B-A3B-MXFP8.basalt") == "MXFP8"
+    assert _infer_quant_from_filename("Qwen3-Embedding-4B-Q6_K.gguf") == "Q6_K"
+    assert _infer_model_variant("Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt", "nokeepai/Qwen4-35B-A3B-Unbound-Basalt") == "unbound"
+    assert _infer_model_variant("Qwen4-35B-A3B-MXFP8.basalt", "jesdga/Qwen4-35B-A3B-Basalt") == "official"
+    assert _infer_model_variant("Custom-Model.basalt", "someone/custom") == ""
+
+    # .basalt v2 binary header reader: truncated / wrong-version fail-open + recovery on atomic replace + instance_meta reload
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="rag_gw_test_") as td:
+        td_path = Path(td)
+        basalt_f = td_path / "test.basalt"
+        basalt_f.write_bytes(b"SHORT")
+        assert read_basalt_file_meta(str(basalt_f)) == {}
+
+        # Non-v2 version must fail open without sticky negative cache
+        bad_hdr = _BASALT_HEADER_STRUCT.pack(_BASALT_FILE_MAGIC, 1, 1, _BASALT_HEADER_BYTES + 16, b"\0" * 40)
+        basalt_f.write_bytes(bad_hdr + b"\0" * (_BASALT_HEADER_BYTES - len(bad_hdr) + 16))
+        assert read_basalt_file_meta(str(basalt_f)) == {}
+
+        # Atomically replace with a valid synthetic v2 .basalt file
+        meta_json = json.dumps(
+            {
+                "name": "Qwen4-35B-A3B",
+                "gguf_kv": {
+                    "general.architecture": "qwen4exp",
+                    "qwen4exp.context_length": 1048576,
+                    "qwen4exp.block_count": 40,
+                    "qwen4exp.embedding_length": 2048,
+                    "qwen4exp.attention.head_count": 16,
+                    "qwen4exp.attention.head_count_kv": 2,
+                    "qwen4exp.expert_count": 256,
+                    "qwen4exp.expert_used_count": 8,
+                    "qwen4exp.vocab_size": 248320,
+                },
+            }
+        ).encode("utf-8")
+        meta_off = _BASALT_HEADER_BYTES
+        total_len = meta_off + len(meta_json)
+        hdr = bytearray(_BASALT_HEADER_BYTES)
+        _BASALT_HEADER_STRUCT.pack_into(hdr, 0, _BASALT_FILE_MAGIC, 2, 3, total_len, b"\0" * 40)
+        _BASALT_ENTRY_STRUCT.pack_into(hdr, _BASALT_HEADER_STRUCT.size, b"meta", meta_off, len(meta_json), b"\0" * 32, b"\0" * 16)
+        _BASALT_ENTRY_STRUCT.pack_into(
+            hdr, _BASALT_HEADER_STRUCT.size + _BASALT_ENTRY_STRUCT.size, b"vision/mmproj", meta_off, 0, b"\0" * 32, b"\0" * 16
+        )
+        _BASALT_ENTRY_STRUCT.pack_into(
+            hdr, _BASALT_HEADER_STRUCT.size + 2 * _BASALT_ENTRY_STRUCT.size, b"dflash2", meta_off, 0, b"\0" * 32, b"\0" * 16
+        )
+        tmp_f = td_path / "test.basalt.tmp"
+        tmp_f.write_bytes(bytes(hdr) + meta_json)
+        os.replace(tmp_f, basalt_f)
+
+        fmeta = read_basalt_file_meta(str(basalt_f))
+        assert fmeta["model_name"] == "Qwen4-35B-A3B"
+        assert fmeta["architecture"] == "qwen4exp"
+        assert fmeta["n_layer"] == 40 and fmeta["n_expert"] == 256 and fmeta["n_expert_used"] == 8
+        assert fmeta["n_vocab"] == 248320 and fmeta["file_size_bytes"] == total_len
+        assert fmeta["has_vision_mmproj"] is True and fmeta["has_dflash2"] is True
+
+        # instance_meta.json stat-cache reload test
+        im_path = td_path / "instance_meta.json"
+        im_path.write_text(json.dumps({"basalt": {"alias": "qwen4", "kv_dtype": "int8"}}), encoding="utf-8")
+        assert load_instance_meta(str(im_path))["basalt"]["kv_dtype"] == "int8"
+        im_path.write_text(
+            json.dumps({"basalt": {"alias": "qwen4", "kv_dtype": "nvfp4", "hf_repo": "nokeepai/Qwen4-35B-A3B-Unbound-Basalt"}}),
+            encoding="utf-8",
+        )
+        assert load_instance_meta(str(im_path))["basalt"]["kv_dtype"] == "nvfp4"
+
+    # Full enriched /v1/models merge: Basalt + RAG + Plan B ComfyUI + top-level `models` sync
+    sample_inst_meta = {
+        "basalt": {
+            "alias": "qwen4",
+            "model_source": "hf",
+            "hf_repo": "nokeepai/Qwen4-35B-A3B-Unbound-Basalt",
+            "weight_file": "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+            "model_path": "/content/work/Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+            "max_context": 1048576,
+            "kv_dtype": "nvfp4",
+            "vision_mode": "dynamic",
+            "drafter": "dflash2",
+            "max_running": 2,
+            "fit_max_tokens": True,
+            "answer_room": 0,
+            "more_samplers": True,
+            "vram_reserve_mib": 43008,
+            "ram_reserve_mib": 24576,
+            "checkpoint_pool_mib": 12288,
+            "conversation_cache_mib": 16384,
+            "conversation_cache_slots": 12,
+        },
+        "rag": {
+            "enabled": True,
+            "profile": "compact",
+            "ctx_size": 8192,
+            "batch_size": 4096,
+            "ubatch_size": 4096,
+            "parallel": 2,
+            "embed": {
+                "alias": "qwen3-embed",
+                "hf_repo": "Qwen/Qwen3-Embedding-4B-GGUF",
+                "weight_file": "Qwen3-Embedding-4B-Q6_K.gguf",
+                "pooling": "last",
+            },
+            "rerank": {
+                "alias": "qwen3-rerank",
+                "hf_repo": "Voodisss/Qwen3-Reranker-4B-GGUF-llama_cpp",
+                "weight_file": "Qwen3-Reranker-4B-Q6_K.gguf",
+                "pooling": "rank",
+            },
+        },
+        "comfyui": {
+            "enabled": True,
+            "packs": "adult",
+            "active_packs": ["chroma", "illustrious", "wan22_hq"],
+            "reserve_vram_gib": 4.0,
+            "idle_unload_sec": 60,
+        },
+    }
+    enriched = merge_models_payload(
+        {
+            "object": "list",
+            "data": [
+                {
+                    "id": "qwen4",
+                    "object": "model",
+                    "created": 1797058035,
+                    "owned_by": "basalt",
+                    "status": {"value": "loaded"},
+                    "asleep": False,
+                    "meta": {"n_ctx": 1048576},
+                    "architecture": {"input_modalities": ["text", "image", "video"], "output_modalities": ["text"]},
+                    "reasoning": {"supported_efforts": ["max", "xhigh", "high", "medium", "low", "none"]},
+                    "basalt": {"gpus": 1, "kv": "nvfp4", "slots": 2, "video": True},
+                    "context_length": 1048576,
+                }
+            ],
+            "models": [{"id": "qwen4"}],
+        },
+        True,
+        "qwen3-embed",
+        True,
+        "qwen3-rerank",
+        embed_payload={
+            "data": [
+                {
+                    "id": "qwen3-embed",
+                    "object": "model",
+                    "owned_by": "llamacpp",
+                    "meta": {"n_ctx": 4096, "n_ctx_train": 32768, "n_embd": 2560, "n_params": 4022468096, "size": 3300000000},
+                }
+            ]
+        },
+        rerank_payload={
+            "data": [
+                {
+                    "id": "qwen3-rerank",
+                    "object": "model",
+                    "owned_by": "llamacpp",
+                    "meta": {"n_ctx": 4096, "n_ctx_train": 32768, "n_params": 4022468096, "size": 3300000000},
+                }
+            ]
+        },
+        comfy_ok=True,
+        comfy_packs="adult",
+        basalt_props={
+            "model_alias": "qwen4",
+            "model_path": "/content/work/Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+            "total_slots": 2,
+            "default_generation_settings": {
+                "n_ctx": 1048576,
+                "params": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "n_predict": -1},
+            },
+            "modalities": {"vision": True, "video": True},
+            "chat_template_caps": {
+                "supports_tool_calls": True,
+                "supports_parallel_tool_calls": True,
+                "supports_reasoning_effort": True,
+                "supports_system_role": True,
+                "supports_preserve_reasoning": True,
+            },
+            "basalt": {"version": "0.7.3", "capabilities": ["answer_now", "logprobs", "documents", "video"]},
+        },
+        basalt_status={
+            "model": "qwen4",
+            "engine": "0.7.3",
+            "context": {"native": 1048576, "max_positions": 1048576, "elastic_kv_ceiling": 2097152},
+            "concurrency": {"serving": 2, "requested": 2},
+            "structured_output": {"formats": ["json_object", "json_schema"], "constrained_decoding": True},
+            "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
+            "vision": {"enabled": True, "available": True},
+            "machine": {"gpu": {"name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "total_mib": 97887.0}},
+        },
+        basalt_metrics={
+            "engine": {
+                "model": "qwen4",
+                "quant": "NVFP4",
+                "version": "0.7.3",
+                "commit": "35b7a4bb42",
+                "kv": "nvfp4",
+                "batch_slots": 2,
+                "spec": 8,
+                "expert_slots": 10240,
+                "expert_total": 10240,
+                "spill": None,
+                "logit_bias": 248320,
+                "conversation_cache_mib": 16384,
+                "conversation_cache_slots": 12,
+            },
+            "hardware_static": {"gpus": [{"name": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}], "cuda": "13.0"},
+        },
+        basalt_file_meta=fmeta,
+        embed_props={"total_slots": 2, "model_path": "/content/work/Qwen3-Embedding-4B-Q6_K.gguf"},
+        rerank_props={"total_slots": 2, "model_path": "/content/work/Qwen3-Reranker-4B-Q6_K.gguf"},
+        comfy_probe={
+            "system_stats": {"system": {"comfyui_version": "0.3.99"}},
+            "diffusion_models": [
+                comfy_workflows.DEFAULT_CHROMA_UNET,
+                comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP16,
+                comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP16,
+            ],
+            "checkpoints": [comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT],
+            "loras": ["style_a.safetensors", "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"],
+        },
+        instance_meta=sample_inst_meta,
+    )
+    assert enriched["models"] == enriched["data"], "top-level `models` must match `data`"
+    assert "/content/work" not in json.dumps(enriched), "internal host filesystem path leaked into /v1/models"
+    # Verify upstream root/meta.model_path host path sanitization
+    sanitized_row = enrich_llama_model_entry(
+        {"id": "qwen3-embed", "root": "/content/work/Qwen3-Embedding-4B-Q6_K.gguf", "meta": {"model_path": "/content/work/Qwen3-Embedding-4B-Q6_K.gguf"}},
+        role="embed",
+    )
+    assert "/content/work" not in json.dumps(sanitized_row)
+    assert sanitized_row["root"] == "Qwen3-Embedding-4B-Q6_K.gguf"
+    assert sanitized_row["meta"]["model_path"] == "Qwen3-Embedding-4B-Q6_K.gguf"
+    by_id = {m["id"]: m for m in enriched["data"]}
+    q = by_id["qwen4"]
+    assert q["max_model_len"] == 1048576 and q["context_length"] == 1048576
+    assert q["meta"]["elastic_kv_ceiling"] == 2097152 and q["meta"]["n_layer"] == 40 and q["meta"]["n_expert"] == 256
+    assert q["default_sampling"] == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
+    assert q["capabilities"]["tools"] is True and q["capabilities"]["vision"] is True and q["capabilities"]["structured_outputs"] is True
+    assert q["weights"]["file"] == "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt"
+    assert q["weights"]["quantization"] == "NVFP4" and q["weights"]["ple_quantization"] == "Q8_0"
+    assert q["weights"]["variant"] == "unbound"
+    assert q["basalt"]["expert_slots"] == 10240 and q["basalt"]["expert_spill"] == 0
+    assert q["basalt"]["gpu_vram_total_mib"] == 97887 and q["basalt"]["cuda_version"] == "13.0"
+    assert q["basalt"]["vram_reserve_mib"] == 43008
+
+    emb = by_id["qwen3-embed"]
+    assert emb["task"] == "embedding" and emb["dimensions"] == 2560 and emb["context_length"] == 4096
+    assert emb["weights"]["quantization"] == "Q6_K" and emb["llamacpp"]["slots"] == 2 and emb["llamacpp"]["pooling"] == "last"
+
+    rr = by_id["qwen3-rerank"]
+    assert rr["task"] == "rerank" and "dimensions" not in rr and rr["context_length"] == 4096
+    assert rr["llamacpp"]["pooling"] == "rank"
+
+    ch = by_id["chroma1-hd"]
+    assert ch["default_for"] == ["image"] and ch["comfyui"]["assets_ready"] is True and ch["comfyui"]["loras_available"] == 2
+    assert ch["parameters"]["default_steps"] == 26 and ch["parameters"]["default_cfg"] == 3.5
+
+    wan = by_id["wan2.2-hq"]
+    assert wan["default_for"] == ["video"] and wan["capabilities"]["t2i_to_i2v_chain"] is True
+    assert wan["architecture"]["input_modalities"] == ["text", "image"]
+    assert wan["parameters"]["default_first_frame_model"] == "chroma1-hd"
+    assert wan["comfyui"]["assets_ready"] is True
+
+    # Wan 2.2 HQ without any T2I pack must report image-only input modality (no false text_to_video claim)
+    wan_only = build_comfy_model_entry("wan22_hq", ["wan22_hq"])
+    assert wan_only["architecture"]["input_modalities"] == ["image"]
+    assert wan_only["capabilities"]["text_to_video"] is False
+    assert wan_only["capabilities"]["t2i_to_i2v_chain"] is False
+
+    # Regression checks: Illustrious min_size=512, Krea2 sampler/scheduler, Wan2.2 FP8 4-weight readiness, bool reserve guard
+    il_entry = build_comfy_model_entry("illustrious", ["illustrious"], instance_meta={"comfyui": {"reserve_vram_gib": True}})
+    assert il_entry["parameters"]["min_size"] == 512
+    assert "reserve_vram_gib" not in il_entry["comfyui"]
+    kr_entry = build_comfy_model_entry("krea2", ["krea2"])
+    assert kr_entry["parameters"]["sampler"] == "euler" and kr_entry["parameters"]["scheduler"] == "simple"
+    wan_fp8_partial = build_comfy_model_entry(
+        "wan22_fp8",
+        ["wan22_fp8"],
+        comfy_probe={"diffusion_models": [comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP8, comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP8]},
+    )
+    assert wan_fp8_partial["comfyui"]["assets_ready"] is False
+    wan_fp8_full = build_comfy_model_entry(
+        "wan22_fp8",
+        ["wan22_fp8"],
+        comfy_probe={
+            "diffusion_models": [
+                comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP8,
+                comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP8,
+                comfy_workflows.DEFAULT_WAN22_T2V_HIGH_FP8,
+                comfy_workflows.DEFAULT_WAN22_T2V_LOW_FP8,
+            ]
+        },
+    )
+    assert wan_fp8_full["comfyui"]["assets_ready"] is True
+
+    # Regression checks: secondary Basalt row must NOT receive primary's file_meta; missing `spill` computes expert_total - expert_slots
+    secondary_row = enrich_basalt_model_entry(
+        {"id": "other-model", "object": "model"},
+        props={"model_alias": "qwen4", "model_path": "/content/work/Qwen4.basalt"},
+        instance_meta=sample_inst_meta,
+        file_meta=fmeta,
+    )
+    assert "n_layer" not in (secondary_row.get("meta") or {}), "primary file_meta must not bleed onto secondary model row"
+    spill_row = enrich_basalt_model_entry(
+        {"id": "qwen4", "object": "model"},
+        metrics={"engine": {"model": "qwen4", "expert_slots": 1227, "expert_total": 10240}},
+    )
+    assert spill_row["basalt"]["expert_spill"] == 9013
+
+    # Upstream payloads without `models` must stay pure OpenAI shape (no unexpected extra `models` key)
+    no_models_key = merge_models_payload({"object": "list", "data": [{"id": "qwen4"}]}, False, "qwen3-embed", False, "qwen3-rerank")
+    assert "models" not in no_models_key
+
+    # Model retrieval lookup by canonical ID, alias, weight file, and URL-encoded slash ID
+    assert find_model_entry(enriched, "qwen4")["id"] == "qwen4"  # type: ignore[index]
+    assert find_model_entry(enriched, "chroma")["id"] == "chroma1-hd"  # type: ignore[index]
+    assert find_model_entry(enriched, "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt")["id"] == "qwen4"  # type: ignore[index]
+    assert find_model_entry(enriched, "does-not-exist") is None
+    slash_payload = {"object": "list", "data": [{"id": "org/model", "object": "model"}]}
+    assert find_model_entry(slash_payload, "org%2Fmodel")["id"] == "org/model"  # type: ignore[index]
+    assert len(json.dumps(enriched).encode("utf-8")) < 16384, "enriched /v1/models payload should stay compact (<16 KiB)"
+
     print("RAG_GATEWAY_SELF_TEST_OK")
     return 0
 
@@ -2244,6 +3915,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--comfy-url", default="", help="Optional local ComfyUI URL (e.g. http://127.0.0.1:8188)")
     ap.add_argument("--comfy-packs", default="all", help="Active ComfyUI model packs label for /health")
     ap.add_argument("--comfy-key-file", default="", help="Optional dedicated ComfyUI auth key file (defaults to --api-key-file)")
+    ap.add_argument("--instance-meta-file", default="", help="Optional non-secret instance metadata JSON written by boot_g4.py")
     ap.add_argument("--api-key-file", default="")
     ap.add_argument("--allowed-hosts", default="")
     ap.add_argument("--self-test", action="store_true")

@@ -7,7 +7,7 @@
 - **零 Google Drive 依赖（默认 HF 并行冷启动）**：默认直接从 HuggingFace（`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-MXFP8.basalt`）用 `hf_xet` 拉取 `61.87 GB` 模型，并与 `Basalt main`（仅编 `qwen4exp` + `sm_120`）并行编译，整体冷启动约 `4.5–5` 分钟；保留 `MODEL_SOURCE=drive|auto` 开关。
 - **三模式隧道（`TUNNEL_MODE=cf | ssh | both`）**：默认 `cf` 模式走 Named Cloudflare Tunnel；切换 `ssh` 模式后由 Colab 主动反向 `ssh -N -R` 映射到指定端（默认 `http://127.0.0.1:18060`），免公网暴露且绕开 Cloudflare 100s 超时；设为 `both` 可在同一实例并发运行 `cf-tunnel` 与 `ssh-tunnel`。
 - **统一运维入口 `ctl_g4.sh`**：专为无人值守 bot 与 CLI 操作提供 `status` / `hw` / `restart-basalt` / `rebuild-basalt` / `logs`（含 `rag`/`rag-gateway`/`llama-embed`/`llama-rerank`/`tunnel`/`cf-tunnel`/`ssh-tunnel`） / `attach-ssh` / `verify-ssh` / `smoke` 单命令入口（自动感知当前 `TUNNEL_MODE` 与 `LLAMA_RAG_ENABLED`）。
-- **RAG + ComfyUI 单入口同域复用（方案 A 官方 / 方案 B 成人全套按需热切换）**：同一 `18060` 入口及同一 CF/SSH 隧道域名下由 `rag_gateway.py` 统一分流——`/v1/*` 走 `Basalt`（`18069`）与 `llama-server`（`/v1/embeddings`、`qwen3-embed` + `/v1/rerank`、`qwen3-rerank`），开启 `COMFYUI_ENABLED=1` 时按套餐自动套用资源隔离（方案 A：`jesdga` NVFP4 `vram-reserve-mib: 28672` + 精简 `Q6_K` RAG + Krea 2 Turbo / LTX-2.5；方案 B 成人全套：`Unbound v1.3` 无审查 NVFP4+Q8 `vram-reserve-mib: 43008` + `RAG=0` + Chroma1-HD BF16 / WAI-Illustrious v15 FP16 / Wan 2.2 14B FP16），并通过内置 Cookie 登录页 + 同源 Origin 防 CSRF 暴露 `/` 与 `/ws` WebSocket，支持 `ctl_g4.sh restart-basalt` / TG Bot 一键热切换。
+- **统一单入口网关与 `/v1/models` 真实参数自动补全（全模式常驻 `18060`）**：无论纯 LLM、仅 RAG 还是共卡方案 A / 方案 B，`rag_gateway.py` 始终常驻 `18060` 并在 `GET/HEAD /v1/models` 与 `GET/HEAD /v1/models/{id}` 中自动融合 Basalt（`18069`）实时 `/props`/`/v1/status`/`/metrics`、`.basalt` v2 权重头、非敏感 `instance_meta.json`、RAG `llama-server`（`/v1/embeddings`、`qwen3-embed` + `/v1/rerank`、`qwen3-rerank`）及 ComfyUI 实际资产与默认生成参数（带单飞 TTL 缓存与 fail-open）；开启 `COMFYUI_ENABLED=1` 时按套餐自动套用资源隔离（方案 A：`jesdga` NVFP4 `vram-reserve-mib: 28672` + 精简 `Q6_K` RAG + Krea 2 Turbo / LTX-2.5；方案 B 成人全套：`Unbound v1.3` 无审查 NVFP4+Q8 `vram-reserve-mib: 43008` + `RAG=0` + Chroma1-HD BF16 / WAI-Illustrious v15 FP16 / Wan 2.2 14B FP16），并通过内置 Cookie 登录页 + 同源 Origin 防 CSRF 暴露 `/` 与 `/ws` WebSocket，支持 `ctl_g4.sh restart-basalt` / TG Bot 一键热切换。
 - **防假就绪两阶段门禁**：通过 `/content/work/.boot_ready` + `BOOT_NONCE` 验证新机确实就绪后再验收端点（`both` 模式同时验收 `cf` 与 `ssh`），彻底杜绝账号切换时打到旧隧道的竞态误判。
 - **三层无干扰保活 + 沙盒冻结监测**：`keepalive_3layer.py` 同时维护 TFE `/keep-alive/`、Proxy Token 续期与静默 Kernel 心跳（兼容 `colab-ext` 多账号）；守护进程记录 `run_ms` 与 `wall_gap_sec`，支持 `COLAB_KEEPALIVE_AUTO_REGRAB=1` 20h 硬回收自动重抢。
 - **独立实例**：每个实例独占账号、会话、模型与隧道入口。
@@ -29,7 +29,7 @@ colab-g4-basalt/
     ├── ctl_g4.sh                                # 统一运维入口（status/hw/restart/rebuild/logs/attach-ssh/verify-ssh/smoke）
     ├── start_g4.sh                              # 单账号一键部署与两阶段端到端验收
     ├── stop_g4.sh                               # 优雅停机（manual_stop、停隧道、停会话）
-    ├── rag_gateway.py                           # 统一 18060 HTTP/WS 网关（分流 Basalt/RAG/ComfyUI + OpenAI /v1/images & /v1/videos，含 --self-test）
+    ├── rag_gateway.py                           # 统一 18060 HTTP/WS 网关（全模式常驻、/v1/models 真实参数自动补全 + 分流 Basalt/RAG/ComfyUI + OpenAI /v1/images & /v1/videos，含 --self-test）
     ├── comfy_workflows.py                       # Krea-2 Turbo BF16 & LTX-2.5 INT8 ComfyUI 工作流构造器（零依赖，含 --self-test）
     ├── comfy_media.py                           # 跨 Agent 通用零依赖 CLI + MCP stdio Server（生图/改图/视频/自定义工作流）
     ├── boot_g4.py                               # 远端并行编译+HF拉取、tmux解耦(cf/ssh/both隧道)、.boot_ready、--dry-run

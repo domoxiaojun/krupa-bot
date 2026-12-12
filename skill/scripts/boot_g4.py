@@ -408,14 +408,16 @@ COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
     "COMFYUI_RESERVE_VRAM",
     ("6" if LLAMA_RAG_ENABLED else "4") if COMFYUI_HEAVY_VIDEO else ("6" if LLAMA_RAG_ENABLED else "8"),
 )
+BASALT_GATEWAY_ENABLED = _parse_bool_env("BASALT_GATEWAY_ENABLED", True)
 
 
 def gateway_enabled(
     rag_enabled: bool = LLAMA_RAG_ENABLED,
     comfy_enabled: bool = COMFYUI_ENABLED,
+    gateway_pref: bool = BASALT_GATEWAY_ENABLED,
 ) -> bool:
     """Return True when the unified single-port gateway must front Basalt on PORT."""
-    return bool(rag_enabled or comfy_enabled)
+    return bool(gateway_pref or rag_enabled or comfy_enabled)
 
 
 def basalt_listen_port(
@@ -2806,6 +2808,107 @@ def write_llama_runner(
     )
 
 
+def write_instance_meta(
+    work_dir: Path,
+    *,
+    comfy_dir: Path = COMFYUI_DIR,
+    embed_model_path: Optional[Path] = None,
+    rerank_model_path: Optional[Path] = None,
+    rag_enabled: bool = LLAMA_RAG_ENABLED,
+    comfy_enabled: bool = COMFYUI_ENABLED,
+) -> Path:
+    """Write non-secret effective runtime metadata for rag_gateway.py `/v1/models` auto-enrichment."""
+    eff = _effective_basalt_defaults()
+
+    def _to_int_or_none(val: str) -> Optional[int]:
+        s = (val or "").strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+
+    embed_file = embed_model_path.name if embed_model_path is not None else LLAMA_EMBED_MODEL
+    rerank_file = rerank_model_path.name if rerank_model_path is not None else LLAMA_RERANK_MODEL
+    active_packs = list(resolve_comfyui_packs(COMFYUI_PACKS)) if comfy_enabled else []
+    idle_unload_raw = os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "60").strip()
+    idle_unload_sec = _to_int_or_none(idle_unload_raw)
+    if idle_unload_sec is None or idle_unload_sec < 0:
+        idle_unload_sec = 60
+    try:
+        reserve_vram_gib = float(COMFYUI_RESERVE_VRAM)
+    except ValueError:
+        reserve_vram_gib = 0.0
+
+    meta: dict[str, object] = {
+        "schema_version": 1,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "basalt": {
+            "alias": MODEL_ALIAS,
+            "model_source": MODEL_SOURCE,
+            "hf_repo": MODEL_HF_REPO if MODEL_SOURCE != "drive" else "",
+            "weight_file": MODEL_NAME,
+            "model_path": str(work_dir / MODEL_NAME),
+            "max_context": MAX_CONTEXT,
+            "kv_dtype": KV_DTYPE,
+            "vision_mode": VISION_MODE,
+            "drafter": eff["drafter"],
+            "max_running": _to_int_or_none(eff["max_running"]),
+            "fit_max_tokens": True,
+            "resident_experts": True,
+            "ple_io": "ram",
+            "answer_room": _to_int_or_none(eff["answer_room"]),
+            "more_samplers": eff["more_samplers"].strip().lower() not in ("0", "false", "no", "off"),
+            "prompt_cache": _to_int_or_none(eff["prompt_cache"]),
+            "prompt_cache_root": _to_int_or_none(eff["prompt_cache_root"]),
+            "prompt_cache_every": _to_int_or_none(eff["prompt_cache_every"]),
+            "checkpoint_pool_mib": _to_int_or_none(eff["checkpoint_pool_mib"]),
+            "conversation_cache_mib": _to_int_or_none(eff["conversation_cache_mib"]),
+            "conversation_cache_slots": _to_int_or_none(eff["conversation_cache_slots"]),
+            "conversation_cache_eviction": eff["conversation_cache_eviction"],
+            "conversation_cache_min_free_mib": _to_int_or_none(eff["conversation_cache_min_free_mib"]),
+            "vram_reserve_mib": BASALT_VRAM_RESERVE_MIB,
+            "ram_reserve_mib": BASALT_RAM_RESERVE_MIB,
+        },
+        "rag": {
+            "enabled": bool(rag_enabled),
+            "profile": "compact" if LLAMA_RAG_COMPACT else "full",
+            "ctx_size": LLAMA_CTX_SIZE,
+            "batch_size": LLAMA_BATCH_SIZE,
+            "ubatch_size": LLAMA_UBATCH_SIZE,
+            "parallel": LLAMA_PARALLEL,
+            "embed": {
+                "alias": LLAMA_EMBED_ALIAS,
+                "hf_repo": LLAMA_EMBED_HF_REPO,
+                "weight_file": embed_file,
+                "pooling": "last",
+            },
+            "rerank": {
+                "alias": LLAMA_RERANK_ALIAS,
+                "hf_repo": LLAMA_RERANK_HF_REPO,
+                "weight_file": rerank_file,
+                "pooling": "rank",
+            },
+        },
+        "comfyui": {
+            "enabled": bool(comfy_enabled),
+            "packs": COMFYUI_PACKS if comfy_enabled else "none",
+            "active_packs": active_packs,
+            "reserve_vram_gib": reserve_vram_gib,
+            "idle_unload_sec": idle_unload_sec,
+            "models_dir": str(comfy_dir / "models"),
+        },
+    }
+    dst = work_dir / "instance_meta.json"
+    tmp = work_dir / ".instance_meta.json.tmp"
+    tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.chmod(0o644)
+    os.replace(tmp, dst)
+    log(f"[boot_g4] wrote {dst} (non-secret instance metadata for /v1/models)")
+    return dst
+
+
 def write_gateway_runner(
     work_dir: Path,
     log_dir: Path,
@@ -2817,6 +2920,7 @@ def write_gateway_runner(
     rag_enabled: bool = LLAMA_RAG_ENABLED,
     comfy_enabled: bool = COMFYUI_ENABLED,
     comfy_key_path: Optional[Path] = None,
+    instance_meta_path: Optional[Path] = None,
 ) -> tuple[Path, bool]:
     basalt_port = basalt_listen_port(rag_enabled, comfy_enabled)
     cmd = [
@@ -2833,6 +2937,8 @@ def write_gateway_runner(
         "--api-key-file", str(key_path),
         "--allowed-hosts", ",".join(allowed_hosts),
     ]
+    if instance_meta_path is not None:
+        cmd += ["--instance-meta-file", str(instance_meta_path)]
     if not rag_enabled:
         cmd.append("--disable-rag")
     if comfy_enabled:
@@ -3411,11 +3517,13 @@ def wait_for_health(
     *,
     check_rag: bool = LLAMA_RAG_ENABLED,
     check_comfy: bool = COMFYUI_ENABLED,
+    check_gateway: Optional[bool] = None,
 ) -> None:
     deadline = time.time() + timeout_sec
     url = f"http://127.0.0.1:{PORT}/health"
     watch_sessions = [("basalt-server", "basalt_server.log")]
-    if check_rag or check_comfy:
+    watch_gw = gateway_enabled(check_rag, check_comfy) if check_gateway is None else bool(check_gateway)
+    if watch_gw:
         watch_sessions.append(("rag-gateway", "rag_gateway.log"))
     if check_rag:
         watch_sessions += [
@@ -3557,6 +3665,7 @@ def write_boot_ready(
         "kv_dtype": KV_DTYPE,
         "port": PORT,
         "basalt_port": basalt_listen_port(),
+        "gateway_enabled": gateway_enabled(),
         "rag_enabled": LLAMA_RAG_ENABLED,
         "rag_profile": "compact" if LLAMA_RAG_COMPACT else "full",
         "embed_alias": LLAMA_EMBED_ALIAS if LLAMA_RAG_ENABLED else "",
@@ -3674,6 +3783,14 @@ def run_dry_run() -> int:
                 work_dir, log_dir, work_dir / "ComfyUI", sys.executable
             )
             sidecar_runners.append(("run_comfyui.sh", comfy_runner))
+        instance_meta_path = write_instance_meta(
+            work_dir,
+            comfy_dir=work_dir / "ComfyUI",
+            embed_model_path=(work_dir / LLAMA_EMBED_MODEL) if LLAMA_RAG_ENABLED else None,
+            rerank_model_path=(work_dir / LLAMA_RERANK_MODEL) if LLAMA_RAG_ENABLED else None,
+            rag_enabled=LLAMA_RAG_ENABLED,
+            comfy_enabled=COMFYUI_ENABLED,
+        )
         if gateway_enabled():
             cfg_obj_tmp = json.loads(cfg_path.read_text(encoding="utf-8"))
             allowed_hosts_list = [str(x) for x in cfg_obj_tmp["server"]["allowed-host"]]
@@ -3685,6 +3802,7 @@ def run_dry_run() -> int:
                 key_path,
                 allowed_hosts_list,
                 comfy_key_path=comfy_key_path,
+                instance_meta_path=instance_meta_path,
             )
             sidecar_runners.append(("run_rag_gateway.sh", gw_runner))
         kh_path: Optional[Path] = None
@@ -3729,6 +3847,7 @@ def run_dry_run() -> int:
             "kv_dtype": KV_DTYPE,
             "port": PORT,
             "basalt_port": basalt_listen_port(),
+            "gateway_enabled": gateway_enabled(),
             "rag_enabled": LLAMA_RAG_ENABLED,
             "rag_profile": "compact" if LLAMA_RAG_COMPACT else "full",
             "embed_alias": LLAMA_EMBED_ALIAS if LLAMA_RAG_ENABLED else "",
@@ -3870,9 +3989,18 @@ def run_dry_run() -> int:
                 f"models/loras/{_cw.DEFAULT_WAN22_T2V_LORA_LOW}",
             ):
                 assert expected_rel in all_targets, f"workflow default missing from COMFYUI_PACK_SPECS: {expected_rel}"
+        meta_text = instance_meta_path.read_text(encoding="utf-8")
+        meta_obj = json.loads(meta_text)
+        assert "dry-run-placeholder-key" not in meta_text, "API key leaked into instance_meta.json"
+        assert meta_obj["basalt"]["alias"] == MODEL_ALIAS
+        assert meta_obj["basalt"]["weight_file"] == MODEL_NAME
+        expected_hf_repo = MODEL_HF_REPO if MODEL_SOURCE != "drive" else ""
+        assert meta_obj["basalt"]["hf_repo"] == expected_hf_repo
+        assert meta_obj["basalt"]["kv_dtype"] == KV_DTYPE
         if gateway_enabled():
             g_txt = runners_by_name["run_rag_gateway.sh"]
             assert f"--port {PORT}" in g_txt and f"127.0.0.1:{BASALT_INTERNAL_PORT}" in g_txt
+            assert f"--instance-meta-file {instance_meta_path}" in g_txt
             if LLAMA_RAG_ENABLED:
                 assert f"--embed-alias {LLAMA_EMBED_ALIAS}" in g_txt
                 assert f"--rerank-alias {LLAMA_RERANK_ALIAS}" in g_txt
@@ -3980,7 +4108,7 @@ def main() -> int:
                         "attach-ssh: running basalt_config.json allowed-host lacks 127.0.0.1/localhost; "
                         "run ctl_g4.sh restart-basalt first"
                     )
-            wait_for_health(use_tmux=False, timeout_sec=6, check_rag=False, check_comfy=False)
+            wait_for_health(use_tmux=False, timeout_sec=6, check_rag=False, check_comfy=False, check_gateway=False)
             wait_for_tunnel_ready("cf")
             runner, changed = write_ssh_tunnel_runner(WORK, LOG_DIR, ensure_ssh_client(), find_ssh_key(),
                                                       find_ssh_known_hosts(), ssh_cfg)
@@ -4093,6 +4221,18 @@ def main() -> int:
                 "rerank": write_llama_runner(WORK, LOG_DIR, llama_pkg_bin, "rerank", rerank_cmd),
             }
 
+        embed_staged_path = rag_model_pair[0] if rag_model_pair is not None else None
+        rerank_staged_path = rag_model_pair[1] if rag_model_pair is not None else None
+        comfy_effective_dir = comfy_install_pair[0] if comfy_install_pair is not None else COMFYUI_DIR
+        instance_meta_path = write_instance_meta(
+            WORK,
+            comfy_dir=comfy_effective_dir,
+            embed_model_path=embed_staged_path,
+            rerank_model_path=rerank_staged_path,
+            rag_enabled=LLAMA_RAG_ENABLED,
+            comfy_enabled=COMFYUI_ENABLED,
+        )
+
         gateway_runner_pair: Optional[tuple[Path, bool]] = None
         if gateway_enabled():
             gw_script = DEPLOY_DIR / "rag_gateway.py"
@@ -4111,6 +4251,7 @@ def main() -> int:
                 key_path,
                 allowed_hosts_list,
                 comfy_key_path=comfy_key_path,
+                instance_meta_path=instance_meta_path,
             )
 
         runners: dict[str, tuple[Path, bool]] = {}
