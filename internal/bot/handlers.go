@@ -1677,7 +1677,8 @@ func (b *Bot) launchStreamTaskWithEnv(
 			if scriptRel == "start_g4.sh" && taskErr == nil {
 				txt += "\n入口 <code>" + tgapi.Escape(b.cfg.EffectiveDeployment().PublicURL) + "</code>"
 			}
-			keptG4 := scriptRel == "start_g4.sh" && taskErr != nil && !errors.Is(taskErr, context.Canceled) && strings.Contains(rawAll, "KEEPING verified G4 session")
+			keptG4 := scriptRel == "start_g4.sh" && taskErr != nil && !errors.Is(taskErr, context.Canceled) &&
+				(strings.Contains(rawAll, "KEEPING G4 session") || strings.Contains(rawAll, "KEEPING verified G4 session"))
 			if keptG4 {
 				txt += "\n" + tgapi.QuoteBlock(
 					"⚠️ <b>已保留刚抢到的 G4 会话（正在计费）</b>\n" +

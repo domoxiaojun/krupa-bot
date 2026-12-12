@@ -103,7 +103,7 @@ SIBLING_KEY="${SIBLING_KEY:-}"
 CLEANED=0
 OWNS_NEW_SESSION=0
 HANDOFF_OK=0
-BOOT_PHASE_REACHED=0
+G4_ALLOCATED=0
 HARDWARE_FUSE_FAILED=0
 USER_CANCELED=0
 START_LOCK_OWNED=0
@@ -343,8 +343,8 @@ cleanup() {
     log "cleanup: $ACCOUNT/$SESSION is protected (logs/protect_session_${ACCOUNT}_${SESSION}) — NOT stopping it (exit=$ec)"
     return 0
   fi
-  if [[ "${COLAB_KEEP_G4_ON_BOOT_FAIL:-0}" == "1" && "$BOOT_PHASE_REACHED" -eq 1 && "$HARDWARE_FUSE_FAILED" -eq 0 && "$USER_CANCELED" -eq 0 ]]; then
-    log "KEEPING verified G4 session $ACCOUNT/$SESSION alive after boot failure (exit=$ec) so retry reuses staged weights; stop manually if unneeded"
+  if [[ "${COLAB_KEEP_G4_ON_BOOT_FAIL:-1}" == "1" && "$G4_ALLOCATED" -eq 1 && "$HARDWARE_FUSE_FAILED" -eq 0 && "$USER_CANCELED" -eq 0 ]]; then
+    log "KEEPING G4 session $ACCOUNT/$SESSION alive after deploy failure (exit=$ec) — retry reuses this G4 & staged files; stop manually if unneeded"
     return 0
   fi
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
@@ -507,6 +507,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       fi
     fi
     if [[ $NEW_RC -eq 0 ]]; then
+      G4_ALLOCATED=1
       log "G4 allocated on attempt $attempt"
       break
     fi
@@ -903,9 +904,6 @@ if rp.is_file():
 PY
   tail -n 45 "$LOG_DIR/boot_tail.txt" || true
 
-  if grep -Eq "^\[boot_g4\] GPU: name=.*compute_cap='12\." "$LOG_DIR/boot_tail.txt"; then
-    BOOT_PHASE_REACHED=1
-  fi
   if grep -Eq '^\[boot_g4\] HARDWARE FUSE' "$LOG_DIR/boot_tail.txt"; then
     HARDWARE_FUSE_FAILED=1
   fi

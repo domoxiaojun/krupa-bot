@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -221,13 +222,19 @@ func (s *Scheduler) tickKeepalive(ctx context.Context, now time.Time) {
 				if taskErr == nil {
 					s.notifyDetached(s.formatTaskLogAlert("🟢 <b>20h 回收自动重建完成，服务已恢复上线</b>", lines, nil), nil)
 				} else {
+					kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
+					header := fmt.Sprintf("🔴 <b>20h 自动重抢失败</b>: <code>%s</code>", tgapi.Escape(taskErr.Error()))
 					kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
 						{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
 					}}}
-					s.notifyDetached(s.formatTaskLogAlert(
-						fmt.Sprintf("🔴 <b>20h 自动重抢失败</b>: <code>%s</code>", tgapi.Escape(taskErr.Error())),
-						lines, taskErr,
-					), kb)
+					if kept {
+						header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
+						kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+							{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
+							{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+						}}}
+					}
+					s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
 				}
 			}); err == nil {
 				if s.notify != nil {
@@ -341,13 +348,19 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 		if taskErr == nil {
 			s.notifyDetached(s.formatTaskLogAlert("🌅 <b>定时值班抢卡部署成功</b>", lines, nil), nil)
 		} else {
+			kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
+			header := fmt.Sprintf("🔴 <b>定时值班抢卡失败</b>: <code>%s</code>", tgapi.Escape(taskErr.Error()))
 			kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
 				{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
 			}}}
-			s.notifyDetached(s.formatTaskLogAlert(
-				fmt.Sprintf("🔴 <b>定时值班抢卡失败</b>: <code>%s</code>", tgapi.Escape(taskErr.Error())),
-				lines, taskErr,
-			), kb)
+			if kept {
+				header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
+				kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+					{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
+					{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+				}}}
+			}
+			s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
 		}
 	})
 	if err == nil && s.notify != nil {
