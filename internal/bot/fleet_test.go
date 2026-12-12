@@ -117,14 +117,14 @@ func TestFleetCreationSelectionIsolationAndRestore(t *testing.T) {
 	mu.Lock()
 	searchText := last.Text
 	mu.Unlock()
-	if !strings.Contains(searchText, "账号档案") || !strings.Contains(searchText, "acc1") || !strings.Contains(searchText, "alpha") {
+	if !strings.Contains(searchText, "账号池") || !strings.Contains(searchText, "acc1") || !strings.Contains(searchText, "alpha") {
 		t.Fatal("note search did not open the matching account and binding", searchText)
 	}
 	root.handleUpdate(ctx, tgapi.Update{CallbackQuery: &tgapi.CallbackQuery{ID: "cb-acc", From: tgapi.User{ID: 10}, Message: &tgapi.Message{Chat: tgapi.Chat{ID: 10}}, Data: "fleet:accounts"}})
 	mu.Lock()
 	accPoolCard := last
 	mu.Unlock()
-	if !strings.Contains(accPoolCard.Text, "全局 Colab 账号池") || !strings.Contains(accPoolCard.Text, "主力美区") {
+	if !strings.Contains(accPoolCard.Text, "全局账号池") || !strings.Contains(accPoolCard.Text, "主力美区") {
 		t.Fatalf("expected global accounts pool with note, got %q", accPoolCard.Text)
 	}
 	root.handleUpdate(ctx, tgapi.Update{CallbackQuery: &tgapi.CallbackQuery{ID: "cb-add", From: tgapi.User{ID: 10}, Message: &tgapi.Message{Chat: tgapi.Chat{ID: 10}}, Data: "fleet:add"}})
@@ -264,7 +264,7 @@ func TestFleetShortcutDuringPendingLoginAndInstanceRemove(t *testing.T) {
 	mu.Lock()
 	gotText := lastMsg.Text
 	mu.Unlock()
-	if !strings.Contains(gotText, "全局 Colab 账号池") {
+	if !strings.Contains(gotText, "全局账号池") {
 		t.Fatalf("expected menuAccounts to render global accounts card during pendingLogin, got %q", gotText)
 	}
 	root.loginMu.Lock()

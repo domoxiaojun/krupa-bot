@@ -149,12 +149,12 @@ func TestParseUsageOutputAndCardRendering(t *testing.T) {
 	if len(homeKB.InlineKeyboard) != 4 || !strings.Contains(homeTxt, "<blockquote") {
 		t.Fatalf("expected 4 categorized rows and structured quote blocks in RenderHomeCard:\n%s", homeTxt)
 	}
-	for _, want := range []string{"接口在线", "服务与模型", "绑定账号与资源", "保活与调度", "qwen4", "acc1", "alice@gmail.com", "主力卡", "2480.0 CCU", "~198h"} {
+	for _, want := range []string{"接口在线", "服务与当前方案", "绑定账号与资源", "保活与调度", "qwen4", "acc1", "alice@gmail.com", "主力卡", "2480.0 CCU", "~198h"} {
 		if !strings.Contains(homeTxt, want) {
 			t.Fatalf("missing %q in RenderHomeCard:\n%s", want, homeTxt)
 		}
 	}
-	if homeKB.InlineKeyboard[0][0].CallbackData != "act:smoke" || homeKB.InlineKeyboard[3][0].CallbackData != "fleet:list" || homeKB.InlineKeyboard[3][1].CallbackData != "fleet:accounts" {
+	if homeKB.InlineKeyboard[0][0].CallbackData != "act:restart_basalt" || homeKB.InlineKeyboard[1][0].CallbackData != "tab:models" || homeKB.InlineKeyboard[3][0].CallbackData != "tab:accounts" || homeKB.InlineKeyboard[3][1].CallbackData != "fleet:list" {
 		t.Fatalf("unexpected RenderHomeCard button layout: %+v", homeKB.InlineKeyboard)
 	}
 	manageTxt, manageKB := renderManageCard(snap, "qwen4", snapData)
@@ -975,8 +975,27 @@ func TestModelsCardKVDtypeButtonsAndLength(t *testing.T) {
 	if !strings.Contains(body, "fp16 KV") {
 		t.Fatalf("expected fp16 KV in RenderModelsCard, got %s", body)
 	}
-	var gotInt8, gotFP16, gotRestart bool
+	var gotLLMSub, gotRestart bool
 	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			switch btn.CallbackData {
+			case "tab:models:llm":
+				gotLLMSub = true
+			case "act:restart_basalt":
+				gotRestart = true
+			}
+		}
+	}
+	if !gotLLMSub || !gotRestart {
+		t.Fatalf("missing expected L3 LLM sub-page/restart buttons: llm=%v restart=%v", gotLLMSub, gotRestart)
+	}
+
+	llmBody, llmKB := RenderModelsLLMCard(snap, st)
+	if tgapi.UTF16Len(llmBody) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("RenderModelsLLMCard exceeds 4096 UTF-16 units: %d", tgapi.UTF16Len(llmBody))
+	}
+	var gotInt8, gotFP16, gotLLMRestart bool
+	for _, row := range llmKB.InlineKeyboard {
 		for _, btn := range row {
 			switch btn.CallbackData {
 			case "kv:set:int8":
@@ -990,12 +1009,12 @@ func TestModelsCardKVDtypeButtonsAndLength(t *testing.T) {
 					t.Fatalf("expected fp16 active checked button, got %+v", btn)
 				}
 			case "act:restart_basalt":
-				gotRestart = true
+				gotLLMRestart = true
 			}
 		}
 	}
-	if !gotInt8 || !gotFP16 || !gotRestart {
-		t.Fatalf("missing expected KV/restart buttons: int8=%v fp16=%v restart=%v", gotInt8, gotFP16, gotRestart)
+	if !gotInt8 || !gotFP16 || !gotLLMRestart {
+		t.Fatalf("missing expected KV/restart buttons in RenderModelsLLMCard: int8=%v fp16=%v restart=%v", gotInt8, gotFP16, gotLLMRestart)
 	}
 
 	homeTxt, _ := RenderHomeCard(snap, st)
@@ -1078,8 +1097,24 @@ func TestModelsCardRAGButtonsHomeAndLogs(t *testing.T) {
 	if !strings.Contains(body, "🟢 开启 (qwen3-embed + qwen3-rerank)") {
 		t.Fatalf("expected active RAG status in RenderModelsCard, got %s", body)
 	}
-	var gotOn, gotOff bool
+	var gotRAGSub bool
 	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if btn.CallbackData == "tab:models:rag" {
+				gotRAGSub = true
+			}
+		}
+	}
+	if !gotRAGSub {
+		t.Fatalf("missing tab:models:rag button in RenderModelsCard")
+	}
+
+	ragBody, ragKB := RenderModelsRAGCard(snap, st)
+	if tgapi.UTF16Len(ragBody) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("RenderModelsRAGCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(ragBody))
+	}
+	var gotOn, gotOff bool
+	for _, row := range ragKB.InlineKeyboard {
 		for _, btn := range row {
 			switch btn.CallbackData {
 			case "rag:set:1":
@@ -1096,7 +1131,7 @@ func TestModelsCardRAGButtonsHomeAndLogs(t *testing.T) {
 		}
 	}
 	if !gotOn || !gotOff {
-		t.Fatalf("missing RAG toggle buttons in RenderModelsCard: on=%v off=%v", gotOn, gotOff)
+		t.Fatalf("missing RAG toggle buttons in RenderModelsRAGCard: on=%v off=%v", gotOn, gotOff)
 	}
 
 	homeBody, _ := RenderHomeCard(snap, st)
@@ -1171,29 +1206,61 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 	if !strings.Contains(body, "🟢 开启 (all · 同域复用 / &amp; /ws)") {
 		t.Fatalf("expected active ComfyUI line in RenderModelsCard, got %s", body)
 	}
-	wantCBs := map[string]bool{
-		"combo:plan_a":                  false,
-		"combo:pure_mxfp8":              false,
-		"model:set:unbound-nvfp4-q8ple": false,
-		"kv:set:nvfp4":                  false,
-		"comfy:set:off":                 false,
-		"comfy:set:all":                 false,
-		"comfy:set:krea2":               false,
-		"comfy:set:ltx25":               false,
+	if !strings.Contains(body, "自定义组合") {
+		t.Fatalf("expected unbound-nvfp4-q8ple + int8 to show 自定义组合 rather than false Plan A match, got %s", body)
+	}
+	wantL3CBs := map[string]bool{
+		"combo:plan_b_adult": false,
+		"combo:plan_a":       false,
+		"combo:pure_mxfp8":   false,
+		"tab:models:llm":     false,
+		"tab:models:comfy":   false,
+		"tab:models:rag":     false,
 	}
 	for _, row := range kb.InlineKeyboard {
 		for _, btn := range row {
 			if len(btn.CallbackData) > 64 {
 				t.Fatalf("callback_data exceeds 64 bytes: %q (%d)", btn.CallbackData, len(btn.CallbackData))
 			}
-			if _, ok := wantCBs[btn.CallbackData]; ok {
-				wantCBs[btn.CallbackData] = true
+			if _, ok := wantL3CBs[btn.CallbackData]; ok {
+				wantL3CBs[btn.CallbackData] = true
 			}
 		}
 	}
-	for cb, found := range wantCBs {
+	for cb, found := range wantL3CBs {
 		if !found {
 			t.Fatalf("missing button %q in RenderModelsCard", cb)
+		}
+	}
+
+	// Verify L4 LLM and ComfyUI sub-pages expose the granular controls cleanly.
+	_, llmKB := RenderModelsLLMCard(snap, st)
+	_, comfyKB := RenderModelsComfyCard(snap, st)
+	wantL4CBs := map[string]bool{
+		"model:set:unbound-nvfp4-q8ple": false,
+		"kv:set:nvfp4":                  false,
+		"comfy:set:off":                 false,
+		"comfy:set:all":                 false,
+		"comfy:set:krea2":               false,
+		"comfy:set:ltx25":               false,
+		"comfy:set:adult":               false,
+		"tab:models":                    false,
+	}
+	for _, subKB := range []*tgapi.InlineKeyboardMarkup{llmKB, comfyKB} {
+		for _, row := range subKB.InlineKeyboard {
+			for _, btn := range row {
+				if len(btn.CallbackData) > 64 {
+					t.Fatalf("L4 callback_data exceeds 64 bytes: %q (%d)", btn.CallbackData, len(btn.CallbackData))
+				}
+				if _, ok := wantL4CBs[btn.CallbackData]; ok {
+					wantL4CBs[btn.CallbackData] = true
+				}
+			}
+		}
+	}
+	for cb, found := range wantL4CBs {
+		if !found {
+			t.Fatalf("missing button %q across L4 model sub-pages", cb)
 		}
 	}
 

@@ -158,7 +158,7 @@ func RenderHFStatusCard(cfg *config.Config, live *colab.HFVerifyResult) (string,
 	meta := config.ReadHFMeta(cfg.RootDir())
 
 	var b strings.Builder
-	b.WriteString("<b>🤗 HuggingFace 授权管理</b>\n\n")
+	b.WriteString("<b>🗂 控制台 › 🤗 HuggingFace 授权管理</b>\n\n")
 
 	if tok == "" {
 		info := strings.Join([]string{
@@ -174,8 +174,9 @@ func RenderHFStatusCard(cfg *config.Config, live *colab.HFVerifyResult) (string,
 				{Text: "🎬 申请 LTX-2.5 权限", URL: hfLTX25RepoURL},
 			},
 			{
-				{Text: "🎛 模型设置", CallbackData: "tab:models"},
+				{Text: "🎛 模型方案", CallbackData: "tab:models"},
 				{Text: "💳 账号池", CallbackData: "fleet:accounts"},
+				{Text: "🗂 控制台", CallbackData: "fleet:list"},
 			},
 		}}
 		return b.String(), kb
@@ -229,8 +230,9 @@ func RenderHFStatusCard(cfg *config.Config, live *colab.HFVerifyResult) (string,
 		})
 	}
 	rows = append(rows, []tgapi.InlineKeyboardButton{
-		{Text: "🎛 模型设置", CallbackData: "tab:models"},
+		{Text: "🎛 模型方案", CallbackData: "tab:models"},
 		{Text: "💳 账号池", CallbackData: "fleet:accounts"},
+		{Text: "🗂 控制台", CallbackData: "fleet:list"},
 	})
 	return b.String(), &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows}
 }

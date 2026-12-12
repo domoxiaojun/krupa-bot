@@ -917,7 +917,22 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	case data == "tab:models":
 		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsCard(snap, b.state.Snapshot())
-		editCard("已加载模型预设", body, kb)
+		editCard("已加载模型与方案", body, kb)
+
+	case data == "tab:models:llm":
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsLLMCard(snap, b.state.Snapshot())
+		editCard("已加载对话模型与 KV", body, kb)
+
+	case data == "tab:models:comfy":
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsComfyCard(snap, b.state.Snapshot())
+		editCard("已加载生图与视频包", body, kb)
+
+	case data == "tab:models:rag":
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsRAGCard(snap, b.state.Snapshot())
+		editCard("已加载 RAG 检索组件", body, kb)
 
 	case strings.HasPrefix(data, "tab:logs:"):
 		ackEarly("正在读取日志...")
@@ -1036,7 +1051,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			return
 		}
 		snap := b.mgr.QuickSnapshot()
-		body, kb := RenderModelsCard(snap, b.state.Snapshot())
+		body, kb := RenderModelsLLMCard(snap, b.state.Snapshot())
 		msg := "已切换预设，热重启 Basalt 后生效"
 		if autoDisabledComfy {
 			msg = "MXFP8 需独享显存，已自动关闭 ComfyUI，热重启后生效"
@@ -1056,7 +1071,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			return
 		}
 		snap := b.mgr.QuickSnapshot()
-		body, kb := RenderModelsCard(snap, b.state.Snapshot())
+		body, kb := RenderModelsLLMCard(snap, b.state.Snapshot())
 		editCard("已切换 KV 精度为 "+kv+"，热重启 Basalt 后生效", body, kb)
 
 	case strings.HasPrefix(data, "rag:set:"):
@@ -1072,7 +1087,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			return
 		}
 		snap := b.mgr.QuickSnapshot()
-		body, kb := RenderModelsCard(snap, b.state.Snapshot())
+		body, kb := RenderModelsRAGCard(snap, b.state.Snapshot())
 		label := "开启"
 		if rag == "0" {
 			label = "关闭"
@@ -1117,7 +1132,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			}
 		}
 		snap := b.mgr.QuickSnapshot()
-		body, kb := RenderModelsCard(snap, b.state.Snapshot())
+		body, kb := RenderModelsComfyCard(snap, b.state.Snapshot())
 		editCard(toast, body, kb)
 
 	case strings.HasPrefix(data, "duty:"), strings.HasPrefix(data, "setting:"):

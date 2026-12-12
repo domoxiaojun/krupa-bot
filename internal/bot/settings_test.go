@@ -35,7 +35,7 @@ func TestSettingsCardsPersistPerInstance(t *testing.T) {
 	}
 	const scope = "i:beta:"
 	cards.click(10, 7, scope+"tab:settings")
-	cards.click(10, 7, cards.button("值班与保活"))
+	cards.click(10, 7, cards.buttonContaining("保活重抢"))
 	cards.click(10, 7, cards.button("编辑启停时间"))
 	cards.click(10, 7, cards.button("启动小时"))
 	cards.click(10, 7, cards.button("09"))
@@ -366,8 +366,8 @@ func TestRAGSwitchPersistsPerInstance(t *testing.T) {
 	if mainRAG := f.get("main").state.Snapshot().RAGEnabled; mainRAG != "" {
 		t.Fatalf("expected main RAGEnabled untouched, got %q", mainRAG)
 	}
-	if !strings.Contains(cards.lastText(), "RAG 关") {
-		t.Fatalf("expected models card text to reflect RAG 关 immediately, got %q", cards.lastText())
+	if !strings.Contains(cards.lastText(), "⚪ 关闭") {
+		t.Fatalf("expected RAG sub-page text to reflect 关闭 immediately, got %q", cards.lastText())
 	}
 	if cb := cards.buttonContaining("RAG: 关闭"); cb != scope+"rag:set:0" {
 		t.Fatalf("unexpected RAG off button callback: %q", cb)
@@ -502,5 +502,228 @@ func TestRenderFleetCardShowsScheduleRegrabAndTaskControls(t *testing.T) {
 	}
 	if !hasTaskLog || !hasCancel {
 		t.Fatalf("expected fleet card running-task buttons (taskLog=%v cancel=%v)", hasTaskLog, hasCancel)
+	}
+}
+
+func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
+	now := time.Now()
+
+	// 1. Exact combo detection: Unbound NVFP4 + ComfyUI(all) must NOT falsely match Plan A.
+	snapUnbound := colab.Snapshot{ModelName: "nokeepai_Qwen4-35B-A3B-Unbound-NVFP4-Q8PLE.basalt", KVDtype: "nvfp4", RAGEnabled: true, ComfyUIEnabled: true, ComfyUIPacks: "all"}
+	stUnbound := config.BotStateData{ModelPreset: "unbound-nvfp4-q8ple", KVDtype: "nvfp4", RAGEnabled: "1", ComfyUIEnabled: "1", ComfyUIPacks: "all"}
+	if id, label := detectActiveCombo(snapUnbound, stUnbound); id != "" || !strings.Contains(label, "自定义") {
+		t.Fatalf("expected unbound NVFP4 combo to be custom, got (%q, %q)", id, label)
+	}
+
+	// Exact Plan B match.
+	stPlanB := config.BotStateData{ModelPreset: "official-nvfp4", KVDtype: "nvfp4", RAGEnabled: "0", ComfyUIEnabled: "1", ComfyUIPacks: "adult"}
+	if id, _ := detectActiveCombo(colab.Snapshot{}, stPlanB); id != "plan_b_adult" {
+		t.Fatalf("expected plan_b_adult exact match, got %q", id)
+	}
+	// Exact Plan A match.
+	stPlanA := config.BotStateData{ModelPreset: "official-nvfp4", KVDtype: "nvfp4", RAGEnabled: "1", ComfyUIEnabled: "1", ComfyUIPacks: "all"}
+	if id, _ := detectActiveCombo(colab.Snapshot{}, stPlanA); id != "plan_a" {
+		t.Fatalf("expected plan_a exact match, got %q", id)
+	}
+	// Exact Pure MXFP8 match.
+	stPure := config.BotStateData{ModelPreset: "official-mxfp8", KVDtype: "int8", RAGEnabled: "1", ComfyUIEnabled: "0"}
+	if id, _ := detectActiveCombo(colab.Snapshot{}, stPure); id != "pure_mxfp8" {
+		t.Fatalf("expected pure_mxfp8 exact match, got %q", id)
+	}
+
+	// Empty st with live snap must resolve from snap without misclassifying.
+	livePlanBSnap := colab.Snapshot{
+		Preset:         config.BuiltinModelPresets[1], // official-nvfp4
+		KVDtype:        "nvfp4",
+		RAG:            &colab.RAGHealthInfo{Enabled: false},
+		ComfyUIEnabled: true,
+		ComfyUIPacks:   "adult",
+	}
+	if id, _ := detectActiveCombo(livePlanBSnap, config.BotStateData{}); id != "plan_b_adult" {
+		t.Fatalf("expected live snap with empty st to resolve plan_b_adult, got %q", id)
+	}
+	// Stale ComfyUIPacks="adult" must NOT block pure_mxfp8 match when ComfyUI is disabled.
+	stPureStalePack := config.BotStateData{ModelPreset: "official-mxfp8", KVDtype: "int8", RAGEnabled: "1", ComfyUIEnabled: "0", ComfyUIPacks: "adult"}
+	if id, _ := detectActiveCombo(livePlanBSnap, stPureStalePack); id != "pure_mxfp8" {
+		t.Fatalf("expected pure_mxfp8 match despite stale ComfyUIPacks when ComfyUI=0, got %q", id)
+	}
+	// Staged st override over running snap immediately flips to custom combo.
+	stOverride := config.BotStateData{ModelPreset: "unbound-nvfp4-q8ple", KVDtype: "nvfp4", RAGEnabled: "0", ComfyUIEnabled: "1", ComfyUIPacks: "adult"}
+	if id, label := detectActiveCombo(livePlanBSnap, stOverride); id != "" || !strings.Contains(label, "自定义") {
+		t.Fatalf("expected staged override over running snap to show custom combo, got (%q, %q)", id, label)
+	}
+
+	// 2. Worst-case full-page L1 RenderFleetCard (4 busy instances, long emails/URLs) stays <= 4096 UTF-16 & <= 64B scoped callbacks.
+	var items []FleetInstanceSummary
+	var pool []colab.AccountUsage
+	for i := 1; i <= accountsPerPage; i++ {
+		name := fmt.Sprintf("prod-gpu-%d", i)
+		acc := fmt.Sprintf("acc%d", i)
+		au := colab.AccountUsage{
+			Account:    acc,
+			Email:      fmt.Sprintf("long.operator.account.%d@example-corp.org", i),
+			Note:       "主力高配",
+			AuthState:  "ok",
+			HasBalance: true,
+			Balance:    1980.5,
+			HasRate:    true,
+			RatePerHr:  12.3,
+			ActiveG4:   true,
+		}
+		pool = append(pool, au)
+		items = append(items, FleetInstanceSummary{
+			Name: name,
+			State: config.BotStateData{
+				ActiveAccount:     acc,
+				SessionName:       "g4_" + name,
+				ModelPreset:       "official-nvfp4",
+				KVDtype:           "nvfp4",
+				RAGEnabled:        "0",
+				ComfyUIEnabled:    "1",
+				ComfyUIPacks:      "adult",
+				ScheduleEnabled:   true,
+				ScheduleStartHHMM: "08:50",
+				ScheduleStopHHMM:  "02:00",
+				AutoRegrab:        true,
+			},
+			Snap: colab.Snapshot{
+				PublicURL: fmt.Sprintf("https://long-subdomain-instance-%d.example-gateway.org", i),
+				HealthOK:  true,
+				ModelsOK:  true,
+				Accounts:  []colab.AccountUsage{au},
+				Hardware: &colab.HardwareTelemetry{
+					OK:   true,
+					GPU:  &colab.GPUInfo{Name: "NVIDIA RTX PRO 6000 Blackwell", MemUsedMiB: 45000, MemTotalMiB: 97887, TempC: 42, UtilGPUPct: 20, PowerW: 110, PowerLimitW: 600},
+					Host: &colab.HostMetrics{MemUsedBytes: 40 << 30, MemTotalBytes: 177 << 30, DiskUsedBytes: 130 << 30, DiskTotalBytes: 180 << 30, DiskUsedPct: 72},
+				},
+			},
+		})
+	}
+	fleetBody, fleetKB := RenderFleetCard(items, pool, 0, "webhook", now)
+	if tgapi.UTF16Len(fleetBody) > tgapi.MaxMessageUTF16 {
+		t.Fatalf("4-instance worst-case RenderFleetCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(fleetBody))
+	}
+	for _, row := range fleetKB.InlineKeyboard {
+		for _, btn := range row {
+			if len(btn.CallbackData) > 64 {
+				t.Fatalf("fleet callback_data > 64B: %q", btn.CallbackData)
+			}
+		}
+	}
+
+	// 3. All L2-L4 + global cards: row budgets, breadcrumbs, UTF-16 limits & scoped 64B callback lengths.
+	snapFull := colab.Snapshot{
+		CollectedAt: now,
+		PublicURL:   "https://gpu.example.com",
+		ModelHFRepo: "jesdga/Qwen4-35B-A3B-Basalt",
+		ModelName:   "Qwen4-35B-A3B-NVFP4.basalt",
+		ModelAlias:  "qwen4",
+		HealthOK:    true,
+		ModelsOK:    true,
+		Accounts:    pool[:1],
+		Hardware:    items[0].Snap.Hardware,
+	}
+	type cardCheck struct {
+		name    string
+		body    string
+		kb      *tgapi.InlineKeyboardMarkup
+		maxRows int
+	}
+	makeCheck := func(name, body string, kb *tgapi.InlineKeyboardMarkup, maxRows int) cardCheck {
+		return cardCheck{name: name, body: body, kb: kb, maxRows: maxRows}
+	}
+	bHome, kHome := RenderHomeCard(snapFull, stPlanB)
+	bModels, kModels := RenderModelsCard(snapFull, stPlanB)
+	bLLM, kLLM := RenderModelsLLMCard(snapFull, stPlanB)
+	bComfy, kComfy := RenderModelsComfyCard(snapFull, stPlanB)
+	bRAG, kRAG := RenderModelsRAGCard(snapFull, stPlanB)
+	bSched, kSched := RenderScheduleCard(snapFull, stPlanB, "Asia/Shanghai")
+	bManage, kManage := renderManageCard(snapFull, "qwen4", stPlanB)
+	bHW, kHW := RenderHardwareCard(snapFull, stPlanB)
+	bAccts, kAccts := RenderAccountsCard(snapFull, stPlanB)
+	bLogs, kLogs := RenderLogsCard("task", 50, "running grab")
+	bBench, kBench := RenderBenchCard(snapFull)
+	bPool, kPool := RenderGlobalAccountsCard([]GlobalAccountEntry{{Usage: pool[0], BoundInstance: "main", SessionName: "g4_main"}}, 0, now)
+	bAccDet, kAccDet := RenderAccountDetailCard(GlobalAccountEntry{Usage: pool[0], BoundInstance: "main", SessionName: "g4_main"}, now)
+	bHF, kHF := RenderHFStatusCard(&config.Config{WorkDir: t.TempDir()}, nil)
+	checks := []cardCheck{
+		makeCheck("L2-Home", bHome, kHome, 5),
+		makeCheck("L3-Models", bModels, kModels, 6),
+		makeCheck("L4-LLM", bLLM, kLLM, 7),
+		makeCheck("L4-Comfy", bComfy, kComfy, 6),
+		makeCheck("L4-RAG", bRAG, kRAG, 4),
+		makeCheck("L3-Schedule", bSched, kSched, 7),
+		makeCheck("L3-Manage", bManage, kManage, 5),
+		makeCheck("L3-HW", bHW, kHW, 4),
+		makeCheck("L3-Accounts", bAccts, kAccts, 5),
+		makeCheck("L3-Logs", bLogs, kLogs, 5),
+		makeCheck("L3-Bench", bBench, kBench, 4),
+		makeCheck("L1-Pool", bPool, kPool, 8),
+		makeCheck("L2-AccDetail", bAccDet, kAccDet, 5),
+		makeCheck("L1-HF", bHF, kHF, 5),
+	}
+	for _, tc := range checks {
+		if tgapi.UTF16Len(tc.body) > tgapi.MaxMessageUTF16 {
+			t.Fatalf("%s exceeds 4096 UTF-16: %d", tc.name, tgapi.UTF16Len(tc.body))
+		}
+		if !strings.Contains(tc.body, "控制台 ›") {
+			t.Fatalf("%s missing unified breadcrumb: %s", tc.name, tc.body)
+		}
+		if len(tc.kb.InlineKeyboard) > tc.maxRows {
+			t.Fatalf("%s has %d rows (max %d)", tc.name, len(tc.kb.InlineKeyboard), tc.maxRows)
+		}
+		for _, row := range tc.kb.InlineKeyboard {
+			for _, btn := range row {
+				if btn.CallbackData == "" {
+					continue
+				}
+				scoped := btn.CallbackData
+				if !strings.HasPrefix(scoped, "fleet:") {
+					scoped = "i:prod-gpu-1:" + scoped
+				}
+				if len(scoped) > 64 {
+					t.Fatalf("%s scoped callback > 64B: %q (%d)", tc.name, scoped, len(scoped))
+				}
+			}
+		}
+	}
+
+	// 4. Interactive L3 -> L4 navigation & stay-on-subpage after clicking every L4 action.
+	dir := t.TempDir()
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+	_, cards := settingsFixture(t, dir)
+	const scope = "i:main:"
+	cards.click(10, 7, scope+"tab:models")
+	cards.click(10, 7, cards.buttonContaining("模型/KV"))
+	if !strings.Contains(cards.lastText(), "对话模型与 KV") {
+		t.Fatalf("expected L4 LLM page, got %q", cards.lastText())
+	}
+	cards.click(10, 7, scope+"model:set:official-nvfp4")
+	if !strings.Contains(cards.lastText(), "对话模型与 KV") {
+		t.Fatalf("expected model:set to stay on L4 LLM page, got %q", cards.lastText())
+	}
+	cards.click(10, 7, scope+"kv:set:nvfp4")
+	if !strings.Contains(cards.lastText(), "对话模型与 KV") || cards.buttonContaining("KV: nvfp4") != scope+"kv:set:nvfp4" {
+		t.Fatalf("expected kv:set to stay on L4 LLM page, got %q", cards.lastText())
+	}
+	cards.click(10, 7, cards.buttonContaining("模型方案"))
+	cards.click(10, 7, cards.buttonContaining("生图视频"))
+	if !strings.Contains(cards.lastText(), "生图与视频包") {
+		t.Fatalf("expected L4 ComfyUI page, got %q", cards.lastText())
+	}
+	cards.click(10, 7, scope+"comfy:set:adult")
+	if !strings.Contains(cards.lastText(), "生图与视频包") {
+		t.Fatalf("expected comfy:set to stay on L4 ComfyUI page, got %q", cards.lastText())
+	}
+	cards.click(10, 7, cards.buttonContaining("模型方案"))
+	cards.click(10, 7, cards.buttonContaining("RAG检索"))
+	if !strings.Contains(cards.lastText(), "RAG 检索组件") {
+		t.Fatalf("expected L4 RAG page, got %q", cards.lastText())
+	}
+	cards.click(10, 7, scope+"rag:set:0")
+	if !strings.Contains(cards.lastText(), "RAG 检索组件") {
+		t.Fatalf("expected rag:set to stay on L4 RAG page, got %q", cards.lastText())
 	}
 }

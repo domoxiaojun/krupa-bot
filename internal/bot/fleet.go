@@ -780,7 +780,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 					return f.card(bgCtx, page, true)
 				}
 			}
-		case data == "tab:models":
+		case data == "tab:models" || strings.HasPrefix(data, "tab:models:") || data == "tab:home":
 			target := f.selected(cq.From.ID)
 			if target == nil {
 				target = f.get("main")

@@ -174,7 +174,7 @@ func unpackDuty(raw string) (dutyHours, bool) {
 // Both times travel together so one save can also swap the start and stop times.
 func renderDutyEditor(original, draft dutyHours, view, tz string) (string, *tgapi.InlineKeyboardMarkup) {
 	callback := func(action string) string { return "duty:" + original.packed() + ":" + draft.packed() + ":" + action }
-	body := "<b>编辑每日值班时段</b> · " + tgapi.Escape(tz) + "\n\n" + tgapi.Code(dutyTimeLabel(draft)) + "\n选择时间，最后点保存。"
+	body := "<b>🗂 控制台 › ⏰ 保活重抢 › 编辑每日值班时段</b> · " + tgapi.Escape(tz) + "\n\n" + tgapi.Code(dutyTimeLabel(draft)) + "\n分别设置启动/停机的时分，完成后点「保存时段」。"
 	var rows [][]tgapi.InlineKeyboardButton
 	if view == "edit" {
 		rows = append(rows,
@@ -312,7 +312,11 @@ func renderNumericSetting(field string, st config.BotStateData) (string, *tgapi.
 		}
 		return value + unit
 	}
-	body := "<b>" + title + "</b>\n\n当前 " + tgapi.Code(label(selected))
+	desc := "定时心跳间隔，防止 Colab 闲置断连（推荐 240 秒）。"
+	if field == "ccu" {
+		desc = "账号算力余额低于该值时自动发 Telegram 提醒（0 为关闭）。"
+	}
+	body := "<b>🗂 控制台 › ⏰ 保活重抢 › " + title + "</b>\n\n当前 " + tgapi.Code(label(selected)) + "\n<i>" + desc + "</i>"
 	var choices []tgapi.InlineKeyboardButton
 	prefix := "setting:" + field + ":"
 	for _, value := range values {
@@ -347,9 +351,15 @@ func (b *Bot) saveNumericSetting(field, raw string) error {
 }
 
 func renderSettingsCard(st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
-	body := "<b>实例设置</b>\n\n绑定账号 " + tgapi.Code(st.ActiveAccount) + " · 会话 " + tgapi.Code(st.SessionName)
+	lines := []string{
+		"绑定账号: " + tgapi.Code(st.ActiveAccount) + " · 会话 " + tgapi.Code(st.SessionName),
+		"• <b>🎛 模型方案</b>：一键切方案B成人/方案A官方/纯推理，或分级微调模型/KV/生图/RAG",
+		"• <b>⏰ 保活重抢</b>：配置三层保活、20h 自动重抢、每日定时启停与 CCU 预警",
+		"• <b>🔗 连接接入</b>：复制 API 入口地址，执行部署/热重启/重编/停机",
+	}
+	body := "<b>🗂 控制台 › 🖥 总览 › ⚙️ 实例设置导航</b>\n\n" + tgapi.QuoteBlock(strings.Join(lines, "\n"))
 	return body, appendNav([][]tgapi.InlineKeyboardButton{
-		{settingsButton("值班与保活", "tab:schedule"), settingsButton("模型预设", "tab:models")},
-		{settingsButton("连接与运维", "tab:manage"), settingsButton("绑定账号详情", config.AccountCallback("fleet:acc:", st.ActiveAccount))},
+		{settingsButton("🎛 模型方案", "tab:models"), settingsButton("⏰ 保活重抢", "tab:schedule")},
+		{settingsButton("🔗 连接接入", "tab:manage"), settingsButton("💳 绑定账号", config.AccountCallback("fleet:acc:", st.ActiveAccount))},
 	})
 }
