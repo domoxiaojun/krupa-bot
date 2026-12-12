@@ -218,10 +218,10 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             5_150_000_000,
         ),
         (
-            "black-forest-labs/FLUX.1-schnell",
-            "ae.safetensors",
+            "Comfy-Org/Lumina_Image_2.0_Repackaged",
+            "split_files/vae/ae.safetensors",
             "models/vae/ae.safetensors",
-            335_000_000,
+            335_304_388,
         ),
     ),
     # Plan B — Anime / semi-realistic SDXL/Illustrious flagship (full FP16 checkpoint w/ CLIP+VAE)
@@ -1348,8 +1348,8 @@ def ensure_gateway_python(preferred_python: str) -> str:
     return target
 
 
-def _hf_expected_size(repo: str, filename: str, token: str = "") -> Optional[int]:
-    """Query expected byte length from HuggingFace resolve HEAD (X-Linked-Size / Content-Length)."""
+def _hf_probe_file(repo: str, filename: str, token: str = "") -> tuple[Optional[int], int]:
+    """Query HuggingFace resolve HEAD (following same-host redirects). Returns (size_or_None, http_status_or_0)."""
     url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
     headers = {"User-Agent": "colab-g4-basalt/1.0"}
     if token:
@@ -1360,18 +1360,73 @@ def _hf_expected_size(repo: str, filename: str, token: str = "") -> Optional[int
             return None
 
     opener = urllib.request.build_opener(_NoRedirect)
-    req = urllib.request.Request(url, headers=headers, method="HEAD")
-    try:
-        with opener.open(req, timeout=15) as resp:
-            val = resp.headers.get("X-Linked-Size") or resp.headers.get("Content-Length")
-            return int(val) if val and val.isdigit() else None
-    except urllib.error.HTTPError as exc:
-        val = exc.headers.get("X-Linked-Size") if exc.headers else None
-        if val and val.isdigit():
-            return int(val)
-        return None
-    except Exception:  # noqa: BLE001
-        return None
+    for _ in range(5):
+        req = urllib.request.Request(url, headers=headers, method="HEAD")
+        try:
+            with opener.open(req, timeout=15) as resp:
+                val = resp.headers.get("X-Linked-Size") or resp.headers.get("Content-Length")
+                return (int(val) if val and val.isdigit() else None), int(resp.status)
+        except urllib.error.HTTPError as exc:
+            hdrs = exc.headers or {}
+            loc = hdrs.get("Location", "")
+            if exc.code in (301, 302, 303, 307, 308) and loc:
+                if loc.startswith("/"):
+                    url = "https://huggingface.co" + loc
+                    continue
+                val = hdrs.get("X-Linked-Size") or hdrs.get("Content-Length")
+                return (int(val) if val and val.isdigit() else None), int(exc.code)
+            val = hdrs.get("X-Linked-Size")
+            return (int(val) if val and val.isdigit() else None), int(exc.code)
+        except Exception:  # noqa: BLE001
+            return None, 0
+    return None, 0
+
+
+def _hf_expected_size(repo: str, filename: str, token: str = "") -> Optional[int]:
+    """Query expected byte length from HuggingFace resolve HEAD (X-Linked-Size / Content-Length)."""
+    size, _ = _hf_probe_file(repo, filename, token=token)
+    return size
+
+
+def _preflight_hf_assets(allow_skip_if_present: bool = False) -> None:
+    """Fast HEAD check (<2s) for planned HF downloads so gated/missing files fail before long builds/pulls."""
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    force = os.environ.get("MODEL_FORCE_REDOWNLOAD", "0") == "1"
+    checks: list[tuple[str, str, Optional[Path], bool]] = []
+
+    if MODEL_SOURCE == "hf":
+        checks.append((MODEL_HF_REPO, MODEL_NAME, WORK / MODEL_NAME, False))
+    if LLAMA_RAG_ENABLED:
+        checks.append((LLAMA_EMBED_HF_REPO, LLAMA_EMBED_MODEL, WORK / LLAMA_EMBED_MODEL, True))
+        checks.append((LLAMA_RERANK_HF_REPO, LLAMA_RERANK_MODEL, WORK / LLAMA_RERANK_MODEL, True))
+    if COMFYUI_ENABLED:
+        models_root = COMFYUI_DIR / "models"
+        for repo, hf_path, target_path, _ in _iter_comfyui_pack_files(COMFYUI_DIR):
+            checks.append((repo, hf_path, target_path if target_path.is_file() else (models_root / hf_path), False))
+
+    for repo, fname, local_path, case_fallback in checks:
+        if (not force) and local_path is not None and local_path.is_file() and local_path.stat().st_size > (10 << 20):
+            if allow_skip_if_present:
+                continue
+        _, status = _hf_probe_file(repo, fname, token=hf_token)
+        if status == 404 and case_fallback:
+            resolved = _resolve_hf_gguf_filename(repo, fname, token=hf_token)
+            if resolved and resolved != fname:
+                _, status = _hf_probe_file(repo, resolved, token=hf_token)
+                fname = resolved
+        if status in (401, 403):
+            hint = (
+                "HF_TOKEN is not set — run /hf in Telegram to authorize"
+                if not hf_token
+                else "check HF_TOKEN permissions and accept the repo license on HuggingFace"
+            )
+            raise SystemExit(
+                f"[boot_g4] FATAL: HuggingFace repo requires authorization (HTTP {status}) for {repo}/{fname} ({hint})"
+            )
+        if status == 404:
+            raise SystemExit(
+                f"[boot_g4] FATAL: HuggingFace file not found (HTTP 404): {repo}/{fname}"
+            )
 
 
 def _resolve_script_python(cli_path: Path) -> Optional[str]:
@@ -1636,14 +1691,14 @@ def _download_from_hf(
                     )
                     return cand
 
-    expected_size = _hf_expected_size(repo, effective_name, token=hf_token)
+    expected_size, probe_status = _hf_probe_file(repo, effective_name, token=hf_token)
     if expected_size is None and case_insensitive_fallback:
         resolved = _resolve_hf_gguf_filename(repo, effective_name, token=hf_token)
         if resolved and resolved != effective_name:
             log(f"[boot_g4] resolved HF GGUF path: {repo}/{effective_name} -> {resolved}")
             effective_name = resolved
             dst = target_root / effective_name
-            expected_size = _hf_expected_size(repo, effective_name, token=hf_token)
+            expected_size, probe_status = _hf_probe_file(repo, effective_name, token=hf_token)
 
     if dst.is_file() and not force:
         local_sz = dst.stat().st_size
@@ -1664,6 +1719,20 @@ def _download_from_hf(
                 f"skipping download: {dst.name}"
             )
             return dst
+
+    if probe_status in (401, 403):
+        hint = (
+            "HF_TOKEN is not set — run /hf in Telegram to authorize"
+            if not hf_token
+            else "check HF_TOKEN permissions and accept the repo license on HuggingFace"
+        )
+        raise SystemExit(
+            f"[boot_g4] FATAL: HuggingFace access denied (HTTP {probe_status}) for {repo}/{effective_name} ({hint})"
+        )
+    if probe_status == 404:
+        raise SystemExit(
+            f"[boot_g4] FATAL: HuggingFace file not found (HTTP 404): {repo}/{effective_name}"
+        )
 
     hf_cli, hf_py = _ensure_hf_tooling()
     dl_env = os.environ.copy()
@@ -2192,17 +2261,29 @@ def stage_comfyui_models(comfy_dir: Path, *, allow_skip_if_present: bool = False
     staged: list[Path] = []
     models_root = comfy_dir / "models"
     models_root.mkdir(parents=True, exist_ok=True)
+    force = os.environ.get("MODEL_FORCE_REDOWNLOAD", "0") == "1"
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
     for repo, hf_path, target_path, approx_bytes in _iter_comfyui_pack_files(comfy_dir):
         min_skip = max(10 << 20, int(approx_bytes * 0.9))
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        # Check canonical target_path first so already-moved split_files/Illustrious weights skip in 0s on hot restarts.
-        if allow_skip_if_present and target_path.is_file() and target_path.stat().st_size >= min_skip:
-            log(
-                f"[boot_g4] ComfyUI model already staged "
-                f"({target_path.stat().st_size / (1 << 30):.2f} GiB): {target_path.name}"
-            )
-            staged.append(target_path)
-            continue
+        # Check canonical target_path first so already-moved split_files/Illustrious weights skip in 0s on retries & hot restarts.
+        if (not force) and target_path.is_file():
+            local_sz = target_path.stat().st_size
+            if allow_skip_if_present and local_sz >= min_skip:
+                log(
+                    f"[boot_g4] ComfyUI model already staged "
+                    f"({local_sz / (1 << 30):.2f} GiB): {target_path.name}"
+                )
+                staged.append(target_path)
+                continue
+            exp_sz = _hf_expected_size(repo, hf_path, token=hf_token)
+            if (exp_sz is not None and local_sz == exp_sz) or (exp_sz is None and local_sz >= min_skip):
+                log(
+                    f"[boot_g4] ComfyUI model already staged "
+                    f"({local_sz / (1 << 30):.2f} GiB, verified): {target_path.name}"
+                )
+                staged.append(target_path)
+                continue
         dst = _download_from_hf(
             repo,
             hf_path,
@@ -3917,6 +3998,9 @@ def main() -> int:
         hardware_fuse()
         if MODEL_SOURCE == "drive" and not DRIVE_ROOT.is_dir():
             raise SystemExit(f"[boot_g4] MODEL_SOURCE=drive but Drive not mounted at {DRIVE_ROOT}")
+
+        # Fast HEAD preflight so any gated/missing HF file fails in <2s instead of after minutes of building/downloading.
+        _preflight_hf_assets(allow_skip_if_present=args.restart_basalt_only)
 
         # Verify NVMe headroom before downloading large weights; auto-prune inactive weights if switching presets.
         ensure_disk_headroom_for_models(COMFYUI_DIR)

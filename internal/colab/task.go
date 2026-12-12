@@ -137,7 +137,14 @@ func (m *Manager) StartTask(
 	}
 	if scriptRel == "start_g4.sh" {
 		args = nil
-		extraEnv = map[string]string{"COLAB_MANAGED_INSTANCE": "1", "COLAB_HANDOVER_FROM": "", "COLAB_REUSE_SESSION": "0"}
+		merged := make(map[string]string, len(extraEnv)+3)
+		for k, v := range extraEnv {
+			merged[k] = v
+		}
+		merged["COLAB_MANAGED_INSTANCE"] = "1"
+		merged["COLAB_HANDOVER_FROM"] = ""
+		merged["COLAB_REUSE_SESSION"] = "0"
+		extraEnv = merged
 	}
 	m.taskMu.Lock()
 	if m.current != nil {

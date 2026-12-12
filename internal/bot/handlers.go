@@ -580,7 +580,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "请用 /use 实例名 选择目标，再发送 /deploy。"})
 			return
 		}
-		b.launchStreamTask(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil)
+		b.launchStreamTaskWithEnv(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"})
 	case "restart":
 		b.launchStreamTask(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "热重启 Basalt", "ctl_g4.sh", []string{"restart-basalt", b.state.Snapshot().ActiveAccount, b.state.Snapshot().SessionName})
 
@@ -1429,7 +1429,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "act:deploy":
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "正在启动实例部署", false)
-		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil)
+		b.launchStreamTaskWithEnv(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"})
 	case data == "act:attach_ssh":
 		if b.cfg.EffectiveDeployment().TunnelMode != "both" {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "该实例未配置双入口", true)
@@ -1560,6 +1560,19 @@ func (b *Bot) launchStreamTask(
 	scriptRel string,
 	args []string,
 ) {
+	b.launchStreamTaskWithEnv(parentCtx, chatID, threadID, isPrivate, title, scriptRel, args, nil)
+}
+
+func (b *Bot) launchStreamTaskWithEnv(
+	parentCtx context.Context,
+	chatID int64,
+	threadID int64,
+	isPrivate bool,
+	title string,
+	scriptRel string,
+	args []string,
+	extraEnv map[string]string,
+) {
 	updater := tgapi.NewStreamUpdater(b.tg, chatID, threadID, isPrivate)
 	cancelLabel := "⏹ 取消任务"
 	if scriptRel == "start_g4.sh" {
@@ -1596,7 +1609,7 @@ func (b *Bot) launchStreamTask(
 		title,
 		scriptRel,
 		args,
-		nil,
+		extraEnv,
 		func(lines []string) {
 			stage := tgapi.Timeline(lines)
 			if scriptRel == "ctl_g4.sh" && len(args) > 0 && args[0] == "smoke" {
@@ -1664,8 +1677,27 @@ func (b *Bot) launchStreamTask(
 			if scriptRel == "start_g4.sh" && taskErr == nil {
 				txt += "\n入口 <code>" + tgapi.Escape(b.cfg.EffectiveDeployment().PublicURL) + "</code>"
 			}
+			keptG4 := scriptRel == "start_g4.sh" && taskErr != nil && !errors.Is(taskErr, context.Canceled) && strings.Contains(rawAll, "KEEPING verified G4 session")
+			if keptG4 {
+				txt += "\n" + tgapi.QuoteBlock(
+					"⚠️ <b>已保留刚抢到的 G4 会话（正在计费）</b>\n" +
+						"已编译的引擎与已下载的权重均已保留，避免重新排队。排查或改配置后点「🚀 重试部署」可复用本机秒续；暂不需要请立即点「🛑 释放 G4」。",
+				)
+			}
+			var actionRows [][]tgapi.InlineKeyboardButton
 			var actionRow []tgapi.InlineKeyboardButton
-			if taskErr != nil && (strings.Contains(diag, "登录") || strings.Contains(strings.ToLower(rawAll), "eof")) {
+			if keptG4 {
+				actionRows = append(actionRows,
+					[]tgapi.InlineKeyboardButton{
+						{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
+						{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+					},
+					[]tgapi.InlineKeyboardButton{
+						{Text: "📜 任务日志", CallbackData: "tab:logs:task:50"},
+						{Text: "🎛 模型与方案", CallbackData: "tab:models"},
+					},
+				)
+			} else if taskErr != nil && (strings.Contains(diag, "登录") || strings.Contains(strings.ToLower(rawAll), "eof")) {
 				acct := b.state.Snapshot().ActiveAccount
 				actionRow = append(actionRow,
 					tgapi.InlineKeyboardButton{Text: "🔑 立即登录 " + acct, CallbackData: config.AccountCallback("acc:login:", acct), Style: "primary"},
@@ -1694,8 +1726,11 @@ func (b *Bot) launchStreamTask(
 					tgapi.InlineKeyboardButton{Text: "🏠 返回主控面板", CallbackData: "tab:home", Style: "primary"},
 				)
 			}
+			if len(actionRows) == 0 {
+				actionRows = [][]tgapi.InlineKeyboardButton{actionRow}
+			}
 			finalKB := &tgapi.InlineKeyboardMarkup{
-				InlineKeyboard: [][]tgapi.InlineKeyboardButton{actionRow},
+				InlineKeyboard: actionRows,
 			}
 			relocate := b.panels.isBuried(chatID, threadID, updater.MessageID())
 			_ = updater.FinalizeAtBottom(context.Background(), txt, finalKB, relocate)

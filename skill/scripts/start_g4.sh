@@ -103,6 +103,9 @@ SIBLING_KEY="${SIBLING_KEY:-}"
 CLEANED=0
 OWNS_NEW_SESSION=0
 HANDOFF_OK=0
+BOOT_PHASE_REACHED=0
+HARDWARE_FUSE_FAILED=0
+USER_CANCELED=0
 START_LOCK_OWNED=0
 LOG_DIR="$WORKDIR/logs"
 mkdir -p "$LOG_DIR"
@@ -340,6 +343,10 @@ cleanup() {
     log "cleanup: $ACCOUNT/$SESSION is protected (logs/protect_session_${ACCOUNT}_${SESSION}) — NOT stopping it (exit=$ec)"
     return 0
   fi
+  if [[ "${COLAB_KEEP_G4_ON_BOOT_FAIL:-0}" == "1" && "$BOOT_PHASE_REACHED" -eq 1 && "$HARDWARE_FUSE_FAILED" -eq 0 && "$USER_CANCELED" -eq 0 ]]; then
+    log "KEEPING verified G4 session $ACCOUNT/$SESSION alive after boot failure (exit=$ec) so retry reuses staged weights; stop manually if unneeded"
+    return 0
+  fi
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     log "checking release of $ACCOUNT/$SESSION"
     STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || { log "ERROR: GPU 释放未确认"; exit 24; }
@@ -359,6 +366,7 @@ cleanup() {
 # shellcheck disable=SC2329
 on_signal() {
   HANDOFF_OK=0
+  USER_CANCELED=1
   exit 130
 }
 
@@ -895,6 +903,12 @@ if rp.is_file():
 PY
   tail -n 45 "$LOG_DIR/boot_tail.txt" || true
 
+  if grep -Eq "^\[boot_g4\] GPU: name=.*compute_cap='12\." "$LOG_DIR/boot_tail.txt"; then
+    BOOT_PHASE_REACHED=1
+  fi
+  if grep -Eq '^\[boot_g4\] HARDWARE FUSE' "$LOG_DIR/boot_tail.txt"; then
+    HARDWARE_FUSE_FAILED=1
+  fi
   if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank|comfyui) tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
     log "ERROR: boot reported fatal — aborting"
     exit 4

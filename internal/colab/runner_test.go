@@ -785,3 +785,37 @@ func TestPlanAComfyUIComboEnvAndQuickSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestStartTaskMergesKeepG4EnvWhilePinningManagedVars(t *testing.T) {
+	tmp := t.TempDir()
+	scripts := filepath.Join(tmp, "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf 'MANAGED=%s KEEP=%s REUSE=%s\\n' \"$COLAB_MANAGED_INSTANCE\" \"$COLAB_KEEP_G4_ON_BOOT_FAIL\" \"$COLAB_REUSE_SESSION\"\n"
+	if err := os.WriteFile(filepath.Join(scripts, "start_g4.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC, TZ: "UTC"}
+	mgr := NewManager(cfg, config.DefaultState(tmp))
+	done := make(chan []string, 1)
+	if err := mgr.StartTask(
+		context.Background(),
+		"deploy",
+		"start_g4.sh",
+		nil,
+		map[string]string{
+			"COLAB_KEEP_G4_ON_BOOT_FAIL": "1",
+			"COLAB_MANAGED_INSTANCE":     "0", // must be overridden back to 1
+		},
+		nil,
+		func(_ error, lines []string) { done <- lines },
+	); err != nil {
+		t.Fatal(err)
+	}
+	lines := <-done
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "MANAGED=1 KEEP=1 REUSE=0") {
+		t.Fatalf("expected managed vars pinned and KEEP=1 preserved, got %q", joined)
+	}
+}
