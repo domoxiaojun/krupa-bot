@@ -8,7 +8,7 @@ upstream ComfyUI core nodes and Comfy-Org/workflow_templates):
       * LTX-2.5 INT8             (Two-stage T2V / I2V + synced audio + Tiled VAE, up to 20s / 481 frames)
   - Plan B (Community Uncensored Max-Quality, 100% 16-bit generative backbones):
       * Chroma1-HD BF16          (Photorealistic & long-prompt T2I / I2I / Masked Inpaint)
-      * WAI-NSFW-Illustrious v15 (Anime / semi-realistic FP16 SDXL T2I / I2I / Masked Inpaint)
+      * WAI-NSFW-Illustrious v17 (Anime / semi-realistic FP16 SDXL T2I / I2I / Masked Inpaint)
       * Wan 2.2 14B MoE          (Full FP16 I2V or FP8 I2V+T2V; 20-step full-quality & 4-step LightX2V fast mode)
 
 Zero third-party dependencies so `--self-test` runs offline anywhere.
@@ -43,12 +43,12 @@ DEFAULT_CHROMA_NEGATIVE = (
     "text, logo, deformed anatomy, extra limbs, mutated hands, bad fingers, greyscale unfinished sketch"
 )
 
-DEFAULT_ILLUSTRIOUS_CKPT = "WAI-Nsfw-Illustrious-15.safetensors"
+DEFAULT_ILLUSTRIOUS_CKPT = "waiIllustriousSDXL_v170.safetensors"
 DEFAULT_ILLUSTRIOUS_QUALITY_PREFIX = "masterpiece, best quality, amazing quality, very aesthetic, absurdres"
 DEFAULT_ILLUSTRIOUS_NEGATIVE = (
     "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, "
     "cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, "
-    "username, blurry, bad feet, ugly, duplicate, morbid, mutilated"
+    "username, blurry, bad feet, ugly, duplicate, morbid, mutilated, censor"
 )
 
 # Plan C — Anima Turbo v1.2 (2B anime DiT, Qwen3-0.6B, Qwen-Image VAE)
@@ -877,7 +877,7 @@ def build_zimage_edit_workflow(
 
 
 # ==============================================================================
-# 3. Plan B — WAI-NSFW-Illustrious v15 Full FP16 (Anime / Semi-Realistic SDXL)
+# 3. Plan B — WAI-NSFW-Illustrious v17 Full FP16 (Anime / Semi-Realistic SDXL)
 # ==============================================================================
 
 def _format_illustrious_prompt(prompt: str) -> str:

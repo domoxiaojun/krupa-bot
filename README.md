@@ -142,7 +142,7 @@ docker compose logs -f g4bot
    - `qwen4`（`nokeepai` **Unbound v1.3 无审查** NVFP4 + `Q8_0` RAM PLE 44.6G + `nvfp4` KV，显存占用与 34.4G 相同，100% 10,240 专家常驻 GPU + 1.5M+ 上下文）让步至 `vram-reserve-mib: 43008`（42 GiB 保底）+ `max-running 2` + `RAG 关`（可按需手动重开）；
    - ComfyUI 全部生成主干采用 **100% 原生 16-bit 零量化损失满血权重**（`COMFYUI_PACKS=adult`，~90.2 GiB，整盘留 ~27.5 GiB 余量）：
      - **`chroma1-hd`**：`Comfy-Org/Chroma1-HD` 满血 BF16（写实摄影与长自然语言遵循度旗舰）；
-     - **`wai-illustrious`**：`WAI-Nsfw-Illustrious-15` 满血 FP16（二次元 / 动漫写实旗舰 + 全功能 `LoraLoader`）；
+     - **`wai-illustrious`**：`waiIllustriousSDXL_v170` 满血 FP16（二次元 / 动漫写实旗舰 + 全功能 `LoraLoader`）；
      - **`wan2.2-hq`**：`Wan 2.2 14B MoE` 满血 FP16 High/Low 双专家 I2V（默认 20 步 CFG 3.5 满血画质，`fast=true` 切 4 步 LightX2V 极速；无输入图时网关自动两段式 `Chroma/Illustrious 1MP 首帧 → 卸载显存 → Wan 2.2 FP16 I2V`）；可选 `adult_fp8` 含原生 T2V+I2V 双全 FP8；
      - 支持通过 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"` 预拉取自定义社区 LoRA，以及 `GET /v1/loras` 动态发现。
 2. **方案 C · 二次元**（`COMFYUI_PACKS=anime`，免 HF）

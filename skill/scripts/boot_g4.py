@@ -227,10 +227,10 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
     # Plan B — Anime / semi-realistic SDXL/Illustrious flagship (full FP16 checkpoint w/ CLIP+VAE)
     "illustrious": (
         (
-            "wiikoo/checkpoint",
-            "Illustrious/WAI-Nsfw-Illustrious-15.safetensors",
-            "models/checkpoints/WAI-Nsfw-Illustrious-15.safetensors",
-            6_940_000_000,
+            "LyliaEngine/waiIllustriousSDXL_v170",
+            "waiIllustriousSDXL_v170.safetensors",
+            "models/checkpoints/waiIllustriousSDXL_v170.safetensors",
+            6_938_040_682,
         ),
     ),
     # Plan B — Max-quality Wan 2.2 14B MoE I2V full FP16 (+ scaled FP8 UMT5 + official LightX2V 4-step LoRAs)

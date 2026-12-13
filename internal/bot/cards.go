@@ -1877,11 +1877,11 @@ func detectActiveCombo(snap colab.Snapshot, st config.BotStateData) (id string, 
 func comfyPackShortLabel(packs string) string {
 	switch packs {
 	case "adult":
-		return "成人满血 (Chroma+二次元v15+Wan2.2 FP16)"
+		return "成人满血 (Chroma+二次元v17+Wan2.2 FP16)"
 	case "adult_fp8":
 		return "成人FP8双视频 (Chroma+二次元+Wan2.2 FP8)"
 	case "adult_img":
-		return "成人双生图 (Chroma+二次元v15)"
+		return "成人双生图 (Chroma+二次元v17)"
 	case "anime":
 		return "方案C 二次元 (Anima Turbo v1.2 + Wan 720p)"
 	case "photo":
@@ -1902,11 +1902,11 @@ func comfyPackShortLabel(packs string) string {
 func comfyPackDisplayLabel(packs string) string {
 	switch packs {
 	case "adult":
-		return "成人满血 (Chroma BF16 + 二次元 v15 + Wan2.2 14B FP16 · 90G · 免HF)"
+		return "成人满血 (Chroma BF16 + 二次元 v17 + Wan2.2 14B FP16 · 90G · 免HF)"
 	case "adult_fp8":
 		return "成人 FP8 双视频 (Chroma + 二次元 + Wan2.2 T2V/I2V FP8 · 免HF)"
 	case "adult_img":
-		return "仅成人双生图 (Chroma BF16 + 二次元 v15 · 28G · 免HF)"
+		return "仅成人双生图 (Chroma BF16 + 二次元 v17 · 28G · 免HF)"
 	case "anime":
 		return "方案C 二次元 (Anima Turbo v1.2 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
 	case "photo":
@@ -2118,7 +2118,7 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 
 	guideLines := []string{
 		"<b>📚 一键切整套方案（左列=🔓无审查 · 右列=🏛官方）</b>",
-		"• <b>🔥 方案B · 成人全套</b>：Unbound v1.3 NVFP4(44.6G) + Chroma写实 + 二次元v15 + Wan2.2 FP16，关RAG留42G显存，<b>免HF</b>",
+		"• <b>🔥 方案B · 成人全套</b>：Unbound v1.3 NVFP4(44.6G) + Chroma写实 + 二次元v17 + Wan2.2 FP16，关RAG留42G显存，<b>免HF</b>",
 		"• <b>🏛 方案A · 官方全套</b>：官方 NVFP4(34.4G) + RAG Q6 + Krea2 + LTX-2.5 音视频（LTX 需 <code>/hf</code>）",
 		"• <b>🔓/🏛 纯推理满血</b>：61.9G MXFP8 独享 + RAG Q8 + 16 并发，关闭生图（左无审查 / 右官方）",
 	}
@@ -2252,9 +2252,9 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 
 	guideLines := []string{
 		"<b>🔞 成人无审查系列（100% 公开仓库 · 免 HF 授权）</b>",
-		"• <b>成人满血</b> (90G)：Chroma1-HD BF16 写实 + 二次元 v15 + Wan2.2 14B FP16 视频",
+		"• <b>成人满血</b> (90G)：Chroma1-HD BF16 写实 + 二次元 v17 + Wan2.2 14B FP16 视频",
 		"• <b>成人 FP8</b> (92G)：同上双生图 + Wan2.2 T2V/I2V 双模型 FP8",
-		"• <b>仅成人双生图</b> (28G)：仅 Chroma1-HD + 二次元 v15（无视频，最省盘）",
+		"• <b>仅成人双生图</b> (28G)：仅 Chroma1-HD + 二次元 v17（无视频，最省盘）",
 		"• <b>方案C 二次元</b>：Anima Turbo v1.2 + Wan 720p，推理让出到 52G",
 		"• <b>方案D 写实</b>：Z-Image Base BF16 + Wan 720p，配额与方案C相同",
 		"",
