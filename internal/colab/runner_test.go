@@ -860,3 +860,31 @@ done
 		t.Fatalf("unexpected G4GPUName: %q", ts.G4GPUName)
 	}
 }
+
+func TestFetchLogsKillsOrphanedPipelineOnTimeout(t *testing.T) {
+	work := t.TempDir()
+	scripts := filepath.Join(work, "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(work, "child.pid")
+	// Simulate ctl_g4.sh logs running a pipeline whose child ignores parent death unless -pgid is killed.
+	ctlScript := fmt.Sprintf("#!/bin/sh\n{\n  sleep 30\n} | {\n  echo $$ > %q\n  sleep 30\n}\n", pidFile)
+	if err := os.WriteFile(filepath.Join(scripts, "ctl_g4.sh"), []byte(ctlScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: work, SkillDir: work, Location: time.UTC}
+	mgr := NewManager(cfg, config.DefaultState(work))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := mgr.FetchLogs(ctx, "basalt", 10)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected FetchLogs to fail on timeout")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("FetchLogs blocked too long after timeout (%v); pipeline pipe likely leaked", elapsed)
+	}
+}

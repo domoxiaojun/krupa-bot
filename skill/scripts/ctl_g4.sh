@@ -104,6 +104,12 @@ noproxy_colab() {
   env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
 }
 
+noproxy_colab_timeout() {
+  local secs="$1"
+  shift
+  run_with_timeout "$secs" env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
+}
+
 curl_endpoint() {
   case "${ENDPOINT_URL:-}" in
     http://127.0.0.1[:/]*|https://127.0.0.1[:/]*|http://localhost[:/]*|https://localhost[:/]*|http://\[::1\][:/]*|https://\[::1\][:/]*)
@@ -119,9 +125,9 @@ run_with_timeout() {
   local secs="$1"
   shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$secs" "$@"
+    timeout --foreground --kill-after=2s "$secs" "$@"
   elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout "$secs" "$@"
+    gtimeout --foreground --kill-after=2s "$secs" "$@"
   else
     python3 -B -c '
 import subprocess, sys
@@ -279,11 +285,11 @@ cmd_attach_ssh() {
   local hosts="${SSH_TUNNEL_KNOWN_HOSTS_FILE:-$WORKDIR/ssh-tunnel.known_hosts}"
   [[ "$TUNNEL_MODE" == both && -s "$key" && -s "$hosts" ]] || { echo 'attach-ssh requires both mode, tunnel key and pinned host key' >&2; return 1; }
   build_remote_env "attach-$(date +%s)-$$"
-  noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/attach_boot.py
-  noproxy_colab -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/attach.env
-  noproxy_colab -a "$acc" upload -s "$sess" "$hosts" /content/work/ssh-tunnel.known_hosts
-  noproxy_colab -a "$acc" upload -s "$sess" "$key" /content/work/ssh-tunnel.key
-  noproxy_colab -a "$acc" exec -s "$sess" --timeout 90 <<'PYATTACH'
+  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/attach_boot.py
+  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/attach.env
+  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$hosts" /content/work/ssh-tunnel.known_hosts
+  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$key" /content/work/ssh-tunnel.key
+  noproxy_colab_timeout 120 -a "$acc" exec -s "$sess" --timeout 90 <<'PYATTACH'
 import os, subprocess
 try:
     subprocess.run(['bash','-ec','cd /content/colab-g4-basalt; chmod 600 attach.env /content/work/ssh-tunnel.key; set -a; source attach.env; set +a; exec python3 attach_boot.py --attach-ssh'],check=True)
@@ -304,14 +310,14 @@ cmd_status() {
   echo "=== Colab Accounts ($PEERS) ==="
   for p in $PEERS; do
     echo "--- [$p] usage ---"
-    colab -a "$p" usage 2>&1 || true
+    run_with_timeout 20 colab -a "$p" usage 2>&1 || true
     echo "--- [$p] sessions ---"
-    colab -a "$p" sessions 2>&1 || true
+    run_with_timeout 20 colab -a "$p" sessions 2>&1 || true
   done
 
   echo "=== Remote Runtime ($acc/$sess) ==="
-  if colab -a "$acc" sessions 2>&1 | awk -v name="[$sess]" '$1 == name {found=1} END {exit !found}'; then
-    noproxy_colab -a "$acc" exec -s "$sess" --timeout 30 <<'PY' || true
+  if run_with_timeout 20 colab -a "$acc" sessions 2>&1 | awk -v name="[$sess]" '$1 == name {found=1} END {exit !found}'; then
+    noproxy_colab_timeout 45 -a "$acc" exec -s "$sess" --timeout 30 <<'PY' || true
 import subprocess
 from pathlib import Path
 print("--- nvidia-smi ---")
@@ -384,10 +390,10 @@ cmd_restart_basalt() {
   build_remote_env "$nonce"
 
   echo "[ctl_g4] uploading remote.env + boot_g4.py + rag_gateway.py + comfy_workflows.py to $acc/$sess (nonce=$nonce)"
-  noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/boot_g4.py
-  noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
-  noproxy_colab -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
-  noproxy_colab -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
+  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/boot_g4.py
+  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
+  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
+  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
 
   local -a extra_args=("--restart-basalt-only")
   [[ "$rebuild_flag" == "rebuild" ]] && extra_args=("--rebuild-basalt" "--restart-basalt-only")
@@ -501,7 +507,7 @@ rc = subprocess.call(["bash", "-lc", cmd])
 if rc != 0:
     raise SystemExit(rc)
 PY
-  } | noproxy_colab -a "$acc" exec -s "$sess" --timeout 1800
+  } | noproxy_colab_timeout 1830 -a "$acc" exec -s "$sess" --timeout 1800
   if [[ "$TUNNEL_MODE" == both ]]; then
     verify_both_endpoints
     return
@@ -570,7 +576,7 @@ for idx, raw_p in enumerate(paths):
     else:
         print("\n".join(p.read_text(errors="replace").splitlines()[-lines:]))
 PY
-  } | noproxy_colab -a "$acc" exec -s "$sess" --timeout 30
+  } | noproxy_colab_timeout 30 -a "$acc" exec -s "$sess" --timeout 25
 }
 
 cmd_smoke() {
@@ -731,10 +737,10 @@ cmd_hw() {
 
     set +e
     if (( has_ext == 1 )); then
-      sess_out="$(noproxy_colab -a "$acc" sessions </dev/null 2>&1)"
+      sess_out="$(noproxy_colab_timeout 15 -a "$acc" sessions </dev/null 2>&1)"
       rc=$?
     else
-      sess_out="$(noproxy_colab sessions </dev/null 2>&1)"
+      sess_out="$(noproxy_colab_timeout 15 sessions </dev/null 2>&1)"
       rc=$?
     fi
     set -e
@@ -998,14 +1004,14 @@ PY
   local raw_out
   set +e
   if (( has_ext == 1 )); then
-    raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab -a "$acc" exec -s "$sess" --timeout 20 2>&1)"
+    raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab_timeout 20 -a "$acc" exec -s "$sess" --timeout 18 2>&1)"
     rc=$?
     if (( skip_preflight == 1 && rc != 0 )) && [[ "$raw_out" == *"No such option: -a"* ]]; then
-      raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab exec -s "$sess" --timeout 20 2>&1)"
+      raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab_timeout 20 exec -s "$sess" --timeout 18 2>&1)"
       rc=$?
     fi
   else
-    raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab exec -s "$sess" --timeout 20 2>&1)"
+    raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab_timeout 20 exec -s "$sess" --timeout 18 2>&1)"
     rc=$?
   fi
   set -e
@@ -1214,10 +1220,10 @@ PY
   )"
   local out rc
   set +e
-  out="$(printf '%s\n' "$remote_py" | noproxy_colab -a "$acc" exec -s "$sess" --timeout 60 2>&1)"
+  out="$(printf '%s\n' "$remote_py" | noproxy_colab_timeout 75 -a "$acc" exec -s "$sess" --timeout 60 2>&1)"
   rc=$?
   if (( rc != 0 )) && [[ "$out" == *"No such option: -a"* ]]; then
-    out="$(printf '%s\n' "$remote_py" | noproxy_colab exec -s "$sess" --timeout 60 2>&1)"
+    out="$(printf '%s\n' "$remote_py" | noproxy_colab_timeout 75 exec -s "$sess" --timeout 60 2>&1)"
     rc=$?
   fi
   set -e

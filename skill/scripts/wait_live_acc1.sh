@@ -111,9 +111,9 @@ run_with_timeout() {
   local secs="$1"
   shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$secs" "$@"
+    timeout --foreground --kill-after=2s "$secs" "$@"
   elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout "$secs" "$@"
+    gtimeout --foreground --kill-after=2s "$secs" "$@"
   else
     python3 -B -c '
 import subprocess, sys

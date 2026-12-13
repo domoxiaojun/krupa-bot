@@ -2402,7 +2402,7 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 			srcRow2 = append(srcRow2, btn)
 		}
 	}
-	header := fmt.Sprintf("<b>🗂 控制台 › 🖥 总览 › 📜 %s日志</b> · 最近 %d 行\n<i>任务=抢占部署 · 推理=Basalt · RAG=向量重排 · 生图=ComfyUI · 隧道=CF/SSH · 启动=boot · 保活=心跳</i>", tgapi.Escape(label), lines)
+	header := fmt.Sprintf("<b>🗂 控制台 › 🖥 总览 › 📜 %s日志</b> · 最近 %d 行\n<i>任务=抢占部署 · 推理=Basalt · RAG=向量重排 · 生图/视频=ComfyUI · 隧道=CF/SSH · 启动=boot · 保活=心跳</i>", tgapi.Escape(label), lines)
 	if fetchErr != nil {
 		header += "\n⚠️ 读取日志失败 · " + tgapi.Escape(fetchErr.Error())
 	} else if diag := tgapi.DiagnoseLogError(raw, nil); diag != "" {

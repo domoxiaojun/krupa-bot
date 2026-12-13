@@ -338,8 +338,19 @@ def resolve_route(
             return ("images_edit", "/v1/images/edits")
         if m == "POST" and clean == "/v1/videos/generations":
             return ("videos_gen", "/v1/videos/generations")
+        if m == "GET" and clean in ("/v1/videos/generations", "/v1/videos/generations/"):
+            return ("videos_list", "/v1/videos/generations")
         if m == "GET" and clean.startswith("/v1/videos/generations/") and len(clean) > len("/v1/videos/generations/"):
             return ("videos_poll", clean)
+        if m == "DELETE" and clean.startswith("/v1/videos/generations/") and len(clean) > len("/v1/videos/generations/"):
+            return ("videos_cancel", clean)
+        if (
+            m == "POST"
+            and clean.startswith("/v1/videos/generations/")
+            and clean.endswith("/cancel")
+            and len(clean) > len("/v1/videos/generations/") + len("/cancel")
+        ):
+            return ("videos_cancel", clean)
         if clean == "/v1" or clean.startswith("/v1/") or clean in _BASALT_EXACT_PATHS:
             return ("basalt", clean)
         return ("comfyui", clean)
@@ -710,7 +721,6 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             "_primary_asset_kind": "checkpoints",
             "_primary_assets": [comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT],
         }
-
     if pack == "noobai":
         return {
             "id": "noobai-xl",
@@ -763,6 +773,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "image_to_image": True,
                 "inpainting": True,
                 "negative_prompt": True,
+                "negative_prompt_requires_cfg_gt_1": True,
                 "loras": True,
                 "lora_targets": ["model"],
             },
@@ -803,6 +814,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "image_to_image": True,
                 "inpainting": True,
                 "negative_prompt": True,
+                "negative_prompt_requires_cfg_gt_1": True,
                 "loras": True,
                 "lora_targets": ["model"],
             },
@@ -1594,6 +1606,117 @@ def resolve_video_backend(requested_model: str, active_packs: list[str]) -> tupl
     return ("ltx25", "ltx-2.5")
 
 
+_COMFY_IMAGE_FAMILIES = ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai")
+_COMFY_VIDEO_FAMILIES = ("wan22_hq", "wan22_fp8", "ltx25")
+
+
+def _comfy_queue_prompt_state(qdata: Any, prompt_id: str) -> tuple[bool, bool, int]:
+    """Inspect ComfyUI GET /queue JSON for `prompt_id`.
+
+    Returns `(in_running, in_pending, pending_index)` where `pending_index` is 0-based or -1.
+    ComfyUI represents each queue entry as a positional list `[number, prompt_id, prompt, extra, outputs]`.
+    """
+    if not prompt_id or not isinstance(qdata, dict):
+        return (False, False, -1)
+    in_running = False
+    for item in qdata.get("queue_running") or ():
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == prompt_id:
+            in_running = True
+            break
+    in_pending = False
+    pending_idx = -1
+    for idx, item in enumerate(qdata.get("queue_pending") or ()):
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == prompt_id:
+            in_pending = True
+            pending_idx = idx
+            break
+    return (in_running, in_pending, pending_idx)
+
+
+def _parse_comfy_ws_event(
+    raw_text: str,
+    *,
+    target_prompt_id: str,
+    state: dict[str, Any],
+    now: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """Parse one ComfyUI /ws TEXT JSON frame into a compact progress dict for `target_prompt_id`."""
+    try:
+        ev = json.loads(raw_text)
+    except ValueError:
+        return None
+    if not isinstance(ev, dict):
+        return None
+    ev_type = str(ev.get("type") or "")
+    data = ev.get("data")
+    if not isinstance(data, dict):
+        return None
+
+    ts = int(now) if now is not None else int(time.time())
+    if ev_type == "executing":
+        pid = str(data.get("prompt_id") or "")
+        if pid:
+            state["active_prompt_id"] = pid
+        node = data.get("node")
+        state["active_node"] = str(node) if node is not None else ""
+        return None
+
+    if ev_type == "progress":
+        pid = str(data.get("prompt_id") or state.get("active_prompt_id") or "")
+        if target_prompt_id and pid and pid != target_prompt_id:
+            return None
+        if target_prompt_id and not pid:
+            return None
+        try:
+            step = int(data.get("value") or 0)
+            max_steps = int(data.get("max") or 0)
+        except (TypeError, ValueError):
+            return None
+        if max_steps <= 0:
+            return None
+        node = str(data.get("node") or state.get("active_node") or "")
+        return {
+            "node": node,
+            "step": step,
+            "max_steps": max_steps,
+            "percent": round(min(100.0, max(0.0, 100.0 * step / max_steps)), 1),
+            "updated_at": ts,
+        }
+
+    if ev_type == "progress_state":
+        pid = str(data.get("prompt_id") or "")
+        if target_prompt_id and pid != target_prompt_id:
+            return None
+        nodes = data.get("nodes")
+        if not isinstance(nodes, dict):
+            return None
+        chosen: Optional[dict[str, Any]] = None
+        for nid, ninfo in nodes.items():
+            if not isinstance(ninfo, dict):
+                continue
+            try:
+                step = int(ninfo.get("value") or 0)
+                max_steps = int(ninfo.get("max") or 0)
+            except (TypeError, ValueError):
+                continue
+            if max_steps <= 0:
+                continue
+            nstate = str(ninfo.get("state") or "").lower()
+            entry = {
+                "node": str(ninfo.get("display_node_id") or ninfo.get("node_id") or nid),
+                "step": step,
+                "max_steps": max_steps,
+                "percent": round(min(100.0, max(0.0, 100.0 * step / max_steps)), 1),
+                "updated_at": ts,
+            }
+            if nstate == "running":
+                return entry
+            chosen = entry
+        return chosen
+
+    return None
+
+
 def validate_requested_comfy_pack(
     family: str,
     model_id: str,
@@ -1608,9 +1731,9 @@ def validate_requested_comfy_pack(
     if not active_packs or family in active_packs:
         return
     if media_kind == "image":
-        valid_packs = ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai")
+        valid_packs = _COMFY_IMAGE_FAMILIES
     else:
-        valid_packs = ("wan22_hq", "wan22_fp8", "ltx25")
+        valid_packs = _COMFY_VIDEO_FAMILIES
     installed = [_COMFY_PACK_TO_MODEL_ID[p] for p in valid_packs if p in active_packs]
     installed_desc = ", ".join(installed) if installed else "(none)"
     raise ValueError(
@@ -1637,27 +1760,69 @@ def _extract_comfy_torch_vram_bytes(sys_stats: Any) -> int:
     return peak
 
 
+def _extract_comfy_card_used_vram_bytes(sys_stats: Any) -> Optional[int]:
+    """Return max whole-card used VRAM bytes (`vram_total - vram_free`) to detect comfy-aimdo VMM weights."""
+    if not isinstance(sys_stats, dict):
+        return None
+    devices = sys_stats.get("devices")
+    if not isinstance(devices, list):
+        return None
+    peak: Optional[int] = None
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        tot = dev.get("vram_total")
+        free = dev.get("vram_free")
+        if (
+            isinstance(tot, (int, float))
+            and not isinstance(tot, bool)
+            and isinstance(free, (int, float))
+            and not isinstance(free, bool)
+            and tot > 0
+        ):
+            used = max(0, int(tot) - int(free))
+            if peak is None or used > peak:
+                peak = used
+    return peak
+
+
 class _ComfyIdleReaperState:
-    """Anti-spam idle-VRAM state machine for reaping idle ComfyUI weights (including direct Web UI runs)."""
+    """Anti-spam idle-VRAM state machine for reaping idle ComfyUI weights (PyTorch + comfy-aimdo VMM)."""
 
     def __init__(
         self,
         *,
         threshold_bytes: int = 512 * 1024 * 1024,
         growth_rearm_bytes: int = 256 * 1024 * 1024,
+        card_growth_rearm_bytes: int = 1024 * 1024 * 1024,
     ) -> None:
         self.threshold_bytes = max(1, int(threshold_bytes))
         self.growth_rearm_bytes = max(1, int(growth_rearm_bytes))
+        self.card_growth_rearm_bytes = max(1, int(card_growth_rearm_bytes))
         self.idle_since: Optional[float] = None
         self.freed_baseline: Optional[int] = None
+        self.card_freed_baseline: Optional[int] = None
+        self.saw_activity: bool = False
 
     def reset(self) -> None:
         self.idle_since = None
         self.freed_baseline = None
+        self.card_freed_baseline = None
+        self.saw_activity = False
 
-    def mark_freed(self, post_free_bytes: int) -> None:
+    def note_activity(self) -> None:
+        """Record observed ComfyUI execution (API or direct Web UI) so aimdo weights are reaped after idle."""
         self.idle_since = None
+        self.freed_baseline = None
+        self.card_freed_baseline = None
+        self.saw_activity = True
+
+    def mark_freed(self, post_free_bytes: int, post_card_used_bytes: Optional[int] = None) -> None:
+        self.idle_since = None
+        self.saw_activity = False
         self.freed_baseline = max(0, int(post_free_bytes))
+        if post_card_used_bytes is not None:
+            self.card_freed_baseline = max(0, int(post_card_used_bytes))
 
     def observe(
         self,
@@ -1666,24 +1831,155 @@ class _ComfyIdleReaperState:
         queue_idle: bool,
         torch_reserved_bytes: int,
         idle_unload_sec: int,
+        card_used_bytes: Optional[int] = None,
     ) -> bool:
-        if idle_unload_sec <= 0 or not queue_idle:
+        if idle_unload_sec <= 0:
             self.reset()
             return False
-        if torch_reserved_bytes < self.threshold_bytes:
-            self.reset()
+        if not queue_idle:
+            self.note_activity()
             return False
+
+        # Track whether PyTorch cache or whole-card VMM (comfy-aimdo) shows reapable residency.
+        torch_above = torch_reserved_bytes >= self.threshold_bytes
         if self.freed_baseline is not None:
-            if torch_reserved_bytes <= self.freed_baseline + self.growth_rearm_bytes:
+            torch_grew = torch_reserved_bytes > self.freed_baseline + self.growth_rearm_bytes
+        else:
+            torch_grew = False
+
+        card_grew = False
+        if card_used_bytes is not None and self.card_freed_baseline is not None:
+            if card_used_bytes < self.card_freed_baseline and self.idle_since is None:
+                # Ratchet baseline downward when co-tenants free VRAM while idle.
+                self.card_freed_baseline = max(0, int(card_used_bytes))
+            elif card_used_bytes > self.card_freed_baseline + self.card_growth_rearm_bytes:
+                card_grew = True
+
+        if self.freed_baseline is not None and not self.saw_activity:
+            if not torch_grew and not card_grew:
                 return False
             # New model weights were loaded after the previous reap; re-arm timer from now.
             self.freed_baseline = None
+            self.card_freed_baseline = None
+            if card_grew:
+                self.saw_activity = True
             self.idle_since = now
             return False
+
+        if not (torch_above or self.saw_activity or card_grew):
+            self.idle_since = None
+            return False
+
         if self.idle_since is None:
             self.idle_since = now
             return False
         return (now - self.idle_since) >= float(idle_unload_sec)
+
+
+def _video_request_fingerprint(
+    *,
+    model_id: str,
+    family: str,
+    prompt: str,
+    first_frame_prompt: str = "",
+    first_frame_model: str = "",
+    width: int,
+    height: int,
+    duration: float,
+    frames: Optional[int],
+    fps: int,
+    fast: bool = False,
+    steps: Optional[int] = None,
+    cfg: Optional[float] = None,
+    strength: Optional[float] = None,
+    video_cfg: Optional[float] = None,
+    audio_cfg: Optional[float] = None,
+    video_vae: str = "",
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[Any]] = None,
+    image_sha256: str = "",
+) -> str:
+    """Deterministic SHA256 fingerprint for deduplicating identical active video submissions."""
+    canonical = {
+        "model_id": model_id,
+        "family": family,
+        "prompt": prompt.strip(),
+        "first_frame_prompt": first_frame_prompt.strip(),
+        "first_frame_model": first_frame_model,
+        "width": int(width),
+        "height": int(height),
+        "duration": round(float(duration), 4),
+        "frames": int(frames) if frames is not None else None,
+        "fps": int(fps),
+        "fast": bool(fast),
+        "steps": int(steps) if steps is not None else None,
+        "cfg": round(float(cfg), 4) if cfg is not None else None,
+        "strength": round(float(strength), 4) if strength is not None else None,
+        "video_cfg": round(float(video_cfg), 4) if video_cfg is not None else None,
+        "audio_cfg": round(float(audio_cfg), 4) if audio_cfg is not None else None,
+        "video_vae": video_vae,
+        "seed": int(seed) if seed is not None else None,
+        "negative_prompt": negative_prompt.strip(),
+        "loras": loras or [],
+        "image_sha256": image_sha256,
+    }
+    raw = json.dumps(canonical, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _find_active_duplicate_video_job(
+    jobs: Mapping[str, dict[str, Any]],
+    fingerprint: str,
+) -> Optional[tuple[str, dict[str, Any]]]:
+    """Return (job_id, record) if an identical active (non-cancelling) video job is already queued/running."""
+    if not fingerprint:
+        return None
+    for jid, rec in jobs.items():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("fingerprint") != fingerprint:
+            continue
+        if rec.get("cancel_requested"):
+            continue
+        if str(rec.get("status") or "").lower() in ("queued", "running"):
+            return jid, rec
+    return None
+
+
+def _serialize_video_job_summary(
+    job_id: str,
+    rec: Mapping[str, Any],
+    *,
+    now: Optional[int] = None,
+) -> dict[str, Any]:
+    """Return a concise JSON-safe status summary for a gateway-tracked video job."""
+    cur_ts = int(now if now is not None else time.time())
+    created = int(rec.get("created") or cur_ts)
+    elapsed_sec = max(0, cur_ts - created)
+    meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+    summary: dict[str, Any] = {
+        "id": job_id,
+        "status": str(rec.get("status") or "running"),
+        "phase": str(rec.get("phase") or rec.get("status") or "running"),
+        "model": str(rec.get("model") or ""),
+        "poll_url": f"/v1/videos/generations/{job_id}",
+        "created": created,
+        "elapsed_sec": elapsed_sec,
+        "seed": rec.get("seed"),
+    }
+    for k in ("mode", "width", "height", "frames", "fps", "duration_sec", "fast", "steps", "cfg", "precision", "pipeline"):
+        if k in meta and meta[k] is not None:
+            summary[k] = meta[k]
+    if rec.get("first_frame_model"):
+        summary["first_frame_model"] = rec["first_frame_model"]
+    if rec.get("prompt_id"):
+        summary["prompt_id"] = rec["prompt_id"]
+    if isinstance(rec.get("progress"), dict):
+        summary["progress"] = rec["progress"]
+    if rec.get("error"):
+        summary["error"] = str(rec["error"])
+    return summary
 
 
 def merge_models_payload(
@@ -2224,8 +2520,20 @@ def build_web_app(args: argparse.Namespace) -> Any:
             comfy_state["last_family"] = ""
         return True
 
+    try:
+        video_timeout_sec = int(os.environ.get("COMFYUI_VIDEO_TIMEOUT_SEC", "3600"))
+        if not 1 <= video_timeout_sec <= 86400:
+            raise ValueError
+    except ValueError:
+        video_timeout_sec = 3600
+        print("[rag_gateway] invalid COMFYUI_VIDEO_TIMEOUT_SEC; using 3600s", file=sys.stderr)
     comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "60")))
-    comfy_state: dict[str, Any] = {"last_family": "", "idle_task": None, "idle_gen": 0}
+    comfy_state: dict[str, Any] = {
+        "last_family": "",
+        "idle_task": None,
+        "idle_gen": 0,
+        "draining_prompts": set(),
+    }
     reaper_state = _ComfyIdleReaperState()
 
     def _cancel_idle_unload() -> None:
@@ -2250,7 +2558,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         return
                     if await comfy_free_if_idle(session, unload_models=True):
                         _, post_stats = await check_comfy_status(session, timeout_sec=3.0)
-                        reaper_state.mark_freed(_extract_comfy_torch_vram_bytes(post_stats))
+                        reaper_state.mark_freed(
+                            _extract_comfy_torch_vram_bytes(post_stats),
+                            _extract_comfy_card_used_vram_bytes(post_stats),
+                        )
                         print(
                             f"[rag_gateway] idle-unloaded ComfyUI models after {comfy_idle_unload_sec}s",
                             flush=True,
@@ -2263,39 +2574,47 @@ def build_web_app(args: argparse.Namespace) -> Any:
         comfy_state["idle_task"] = asyncio.create_task(_delayed())
 
     async def _comfy_idle_reaper_loop(app_ref: "web.Application") -> None:
-        """Periodic safety reaper: unloads idle ComfyUI VRAM even after direct Web UI /prompt runs."""
+        """Periodic safety reaper: unloads idle ComfyUI VRAM (PyTorch + aimdo) even after direct Web UI runs."""
         poll_interval = float(min(30, max(5, comfy_idle_unload_sec // 2)))
         try:
             while True:
                 await asyncio.sleep(poll_interval)
                 sem: asyncio.Semaphore = app_ref["comfy_sem"]
                 if sem.locked():
-                    reaper_state.reset()
+                    reaper_state.note_activity()
                     continue
                 session_ref: aiohttp.ClientSession = app_ref["http_client"]
                 async with sem:
                     queue_idle = await comfy_queue_is_idle(session_ref)
                     if not queue_idle:
-                        reaper_state.reset()
+                        reaper_state.note_activity()
                         continue
                     ok_stats, sys_stats = await check_comfy_status(session_ref, timeout_sec=3.0)
                     if not ok_stats:
                         continue
                     reserved_b = _extract_comfy_torch_vram_bytes(sys_stats)
+                    card_used_b = _extract_comfy_card_used_vram_bytes(sys_stats)
                     if reaper_state.observe(
                         time.monotonic(),
                         queue_idle=True,
                         torch_reserved_bytes=reserved_b,
                         idle_unload_sec=comfy_idle_unload_sec,
+                        card_used_bytes=card_used_b,
                     ):
                         if await comfy_free_if_idle(session_ref, unload_models=True):
                             _, post_stats = await check_comfy_status(session_ref, timeout_sec=3.0)
                             post_b = _extract_comfy_torch_vram_bytes(post_stats)
-                            reaper_state.mark_freed(post_b)
+                            post_card_b = _extract_comfy_card_used_vram_bytes(post_stats)
+                            reaper_state.mark_freed(post_b, post_card_b)
+                            card_msg = (
+                                f", card {card_used_b / (1024**2):.0f} -> {post_card_b / (1024**2):.0f} MiB"
+                                if card_used_b is not None and post_card_b is not None
+                                else ""
+                            )
                             print(
                                 f"[rag_gateway] idle-reaped ComfyUI VRAM "
-                                f"({reserved_b / (1024**2):.0f} MiB -> {post_b / (1024**2):.0f} MiB "
-                                f"after {comfy_idle_unload_sec}s idle)",
+                                f"(torch {reserved_b / (1024**2):.0f} -> {post_b / (1024**2):.0f} MiB"
+                                f"{card_msg} after {comfy_idle_unload_sec}s idle)",
                                 flush=True,
                             )
         except asyncio.CancelledError:
@@ -2303,25 +2622,119 @@ def build_web_app(args: argparse.Namespace) -> Any:
         except Exception:  # noqa: BLE001
             return
 
+    async def comfy_cancel_prompt(
+        session: "aiohttp.ClientSession",
+        prompt_id: str,
+        *,
+        reason: str = "timeout",
+        wait_sec: float = 30.0,
+    ) -> bool:
+        """Delete a queued ComfyUI prompt and/or interrupt it if running, waiting briefly for drain."""
+        if not prompt_id:
+            return True
+        draining: set[str] = comfy_state["draining_prompts"]
+        # Always attempt pending deletion first to beat pending -> running races.
+        try:
+            async with session.post(
+                f"{comfy_base}/queue",
+                json={"delete": [prompt_id]},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ):
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+        deadline = time.monotonic() + max(0.0, float(wait_sec))
+        last_interrupt_at = 0.0
+        while True:
+            st, qdata = await probe_json(session, f"{comfy_base}/queue", timeout_sec=5.0)
+            if st != 200 or not isinstance(qdata, dict):
+                draining.add(prompt_id)
+                print(
+                    f"[rag-gateway] comfy_cancel_prompt({prompt_id}) queue probe failed (reason={reason})",
+                    flush=True,
+                )
+                return False
+            in_running, in_pending, _ = _comfy_queue_prompt_state(qdata, prompt_id)
+            if not in_running and not in_pending:
+                draining.discard(prompt_id)
+                print(
+                    f"[rag-gateway] cancelled ComfyUI prompt {prompt_id} (reason={reason}, drained=true)",
+                    flush=True,
+                )
+                return True
+            if in_pending:
+                try:
+                    async with session.post(
+                        f"{comfy_base}/queue",
+                        json={"delete": [prompt_id]},
+                        timeout=aiohttp.ClientTimeout(total=10),
+                    ):
+                        pass
+                except Exception:  # noqa: BLE001
+                    pass
+            now_mono = time.monotonic()
+            if in_running and (last_interrupt_at == 0.0 or (now_mono - last_interrupt_at) >= 5.0):
+                last_interrupt_at = now_mono
+                try:
+                    async with session.post(
+                        f"{comfy_base}/interrupt",
+                        json={"prompt_id": prompt_id},
+                        timeout=aiohttp.ClientTimeout(total=10),
+                    ):
+                        pass
+                except Exception:  # noqa: BLE001
+                    pass
+            if now_mono >= deadline:
+                draining.add(prompt_id)
+                print(
+                    f"[rag-gateway] interrupt sent for ComfyUI prompt {prompt_id} "
+                    f"(reason={reason}), still draining after {int(wait_sec)}s",
+                    flush=True,
+                )
+                return False
+            await asyncio.sleep(0.5)
+
+    async def comfy_drain_stale_prompts(
+        session: "aiohttp.ClientSession",
+        *,
+        wait_sec: float = 30.0,
+    ) -> None:
+        draining: set[str] = comfy_state["draining_prompts"]
+        if not draining:
+            return
+        still_busy: list[str] = []
+        for stale_pid in list(draining):
+            ok = await comfy_cancel_prompt(session, stale_pid, reason="pre_submit_drain", wait_sec=wait_sec)
+            if not ok:
+                still_busy.append(stale_pid)
+        if still_busy:
+            raise RuntimeError(
+                f"ComfyUI is still draining interrupted prompt(s) {', '.join(still_busy)}; "
+                f"refusing to queue another workflow until the GPU is free"
+            )
+
     async def comfy_submit_workflow(
         session: "aiohttp.ClientSession",
         workflow: dict[str, Any],
         *,
         family: str = "",
+        client_id: Optional[str] = None,
     ) -> str:
         _cancel_idle_unload()
+        await comfy_drain_stale_prompts(session, wait_sec=30.0)
         # When switching ComfyUI model families (e.g. Krea-2 <-> LTX-2.5), unload previous weights
         # proactively so both ~35 GB families never co-reside inside the shared VRAM budget.
         last_family = str(comfy_state.get("last_family") or "")
         if family and last_family and last_family != family:
-            await comfy_free_memory(session, unload_models=True)
+            await comfy_free_if_idle(session, unload_models=True)
         if family:
             comfy_state["last_family"] = family
 
-        client_id = f"g4gw-{secrets.token_hex(6)}"
+        cid = client_id or f"g4gw-{secrets.token_hex(6)}"
         async with session.post(
             f"{comfy_base}/prompt",
-            json={"prompt": workflow, "client_id": client_id},
+            json={"prompt": workflow, "client_id": cid},
             timeout=aiohttp.ClientTimeout(total=30),
         ) as resp:
             raw = await resp.read()
@@ -2342,6 +2755,44 @@ def build_web_app(args: argparse.Namespace) -> Any:
     active_comfy_packs = _expand_comfy_packs(comfy_packs)
     comfy_input_dir = Path(os.environ.get("COMFYUI_INPUT_DIR", "/content/work/ComfyUI/input"))
 
+    def _start_ws_progress_watcher(
+        session: "aiohttp.ClientSession",
+        *,
+        client_id: str,
+        target_ref: dict[str, str],
+        job_record: Optional[dict[str, Any]],
+    ) -> Optional["asyncio.Task[None]"]:
+        """Best-effort ComfyUI /ws listener that records live step progress onto `job_record`."""
+        if job_record is None or not client_id or not comfy_base:
+            return None
+        ws_base = comfy_base
+        if ws_base.startswith("https://"):
+            ws_base = "wss://" + ws_base[len("https://"):]
+        elif ws_base.startswith("http://"):
+            ws_base = "ws://" + ws_base[len("http://"):]
+        ws_url = f"{ws_base}/ws?clientId={urllib.parse.quote(client_id)}"
+
+        async def _watch() -> None:
+            ws_state: dict[str, Any] = {}
+            try:
+                async with session.ws_connect(ws_url, autoping=True, heartbeat=30.0, timeout=10.0) as ws:
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        prog = _parse_comfy_ws_event(
+                            msg.data,
+                            target_prompt_id=target_ref.get("prompt_id", ""),
+                            state=ws_state,
+                        )
+                        if prog is not None:
+                            job_record["progress"] = prog
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                return
+
+        return asyncio.create_task(_watch())
+
     async def comfy_wait_prompt(
         session: "aiohttp.ClientSession",
         prompt_id: str,
@@ -2350,22 +2801,27 @@ def build_web_app(args: argparse.Namespace) -> Any:
     ) -> list[dict[str, str]]:
         deadline = time.monotonic() + timeout_sec
         history_entry: Optional[dict[str, Any]] = None
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.5)
-            st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
-            if st == 200 and isinstance(hdata, dict) and prompt_id in hdata:
-                entry = hdata[prompt_id]
-                if isinstance(entry, dict):
-                    status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
-                    status_str = str(status_obj.get("status_str") or "").lower()
-                    if status_str == "error":
-                        msgs = status_obj.get("messages") or []
-                        raise RuntimeError(f"ComfyUI execution error: {json.dumps(msgs, ensure_ascii=False)[:500]}")
-                    outs = comfy_workflows.extract_history_outputs(entry)
-                    if outs or bool(status_obj.get("completed")):
-                        history_entry = entry
-                        break
+        try:
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.5)
+                st, hdata = await probe_json(session, f"{comfy_base}/history/{prompt_id}", timeout_sec=10.0)
+                if st == 200 and isinstance(hdata, dict) and prompt_id in hdata:
+                    entry = hdata[prompt_id]
+                    if isinstance(entry, dict):
+                        status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+                        status_str = str(status_obj.get("status_str") or "").lower()
+                        if status_str == "error":
+                            msgs = status_obj.get("messages") or []
+                            raise RuntimeError(f"ComfyUI execution error: {json.dumps(msgs, ensure_ascii=False)[:500]}")
+                        outs = comfy_workflows.extract_history_outputs(entry)
+                        if outs or bool(status_obj.get("completed")):
+                            history_entry = entry
+                            break
+        except asyncio.CancelledError:
+            await asyncio.shield(comfy_cancel_prompt(session, prompt_id, reason="cancelled", wait_sec=30.0))
+            raise
         if history_entry is None:
+            await comfy_cancel_prompt(session, prompt_id, reason=f"timeout_{int(timeout_sec)}s", wait_sec=30.0)
             raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {int(timeout_sec)}s")
         outputs = comfy_workflows.extract_history_outputs(history_entry)
         if not outputs:
@@ -2381,7 +2837,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         free_vram: bool = False,
     ) -> list[dict[str, str]]:
         sem: asyncio.Semaphore = app["comfy_sem"]
-        is_video_family = family in ("ltx25", "wan22_hq", "wan22_fp8")
+        is_video_family = family in _COMFY_VIDEO_FAMILIES
         async with sem:
             reaper_state.reset()
             prompt_id = await comfy_submit_workflow(session, workflow, family=family)
@@ -2390,10 +2846,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
             finally:
                 if free_vram or is_video_family:
                     if is_video_family:
-                        await comfy_free_if_idle(session, unload_models=True)
+                        await asyncio.shield(comfy_free_if_idle(session, unload_models=True))
                     else:
-                        await comfy_free_memory(session, unload_models=False)
-                elif family in ("krea2", "chroma", "illustrious"):
+                        await asyncio.shield(comfy_free_memory(session, unload_models=False))
+                elif family in _COMFY_IMAGE_FAMILIES:
                     _schedule_idle_unload(session)
             return outputs
 
@@ -2533,22 +2989,25 @@ def build_web_app(args: argparse.Namespace) -> Any:
             family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
             validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="image")
             if family == "illustrious":
-                default_size, step_align, size_max = (896, 1152), 8, 2048
+                default_size, step_align, size_min, size_max = (896, 1152), 8, 512, 2048
             elif family == "anima":
-                default_size, step_align, size_max = (1024, 1280), 16, 1536
+                default_size, step_align, size_min, size_max = (1024, 1280), 16, 512, 1536
             elif family == "zimage":
-                default_size, step_align, size_max = (1024, 1536), 16, 2048
+                default_size, step_align, size_min, size_max = (1024, 1536), 16, 512, 2048
             elif family == "noobai":
-                default_size, step_align, size_max = (832, 1216), 8, 1536
+                default_size, step_align, size_min, size_max = (832, 1216), 8, 512, 1536
             else:
-                default_size, step_align, size_max = (1024, 1024), 16, 2048
+                default_size, step_align, size_min, size_max = (1024, 1024), 16, 256, 2048
             w, h = comfy_workflows.parse_size(
                 fields.get("size"),
                 width=_opt_int(fields, "width"),
                 height=_opt_int(fields, "height"),
                 default=default_size,
                 step=step_align,
+                minimum=size_min,
                 maximum=size_max,
+                preset_profile="image",
+                strict_bounds=True,
             )
             n = _opt_int(fields, "n", 1) or 1
             seed = _opt_int(fields, "seed")
@@ -2829,13 +3288,33 @@ def build_web_app(args: argparse.Namespace) -> Any:
         tmp_name: Optional[str] = None
         async with app["comfy_sem"]:
             reaper_state.reset()
+            ws_task: Optional[asyncio.Task[None]] = None
             try:
+                if job_record is not None and job_record.get("cancel_requested"):
+                    raise asyncio.CancelledError
                 if job_record is not None:
                     job_record["phase"] = "generating_keyframe"
+                    job_record["started_at"] = int(time.time())
                     job_record["first_frame_model"] = ff_model_id
-                kf_pid = await comfy_submit_workflow(session, kf_wf, family=ff_family)
+                    job_record["progress"] = None
+                kf_cid = f"g4gw-{secrets.token_hex(6)}"
+                kf_target: dict[str, str] = {"prompt_id": ""}
+                ws_task = _start_ws_progress_watcher(
+                    session, client_id=kf_cid, target_ref=kf_target, job_record=job_record
+                )
+                kf_pid = await comfy_submit_workflow(session, kf_wf, family=ff_family, client_id=kf_cid)
+                kf_target["prompt_id"] = kf_pid
+                if job_record is not None:
+                    job_record["prompt_id"] = kf_pid
                 kf_outs = await comfy_wait_prompt(session, kf_pid, timeout_sec=360.0)
+                if ws_task is not None:
+                    ws_task.cancel()
+                    await asyncio.gather(ws_task, return_exceptions=True)
+                    ws_task = None
                 kf_bytes = await comfy_fetch_output_bytes(session, kf_outs[0])
+
+                if job_record is not None and job_record.get("cancel_requested"):
+                    raise asyncio.CancelledError
 
                 # Explicitly evict Step-1 T2I backbone & text encoder from VRAM+RAM before loading Wan 2.2 14B.
                 await comfy_free_memory(session, unload_models=True)
@@ -2865,16 +3344,29 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     job_record["phase"] = "generating_video"
                     job_record["seed"] = used_seed
                     job_record["meta"] = meta
+                    job_record["progress"] = None
 
-                vid_pid = await comfy_submit_workflow(session, wan_wf, family=video_family)
+                vid_cid = f"g4gw-{secrets.token_hex(6)}"
+                vid_target: dict[str, str] = {"prompt_id": ""}
+                ws_task = _start_ws_progress_watcher(
+                    session, client_id=vid_cid, target_ref=vid_target, job_record=job_record
+                )
+                vid_pid = await comfy_submit_workflow(session, wan_wf, family=video_family, client_id=vid_cid)
+                vid_target["prompt_id"] = vid_pid
                 if job_record is not None:
                     job_record["prompt_id"] = vid_pid
-                outputs = await comfy_wait_prompt(session, vid_pid, timeout_sec=1200.0)
+                outputs = await comfy_wait_prompt(session, vid_pid, timeout_sec=video_timeout_sec)
                 if job_record is not None:
                     job_record["status"] = "completed"
                     job_record["phase"] = "completed"
                     job_record["outputs"] = outputs
                 return outputs, used_seed, meta
+            except asyncio.CancelledError:
+                if job_record is not None:
+                    job_record["status"] = "cancelled"
+                    job_record["phase"] = "cancelled"
+                    job_record["error"] = "Cancelled by request"
+                raise
             except Exception as exc:  # noqa: BLE001
                 if job_record is not None:
                     job_record["status"] = "failed"
@@ -2882,9 +3374,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     job_record["error"] = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 raise
             finally:
+                if ws_task is not None:
+                    ws_task.cancel()
+                    await asyncio.gather(ws_task, return_exceptions=True)
                 _cleanup_temp_comfy_input(tmp_name)
                 if free_vram:
-                    await comfy_free_if_idle(session, unload_models=True)
+                    await asyncio.shield(comfy_free_if_idle(session, unload_models=True))
 
     async def _run_direct_video_bg(
         session: "aiohttp.ClientSession",
@@ -2897,21 +3392,40 @@ def build_web_app(args: argparse.Namespace) -> Any:
         """Background runner for async direct video jobs: serializes via comfy_sem and guarantees /free."""
         async with app["comfy_sem"]:
             reaper_state.reset()
+            ws_task: Optional[asyncio.Task[None]] = None
             try:
+                if job_record.get("cancel_requested"):
+                    raise asyncio.CancelledError
                 job_record["phase"] = "generating_video"
-                pid = await comfy_submit_workflow(session, workflow, family=family)
+                job_record["started_at"] = int(time.time())
+                job_record["progress"] = None
+                cid = f"g4gw-{secrets.token_hex(6)}"
+                target_ref: dict[str, str] = {"prompt_id": ""}
+                ws_task = _start_ws_progress_watcher(
+                    session, client_id=cid, target_ref=target_ref, job_record=job_record
+                )
+                pid = await comfy_submit_workflow(session, workflow, family=family, client_id=cid)
+                target_ref["prompt_id"] = pid
                 job_record["prompt_id"] = pid
-                outputs = await comfy_wait_prompt(session, pid, timeout_sec=1200.0)
+                outputs = await comfy_wait_prompt(session, pid, timeout_sec=video_timeout_sec)
                 job_record["status"] = "completed"
                 job_record["phase"] = "completed"
                 job_record["outputs"] = outputs
+            except asyncio.CancelledError:
+                job_record["status"] = "cancelled"
+                job_record["phase"] = "cancelled"
+                job_record["error"] = "Cancelled by request"
+                raise
             except Exception as exc:  # noqa: BLE001
                 job_record["status"] = "failed"
                 job_record["phase"] = "failed"
                 job_record["error"] = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             finally:
+                if ws_task is not None:
+                    ws_task.cancel()
+                    await asyncio.gather(ws_task, return_exceptions=True)
                 if free_vram:
-                    await comfy_free_if_idle(session, unload_models=True)
+                    await asyncio.shield(comfy_free_if_idle(session, unload_models=True))
                     job_record["freed"] = True
 
     async def handle_videos_gen(
@@ -2935,10 +3449,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 img_bytes, img_fname = files["image"]
             elif fields.get("image_b64"):
                 img_bytes = _decode_b64_payload(str(fields["image_b64"]))
-
-            uploaded_img: Optional[str] = None
-            if img_bytes:
-                uploaded_img = await comfy_upload_image(session, img_bytes, img_fname)
+            img_sha256 = hashlib.sha256(img_bytes).hexdigest() if img_bytes else ""
 
             duration = _opt_float(fields, "duration", 5.0)
             frames = _opt_int(fields, "frames")
@@ -2948,9 +3459,32 @@ def build_web_app(args: argparse.Namespace) -> Any:
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", True)
             async_mode = _opt_bool(fields, "async", False)
+            force_submit = _opt_bool(fields, "force", False)
+            jobs: dict[str, dict[str, Any]] = app["video_jobs"]
+
+            def _duplicate_conflict_response(existing_id: str, existing_rec: Mapping[str, Any]) -> "web.Response":
+                summary = _serialize_video_job_summary(existing_id, existing_rec)
+                log_access(request.method, request.path, "videos_gen(duplicate)", 409, t0)
+                return web.json_response(
+                    {
+                        "error": {
+                            "message": (
+                                f"Identical video job is already active ({existing_id}, phase={summary['phase']}); "
+                                f"poll/watch {summary['poll_url']} or pass force=true to queue another."
+                            ),
+                            "type": "conflict_error",
+                            "code": "duplicate_video_job",
+                        },
+                        "id": existing_id,
+                        "status": summary["status"],
+                        "poll_url": summary["poll_url"],
+                        "existing_job": summary,
+                    },
+                    status=409,
+                )
 
             # Wan 2.2 HQ (full FP16 I2V) without an input image automatically runs 2-stage T2I -> I2V!
-            if family == "wan22_hq" and not uploaded_img:
+            if family == "wan22_hq" and not img_bytes:
                 if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai")):
                     return web.json_response(
                         {
@@ -2963,14 +3497,17 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         },
                         status=400,
                     )
+                wan_is_720 = _wan_portrait_720(active_comfy_packs)
                 w, h = comfy_workflows.parse_size(
                     fields.get("size"),
                     width=_opt_int(fields, "width"),
                     height=_opt_int(fields, "height"),
-                    default=(720, 1280) if _wan_portrait_720(active_comfy_packs) else (832, 480),
+                    default=(720, 1280) if wan_is_720 else (832, 480),
                     step=16,
                     minimum=320,
                     maximum=1280,
+                    preset_profile="video_720" if wan_is_720 else "video_480",
+                    strict_bounds=True,
                 )
                 fps = _opt_int(fields, "fps", 16) or 16
                 fast = _opt_bool(fields, "fast", False)
@@ -2992,26 +3529,52 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 validate_requested_comfy_pack(ff_family, ff_model_id, active_comfy_packs, media_kind="image")
                 ff_prompt = str(fields.get("first_frame_prompt") or "")
 
+                req_fp = _video_request_fingerprint(
+                    model_id=model_id,
+                    family=family,
+                    prompt=prompt,
+                    first_frame_prompt=ff_prompt,
+                    first_frame_model=ff_model_id,
+                    width=w,
+                    height=h,
+                    duration=duration,
+                    frames=frames,
+                    fps=fps,
+                    fast=fast,
+                    steps=steps,
+                    cfg=cfg_val,
+                    seed=seed,
+                    negative_prompt=neg,
+                    loras=loras,
+                )
+                if not force_submit:
+                    dup = _find_active_duplicate_video_job(jobs, req_fp)
+                    if dup is not None:
+                        return _duplicate_conflict_response(dup[0], dup[1])
+
                 job_id = f"vid_{secrets.token_hex(8)}"
+                if len(jobs) > 200:
+                    for old_k in list(jobs.keys())[:50]:
+                        jobs.pop(old_k, None)
+                rec: dict[str, Any] = {
+                    "kind": "pipeline",
+                    "status": "running",
+                    "phase": "queued",
+                    "model": model_id,
+                    "first_frame_model": ff_model_id,
+                    "seed": seed,
+                    "fingerprint": req_fp,
+                    "meta": {"mode": "t2i->i2v", "width": w, "height": h, "fps": fps, "fast": fast},
+                    "response_format": resp_fmt,
+                    "free_vram": free_vram,
+                    "created": int(time.time()),
+                    "freed": True,
+                    "cancel_requested": False,
+                    "progress": None,
+                    "task": None,
+                }
+                jobs[job_id] = rec
                 if async_mode:
-                    jobs: dict[str, dict[str, Any]] = app["video_jobs"]
-                    if len(jobs) > 200:
-                        for old_k in list(jobs.keys())[:50]:
-                            jobs.pop(old_k, None)
-                    rec: dict[str, Any] = {
-                        "kind": "pipeline",
-                        "status": "running",
-                        "phase": "queued",
-                        "model": model_id,
-                        "first_frame_model": ff_model_id,
-                        "seed": seed,
-                        "meta": {"mode": "t2i->i2v", "width": w, "height": h, "fps": fps, "fast": fast},
-                        "response_format": resp_fmt,
-                        "free_vram": free_vram,
-                        "created": int(time.time()),
-                        "freed": True,
-                    }
-                    jobs[job_id] = rec
                     task = asyncio.create_task(
                         _run_t2i_then_wan_i2v(
                             session, job_id, prompt=prompt, first_frame_prompt=ff_prompt,
@@ -3022,7 +3585,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                             free_vram=free_vram, job_record=rec,
                         )
                     )
-                    def _on_bg_done(t: asyncio.Task[Any]) -> None:
+                    rec["task"] = task
+
+                    def _on_bg_done(t: asyncio.Task[Any], _rec: dict[str, Any] = rec) -> None:
+                        _rec["task"] = None
                         app["bg_tasks"].discard(t)
                         if not t.cancelled():
                             _ = t.exception()
@@ -3052,7 +3618,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     video_family=family, precision="fp16", fast=fast,
                     w=w, h=h, duration=duration, frames=frames, fps=fps,
                     steps=steps, cfg_val=cfg_val, seed=seed, neg=neg, loras=loras,
-                    free_vram=free_vram,
+                    free_vram=free_vram, job_record=rec,
                 )
                 data_items: list[dict[str, Any]] = []
                 for desc in outputs:
@@ -3075,20 +3641,91 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 )
 
             if is_wan:
+                wan_is_720 = _wan_portrait_720(active_comfy_packs)
                 w, h = comfy_workflows.parse_size(
                     fields.get("size"),
                     width=_opt_int(fields, "width"),
                     height=_opt_int(fields, "height"),
-                    default=(720, 1280) if _wan_portrait_720(active_comfy_packs) else (832, 480),
+                    default=(720, 1280) if wan_is_720 else (832, 480),
                     step=16,
                     minimum=320,
                     maximum=1280,
+                    preset_profile="video_720" if wan_is_720 else "video_480",
+                    strict_bounds=True,
                 )
                 fps = _opt_int(fields, "fps", 16) or 16
                 fast = _opt_bool(fields, "fast", False)
                 steps = _opt_int(fields, "steps")
                 cfg_val = float(fields["cfg"]) if fields.get("cfg") not in (None, "") else None
                 precision = "fp8" if family == "wan22_fp8" else "fp16"
+                req_fp = _video_request_fingerprint(
+                    model_id=model_id,
+                    family=family,
+                    prompt=prompt,
+                    width=w,
+                    height=h,
+                    duration=duration,
+                    frames=frames,
+                    fps=fps,
+                    fast=fast,
+                    steps=steps,
+                    cfg=cfg_val,
+                    seed=seed,
+                    negative_prompt=neg,
+                    loras=loras,
+                    image_sha256=img_sha256,
+                )
+            else:
+                w, h = comfy_workflows.parse_size(
+                    fields.get("size"),
+                    width=_opt_int(fields, "width"),
+                    height=_opt_int(fields, "height"),
+                    default=(1280, 704),
+                    step=64,
+                    minimum=512,
+                    maximum=1920,
+                    preset_profile="video_720",
+                    strict_bounds=True,
+                )
+                fps = _opt_int(fields, "fps", 24) or 24
+                strength = _opt_float(fields, "strength", 0.7)
+                v_cfg = _opt_float(fields, "video_cfg", 1.0)
+                a_cfg = _opt_float(fields, "audio_cfg", 1.0)
+                video_vae = str(fields.get("video_vae") or comfy_workflows.DEFAULT_LTX25_VIDEO_VAE).strip()
+                req_fp = _video_request_fingerprint(
+                    model_id=model_id,
+                    family=family,
+                    prompt=prompt,
+                    width=w,
+                    height=h,
+                    duration=duration,
+                    frames=frames,
+                    fps=fps,
+                    strength=strength,
+                    video_cfg=v_cfg,
+                    audio_cfg=a_cfg,
+                    video_vae=video_vae,
+                    seed=seed,
+                    negative_prompt=neg or comfy_workflows.DEFAULT_LTX25_NEGATIVE,
+                    image_sha256=img_sha256,
+                )
+
+            if not force_submit:
+                dup = _find_active_duplicate_video_job(jobs, req_fp)
+                if dup is not None:
+                    return _duplicate_conflict_response(dup[0], dup[1])
+
+            uploaded_img: Optional[str] = None
+            if img_bytes:
+                uploaded_img = await comfy_upload_image(session, img_bytes, img_fname)
+
+            # Re-check atomically after await (image upload) before registering the new job.
+            if not force_submit:
+                dup = _find_active_duplicate_video_job(jobs, req_fp)
+                if dup is not None:
+                    return _duplicate_conflict_response(dup[0], dup[1])
+
+            if is_wan:
                 wf, used_seed, meta = comfy_workflows.build_wan22_video_workflow(
                     prompt,
                     image_filename=uploaded_img,
@@ -3106,20 +3743,6 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     loras=loras,
                 )
             else:
-                w, h = comfy_workflows.parse_size(
-                    fields.get("size"),
-                    width=_opt_int(fields, "width"),
-                    height=_opt_int(fields, "height"),
-                    default=(1280, 704),
-                    step=64,
-                    minimum=512,
-                    maximum=1920,
-                )
-                fps = _opt_int(fields, "fps", 24) or 24
-                strength = _opt_float(fields, "strength", 0.7)
-                v_cfg = _opt_float(fields, "video_cfg", 1.0)
-                a_cfg = _opt_float(fields, "audio_cfg", 1.0)
-                video_vae = str(fields.get("video_vae") or comfy_workflows.DEFAULT_LTX25_VIDEO_VAE).strip()
                 wf, used_seed, meta = comfy_workflows.build_ltx25_video_workflow(
                     prompt,
                     image_filename=uploaded_img,
@@ -3136,25 +3759,29 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     video_vae_name=video_vae,
                 )
 
+            job_id = f"vid_{secrets.token_hex(8)}"
+            if len(jobs) > 200:
+                for old_k in list(jobs.keys())[:50]:
+                    jobs.pop(old_k, None)
+            rec = {
+                "kind": "direct_bg",
+                "status": "running",
+                "phase": "queued",
+                "model": model_id,
+                "seed": used_seed,
+                "fingerprint": req_fp,
+                "meta": meta,
+                "response_format": resp_fmt,
+                "free_vram": free_vram,
+                "created": int(time.time()),
+                "freed": False,
+                "cancel_requested": False,
+                "progress": None,
+                "task": None,
+            }
+            jobs[job_id] = rec
+
             if async_mode:
-                job_id = f"vid_{secrets.token_hex(8)}"
-                jobs = app["video_jobs"]
-                if len(jobs) > 200:
-                    for old_k in list(jobs.keys())[:50]:
-                        jobs.pop(old_k, None)
-                rec = {
-                    "kind": "direct_bg",
-                    "status": "running",
-                    "phase": "queued",
-                    "model": model_id,
-                    "seed": used_seed,
-                    "meta": meta,
-                    "response_format": resp_fmt,
-                    "free_vram": free_vram,
-                    "created": int(time.time()),
-                    "freed": False,
-                }
-                jobs[job_id] = rec
                 task = asyncio.create_task(
                     _run_direct_video_bg(
                         session,
@@ -3164,8 +3791,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         job_record=rec,
                     )
                 )
+                rec["task"] = task
 
-                def _on_direct_bg_done(t: asyncio.Task[Any]) -> None:
+                def _on_direct_bg_done(t: asyncio.Task[Any], _rec: dict[str, Any] = rec) -> None:
+                    _rec["task"] = None
                     app["bg_tasks"].discard(t)
                     if not t.cancelled():
                         _ = t.exception()
@@ -3186,9 +3815,18 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     status=202,
                 )
 
-            outputs = await comfy_execute_workflow(
-                session, wf, family=family, timeout_sec=1200.0, free_vram=free_vram
-            )
+            try:
+                outputs = await comfy_execute_workflow(
+                    session, wf, family=family, timeout_sec=video_timeout_sec, free_vram=free_vram
+                )
+                rec["status"] = "completed"
+                rec["phase"] = "completed"
+                rec["outputs"] = outputs
+            except Exception as exc:
+                rec["status"] = "failed"
+                rec["phase"] = "failed"
+                rec["error"] = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                raise
             data_items = []
             for desc in outputs:
                 item = {
@@ -3224,6 +3862,56 @@ def build_web_app(args: argparse.Namespace) -> Any:
             log_access(request.method, request.path, "videos_gen", 502, t0)
             return web.json_response({"error": {"message": str(exc)}}, status=502)
 
+    async def handle_videos_list(
+        request: "web.Request",
+        session: "aiohttp.ClientSession",
+        t0: int,
+    ) -> "web.StreamResponse":
+        jobs: dict[str, dict[str, Any]] = app["video_jobs"]
+        now_ts = int(time.time())
+        active_items: list[dict[str, Any]] = []
+        recent_items: list[dict[str, Any]] = []
+        for jid, rec in jobs.items():
+            if not isinstance(rec, dict):
+                continue
+            item = _serialize_video_job_summary(jid, rec, now=now_ts)
+            if item["status"] in ("queued", "running", "cancelling"):
+                active_items.append(item)
+            else:
+                recent_items.append(item)
+        active_items.sort(key=lambda x: int(x.get("created") or 0), reverse=True)
+        recent_items.sort(key=lambda x: int(x.get("created") or 0), reverse=True)
+        ordered = (active_items + recent_items)[:50]
+
+        q_info: dict[str, Any] = {
+            "running_count": 0,
+            "pending_count": 0,
+            "running_prompt_ids": [],
+            "pending_prompt_ids": [],
+        }
+        st, qdata = await probe_json(session, f"{comfy_base}/queue", timeout_sec=3.0)
+        if st == 200 and isinstance(qdata, dict):
+            running = qdata.get("queue_running") or []
+            pending = qdata.get("queue_pending") or []
+            run_ids = [str(e[1]) for e in running if isinstance(e, list) and len(e) >= 2]
+            pend_ids = [str(e[1]) for e in pending if isinstance(e, list) and len(e) >= 2]
+            q_info = {
+                "running_count": len(run_ids),
+                "pending_count": len(pend_ids),
+                "running_prompt_ids": run_ids,
+                "pending_prompt_ids": pend_ids,
+            }
+        log_access(request.method, request.path, "videos_list", 200, t0)
+        return web.json_response(
+            {
+                "object": "list",
+                "active_count": len(active_items),
+                "data": ordered,
+                "queue": q_info,
+            },
+            status=200,
+        )
+
     async def handle_videos_poll(
         request: "web.Request",
         session: "aiohttp.ClientSession",
@@ -3243,13 +3931,26 @@ def build_web_app(args: argparse.Namespace) -> Any:
             # Handle gateway-managed background video jobs (2-stage pipeline or async direct video)
             if job_meta.get("kind") in ("pipeline", "direct_bg"):
                 pstatus = str(job_meta.get("status") or "running")
+                elapsed_sec = max(0, int(time.time()) - int(job_meta.get("created") or int(time.time())))
                 if pstatus == "failed":
                     return web.json_response(
                         {
                             "id": prompt_id,
                             "status": "failed",
                             "phase": job_meta.get("phase", "failed"),
+                            "elapsed_sec": elapsed_sec,
                             "error": {"message": str(job_meta.get("error") or "video generation failed")},
+                        },
+                        status=200,
+                    )
+                if pstatus == "cancelled":
+                    return web.json_response(
+                        {
+                            "id": prompt_id,
+                            "status": "cancelled",
+                            "phase": "cancelled",
+                            "elapsed_sec": elapsed_sec,
+                            "error": {"message": str(job_meta.get("error") or "Cancelled by request")},
                         },
                         status=200,
                     )
@@ -3260,10 +3961,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         "phase": job_meta.get("phase", "running"),
                         "model": job_meta.get("model", "wan2.2-hq"),
                         "seed": job_meta.get("seed"),
+                        "elapsed_sec": elapsed_sec,
                         **(job_meta.get("meta") or {}),
                     }
                     if job_meta.get("first_frame_model"):
                         running_payload["first_frame_model"] = job_meta["first_frame_model"]
+                    if job_meta.get("prompt_id"):
+                        running_payload["prompt_id"] = job_meta["prompt_id"]
+                    if isinstance(job_meta.get("progress"), dict):
+                        running_payload["progress"] = job_meta["progress"]
                     return web.json_response(running_payload, status=200)
                 outputs = job_meta.get("outputs") or []
             else:
@@ -3335,6 +4041,74 @@ def build_web_app(args: argparse.Namespace) -> Any:
             log_access(request.method, request.path, "videos_poll", 502, t0)
             return web.json_response({"error": {"message": str(exc)}}, status=502)
 
+    async def handle_videos_cancel(
+        request: "web.Request",
+        session: "aiohttp.ClientSession",
+        clean_path: str,
+        t0: int,
+    ) -> "web.StreamResponse":
+        raw_tail = clean_path.split("/v1/videos/generations/", 1)[1].strip("/")
+        if raw_tail.endswith("/cancel"):
+            raw_tail = raw_tail[: -len("/cancel")].strip("/")
+        job_id = raw_tail
+        if not job_id or "/" in job_id:
+            return web.json_response({"error": {"message": "invalid job id"}}, status=400)
+        jobs: dict[str, dict[str, Any]] = app["video_jobs"]
+        job_meta = jobs.get(job_id)
+        try:
+            if job_meta is not None:
+                cur_status = str(job_meta.get("status") or "running")
+                if cur_status in ("completed", "failed", "cancelled"):
+                    log_access(request.method, request.path, "videos_cancel", 200, t0)
+                    return web.json_response(
+                        {
+                            "id": job_id,
+                            "status": cur_status,
+                            "cancelled": cur_status == "cancelled",
+                        },
+                        status=200,
+                    )
+                already_cancelling = bool(job_meta.get("cancel_requested"))
+                job_meta["cancel_requested"] = True
+                task = job_meta.get("task")
+                if isinstance(task, asyncio.Task) and not task.done():
+                    if not already_cancelling:
+                        task.cancel()
+                    log_access(request.method, request.path, "videos_cancel", 200, t0)
+                    return web.json_response(
+                        {
+                            "id": job_id,
+                            "status": "cancelling",
+                            "cancelled": True,
+                            "prompt_id": job_meta.get("prompt_id"),
+                        },
+                        status=200,
+                    )
+                comfy_pid = str(job_meta.get("prompt_id") or "")
+                if comfy_pid:
+                    await comfy_cancel_prompt(session, comfy_pid, reason="api_cancel", wait_sec=15.0)
+                job_meta["status"] = "cancelled"
+                job_meta["phase"] = "cancelled"
+                job_meta["error"] = "Cancelled by request"
+                log_access(request.method, request.path, "videos_cancel", 200, t0)
+                return web.json_response({"id": job_id, "status": "cancelled", "cancelled": True}, status=200)
+
+            # Fallback: allow cancelling a raw ComfyUI prompt_id currently in /queue.
+            st, qdata = await probe_json(session, f"{comfy_base}/queue", timeout_sec=5.0)
+            in_running, in_pending, _ = _comfy_queue_prompt_state(qdata if st == 200 else None, job_id)
+            if in_running or in_pending:
+                drained = await comfy_cancel_prompt(session, job_id, reason="api_cancel_raw", wait_sec=15.0)
+                log_access(request.method, request.path, "videos_cancel", 200, t0)
+                return web.json_response(
+                    {"id": job_id, "status": "cancelled" if drained else "cancelling", "cancelled": True},
+                    status=200,
+                )
+            log_access(request.method, request.path, "videos_cancel", 404, t0)
+            return web.json_response({"error": {"message": f"video job not found: {job_id}"}}, status=404)
+        except Exception as exc:  # noqa: BLE001
+            log_access(request.method, request.path, "videos_cancel", 502, t0)
+            return web.json_response({"error": {"message": str(exc)}}, status=502)
+
     async def handle_all(request: "web.Request") -> "web.StreamResponse":
         t0 = time.monotonic_ns()
         method = request.method
@@ -3382,7 +4156,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 log_access(method, path, "health", status_code, t0)
             return web.json_response(payload, status=status_code)
 
-        if route in ("models", "model_retrieve", "loras_list", "embed", "rerank", "images_gen", "images_edit", "videos_gen", "videos_poll"):
+        if route in ("models", "model_retrieve", "loras_list", "embed", "rerank", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
             if not check_auth(request.headers, expected_key):
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
@@ -3395,8 +4169,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
             return await handle_images_edit(request, session, t0)
         if route == "videos_gen":
             return await handle_videos_gen(request, session, t0)
+        if route == "videos_list":
+            return await handle_videos_list(request, session, t0)
         if route == "videos_poll":
             return await handle_videos_poll(request, session, upstream_path, t0)
+        if route == "videos_cancel":
+            return await handle_videos_cancel(request, session, upstream_path, t0)
 
         if route == "comfyui":
             ok, auth_kind = check_comfy_auth(request.headers, comfy_key)
@@ -3867,6 +4645,8 @@ def run_self_test() -> int:
     assert resolve_route("POST", "/v1/images/edits", rag_enabled=True, comfy_enabled=True) == ("images_edit", "/v1/images/edits")
     assert resolve_route("POST", "/v1/videos/generations", rag_enabled=True, comfy_enabled=True) == ("videos_gen", "/v1/videos/generations")
     assert resolve_route("GET", "/v1/videos/generations/pid-123", rag_enabled=True, comfy_enabled=True) == ("videos_poll", "/v1/videos/generations/pid-123")
+    assert resolve_route("DELETE", "/v1/videos/generations/pid-123", rag_enabled=True, comfy_enabled=True) == ("videos_cancel", "/v1/videos/generations/pid-123")
+    assert resolve_route("POST", "/v1/videos/generations/pid-123/cancel", rag_enabled=True, comfy_enabled=True) == ("videos_cancel", "/v1/videos/generations/pid-123/cancel")
     assert resolve_route("POST", "/v1/images/generations", rag_enabled=True, comfy_enabled=False) == ("basalt", "/v1/images/generations")
     # ComfyUI-only mode (rag_enabled=False, comfy_enabled=True)
     assert resolve_route("POST", "/v1/embeddings", rag_enabled=False, comfy_enabled=True) == ("basalt", "/v1/embeddings")
@@ -4013,10 +4793,10 @@ def run_self_test() -> int:
     wan_d = build_comfy_model_entry("wan22_hq", ["chroma", "wan22_hq"])
     assert wan_d["parameters"]["default_width"] == 720 and wan_d["parameters"]["default_height"] == 1280
     assert wan_d["parameters"]["default_first_frame_model"] == "chroma1-hd"
-    assert _wan_portrait_720(["noobai", "wan22_hq"]) and _wan_portrait_720(["chroma", "wan22_hq"])
-    assert not _wan_portrait_720(["chroma", "illustrious", "wan22_hq"])
     wan_b = build_comfy_model_entry("wan22_hq", ["chroma", "illustrious", "wan22_hq"])
     assert wan_b["parameters"]["default_width"] == 832 and wan_b["parameters"]["default_height"] == 480
+    assert _wan_portrait_720(["noobai", "wan22_hq"]) and _wan_portrait_720(["chroma", "wan22_hq"])
+    assert not _wan_portrait_720(["chroma", "illustrious", "wan22_hq"])
 
     # Installed-pack validation checks (prevents broken LTX-2.5 workflows on Plan B instances)
     validate_requested_comfy_pack("wan22_hq", "wan2.2-hq", _expand_comfy_packs("adult"), media_kind="video")
@@ -4392,6 +5172,71 @@ def run_self_test() -> int:
     slash_payload = {"object": "list", "data": [{"id": "org/model", "object": "model"}]}
     assert find_model_entry(slash_payload, "org%2Fmodel")["id"] == "org/model"  # type: ignore[index]
     assert len(json.dumps(enriched).encode("utf-8")) < 16384, "enriched /v1/models payload should stay compact (<16 KiB)"
+
+    # Queue inspection & ComfyUI /ws progress parsing checks
+    sample_q = {
+        "queue_running": [[0, "pid-run", {}, {}, ["108"]]],
+        "queue_pending": [[1, "pid-q0", {}, {}, ["108"]], [2, "pid-q1", {}, {}, ["108"]]],
+    }
+    assert _comfy_queue_prompt_state(sample_q, "pid-run") == (True, False, -1)
+    assert _comfy_queue_prompt_state(sample_q, "pid-q1") == (False, True, 1)
+    assert _comfy_queue_prompt_state(sample_q, "pid-missing") == (False, False, -1)
+    ws_st: dict[str, Any] = {}
+    assert _parse_comfy_ws_event(json.dumps({"type": "executing", "data": {"prompt_id": "p1", "node": "86"}}), target_prompt_id="p1", state=ws_st, now=100) is None
+    # Progress without inline prompt_id attributes to active executing prompt_id/node
+    p_ev = _parse_comfy_ws_event(json.dumps({"type": "progress", "data": {"value": 8, "max": 10}}), target_prompt_id="p1", state=ws_st, now=101)
+    assert p_ev == {"node": "86", "step": 8, "max_steps": 10, "percent": 80.0, "updated_at": 101}
+    # Progress for a different prompt must be ignored
+    assert _parse_comfy_ws_event(json.dumps({"type": "progress", "data": {"prompt_id": "p2", "node": "86", "value": 2, "max": 10}}), target_prompt_id="p1", state=ws_st, now=102) is None
+    # ComfyUI 0.48 progress_state format
+    ps_ev = _parse_comfy_ws_event(
+        json.dumps({"type": "progress_state", "data": {"prompt_id": "p1", "nodes": {"85": {"value": 3, "max": 10, "state": "running", "node_id": "85"}}}}),
+        target_prompt_id="p1",
+        state=ws_st,
+        now=103,
+    )
+    assert ps_ev == {"node": "85", "step": 3, "max_steps": 10, "percent": 30.0, "updated_at": 103}
+    assert set(_COMFY_IMAGE_FAMILIES) == {"chroma", "illustrious", "krea2", "anima", "zimage", "noobai"}
+    assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "wan22_fp8", "ltx25"}
+    assert resolve_route("GET", "/v1/videos/generations", comfy_enabled=True) == ("videos_list", "/v1/videos/generations")
+    assert build_comfy_model_entry("krea2", ["krea2"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
+    assert build_comfy_model_entry("anima", ["anima"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
+
+    # Video deduplication fingerprint & active-job lookup checks
+    fp1 = _video_request_fingerprint(
+        model_id="wan2.2-hq", family="wan22_hq", prompt="gentle breeze",
+        width=720, height=1280, duration=5.0, frames=None, fps=16, seed=42, image_sha256="abc",
+    )
+    fp2 = _video_request_fingerprint(
+        model_id="wan2.2-hq", family="wan22_hq", prompt="gentle breeze",
+        width=720, height=1280, duration=5.0, frames=None, fps=16, seed=42, image_sha256="abc",
+    )
+    fp3 = _video_request_fingerprint(
+        model_id="wan2.2-hq", family="wan22_hq", prompt="gentle breeze",
+        width=720, height=1280, duration=5.0, frames=None, fps=16, seed=43, image_sha256="abc",
+    )
+    assert fp1 == fp2 and fp1 != fp3
+    mock_jobs = {
+        "vid_done": {"status": "completed", "fingerprint": fp1, "created": 100},
+        "vid_canc": {"status": "running", "cancel_requested": True, "fingerprint": fp1, "created": 101},
+        "vid_live": {"status": "running", "phase": "generating_video", "fingerprint": fp1, "created": 102, "meta": {"width": 720, "height": 1280}},
+    }
+    dup_hit = _find_active_duplicate_video_job(mock_jobs, fp1)
+    assert dup_hit is not None and dup_hit[0] == "vid_live"
+    assert _find_active_duplicate_video_job(mock_jobs, fp3) is None
+    assert _serialize_video_job_summary("vid_live", mock_jobs["vid_live"], now=162)["elapsed_sec"] == 60
+
+    # Aimdo-aware idle reaper: Web UI activity arms reap even when torch_vram_total == 0; card VRAM growth re-arms.
+    aimdo_reaper = _ComfyIdleReaperState()
+    assert aimdo_reaper.observe(10.0, queue_idle=False, torch_reserved_bytes=0, idle_unload_sec=60, card_used_bytes=60 << 30) is False
+    assert aimdo_reaper.observe(20.0, queue_idle=True, torch_reserved_bytes=0, idle_unload_sec=60, card_used_bytes=60 << 30) is False
+    assert aimdo_reaper.observe(85.0, queue_idle=True, torch_reserved_bytes=0, idle_unload_sec=60, card_used_bytes=60 << 30) is True
+    aimdo_reaper.mark_freed(0, 26 << 30)
+    # No spam when card VRAM stays at baseline or drops slightly (downward ratchet).
+    assert aimdo_reaper.observe(200.0, queue_idle=True, torch_reserved_bytes=0, idle_unload_sec=60, card_used_bytes=25 << 30) is False
+    # Re-arms if card VRAM jumps > 1 GiB (e.g., aimdo model staged without queue observation).
+    assert aimdo_reaper.observe(210.0, queue_idle=True, torch_reserved_bytes=0, idle_unload_sec=60, card_used_bytes=30 << 30) is False
+    assert aimdo_reaper.observe(275.0, queue_idle=True, torch_reserved_bytes=0, idle_unload_sec=60, card_used_bytes=30 << 30) is True
 
     print("RAG_GATEWAY_SELF_TEST_OK")
     return 0

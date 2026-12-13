@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -206,31 +205,15 @@ func (m *Manager) StartTask(
 	}
 	cmd.Dir = m.cfg.WorkDir
 	cmd.Env = m.buildSubprocessEnv(false, extraEnv)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	processDone := make(chan struct{})
-	cmd.Cancel = func() error {
-		pgid := cmd.Process.Pid
-		err := syscall.Kill(-pgid, syscall.SIGTERM)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		grace := 3 * time.Second
-		if scriptRel == "start_g4.sh" {
-			grace = 4 * time.Minute
-		} // allow named-session release verification to finish
-		go func() {
-			select {
-			case <-processDone:
-			case <-time.After(grace):
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			}
-		}()
-		return err
-	}
+	grace := 3 * time.Second
+	if scriptRel == "start_g4.sh" {
+		grace = 4 * time.Minute
+	} // allow named-session release verification to finish
+	markProcessDone := configureProcessGroup(cmd, grace)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		markProcessDone()
 		m.finishTask(cur, err)
 		cancel()
 		return err
@@ -238,6 +221,7 @@ func (m *Manager) StartTask(
 	cmd.Stderr = cmd.Stdout
 
 	if err := cmd.Start(); err != nil {
+		markProcessDone()
 		m.finishTask(cur, err)
 		cancel()
 		return err
@@ -245,6 +229,7 @@ func (m *Manager) StartTask(
 
 	go func() {
 		defer cancel()
+		defer markProcessDone()
 		stopWatch := make(chan struct{})
 		if onProgress != nil {
 			go func() {
@@ -274,6 +259,7 @@ func (m *Manager) StartTask(
 		}
 
 		waitErr := cmd.Wait()
+		markProcessDone()
 		if pendingReport != "" {
 			defer os.Remove(pendingReport)
 			if waitErr == nil {
@@ -284,7 +270,6 @@ func (m *Manager) StartTask(
 				}
 			}
 		}
-		close(processDone)
 		close(stopWatch)
 		var exitErr *exec.ExitError
 		if scriptRel == "start_g4.sh" && errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 24 {

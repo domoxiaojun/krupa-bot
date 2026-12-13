@@ -389,6 +389,10 @@ func DiagnoseLogError(rawLog string, err error) string {
 		return "MXFP8 权重与 ComfyUI 不能同时开启，请先点「⚡ 方案A全开」或切换至 NVFP4 权重。"
 	case strings.Contains(lower, "comfyui tmux exited early"):
 		return "ComfyUI 进程异常退出，请查看「📜 日志 → 生图」定位具体报错。"
+	case strings.Contains(lower, "cuda out of memory") || strings.Contains(lower, "outofmemoryerror"):
+		return "GPU 显存不足（CUDA OOM）：请降低分辨率/帧数，或等待当前 ComfyUI 任务释放显存后重试。"
+	case strings.Contains(lower, "comfyui prompt") && strings.Contains(lower, "timed out"):
+		return "ComfyUI 生成任务超时（网关已自动中断释放 GPU）：请尝试开启 fast=true（4 步模式）、降低分辨率/帧数，或调大 COMFYUI_VIDEO_TIMEOUT_SEC。"
 	case strings.Contains(lower, "basalt-server tmux exited early"):
 		return "Basalt 推理进程异常退出，请查看「📜 日志 → 推理」定位显存/参数报错。"
 	case strings.Contains(lower, "no solution found when resolving dependencies"):

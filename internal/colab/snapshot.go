@@ -1049,6 +1049,7 @@ func (m *Manager) probeAccountsSingleProc(ctx context.Context, peers []string, s
 	cmd := exec.CommandContext(runCtx, m.cfg.ColabPython, "-B", probePy, "--accounts", strings.Join(peers, ","), "--session", session, "--default-account", active)
 	cmd.Stdin = nil
 	cmd.Env = m.buildSubprocessEnv(true, nil)
+	defer configureProcessGroup(cmd, 0)()
 	outBytes, err := cmd.Output()
 	if err != nil {
 		return false, nil, false
@@ -1175,6 +1176,7 @@ func (m *Manager) FetchHardwareFast(ctx context.Context, account, session string
 	cmd.Stdin = nil
 	cmd.Dir = m.cfg.WorkDir
 	cmd.Env = m.buildSubprocessEnv(true, nil)
+	defer configureProcessGroup(cmd, 0)()
 	out, err := cmd.CombinedOutput()
 	redacted := m.redact(string(out))
 	if parsed := ParseHardwareTelemetry(redacted); parsed != nil {
@@ -1217,6 +1219,7 @@ func (m *Manager) FetchLogs(ctx context.Context, target string, lines int) (stri
 	cmd := exec.CommandContext(runCtx, ctlPath, "logs", target, strconv.Itoa(lines), st.ActiveAccount, st.SessionName)
 	cmd.Dir = m.cfg.WorkDir
 	cmd.Env = m.buildSubprocessEnv(true, nil)
+	defer configureProcessGroup(cmd, 0)()
 	out, err := cmd.CombinedOutput()
 	return m.redact(string(out)), err
 }

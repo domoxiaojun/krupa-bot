@@ -133,6 +133,9 @@ type Bot struct {
 	seenMu    sync.Mutex
 	seenOrder []int64
 	seenMap   map[int64]struct{}
+
+	broadcastMu        sync.Mutex
+	unreachedBroadcast map[int64]string
 }
 
 // New creates a Bot handler instance.
@@ -237,6 +240,33 @@ func (b *Bot) RegisterCommands(ctx context.Context) {
 	}
 }
 
+func isPermanentTelegramDeliveryErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, pat := range []string{
+		"chat not found",
+		"bot was blocked by the user",
+		"user is deactivated",
+		"bot can't initiate conversation",
+	} {
+		if strings.Contains(low, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bot) clearBroadcastUnreached(uid int64) {
+	if b == nil {
+		return
+	}
+	b.broadcastMu.Lock()
+	delete(b.unreachedBroadcast, uid)
+	b.broadcastMu.Unlock()
+}
+
 // Broadcast sends an HTML notification to all whitelisted users.
 func (b *Bot) Broadcast(ctx context.Context, htmlText string, kb *tgapi.InlineKeyboardMarkup) {
 	for _, uid := range b.cfg.AllowedUsersSlice {
@@ -245,9 +275,25 @@ func (b *Bot) Broadcast(ctx context.Context, htmlText string, kb *tgapi.InlineKe
 			Text:        htmlText,
 			ReplyMarkup: kb,
 		})
-		if err != nil {
-			log.Printf("[bot] broadcast to %d failed: %v", uid, err)
+		if err == nil {
+			b.clearBroadcastUnreached(uid)
+			continue
 		}
+		if isPermanentTelegramDeliveryErr(err) {
+			b.broadcastMu.Lock()
+			if b.unreachedBroadcast == nil {
+				b.unreachedBroadcast = make(map[int64]string)
+			}
+			errStr := err.Error()
+			firstTime := b.unreachedBroadcast[uid] != errStr
+			b.unreachedBroadcast[uid] = errStr
+			b.broadcastMu.Unlock()
+			if firstTime {
+				log.Printf("[bot] broadcast to %d skipped (suppressed until user interacts): %v", uid, err)
+			}
+			continue
+		}
+		log.Printf("[bot] broadcast to %d failed: %v", uid, err)
 	}
 }
 
@@ -418,6 +464,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		log.Printf("[audit] rejected unauthorized message from user=%d chat=%d", uid, msg.Chat.ID)
 		return
 	}
+	b.clearBroadcastUnreached(uid)
 
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
@@ -910,6 +957,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "未授权用户", true)
 		return
 	}
+	b.clearBroadcastUnreached(cq.From.ID)
 	if cq.Message == nil {
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "", false)
 		return

@@ -22,24 +22,27 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import io
 import json
 import mimetypes
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
 SERVER_NAME = "comfy-media"
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.2.0"
 DEFAULT_OUTPUT_DIR = "comfy_outputs"
 
 _MODEL_SUMMARY_KEYS = (
@@ -153,6 +156,99 @@ def _require_connection(base_url: str, api_key: str) -> tuple[str, str]:
     return base_url, api_key
 
 
+class _HTTPErrorResponse(RuntimeError):
+    """HTTP error preserving status code and optional parsed JSON payload."""
+
+    def __init__(self, status: int, url: str, body: bytes) -> None:
+        self.status = int(status)
+        self.url = url
+        self.body = body
+        self.json_body: Optional[dict[str, Any]] = None
+        try:
+            parsed = json.loads(body.decode("utf-8", "replace"))
+            if isinstance(parsed, dict):
+                self.json_body = parsed
+        except ValueError:
+            pass
+        msg = body.decode("utf-8", "replace")[:600]
+        super().__init__(f"HTTP {self.status} from {url}: {msg}")
+
+
+class _SignalInterrupted(BaseException):
+    """Raised cleanly from main-thread SIGTERM/SIGINT handler so cleanup runs outside signal frame."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = int(signum)
+        super().__init__(f"interrupted by signal {signum}")
+
+
+@contextlib.contextmanager
+def _install_interrupt_signals(enabled: bool) -> Iterator[None]:
+    """Install main-thread SIGTERM/SIGINT handlers that raise _SignalInterrupted without doing I/O."""
+    if not enabled or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    sigs = [s for s in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None)) if s is not None]
+    prev: dict[Any, Any] = {}
+
+    def _handler(signum: int, _frame: Any) -> None:
+        raise _SignalInterrupted(signum)
+
+    for s in sigs:
+        try:
+            prev[s] = signal.getsignal(s)
+            signal.signal(s, _handler)
+        except (ValueError, OSError):
+            pass
+    try:
+        yield
+    finally:
+        for s, old_h in prev.items():
+            try:
+                signal.signal(s, old_h)
+            except (ValueError, OSError):
+                pass
+
+
+def _atomic_write_bytes(dst: Path, data: bytes) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(dst: Path, obj: Any) -> None:
+    _atomic_write_bytes(dst, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def _normalize_media_download_url(base_url: str, raw_url: str) -> str:
+    """Resolve gateway /view URLs safely against base_url (never trusting internal loopback hosts)."""
+    u = str(raw_url or "").strip()
+    if not u:
+        return ""
+    base_clean = base_url.rstrip("/")
+    if u.startswith("/"):
+        return f"{base_clean}{u}"
+    parsed = urllib.parse.urlsplit(u)
+    base_parsed = urllib.parse.urlsplit(base_clean)
+    host = (parsed.hostname or "").lower()
+    if parsed.path.startswith("/view") and (
+        host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+        or parsed.netloc != base_parsed.netloc
+        or parsed.scheme != base_parsed.scheme
+    ):
+        qs = f"?{parsed.query}" if parsed.query else ""
+        return f"{base_clean}{parsed.path}{qs}"
+    return u
+
+
 def _http_request(
     method: str,
     url: str,
@@ -171,8 +267,7 @@ def _http_request(
             return resp.status, resp.read(), ctype
     except urllib.error.HTTPError as exc:
         err_body = exc.read()
-        msg = err_body.decode("utf-8", "replace")[:600]
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {msg}") from exc
+        raise _HTTPErrorResponse(exc.code, url, err_body) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error contacting {url}: {exc.reason}") from exc
 
@@ -304,12 +399,53 @@ class ComfyMediaClient:
                 continue
         models = _http_json("GET", f"{self.base_url}/v1/models", api_key=self.api_key, timeout=15.0)
         raw_items = [m for m in (models.get("data") or []) if isinstance(m, dict)]
-        return {
+        out: dict[str, Any] = {
             "base_url": self.base_url,
             "health": health or {"note": "health endpoint not proxied on this host; /v1/models reachable"},
             "models": [m.get("id") for m in raw_items if m.get("id")],
             "model_details": [_summarize_model_entry(m) for m in raw_items],
         }
+        try:
+            vids = _http_json("GET", f"{self.base_url}/v1/videos/generations", api_key=self.api_key, timeout=5.0)
+            active = [
+                j for j in (vids.get("data") or [])
+                if isinstance(j, dict) and str(j.get("status") or "").lower() in ("queued", "running", "cancelling")
+            ]
+            if active or (isinstance(vids.get("queue"), dict) and (vids["queue"].get("running_count") or vids["queue"].get("pending_count"))):
+                out["active_videos"] = active
+                if isinstance(vids.get("queue"), dict):
+                    out["video_queue"] = vids["queue"]
+        except RuntimeError:
+            pass
+        return out
+
+    def list_videos(self) -> dict[str, Any]:
+        """List active and recent gateway video jobs plus live ComfyUI /queue status."""
+        try:
+            res = _http_json("GET", f"{self.base_url}/v1/videos/generations", api_key=self.api_key, timeout=15.0)
+            res.setdefault("base_url", self.base_url)
+            return res
+        except _HTTPErrorResponse as exc:
+            if exc.status in (404, 405, 501):
+                # Graceful fallback for pre-upgrade gateways (which proxy unknown /v1/* to Basalt -> 501).
+                q_info: dict[str, Any] = {"running_count": 0, "pending_count": 0}
+                try:
+                    q = _http_json("GET", f"{self.base_url}/queue", api_key=self.comfy_key, timeout=10.0)
+                    q_info = {
+                        "running_count": len(q.get("queue_running") or []),
+                        "pending_count": len(q.get("queue_pending") or []),
+                    }
+                except RuntimeError:
+                    pass
+                return {
+                    "base_url": self.base_url,
+                    "object": "list",
+                    "active_count": q_info.get("running_count", 0) + q_info.get("pending_count", 0),
+                    "data": [],
+                    "queue": q_info,
+                    "note": "gateway predates GET /v1/videos/generations; showing raw ComfyUI /queue counts",
+                }
+            raise
 
     def get_model(self, model_id: str) -> dict[str, Any]:
         encoded = urllib.parse.quote(model_id, safe="")
@@ -477,6 +613,193 @@ class ComfyMediaClient:
             "files": saved,
         }
 
+    def _download_video_outputs(
+        self,
+        res: dict[str, Any],
+        *,
+        output_path: Optional[str],
+        model_hint: str = "video",
+        poll_path: str = "",
+    ) -> list[dict[str, Any]]:
+        items = res.get("data") or []
+        used_model = str(res.get("model") or model_hint or "video")
+        prefix = used_model.replace(".", "_").replace("-", "_")
+        saved: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            raw: Optional[bytes] = None
+            b64 = str(item.get("b64_json") or "")
+            if b64:
+                raw = base64.b64decode(b64)
+            else:
+                dl_url = _normalize_media_download_url(self.base_url, str(item.get("url") or ""))
+                if dl_url:
+                    hdrs = {"Authorization": f"Bearer {self.api_key}"}
+                    if self.comfy_key and self.comfy_key != self.api_key:
+                        hdrs["X-Comfy-Key"] = self.comfy_key
+                    try:
+                        _st, raw, _ct = _http_request("GET", dl_url, headers=hdrs, timeout=300.0)
+                    except _HTTPErrorResponse:
+                        if self.comfy_key and self.comfy_key != self.api_key:
+                            _st, raw, _ct = _http_request(
+                                "GET", dl_url, headers={"Authorization": f"Bearer {self.comfy_key}"}, timeout=300.0
+                            )
+                        else:
+                            raise
+            if raw is None and poll_path:
+                # Backwards-compat fallback for pre-upgrade gateways that only return b64_json.
+                polled_b64 = _http_json(
+                    "GET",
+                    f"{self.base_url}{poll_path}?response_format=b64_json",
+                    api_key=self.api_key,
+                    timeout=180.0,
+                )
+                fb_items = polled_b64.get("data") or []
+                if idx < len(fb_items) and isinstance(fb_items[idx], dict) and fb_items[idx].get("b64_json"):
+                    raw = base64.b64decode(str(fb_items[idx]["b64_json"]))
+            if not raw:
+                continue
+            ext = Path(str(item.get("filename") or "out.mp4")).suffix.lstrip(".") or "mp4"
+            dst = _resolve_output_path(output_path, prefix=prefix, ext=ext, index=idx, total=len(items))
+            _atomic_write_bytes(dst, raw)
+            saved.append(
+                {
+                    "path": str(dst.resolve()),
+                    "bytes": len(raw),
+                    "url": item.get("url", ""),
+                    "seed": item.get("seed", res.get("seed")),
+                    "mime_type": item.get("mime_type", "video/mp4"),
+                }
+            )
+        return saved
+
+    def watch_video(
+        self,
+        job_id: str,
+        *,
+        output_path: Optional[str] = None,
+        timeout_sec: Optional[float] = None,
+        cancel_on_interrupt: bool = False,
+        model_hint: str = "video",
+        attached: bool = False,
+    ) -> dict[str, Any]:
+        """Poll an existing async video job (lightweight response_format=url) and download MP4 on completion."""
+        jid = str(job_id or "").strip()
+        if not jid or "/" in jid:
+            raise ValueError(f"invalid video job id: {job_id!r}")
+        if timeout_sec is None:
+            timeout_sec = int(os.environ.get("COMFY_MEDIA_VIDEO_POLL_SEC") or "3900")
+        if not 0 < timeout_sec <= 86400:
+            raise ValueError("Video polling timeout must be positive and at most 86400 seconds")
+        encoded = urllib.parse.quote(jid, safe="")
+        poll_path = f"/v1/videos/generations/{encoded}"
+        deadline = time.monotonic() + float(timeout_sec)
+        last_prog_sig: Optional[tuple[Any, ...]] = None
+        res: Optional[dict[str, Any]] = None
+
+        try:
+            with _install_interrupt_signals(True):
+                while time.monotonic() < deadline:
+                    polled = _http_json(
+                        "GET",
+                        f"{self.base_url}{poll_path}?response_format=url",
+                        api_key=self.api_key,
+                        timeout=60.0,
+                    )
+                    st = str(polled.get("status") or "").lower()
+                    if st == "failed":
+                        err_msg = (
+                            (polled.get("error") or {}).get("message")
+                            if isinstance(polled.get("error"), dict)
+                            else str(polled)
+                        )
+                        raise RuntimeError(f"Video generation failed: {err_msg}")
+                    if st == "cancelled":
+                        err_msg = (
+                            (polled.get("error") or {}).get("message")
+                            if isinstance(polled.get("error"), dict)
+                            else "Cancelled"
+                        )
+                        raise RuntimeError(f"Video generation cancelled: {err_msg}")
+                    if st == "completed" or polled.get("data"):
+                        res = polled
+                        break
+                    phase = str(polled.get("phase") or st or "running")
+                    prog = polled.get("progress") if isinstance(polled.get("progress"), dict) else None
+                    prog_sig: tuple[Any, ...] = (
+                        phase,
+                        prog.get("node") if prog else None,
+                        prog.get("step") if prog else None,
+                        prog.get("max_steps") if prog else None,
+                    )
+                    if prog_sig != last_prog_sig:
+                        last_prog_sig = prog_sig
+                        elapsed = polled.get("elapsed_sec")
+                        elapsed_s = f" elapsed={int(elapsed)}s" if isinstance(elapsed, (int, float)) else ""
+                        if prog and prog.get("max_steps"):
+                            node_s = f" node={prog.get('node')}" if prog.get("node") else ""
+                            print(
+                                f"[comfy-media] {jid} {phase}{node_s} "
+                                f"{prog.get('step')}/{prog.get('max_steps')} ({prog.get('percent')}%){elapsed_s}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        else:
+                            print(f"[comfy-media] {jid} phase={phase}{elapsed_s}", file=sys.stderr, flush=True)
+                    time.sleep(2.0)
+                else:
+                    raise TimeoutError(
+                        f"Video job {jid} timed out locally after {int(timeout_sec)}s "
+                        f"(remote job is still running; resume with `watch {jid}` or cancel via `cancel {jid}`)"
+                    )
+        except (_SignalInterrupted, KeyboardInterrupt) as exc:
+            if cancel_on_interrupt:
+                print(
+                    f"[comfy-media] interrupted ({exc}); cancelling remote video job {jid} to free GPU...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    self.cancel_video(jid)
+                except Exception as cancel_exc:  # noqa: BLE001
+                    print(
+                        f"[comfy-media] warning: failed to cancel remote job {jid}: {cancel_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            else:
+                print(
+                    f"[comfy-media] detached from video job {jid} (still running remotely; resume via `watch {jid}`)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            raise RuntimeError(
+                f"Interrupted while watching video job {jid} "
+                f"({'remote job cancelled' if cancel_on_interrupt else 'remote job left running'})"
+            ) from exc
+
+        assert res is not None
+        saved = self._download_video_outputs(
+            res, output_path=output_path, model_hint=model_hint, poll_path=poll_path
+        )
+        used_model = str(res.get("model") or model_hint or "video")
+        return {
+            "id": jid,
+            "attached": attached,
+            "model": used_model,
+            "mode": res.get("mode"),
+            "pipeline": res.get("pipeline"),
+            "width": res.get("width"),
+            "height": res.get("height"),
+            "frames": res.get("frames"),
+            "fps": res.get("fps"),
+            "duration_sec": res.get("duration_sec"),
+            "fast": res.get("fast"),
+            "seed": res.get("seed"),
+            "files": saved,
+        }
+
     def generate_video(
         self,
         prompt: str,
@@ -502,7 +825,12 @@ class ComfyMediaClient:
         video_vae: str = "",
         output_path: Optional[str] = None,
         free_vram: bool = True,
-        timeout_sec: float = 1800.0,
+        timeout_sec: Optional[float] = None,
+        detach: bool = False,
+        force: bool = False,
+        attach_existing: bool = True,
+        cancel_on_exit: bool = True,
+        on_job_id: Optional[Callable[[str, bool], None]] = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model or "auto",
@@ -510,10 +838,12 @@ class ComfyMediaClient:
             "duration": duration_sec,
             "strength": strength,
             "fast": bool(fast),
-            "response_format": "b64_json",
+            "response_format": "url",
             "free_vram": free_vram,
             "async": True,
         }
+        if force:
+            payload["force"] = True
         if size:
             payload["size"] = size
         if width is not None:
@@ -545,56 +875,84 @@ class ComfyMediaClient:
         if video_vae:
             payload["video_vae"] = video_vae
 
-        # Use async submit + short polling so long Wan 2.2 / LTX-2.5 renders never hit Cloudflare's ~100s HTTP 524 limit.
-        res = _http_json(
-            "POST",
-            f"{self.base_url}/v1/videos/generations",
-            api_key=self.api_key,
-            payload=payload,
-            timeout=60.0,
-        )
+        if timeout_sec is None:
+            timeout_sec = int(os.environ.get("COMFY_MEDIA_VIDEO_POLL_SEC") or "3900")
+        if not 0 < timeout_sec <= 86400:
+            raise ValueError("Video polling timeout must be positive and at most 86400 seconds")
+
+        owned = True
+        try:
+            # Use async submit + short polling so long Wan 2.2 / LTX-2.5 renders never hit Cloudflare's ~100s HTTP 524 limit.
+            res = _http_json(
+                "POST",
+                f"{self.base_url}/v1/videos/generations",
+                api_key=self.api_key,
+                payload=payload,
+                timeout=60.0,
+            )
+        except _HTTPErrorResponse as exc:
+            if (
+                exc.status == 409
+                and attach_existing
+                and isinstance(exc.json_body, dict)
+                and exc.json_body.get("id")
+            ):
+                owned = False
+                res = dict(exc.json_body)
+                res.setdefault("status", "running")
+                print(
+                    f"[comfy-media] attached to existing active video job: {res['id']} (use --force to submit a duplicate)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                raise
+
         if res.get("status") in ("queued", "running") and res.get("id"):
             job_id = str(res["id"])
-            poll_path = str(res.get("poll_url") or f"/v1/videos/generations/{job_id}")
-            deadline = time.monotonic() + float(timeout_sec)
-            while time.monotonic() < deadline:
-                time.sleep(2.0)
-                polled = _http_json(
-                    "GET",
-                    f"{self.base_url}{poll_path}?response_format=b64_json",
-                    api_key=self.api_key,
-                    timeout=90.0,
-                )
-                st = str(polled.get("status") or "").lower()
-                if st == "failed":
-                    err_msg = (polled.get("error") or {}).get("message") if isinstance(polled.get("error"), dict) else str(polled)
-                    raise RuntimeError(f"Video generation failed: {err_msg}")
-                if st == "completed" or polled.get("data"):
-                    res = polled
-                    break
-            else:
-                raise TimeoutError(f"Video job {job_id} timed out after {int(timeout_sec)}s")
-        items = res.get("data") or []
-        used_model = str(res.get("model") or model or "video")
-        prefix = used_model.replace(".", "_").replace("-", "_")
-        saved: list[dict[str, Any]] = []
-        for idx, item in enumerate(items):
-            b64 = str(item.get("b64_json") or "")
-            if not b64:
-                continue
-            raw = base64.b64decode(b64)
-            ext = Path(str(item.get("filename") or "out.mp4")).suffix.lstrip(".") or "mp4"
-            dst = _resolve_output_path(output_path, prefix=prefix, ext=ext, index=idx, total=len(items))
-            dst.write_bytes(raw)
-            saved.append(
-                {
-                    "path": str(dst.resolve()),
-                    "bytes": len(raw),
-                    "url": item.get("url", ""),
-                    "seed": item.get("seed", res.get("seed")),
-                    "mime_type": item.get("mime_type", "video/mp4"),
+            if owned:
+                print(f"[comfy-media] video job: {job_id}", file=sys.stderr, flush=True)
+            if on_job_id is not None:
+                on_job_id(job_id, owned)
+            if detach:
+                return {
+                    "id": job_id,
+                    "status": res.get("status", "queued"),
+                    "phase": res.get("phase"),
+                    "poll_url": res.get("poll_url") or f"/v1/videos/generations/{job_id}",
+                    "attached": not owned,
+                    "model": res.get("model") or model,
+                    "width": res.get("width", width),
+                    "height": res.get("height", height),
+                    "frames": res.get("frames", frames),
+                    "fps": res.get("fps", fps),
+                    "duration_sec": res.get("duration_sec", duration_sec),
+                    "fast": res.get("fast", fast),
+                    "seed": res.get("seed", seed),
                 }
+            watched = self.watch_video(
+                job_id,
+                output_path=output_path,
+                timeout_sec=timeout_sec,
+                cancel_on_interrupt=(owned and cancel_on_exit),
+                model_hint=str(res.get("model") or model or "video"),
+                attached=(not owned),
             )
+            watched["mode"] = watched.get("mode") or ("i2v" if image_path else "t2v")
+            if watched.get("width") is None:
+                watched["width"] = res.get("width", width)
+            if watched.get("height") is None:
+                watched["height"] = res.get("height", height)
+            if watched.get("fps") is None:
+                watched["fps"] = res.get("fps", fps)
+            if watched.get("duration_sec") is None:
+                watched["duration_sec"] = res.get("duration_sec", duration_sec)
+            if watched.get("fast") is None:
+                watched["fast"] = res.get("fast", fast)
+            return watched
+
+        saved = self._download_video_outputs(res, output_path=output_path, model_hint=model)
+        used_model = str(res.get("model") or model or "video")
         return {
             "model": used_model,
             "mode": res.get("mode", "i2v" if image_path else "t2v"),
@@ -608,6 +966,19 @@ class ComfyMediaClient:
             "seed": res.get("seed"),
             "files": saved,
         }
+
+    def cancel_video(self, job_id: str) -> dict[str, Any]:
+        """Cancel a queued or running async video job (or raw ComfyUI prompt_id) via DELETE /v1/videos/generations/{id}."""
+        jid = str(job_id or "").strip()
+        if not jid or "/" in jid:
+            raise ValueError(f"invalid video job id: {job_id!r}")
+        encoded = urllib.parse.quote(jid, safe="")
+        return _http_json(
+            "DELETE",
+            f"{self.base_url}/v1/videos/generations/{encoded}",
+            api_key=self.api_key,
+            timeout=15.0,
+        )
 
     def extend_video(
         self,
@@ -627,8 +998,12 @@ class ComfyMediaClient:
         negative_prompt: str = "",
         seed: Optional[int] = None,
         output_path: Optional[str] = None,
+        timeout_sec: Optional[float] = None,
+        resume_dir: Optional[str] = None,
+        force: bool = False,
+        cancel_on_exit: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Generate a multi-segment long video via lossless last-frame chaining (dropping frame 0 of segments 2..N)."""
+        """Generate a multi-segment long video via lossless last-frame chaining (supports crash-safe --resume-dir)."""
         clean_prompts = [p.strip() for p in prompts if str(p).strip()]
         if not clean_prompts:
             raise ValueError("at least one segment prompt is required")
@@ -636,48 +1011,152 @@ class ComfyMediaClient:
         if len(clean_prompts) > 1 and not ffmpeg_bin:
             raise RuntimeError("ffmpeg is required locally to chain and stitch multi-segment videos")
 
+        effective_cancel = (not bool(resume_dir)) if cancel_on_exit is None else bool(cancel_on_exit)
         seg_files: list[Path] = []
         seg_meta: list[dict[str, Any]] = []
-        with tempfile.TemporaryDirectory(prefix="comfy_extend_") as td:
-            td_path = Path(td)
+
+        @contextlib.contextmanager
+        def _workdir_ctx() -> Iterator[tuple[Path, bool]]:
+            if resume_dir:
+                p = Path(resume_dir).expanduser()
+                p.mkdir(parents=True, exist_ok=True)
+                yield p, True
+            else:
+                with tempfile.TemporaryDirectory(prefix="comfy_extend_") as td:
+                    yield Path(td), False
+
+        with _workdir_ctx() as (td_path, persistent):
+            state_path = td_path / "state.json"
+            state: dict[str, Any] = {"segments": {}}
+            if persistent and state_path.is_file():
+                try:
+                    loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("segments"), dict):
+                        state = loaded
+                except ValueError:
+                    state = {"segments": {}}
+
+            def _save_state() -> None:
+                if persistent:
+                    _atomic_write_json(state_path, state)
+
             cur_img = image_path
             for idx, seg_prompt in enumerate(clean_prompts):
+                seg_key = str(idx)
                 seg_out = td_path / f"seg_{idx:02d}.mp4"
                 seg_seed = (seed + idx) if (seed is not None and seed >= 0) else None
-                res = self.generate_video(
-                    seg_prompt,
-                    model=model,
-                    image_path=cur_img,
-                    size=size,
-                    width=width,
-                    height=height,
-                    duration_sec=segment_duration,
-                    fps=fps,
-                    fast=fast,
-                    style=style if idx == 0 else "",
-                    first_frame_model=first_frame_model if idx == 0 else "",
-                    loras=loras,
-                    negative_prompt=negative_prompt,
-                    seed=seg_seed,
-                    output_path=str(seg_out),
-                    free_vram=(idx == len(clean_prompts) - 1),
-                )
+                seg_rec = state["segments"].get(seg_key) if isinstance(state["segments"].get(seg_key), dict) else {}
+
+                res: Optional[dict[str, Any]] = None
+                if persistent and seg_rec.get("completed") and seg_out.is_file() and seg_out.stat().st_size > 0:
+                    print(
+                        f"[comfy-media] resume: reusing completed segment {idx + 1}/{len(clean_prompts)} ({seg_out.name})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    res = {
+                        "seed": seg_rec.get("seed", seg_seed),
+                        "duration_sec": seg_rec.get("duration_sec", segment_duration),
+                        "files": [{"path": str(seg_out.resolve()), "bytes": seg_out.stat().st_size}],
+                    }
+                elif persistent and seg_rec.get("active_job_id"):
+                    prev_jid = str(seg_rec["active_job_id"])
+                    print(
+                        f"[comfy-media] resume: re-attaching to segment {idx + 1} job {prev_jid}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    try:
+                        res = self.watch_video(
+                            prev_jid,
+                            output_path=str(seg_out),
+                            timeout_sec=timeout_sec,
+                            cancel_on_interrupt=effective_cancel,
+                            model_hint=model,
+                            attached=True,
+                        )
+                    except RuntimeError as watch_err:
+                        # If previous job failed/cancelled/expired, clear stale job_id and submit fresh.
+                        if "Interrupted while watching" in str(watch_err):
+                            raise
+                        print(
+                            f"[comfy-media] resume: prior job {prev_jid} unavailable ({watch_err}); resubmitting segment {idx + 1}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        seg_rec.pop("active_job_id", None)
+                        state["segments"][seg_key] = seg_rec
+                        _save_state()
+                        res = None
+
+                if res is None:
+                    def _record_job_id(jid: str, _owned: bool, _sk: str = seg_key, _sr: dict[str, Any] = seg_rec) -> None:
+                        _sr["active_job_id"] = jid
+                        _sr["prompt"] = seg_prompt
+                        state["segments"][_sk] = _sr
+                        _save_state()
+
+                    res = self.generate_video(
+                        seg_prompt,
+                        model=model,
+                        image_path=cur_img,
+                        size=size,
+                        width=width,
+                        height=height,
+                        duration_sec=segment_duration,
+                        fps=fps,
+                        fast=fast,
+                        style=style if idx == 0 else "",
+                        first_frame_model=first_frame_model if idx == 0 else "",
+                        loras=loras,
+                        negative_prompt=negative_prompt,
+                        seed=seg_seed,
+                        output_path=str(seg_out),
+                        free_vram=(idx == len(clean_prompts) - 1),
+                        timeout_sec=timeout_sec,
+                        force=force,
+                        attach_existing=True,
+                        cancel_on_exit=effective_cancel,
+                        on_job_id=_record_job_id if persistent else None,
+                    )
+
                 if not res.get("files"):
                     raise RuntimeError(f"segment {idx + 1} returned no video file")
                 seg_path = Path(res["files"][0]["path"])
+                seg_rec["completed"] = True
+                seg_rec.pop("active_job_id", None)
+                seg_rec["seed"] = res.get("seed")
+                seg_rec["duration_sec"] = res.get("duration_sec")
+                seg_rec["path"] = str(seg_path.resolve())
+                state["segments"][seg_key] = seg_rec
+                _save_state()
+
                 seg_files.append(seg_path)
-                seg_meta.append({"segment": idx + 1, "prompt": seg_prompt, "seed": res.get("seed"), "duration_sec": res.get("duration_sec")})
+                seg_meta.append(
+                    {
+                        "segment": idx + 1,
+                        "prompt": seg_prompt,
+                        "seed": res.get("seed"),
+                        "duration_sec": res.get("duration_sec"),
+                    }
+                )
                 if idx < len(clean_prompts) - 1:
                     last_frame = td_path / f"last_{idx:02d}.png"
-                    assert ffmpeg_bin
-                    subprocess.check_call(
-                        [ffmpeg_bin, "-y", "-v", "error", "-sseof", "-0.1", "-i", str(seg_path), "-update", "1", "-frames:v", "1", str(last_frame)]
-                    )
+                    if not (persistent and last_frame.is_file() and last_frame.stat().st_size > 0):
+                        assert ffmpeg_bin
+                        tmp_frame = td_path / f".last_{idx:02d}.tmp.png"
+                        subprocess.check_call(
+                            [ffmpeg_bin, "-y", "-v", "error", "-sseof", "-0.1", "-i", str(seg_path), "-update", "1", "-frames:v", "1", str(tmp_frame)]
+                        )
+                        os.replace(tmp_frame, last_frame)
                     cur_img = str(last_frame)
 
             dst = _resolve_output_path(output_path, prefix="extended", ext="mp4")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = dst.parent / f".{dst.name}.tmp.{os.getpid()}.mp4"
             if len(seg_files) == 1:
-                shutil.copy2(seg_files[0], dst)
+                shutil.copy2(seg_files[0], tmp_dst)
+                os.replace(tmp_dst, dst)
             else:
                 assert ffmpeg_bin
                 # Drop frame 0 of segments 2..N to prevent a 1-frame freeze at every boundary seam.
@@ -710,23 +1189,31 @@ class ComfyMediaClient:
                 else:
                     filters.append(f"{''.join(concat_refs)}concat=n={n_seg}:v=1:a=0[vout]")
                     map_args = ["-map", "[vout]"]
-                subprocess.check_call(
-                    [
-                        ffmpeg_bin, "-y", "-v", "error",
-                        *inputs,
-                        "-filter_complex", ";".join(filters),
-                        *map_args,
-                        "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                        str(dst),
-                    ]
-                )
+                try:
+                    subprocess.check_call(
+                        [
+                            ffmpeg_bin, "-y", "-v", "error",
+                            *inputs,
+                            "-filter_complex", ";".join(filters),
+                            *map_args,
+                            "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                            str(tmp_dst),
+                        ]
+                    )
+                    os.replace(tmp_dst, dst)
+                except Exception:
+                    tmp_dst.unlink(missing_ok=True)
+                    raise
 
-        return {
+        result: dict[str, Any] = {
             "model": model,
             "segments": seg_meta,
             "total_segments": len(seg_meta),
             "files": [{"path": str(dst.resolve()), "bytes": dst.stat().st_size, "mime_type": "video/mp4"}],
         }
+        if resume_dir:
+            result["resume_dir"] = str(Path(resume_dir).expanduser().resolve())
+        return result
 
     def upload_image(self, local_path: str) -> str:
         p = Path(local_path).expanduser()
@@ -831,11 +1318,14 @@ class ComfyMediaClient:
 
 # ----------------------------- MCP stdio Server -----------------------------
 
+_DISCOVERY = "Call comfy_status({}) once before each new media task. Use live model_details: match task/endpoints and capabilities; skip assets_ready=false (missing means unknown). Prefer default_for unless requested otherwise. Never silently substitute an unavailable requested model. Refresh after server changes, not on polls or cancellation."
+_PREFLIGHT = "First call comfy_status({}) for this new task; use only compatible live models. "
+
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_status",
         "description": (
-            "Check G4 server health (Basalt LLM, RAG, ComfyUI) and live enriched /v1/models metadata "
+            "Call without model_id before each new media task. Check G4 server health (Basalt LLM, RAG, ComfyUI) and live enriched /v1/models metadata "
             "(model IDs, default_for, parameters, comfyui.assets_ready, weights, basalt runtime). "
             "Optionally pass model_id to inspect one model in full via GET /v1/models/{id}."
         ),
@@ -858,8 +1348,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_generate_image",
         "description": (
-            "Generate an image on ComfyUI (auto-selects installed flagship: chroma1-hd BF16 for uncensored photorealistic, "
-            "wai-illustrious FP16 for anime/illustration, or krea2-turbo BF16). Saves PNG locally and returns inline image preview."
+            _PREFLIGHT + "Generate a PNG and return an inline preview. auto uses the server default, not style detection."
         ),
         "inputSchema": {
             "type": "object",
@@ -869,8 +1358,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "size": {"type": "string", "description": "WIDTHxHEIGHT or preset ('1024x1024', '3:4', '9:16', '16:9', 'portrait', 'landscape')."},
                 "width": {"type": "integer", "description": "Optional explicit output width (overrides size width)."},
                 "height": {"type": "integer", "description": "Optional explicit output height (overrides size height)."},
-                "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum: Chroma 26, Illustrious 28, Krea-2 8)."},
-                "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum: Chroma 3.5, Illustrious 5.5, Krea-2 1.0)."},
+                "steps": {"type": "integer", "description": "Optional sampling steps (omit for live model default)."},
+                "cfg": {"type": "number", "description": "Optional guidance scale (omit for live model default)."},
                 "seed": {"type": "integer", "description": "Optional deterministic seed (>=0)."},
                 "n": {"type": "integer", "description": "Batch count 1..4 (default 1)."},
                 "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
@@ -889,7 +1378,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_edit_image",
         "description": (
-            "Edit or refine an existing local image (img2img or masked inpainting) using chroma1-hd, wai-illustrious, or krea2-turbo. "
+            _PREFLIGHT + "Edit a local image using a model listing /v1/images/edits. "
             "Saves edited PNG locally and returns inline image preview for visual verification."
         ),
         "inputSchema": {
@@ -916,8 +1405,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_generate_video",
         "description": (
-            "Generate an MP4 video clip using Wan 2.2 14B FP16/FP8 (Plan B uncensored max-quality; auto T2I->I2V when image_path omitted on wan2.2-hq) "
-            "or LTX-2.5 INT8 (Plan A with synced audio up to 20s). Uses async polling (immune to Cloudflare 524)."
+            _PREFLIGHT + "Generate MP4 asynchronously. For wan2.2-hq without an image, verify t2i_to_i2v_chain and a ready first-frame model. Check audio support if needed."
         ),
         "inputSchema": {
             "type": "object",
@@ -925,7 +1413,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "prompt": {"type": "string", "description": "Cinematic English description of subject, motion, camera, and lighting."},
                 "model": {"type": "string", "description": "Target video model: 'auto' (default), 'wan2.2-hq', 'wan2.2-fp8', or 'ltx-2.5'."},
                 "image_path": {"type": "string", "description": "Optional local first-frame image path for Image-to-Video (I2V)."},
-                "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or preset ('832x480', '480x832', '768x512', '3:4', '9:16', '16:9')."},
+                "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or video preset ('720x1280', '1280x720', '480x832', '832x480', '3:4', '9:16', '16:9')."},
                 "width": {"type": "integer", "description": "Optional output width."},
                 "height": {"type": "integer", "description": "Optional output height."},
                 "duration_sec": {"type": "number", "description": "Target clip duration in seconds (default 5.0; up to 10s Wan 2.2 / 20s LTX-2.5)."},
@@ -934,9 +1422,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum: Wan 2.2 20 full / 4 fast)."},
                 "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum: Wan 2.2 3.5 full / 1.0 fast)."},
                 "fast": {"type": "boolean", "description": "Wan 2.2 fast 4-step LightX2V LoRA mode (default false = 20-step full quality)."},
-                "style": {"type": "string", "description": "For wan2.2-hq auto T2I->I2V: 'realistic' (Chroma1-HD) or 'anime' (WAI-Illustrious)."},
+                "style": {"type": "string", "description": "Wan HQ style hint only. Prefer explicit first_frame_model from ready image models."},
                 "first_frame_prompt": {"type": "string", "description": "Optional dedicated prompt for Step-1 keyframe generation."},
-                "first_frame_model": {"type": "string", "description": "Optional explicit Step-1 T2I model ('chroma1-hd', 'wai-illustrious', 'anima-turbo', 'z-image', or 'krea2-turbo')."},
+                "first_frame_model": {"type": "string", "description": "Optional explicit Step-1 T2I model ('chroma1-hd', 'wai-illustrious', 'noobai-xl', 'anima-turbo', 'z-image', or 'krea2-turbo')."},
                 "loras": {"type": "array", "description": "Optional LoRA specs (e.g. ['motion.safetensors:0.8:both']).", "items": {"type": "string"}},
                 "strength": {"type": "number", "description": "LTX-2.5 I2V conditioning strength 0..1 (default 0.7)."},
                 "seed": {"type": "integer", "description": "Optional deterministic seed."},
@@ -944,15 +1432,47 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "video_vae": {"type": "string", "description": "Optional LTX-2.5 video VAE override filename."},
                 "output_path": {"type": "string", "description": "Optional local path to save the MP4."},
                 "free_vram": {"type": "boolean", "description": "Unload video weights after render (default true)."},
+                "timeout_sec": {"type": "number", "description": "Optional client polling timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)."},
+                "detach": {"type": "boolean", "description": "Submit async job and return job_id immediately without waiting (use comfy_watch_video to download later)."},
+                "force": {"type": "boolean", "description": "Bypass duplicate-job protection (default false auto-attaches to an identical active job)."},
             },
             "required": ["prompt"],
         },
     },
     {
+        "name": "comfy_list_videos",
+        "description": "List active and recent gateway async video jobs plus live ComfyUI /queue counts. Use before submitting long 720p videos to avoid duplicate queueing.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "comfy_watch_video",
+        "description": "Watch an existing async video job by job_id and download the finished MP4 locally without re-submitting.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Gateway video job ID (vid_...)."},
+                "output_path": {"type": "string", "description": "Optional local path to save the MP4."},
+                "timeout_sec": {"type": "number", "description": "Optional client polling timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)."},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "comfy_cancel_video",
+        "description": "Cancel a queued or running async video job (or raw ComfyUI prompt_id) and interrupt ComfyUI immediately.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Gateway video job ID (vid_...) or ComfyUI prompt_id."},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
         "name": "comfy_extend_video",
         "description": (
-            "Generate a long seamless multi-segment video (e.g. 15s, 20s, 30s+) by chaining each segment's last frame "
-            "into the next I2V segment and stitching cleanly with ffmpeg (dropping duplicate boundary frames)."
+            _PREFLIGHT + "Generate a long seamless multi-segment video (e.g. 15s, 20s, 30s+) by chaining each segment's last frame "
+            "into the next I2V segment and stitching cleanly with ffmpeg (dropping duplicate boundary frames). Pass resume_dir for crash-safe resumption across short tool timeouts."
         ),
         "inputSchema": {
             "type": "object",
@@ -965,7 +1485,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "image_path": {"type": "string", "description": "Optional starting first-frame image for segment 1."},
                 "model": {"type": "string", "description": "Target model: 'auto' (default), 'wan2.2-hq', 'wan2.2-fp8', or 'ltx-2.5'."},
-                "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or aspect preset."},
+                "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or video preset ('720x1280', '1280x720', '3:4', '9:16', '16:9')."},
                 "width": {"type": "integer", "description": "Optional output width."},
                 "height": {"type": "integer", "description": "Optional output height."},
                 "segment_duration": {"type": "number", "description": "Seconds per segment (default 5.0)."},
@@ -977,6 +1497,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "negative_prompt": {"type": "string", "description": "Optional negative prompt applied to all segments."},
                 "seed": {"type": "integer", "description": "Optional base seed."},
                 "output_path": {"type": "string", "description": "Optional local path for the stitched MP4."},
+                "timeout_sec": {"type": "number", "description": "Optional per-segment client polling timeout seconds."},
+                "resume_dir": {"type": "string", "description": "Optional persistent directory to cache completed segments & active job_id for crash-safe resumption."},
+                "force": {"type": "boolean", "description": "Bypass duplicate-job protection when submitting segments (default false)."},
             },
             "required": ["prompts"],
         },
@@ -984,7 +1507,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_run_workflow",
         "description": (
-            "Execute an arbitrary ComfyUI API-format workflow JSON on the remote server. "
+            _PREFLIGHT + "Execute a ComfyUI API workflow; verify exact assets and nodes separately. "
             "Optionally upload local images and replace placeholder strings before submission."
         ),
         "inputSchema": {
@@ -1042,6 +1565,7 @@ def dispatch_mcp_request(
             {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
+                "instructions": _DISCOVERY,
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             }
         )
@@ -1133,8 +1657,24 @@ def dispatch_mcp_request(
                     video_vae=str(args.get("video_vae") or ""),
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", True)),
+                    timeout_sec=float(args["timeout_sec"]) if args.get("timeout_sec") is not None else None,
+                    detach=bool(args.get("detach", False)),
+                    force=bool(args.get("force", False)),
                 )
                 content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
+            elif name == "comfy_list_videos":
+                res = client.list_videos()
+                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+            elif name == "comfy_watch_video":
+                res = client.watch_video(
+                    str(args["job_id"]),
+                    output_path=args.get("output_path"),
+                    timeout_sec=float(args["timeout_sec"]) if args.get("timeout_sec") is not None else None,
+                )
+                content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
+            elif name == "comfy_cancel_video":
+                res = client.cancel_video(str(args["job_id"]))
+                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
             elif name == "comfy_extend_video":
                 res = client.extend_video(
                     list(args["prompts"]),
@@ -1152,6 +1692,9 @@ def dispatch_mcp_request(
                     negative_prompt=str(args.get("negative_prompt") or ""),
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
                     output_path=args.get("output_path"),
+                    timeout_sec=float(args["timeout_sec"]) if args.get("timeout_sec") is not None else None,
+                    resume_dir=args.get("resume_dir"),
+                    force=bool(args.get("force", False)),
                 )
                 content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
             elif name == "comfy_run_workflow":
@@ -1311,7 +1854,21 @@ def run_self_test() -> int:
 
             def generate_video(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
                 recorded_calls.append(("generate_video", {"prompt": prompt, **kwargs}))
+                if kwargs.get("detach"):
+                    return {"id": "vid_detached1", "status": "queued", "poll_url": "/v1/videos/generations/vid_detached1"}
                 return {"model": "wan2.2-hq", "mode": "t2i->i2v", "files": [{"path": str(Path(td) / "v.mp4"), "bytes": 99}]}
+
+            def list_videos(self) -> dict[str, Any]:
+                recorded_calls.append(("list_videos", {}))
+                return {"object": "list", "active_count": 1, "data": [{"id": "vid_live1", "status": "running"}]}
+
+            def watch_video(self, job_id: str, **kwargs: Any) -> dict[str, Any]:
+                recorded_calls.append(("watch_video", {"job_id": job_id, **kwargs}))
+                return {"id": job_id, "model": "wan2.2-hq", "files": [{"path": str(Path(td) / "watched.mp4"), "bytes": 99}]}
+
+            def cancel_video(self, job_id: str) -> dict[str, Any]:
+                recorded_calls.append(("cancel_video", {"job_id": job_id}))
+                return {"id": job_id, "status": "cancelling", "cancelled": True}
 
             def extend_video(self, prompts: list[str], **kwargs: Any) -> dict[str, Any]:
                 recorded_calls.append(("extend_video", {"prompts": prompts, **kwargs}))
@@ -1327,12 +1884,19 @@ def run_self_test() -> int:
 
         list_resp = dispatch_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, client_factory=_FakeClient)
         tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+        assert "comfy_status" in init_resp["result"]["instructions"]
+        for tool in list_resp["result"]["tools"]:
+            if tool["name"] not in {"comfy_status", "comfy_list_loras", "comfy_list_videos", "comfy_watch_video", "comfy_cancel_video"}:
+                assert "comfy_status" in tool["description"]
         assert tool_names == [
             "comfy_status",
             "comfy_list_loras",
             "comfy_generate_image",
             "comfy_edit_image",
             "comfy_generate_video",
+            "comfy_list_videos",
+            "comfy_watch_video",
+            "comfy_cancel_video",
             "comfy_extend_video",
             "comfy_run_workflow",
         ]
@@ -1431,6 +1995,115 @@ def run_self_test() -> int:
         assert recorded_calls[-1][1]["first_frame_model"] == "chroma1-hd"
         assert recorded_calls[-1][1]["width"] == 480 and recorded_calls[-1][1]["height"] == 832
 
+        cancel_resp = dispatch_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "comfy_cancel_video", "arguments": {"job_id": "vid_abc123"}},
+            },
+            client_factory=_FakeClient,
+        )
+        assert not cancel_resp["result"]["isError"]
+        assert recorded_calls[-1] == ("cancel_video", {"job_id": "vid_abc123"})
+
+        jobs_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "comfy_list_videos", "arguments": {}}},
+            client_factory=_FakeClient,
+        )
+        assert not jobs_resp["result"]["isError"] and json.loads(jobs_resp["result"]["content"][0]["text"])["active_count"] == 1
+
+        watch_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "comfy_watch_video", "arguments": {"job_id": "vid_live1"}}},
+            client_factory=_FakeClient,
+        )
+        assert not watch_resp["result"]["isError"] and recorded_calls[-1][0] == "watch_video"
+
+        # URL normalization behind reverse proxy / Cloudflare Tunnel
+        assert _normalize_media_download_url("https://g4.example.com", "/view?filename=a.mp4") == "https://g4.example.com/view?filename=a.mp4"
+        assert _normalize_media_download_url("https://g4.example.com", "http://127.0.0.1:18060/view?filename=a.mp4") == "https://g4.example.com/view?filename=a.mp4"
+
+        # Ownership-aware signal cancellation + 409 duplicate auto-attach + crash-safe resume_dir
+        test_client = ComfyMediaClient("https://g4.example.com", "k1")
+        cancelled_ids: list[str] = []
+        orig_http_json = globals()["_http_json"]
+        orig_cancel = test_client.cancel_video
+        try:
+            test_client.cancel_video = lambda jid: (cancelled_ids.append(jid) or {"id": jid, "cancelled": True})  # type: ignore[method-assign]
+
+            # 1) Owned blocking job cancels on _SignalInterrupted
+            def _mock_owned(method: str, url: str, **_kw: Any) -> dict[str, Any]:
+                if method == "POST":
+                    return {"id": "vid_owned1", "status": "queued", "poll_url": "/v1/videos/generations/vid_owned1"}
+                raise _SignalInterrupted(15)
+
+            globals()["_http_json"] = _mock_owned
+            try:
+                test_client.generate_video("prompt", cancel_on_exit=True)
+                raise AssertionError("expected interruption")
+            except RuntimeError as e:
+                assert "remote job cancelled" in str(e)
+            assert cancelled_ids == ["vid_owned1"]
+
+            # 2) HTTP 409 duplicate auto-attaches as observer (does NOT cancel on interrupt!)
+            cancelled_ids.clear()
+            conflict_body = json.dumps({"id": "vid_existing", "status": "running", "poll_url": "/v1/videos/generations/vid_existing"}).encode()
+
+            def _mock_409(method: str, url: str, **_kw: Any) -> dict[str, Any]:
+                if method == "POST":
+                    raise _HTTPErrorResponse(409, url, conflict_body)
+                raise _SignalInterrupted(2)
+
+            globals()["_http_json"] = _mock_409
+            try:
+                test_client.generate_video("prompt", cancel_on_exit=True)
+                raise AssertionError("expected interruption")
+            except RuntimeError as e:
+                assert "remote job left running" in str(e)
+            assert cancelled_ids == [], "observer attached via 409 must not cancel original job on interrupt"
+
+            # 3) Crash-safe extend_video --resume-dir skips completed segment 0 and re-attaches segment 1
+            rdir = Path(td) / "resume_case"
+            rdir.mkdir()
+            (rdir / "seg_00.mp4").write_bytes(b"FAKE_MP4_SEG0")
+            (rdir / "last_00.png").write_bytes(b"FAKE_PNG_LAST0")
+            _atomic_write_json(
+                rdir / "state.json",
+                {"segments": {"0": {"completed": True, "seed": 100}, "1": {"active_job_id": "vid_seg1_inflight"}}},
+            )
+            watched_jids: list[str] = []
+            orig_watch = test_client.watch_video
+
+            def _mock_watch(jid: str, *, output_path: Optional[str] = None, **_kw: Any) -> dict[str, Any]:
+                watched_jids.append(jid)
+                assert output_path is not None
+                Path(output_path).write_bytes(b"FAKE_MP4_SEG1")
+                return {"id": jid, "seed": 101, "duration_sec": 5.0, "files": [{"path": str(Path(output_path).resolve()), "bytes": 13}]}
+
+            test_client.watch_video = _mock_watch  # type: ignore[method-assign]
+            orig_sub_call = subprocess.check_call
+            orig_sub_run = subprocess.run
+            orig_which = shutil.which
+            try:
+                shutil.which = lambda name: "/usr/bin/fake_ffmpeg" if name in ("ffmpeg", "ffprobe") else None  # type: ignore[assignment]
+                subprocess.run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="")  # type: ignore[assignment]
+                def _fake_ffmpeg(cmd: list[str], *_a: Any, **_kw: Any) -> int:
+                    Path(cmd[-1]).write_bytes(b"STITCHED_MP4")
+                    return 0
+                subprocess.check_call = _fake_ffmpeg  # type: ignore[assignment]
+                ext_out = Path(td) / "final_resumed.mp4"
+                ext_res = test_client.extend_video(["p0", "p1"], resume_dir=str(rdir), output_path=str(ext_out))
+                assert watched_jids == ["vid_seg1_inflight"]
+                assert ext_res["total_segments"] == 2 and ext_out.read_bytes() == b"STITCHED_MP4"
+            finally:
+                shutil.which = orig_which  # type: ignore[assignment]
+                subprocess.run = orig_sub_run  # type: ignore[assignment]
+                subprocess.check_call = orig_sub_call  # type: ignore[assignment]
+                test_client.watch_video = orig_watch  # type: ignore[method-assign]
+        finally:
+            globals()["_http_json"] = orig_http_json
+            test_client.cancel_video = orig_cancel  # type: ignore[method-assign]
+
     print("COMFY_MEDIA_SELF_TEST_OK")
     return 0
 
@@ -1500,13 +2173,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_t2v.add_argument("--seed", type=int, default=-1)
     p_t2v.add_argument("--negative", default="")
     p_t2v.add_argument("--video-vae", default="")
+    p_t2v.add_argument("--timeout", type=float, default=None, help="Client poll timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)")
+    p_t2v.add_argument("--detach", action="store_true", help="Submit async job and return job_id immediately (use `watch <job_id>` later)")
+    p_t2v.add_argument("--force", action="store_true", help="Bypass duplicate-job protection and queue a new job anyway")
+    p_t2v.add_argument("--no-attach-existing", action="store_true", help="Fail with HTTP 409 instead of attaching to an identical running job")
+    p_t2v.add_argument("--no-cancel-on-exit", action="store_true", help="Leave remote job running if this CLI receives SIGTERM/SIGINT")
 
     p_i2v = sub.add_parser("i2v", help="Image-to-Video (auto / wan2.2-hq / wan2.2-fp8 / ltx-2.5)")
     p_i2v.add_argument("image", help="Local first-frame image path")
     p_i2v.add_argument("prompt")
     p_i2v.add_argument("-o", "--output", default=None)
     p_i2v.add_argument("--model", default="auto", help="auto | wan2.2-hq | wan2.2-fp8 | ltx-2.5")
-    p_i2v.add_argument("--size", default=None, help="WIDTHxHEIGHT or preset")
+    p_i2v.add_argument("--size", default=None, help="WIDTHxHEIGHT or video preset (720x1280, 1280x720, 3:4, 9:16, 16:9)")
     p_i2v.add_argument("--width", type=int, default=None)
     p_i2v.add_argument("--height", type=int, default=None)
     p_i2v.add_argument("--duration", type=float, default=5.0)
@@ -1520,6 +2198,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_i2v.add_argument("--seed", type=int, default=-1)
     p_i2v.add_argument("--negative", default="")
     p_i2v.add_argument("--video-vae", default="")
+    p_i2v.add_argument("--timeout", type=float, default=None, help="Client poll timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)")
+    p_i2v.add_argument("--detach", action="store_true", help="Submit async job and return job_id immediately (use `watch <job_id>` later)")
+    p_i2v.add_argument("--force", action="store_true", help="Bypass duplicate-job protection and queue a new job anyway")
+    p_i2v.add_argument("--no-attach-existing", action="store_true", help="Fail with HTTP 409 instead of attaching to an identical running job")
+    p_i2v.add_argument("--no-cancel-on-exit", action="store_true", help="Leave remote job running if this CLI receives SIGTERM/SIGINT")
+
+    sub.add_parser("jobs", help="List active & recent gateway async video jobs plus ComfyUI /queue status")
+
+    p_watch = sub.add_parser("watch", help="Attach to an existing async video job and download MP4 on completion")
+    p_watch.add_argument("job_id", help="Video job ID (vid_...)")
+    p_watch.add_argument("-o", "--output", default=None)
+    p_watch.add_argument("--timeout", type=float, default=None, help="Client poll timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)")
+    p_watch.add_argument("--cancel-on-exit", action="store_true", help="Also cancel remote job if interrupted (default leaves it running)")
+
+    p_cancel = sub.add_parser("cancel", help="Cancel a queued or running async video job (vid_... or ComfyUI prompt_id)")
+    p_cancel.add_argument("job_id", help="Video job ID (vid_...) or raw ComfyUI prompt_id")
 
     p_ext = sub.add_parser("extend", help="Multi-segment seamless long video via last-frame I2V chaining")
     p_ext.add_argument("prompts", nargs="+", help="One or more ordered segment prompts (each segment ~5s)")
@@ -1537,6 +2231,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--lora", action="append", default=[])
     p_ext.add_argument("--seed", type=int, default=-1)
     p_ext.add_argument("--negative", default="")
+    p_ext.add_argument("--timeout", type=float, default=None, help="Per-segment client poll timeout seconds")
+    p_ext.add_argument("--resume-dir", default=None, help="Persistent directory to cache completed segments & active job_id for crash-safe resumption")
+    p_ext.add_argument("--force", action="store_true", help="Bypass duplicate-job protection")
+    p_ext.add_argument("--cancel-on-exit", dest="cancel_on_exit", action="store_true", default=None, help="Cancel remote job on SIGTERM/SIGINT even with --resume-dir")
+    p_ext.add_argument("--no-cancel-on-exit", dest="cancel_on_exit", action="store_false", help="Leave remote job running on SIGTERM/SIGINT")
 
     p_wf = sub.add_parser("workflow", help="Run a custom ComfyUI API workflow JSON file")
     p_wf.add_argument("workflow_json")
@@ -1628,6 +2327,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 negative_prompt=args.negative,
                 video_vae=args.video_vae,
                 output_path=args.output,
+                timeout_sec=args.timeout,
+                detach=args.detach,
+                force=args.force,
+                attach_existing=not args.no_attach_existing,
+                cancel_on_exit=not args.no_cancel_on_exit,
             )
         )
     elif args.cmd == "i2v":
@@ -1651,8 +2355,26 @@ def main(argv: Optional[list[str]] = None) -> int:
                 negative_prompt=args.negative,
                 video_vae=args.video_vae,
                 output_path=args.output,
+                timeout_sec=args.timeout,
+                detach=args.detach,
+                force=args.force,
+                attach_existing=not args.no_attach_existing,
+                cancel_on_exit=not args.no_cancel_on_exit,
             )
         )
+    elif args.cmd == "jobs":
+        res = client.list_videos()
+    elif args.cmd == "watch":
+        res = _strip_b64_for_text(
+            client.watch_video(
+                args.job_id,
+                output_path=args.output,
+                timeout_sec=args.timeout,
+                cancel_on_interrupt=args.cancel_on_exit,
+            )
+        )
+    elif args.cmd == "cancel":
+        res = client.cancel_video(args.job_id)
     elif args.cmd == "extend":
         res = _strip_b64_for_text(
             client.extend_video(
@@ -1671,6 +2393,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 negative_prompt=args.negative,
                 seed=args.seed if args.seed >= 0 else None,
                 output_path=args.output,
+                timeout_sec=args.timeout,
+                resume_dir=args.resume_dir,
+                force=args.force,
+                cancel_on_exit=args.cancel_on_exit,
             )
         )
     elif args.cmd == "workflow":

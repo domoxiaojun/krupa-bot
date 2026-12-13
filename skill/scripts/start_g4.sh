@@ -193,7 +193,7 @@ for m in (('cf', 'ssh') if mode == 'both' else (mode,)):
                 (boot.LOG_DIR / pidfile).write_text(str(child.pid))
         boot.wait_for_tunnel_ready(m)
 PYREMOTE
-  } | noproxy_colab -a "$HANDOVER_FROM" exec -s "$SESSION" --timeout 60
+  } | noproxy_colab_timeout 90 -a "$HANDOVER_FROM" exec -s "$SESSION" --timeout 60
 }
 
 ensure_env() {
@@ -357,11 +357,11 @@ cleanup() {
   fi
   if [[ -n "${ACCOUNT:-}" && -n "${SESSION:-}" ]]; then
     log "cleanup: stopping $ACCOUNT/$SESSION (exit=$ec)"
-    colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+    run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
     log "post-stop sessions:"
-    colab -a "$ACCOUNT" sessions || true
+    run_with_timeout 25 colab -a "$ACCOUNT" sessions || true
     log "post-stop usage:"
-    colab -a "$ACCOUNT" usage || true
+    run_with_timeout 25 colab -a "$ACCOUNT" usage || true
   fi
 }
 
@@ -439,13 +439,13 @@ if [[ "$REUSE_SESSION" == "1" ]]; then
   log "reusing already-allocated G4 session $ACCOUNT/$SESSION (no new allocate)"
 elif ! printf '%s\n' "$SESS_OUT" | grep -qi 'No active sessions'; then
   log "stopping residual sessions on $ACCOUNT"
-  colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+  run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
   sleep 2
-  SESS_OUT2="$(colab -a "$ACCOUNT" sessions 2>&1 || true)"
+  SESS_OUT2="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
   printf '%s\n' "$SESS_OUT2"
   if ! printf '%s\n' "$SESS_OUT2" | grep -qi 'No active sessions'; then
     log "ERROR: residual billing sessions remain — refuse to stack"
-    colab -a "$ACCOUNT" usage || true
+    run_with_timeout 25 colab -a "$ACCOUNT" usage || true
     exit 2
   fi
 fi
@@ -486,7 +486,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     set -e
     if [[ $NEW_RC -eq 124 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
       log "G4 allocate timed out after 120s"
-      colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+      run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
       OWNS_NEW_SESSION=0
     fi
     if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 && $NEW_RC != 0 ]]; then
@@ -504,7 +504,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         log "ERROR: 账号出现其他会话，停止申请"; exit 2
       fi
     elif [[ $NEW_RC -ne 0 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
-      listing="$(colab -a "$ACCOUNT" sessions 2>&1 || true)"
+      listing="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
       if grep -qE '^(\[colab\] )?No active sessions' <<<"$listing"; then
         OWNS_NEW_SESSION=0
       fi
@@ -537,12 +537,12 @@ fi
 if [[ "$MODEL_SOURCE" == "drive" || "$COLAB_MOUNT_DRIVE" == "1" ]]; then
   log "mounting Drive (cli-token first, then DriveFS, no browser)"
   MOUNT_OK=0
-  if noproxy_colab -a "$ACCOUNT" drivemount -s "$SESSION" --cli-token --no-fallback; then
+  if noproxy_colab_timeout 60 -a "$ACCOUNT" drivemount -s "$SESSION" --cli-token --no-fallback; then
     MOUNT_OK=1
     log "Drive mounted via --cli-token"
   else
     log "cli-token mount failed; trying stored dfs (no browser fallback)"
-    if noproxy_colab -a "$ACCOUNT" drivemount -s "$SESSION" --no-fallback; then
+    if noproxy_colab_timeout 60 -a "$ACCOUNT" drivemount -s "$SESSION" --no-fallback; then
       MOUNT_OK=1
       log "Drive mounted via DriveFS credentials"
     fi
@@ -563,7 +563,7 @@ if [[ "${COLAB_MOUNT_ONLY:-0}" == "1" ]]; then
   fi
   log "COLAB_MOUNT_ONLY=1: Drive mounted; probing Drive model & optional caches"
   PROBE="$LOG_DIR/drive_probe_${ACCOUNT}.txt"
-  MODEL_NAME="$MODEL_NAME" python3 - <<'PY' | noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 120 >"$PROBE" 2>&1 || true
+  MODEL_NAME="$MODEL_NAME" python3 - <<'PY' | noproxy_colab_timeout 150 -a "$ACCOUNT" exec -s "$SESSION" --timeout 120 >"$PROBE" 2>&1 || true
 import os
 model_repr = repr(os.environ["MODEL_NAME"])
 print(f"""from pathlib import Path
@@ -596,7 +596,7 @@ PY
 fi
 
 log "preparing remote dirs (model_source=$MODEL_SOURCE)"
-noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 90 <<'PY'
+noproxy_colab_timeout 120 -a "$ACCOUNT" exec -s "$SESSION" --timeout 90 <<'PY'
 from pathlib import Path
 for d in ('/content/work', '/content/colab-g4-basalt', '/content/colab-g4-basalt/logs'):
     Path(d).mkdir(parents=True, exist_ok=True)
@@ -867,13 +867,14 @@ Path('/content/colab-g4-basalt/logs/boot_g4.pid').write_text(str(proc.pid), enco
 time.sleep(1)
 print('boot pid', proc.pid, 'alive', proc.poll() is None)
 PY
-} | noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 60
+} | noproxy_colab_timeout 90 -a "$ACCOUNT" exec -s "$SESSION" --timeout 60
 
 log "phase 1: waiting for remote .boot_ready (nonce=${BOOT_NONCE})..."
 BOOT_OK=0
 DEADLINE=$((SECONDS + 2700))
 while (( SECONDS < DEADLINE )); do
-  noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 45 <<'PY' >"$LOG_DIR/boot_tail.txt" 2>&1 || true
+  set +e
+  noproxy_colab_timeout 60 -a "$ACCOUNT" exec -s "$SESSION" --timeout 45 <<'PY' >"$LOG_DIR/boot_tail.txt" 2>&1
 import json, os
 from pathlib import Path
 
@@ -905,6 +906,11 @@ if rp.is_file():
     except Exception as exc:
         print('BOOT_READY_PARSE_ERR', exc)
 PY
+  tail_rc=$?
+  set -e
+  if (( tail_rc != 0 )); then
+    log "boot_tail probe returned rc=${tail_rc}; continuing retry loop"
+  fi
   tail -n 45 "$LOG_DIR/boot_tail.txt" || true
 
   if grep -Eq '^\[boot_g4\] HARDWARE FUSE' "$LOG_DIR/boot_tail.txt"; then
@@ -919,7 +925,7 @@ PY
     previous_tunnel pause
     RESTORE_TUNNEL=1
     printf '%s' "$BOOT_NONCE" >"$LOG_DIR/handover_activate"
-    noproxy_colab -a "$ACCOUNT" upload -s "$SESSION" "$LOG_DIR/handover_activate" /content/work/.handover_activate
+    noproxy_colab_timeout 60 -a "$ACCOUNT" upload -s "$SESSION" "$LOG_DIR/handover_activate" /content/work/.handover_activate
   fi
   if grep -Fxq "BOOT_READY_NONCE ${BOOT_NONCE}" "$LOG_DIR/boot_tail.txt"; then
     log "remote .boot_ready verified for nonce=${BOOT_NONCE}"
@@ -1122,6 +1128,6 @@ fi
 
 trap - EXIT
 trap on_signal INT TERM
-colab -a "$ACCOUNT" sessions || true
-colab -a "$ACCOUNT" usage || true
+run_with_timeout 25 colab -a "$ACCOUNT" sessions || true
+run_with_timeout 25 colab -a "$ACCOUNT" usage || true
 exit 0

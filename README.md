@@ -162,7 +162,7 @@ docker compose logs -f g4bot
   - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `wan2.2-fp8` / `ltx-2.5`，支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
   - `GET https://<域名>/v1/models`、`GET https://<域名>/v1/models/{id}`（全模式自动补全真实上下文/量化/显存/默认参数与 ComfyUI 权重就绪状态）、`GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`
 - **跨全 Agent 通用 Skill + MCP Server**（见 [comfy-media-skill/](./comfy-media-skill/)）：
-  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`（v2.1.0），既是 CLI 又是标准 **MCP stdio Server**（7 个工具：支持 `/v1/models` 富元数据与单模型详查 `comfy_status`、`comfy_list_loras`、生图/改图/视频全参数透传与多段尾帧无损无缝长视频续写 `comfy_extend_video`）。
+  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`（v2.1.0），既是 CLI 又是标准 **MCP stdio Server**（8 个工具，含 `comfy_cancel_video`。每个新任务先调用 `comfy_status({})`，按实时模型选择，不假定方案 A/B/C/D。支持 `/v1/models` 富元数据与单模型详查 `comfy_status`、`comfy_list_loras`、生图/改图/视频全参数透传与多段尾帧无损无缝长视频续写 `comfy_extend_video`）。
   - 安装全局 Skill 到本机（Pi / Claude Code / Codex / OpenCode 自动发现）：
     ```bash
     mkdir -p ~/.agents/skills/comfy-media

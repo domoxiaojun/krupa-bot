@@ -95,6 +95,7 @@ func (m *Manager) runColabNoAccount(ctx context.Context, timeout time.Duration, 
 	cmd := exec.CommandContext(runCtx, "colab", args...)
 	cmd.Stdin = nil
 	cmd.Env = stripEnvKeys(m.buildSubprocessEnv(true, nil), "COLAB_ACCOUNT")
+	defer configureProcessGroup(cmd, 0)()
 	b, err := cmd.CombinedOutput()
 	return string(b), err
 }
@@ -106,6 +107,7 @@ func (m *Manager) runColabRaw(ctx context.Context, timeout time.Duration, args .
 	// Keep Stdin nil (/dev/null) so colab CLI never hangs on interactive OAuth prompts.
 	cmd.Stdin = nil
 	cmd.Env = m.buildSubprocessEnv(true, nil)
+	defer configureProcessGroup(cmd, 0)()
 	b, err := cmd.CombinedOutput()
 	return string(b), err
 }

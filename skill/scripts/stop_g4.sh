@@ -51,12 +51,36 @@ load_dotenv_defaults() {
   done < "$f"
 }
 
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --foreground --kill-after=2s "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --foreground --kill-after=2s "$secs" "$@"
+  else
+    python3 -B -c '
+import subprocess, sys
+try:
+    raise SystemExit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    raise SystemExit(124)
+' "$secs" "$@"
+  fi
+}
+
 noproxy_colab() {
   env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
 }
 
+noproxy_colab_timeout() {
+  local secs="$1"
+  shift
+  run_with_timeout "$secs" env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
+}
+
 colab_try() {
-  colab "$@" 2>/dev/null || noproxy_colab "$@"
+  run_with_timeout 25 colab "$@" 2>/dev/null || noproxy_colab_timeout 25 "$@"
 }
 
 load_dotenv_defaults "$WORKDIR/.env"
@@ -114,7 +138,7 @@ if [[ -z "$endpoint" ]]; then
 fi
 
 echo "[stop_g4] stopping remote tunnels, rag-gateway, comfyui, llama sidecars & basalt-server on $ACCOUNT/$SESSION"
-noproxy_colab -a "$ACCOUNT" exec -s "$SESSION" --timeout 30 <<'PY' >/dev/null 2>&1 || true
+noproxy_colab_timeout 30 -a "$ACCOUNT" exec -s "$SESSION" --timeout 25 <<'PY' >/dev/null 2>&1 || true
 import subprocess
 for sess in ('cf-tunnel', 'ssh-tunnel', 'rag-gateway', 'comfyui', 'basalt-server', 'llama-embed', 'llama-rerank'):
     subprocess.run(['tmux', 'kill-session', '-t', sess], check=False)

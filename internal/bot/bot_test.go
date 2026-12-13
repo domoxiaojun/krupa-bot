@@ -1297,3 +1297,72 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 		t.Fatalf("expected active comfyui log tab, got %+v", logKB.InlineKeyboard[0])
 	}
 }
+
+func TestBroadcastSuppressesRepeatedPermanentDeliveryErrors(t *testing.T) {
+	tmp := t.TempDir()
+	var (
+		mu         sync.Mutex
+		chat400Cnt int
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sendMessage") {
+			var req tgapi.SendMessageReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.ChatID == 222 {
+				mu.Lock()
+				chat400Cnt++
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer api.Close()
+
+	cfg := &config.Config{
+		WorkDir:           tmp,
+		AllowedUsers:      map[int64]bool{111: true, 222: true},
+		AllowedUsersSlice: []int64{111, 222},
+		Location:          time.UTC,
+	}
+	st, err := config.LoadState(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := New(cfg, st, tgapi.NewClient(api.URL, "tok"), colab.NewManager(cfg, st))
+
+	b.Broadcast(context.Background(), "hello 1", nil)
+	b.Broadcast(context.Background(), "hello 2", nil)
+	b.Broadcast(context.Background(), "hello 3", nil)
+
+	mu.Lock()
+	got400 := chat400Cnt
+	mu.Unlock()
+	if got400 != 3 {
+		t.Fatalf("expected all 3 broadcasts attempted, got %d", got400)
+	}
+	b.broadcastMu.Lock()
+	supp := b.unreachedBroadcast[222]
+	_, has111 := b.unreachedBroadcast[111]
+	b.broadcastMu.Unlock()
+	if !strings.Contains(supp, "chat not found") || has111 {
+		t.Fatalf("unexpected unreachedBroadcast state: 222=%q 111_present=%v", supp, has111)
+	}
+
+	// Clearing after user interacts resets suppression.
+	b.handleMessage(context.Background(), &tgapi.Message{
+		From: &tgapi.User{ID: 222},
+		Chat: tgapi.Chat{ID: 222, Type: "private"},
+		Text: "/help",
+	})
+	b.broadcastMu.Lock()
+	_, stillSupp := b.unreachedBroadcast[222]
+	b.broadcastMu.Unlock()
+	if stillSupp {
+		t.Fatalf("expected user interaction to clear unreachedBroadcast suppression")
+	}
+}

@@ -431,11 +431,11 @@ def resolve_comfyui_packs(raw: str = COMFYUI_PACKS) -> tuple[str, ...]:
 
 
 def _is_heavy_video_pack(raw: str = COMFYUI_PACKS) -> bool:
-    """Return True when active ComfyUI packs include full FP16 Wan 2.2 14B requiring extra VRAM floor."""
+    """Return True when active ComfyUI packs include Wan 2.2 14B (FP16 or FP8) requiring extra VRAM floor."""
     if not COMFYUI_ENABLED:
         return False
     try:
-        return "wan22_hq" in resolve_comfyui_packs(raw)
+        return any(p in ("wan22_hq", "wan22_fp8") for p in resolve_comfyui_packs(raw))
     except SystemExit:
         return False
 
@@ -3098,6 +3098,7 @@ def _write_timestamped_runner(
     *,
     env_lines: tuple[str, ...] = (),
     mode: int = 0o700,
+    flush_cr: bool = False,
 ) -> tuple[Path, bool]:
     quoted_cmd = " ".join(shlex.quote(c) for c in cmd)
     log_path = shlex.quote(str(log_file))
@@ -3109,13 +3110,36 @@ def _write_timestamped_runner(
     ]
     if workdir is not None:
         lines.append(f"cd {shlex.quote(str(workdir))}")
-    lines += [
-        "if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then",
-        f"  exec > >(while IFS= read -r line || [[ -n \"$line\" ]]; do TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; done >> {log_path}) 2>&1",
-        f"  exec {quoted_cmd}",
-        "fi",
-        f"exec {quoted_cmd} >> {log_path} 2>&1",
-    ]
+    if flush_cr:
+        # ComfyUI tqdm progress bars emit leading '\r' without '\n' until a full pass finishes.
+        # Convert '\r' -> '\n' unbuffered and flush partial lines after 2s idle so logs never appear frozen.
+        cr_logger = (
+            "set +e +o pipefail; stdbuf -i0 -o0 tr '\\r' '\\n' | while true; do "
+            "if IFS= read -r -t 2 line; then "
+            "[[ -n \"$line\" ]] && TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; "
+            "else rc=$?; "
+            "[[ -n \"$line\" ]] && TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; "
+            "(( rc > 128 )) && continue; break; fi; done"
+        )
+        lines += [
+            "if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then",
+            "  if command -v stdbuf >/dev/null 2>&1; then",
+            f"    exec > >({cr_logger} >> {log_path}) 2>&1",
+            "  else",
+            f"    exec > >(set +e; while IFS= read -r line || [[ -n \"$line\" ]]; do TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; done >> {log_path}) 2>&1",
+            "  fi",
+            f"  exec {quoted_cmd}",
+            "fi",
+            f"exec {quoted_cmd} >> {log_path} 2>&1",
+        ]
+    else:
+        lines += [
+            "if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then",
+            f"  exec > >(set +e; while IFS= read -r line || [[ -n \"$line\" ]]; do TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; done >> {log_path}) 2>&1",
+            f"  exec {quoted_cmd}",
+            "fi",
+            f"exec {quoted_cmd} >> {log_path} 2>&1",
+        ]
     changed = _write_if_changed(runner_path, "\n".join(lines) + "\n", mode=mode)
     return runner_path, changed
 
@@ -3304,6 +3328,10 @@ def write_gateway_runner(
             h.update(wf_mod.read_bytes())
         gw_hash = h.hexdigest()[:16]
     env_lines = (f"# gateway_sha256={gw_hash}",) if gw_hash else ()
+    if comfy_enabled:
+        # Include the timeout in runner change detection and detached launches.
+        timeout_raw = os.environ.get("COMFYUI_VIDEO_TIMEOUT_SEC", "3600")
+        env_lines += (f"export COMFYUI_VIDEO_TIMEOUT_SEC={shlex.quote(timeout_raw)}",)
     return _write_timestamped_runner(
         work_dir / "run_rag_gateway.sh",
         work_dir,
@@ -3350,6 +3378,7 @@ def write_comfyui_runner(
         log_dir / "comfyui.log",
         env_lines=env_lines,
         mode=0o700,
+        flush_cr=True,
     )
 
 
@@ -4366,6 +4395,7 @@ def run_dry_run() -> int:
             assert f"--port {COMFYUI_PORT}" in c_txt
             assert f"--reserve-vram {COMFYUI_RESERVE_VRAM}" in c_txt
             assert "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" in c_txt
+            assert "stdbuf -i0 -o0 tr" in c_txt and "read -r -t 2" in c_txt
             if not COMFYUI_ALLOW_HIGHVRAM:
                 assert "--highvram" not in c_txt and "--gpu-only" not in c_txt
             # Cross-verify comfy_workflows.py default asset names match COMFYUI_PACK_SPECS targets 1-for-1.

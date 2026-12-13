@@ -32,6 +32,7 @@ jobs:
         run: bash -n skill/scripts/*.sh deploy/*.sh tests/*.sh
       - name: Run Python self-tests and dry-runs
         run: |
+          uv run --no-project python deploy/patch-colab-cli.py --self-test
           uv run --no-project python skill/scripts/colab_probe.py --self-test
           uv run --no-project python skill/scripts/keepalive_3layer.py --self-test
           BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid TUNNEL_MODE=cf uv run --no-project python skill/scripts/boot_g4.py --dry-run

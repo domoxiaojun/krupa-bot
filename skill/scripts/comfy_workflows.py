@@ -84,8 +84,7 @@ DEFAULT_WAN22_NEGATIVE = (
     "形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
 )
 
-_SIZE_PRESETS: dict[str, tuple[int, int]] = {
-    "auto": (1024, 1024),
+_IMAGE_SIZE_PRESETS: dict[str, tuple[int, int]] = {
     "square": (1024, 1024),
     "1:1": (1024, 1024),
     "landscape": (1280, 768),
@@ -96,6 +95,41 @@ _SIZE_PRESETS: dict[str, tuple[int, int]] = {
     "4:3": (1152, 896),
     "2:3": (832, 1216),
     "3:2": (1216, 832),
+}
+
+# Video aspect presets: separate from ~1 MP image presets so passing "3:4" or "9:16"
+# to a video model never silently inflates 3D attention to 896x1152 / 768x1344.
+_VIDEO_720_SIZE_PRESETS: dict[str, tuple[int, int]] = {
+    "square": (896, 896),
+    "1:1": (896, 896),
+    "landscape": (1280, 720),
+    "16:9": (1280, 720),
+    "portrait": (720, 1280),
+    "9:16": (720, 1280),
+    "3:4": (768, 1024),
+    "4:3": (1024, 768),
+    "2:3": (768, 1152),
+    "3:2": (1152, 768),
+}
+
+_VIDEO_480_SIZE_PRESETS: dict[str, tuple[int, int]] = {
+    "square": (640, 640),
+    "1:1": (640, 640),
+    "landscape": (832, 480),
+    "16:9": (832, 480),
+    "portrait": (480, 832),
+    "9:16": (480, 832),
+    "3:4": (576, 768),
+    "4:3": (768, 576),
+    "2:3": (512, 768),
+    "3:2": (768, 512),
+}
+
+_SIZE_PRESETS: dict[str, tuple[int, int]] = {"auto": (1024, 1024), **_IMAGE_SIZE_PRESETS}
+SIZE_PRESET_PROFILES: dict[str, dict[str, tuple[int, int]]] = {
+    "image": _IMAGE_SIZE_PRESETS,
+    "video_720": _VIDEO_720_SIZE_PRESETS,
+    "video_480": _VIDEO_480_SIZE_PRESETS,
 }
 
 
@@ -115,26 +149,58 @@ def parse_size(
     step: int = 16,
     minimum: int = 256,
     maximum: int = 2048,
+    preset_profile: str = "image",
+    strict_bounds: bool = False,
 ) -> tuple[int, int]:
-    """Parse OpenAI-style `WxH` or aspect preset (`3:4`, `portrait`, `16:9`) into aligned dimensions."""
+    """Parse OpenAI-style `WxH` or aspect preset (`3:4`, `portrait`, `16:9`) into aligned dimensions.
+
+    When `strict_bounds=True`, explicit dimensions outside `[minimum, maximum]` raise ValueError
+    instead of silently clamping (preventing e.g. 3840x2160 from being squashed into 2048x2048).
+    """
+    presets = SIZE_PRESET_PROFILES.get(preset_profile, _IMAGE_SIZE_PRESETS)
+    valid_preset_list = "auto, 1:1, 3:4, 4:3, 2:3, 3:2, 9:16, 16:9, portrait, landscape"
     w, h = default
+    explicit_dims = False
     if size:
         s = str(size).strip().lower()
-        if s in _SIZE_PRESETS:
-            w, h = _SIZE_PRESETS[s]
+        if s == "auto":
+            w, h = default
+        elif s in presets:
+            w, h = presets[s]
         elif "x" in s:
             parts = s.split("x", 1)
             try:
                 w = int(parts[0].strip())
                 h = int(parts[1].strip())
             except ValueError as exc:
-                raise ValueError(f"invalid size {size!r}; expected WIDTHxHEIGHT or preset (e.g. 1024x1024, 3:4)") from exc
+                raise ValueError(
+                    f"invalid size {size!r}; expected WIDTHxHEIGHT within {minimum}..{maximum} "
+                    f"or preset ({valid_preset_list})"
+                ) from exc
+            explicit_dims = True
         else:
-            raise ValueError(f"invalid size {size!r}; expected WIDTHxHEIGHT or preset (e.g. 1024x1024, 3:4)")
+            hd_example = (
+                f"{maximum}x{align_multiple(int(round(maximum * 9 / 16)), step, minimum=minimum, maximum=maximum)}"
+            )
+            raise ValueError(
+                f"unsupported size {size!r}; expected WIDTHxHEIGHT within {minimum}..{maximum} per side "
+                f"(e.g. {hd_example}) or preset ({valid_preset_list})"
+            )
     if width is not None:
         w = int(width)
+        explicit_dims = True
     if height is not None:
         h = int(height)
+        explicit_dims = True
+    if strict_bounds and explicit_dims:
+        if w < minimum or w > maximum or h < minimum or h > maximum:
+            hd_example = (
+                f"{maximum}x{align_multiple(int(round(maximum * 9 / 16)), step, minimum=minimum, maximum=maximum)}"
+            )
+            raise ValueError(
+                f"requested size {w}x{h} is outside supported bounds {minimum}..{maximum} per side "
+                f"(step {step}; aspect-preserving HD example: {hd_example})"
+            )
     return (
         align_multiple(w, step, minimum=minimum, maximum=maximum),
         align_multiple(h, step, minimum=minimum, maximum=maximum),
@@ -1531,6 +1597,21 @@ def run_self_test() -> int:
     assert parse_size("3:4") == (896, 1152)
     assert parse_size("1280x720", step=64) == (1280, 704)
     assert parse_size("landscape") == (1280, 768)
+    # Video presets stay distinct from 1MP image presets and still align to model step.
+    assert parse_size("3:4", default=(720, 1280), step=16, minimum=320, maximum=1280, preset_profile="video_720") == (768, 1024)
+    assert parse_size("9:16", default=(720, 1280), step=16, minimum=320, maximum=1280, preset_profile="video_720") == (720, 1280)
+    assert parse_size("3:4", default=(832, 480), step=16, minimum=320, maximum=1280, preset_profile="video_480") == (576, 768)
+    assert parse_size("portrait", default=(1280, 704), step=64, minimum=512, maximum=1920, preset_profile="video_720") == (704, 1280)
+    assert parse_size("auto", default=(720, 1280), step=16, minimum=320, maximum=1280, preset_profile="video_720") == (720, 1280)
+    # Strict bounds reject out-of-range sizes and unknown tags like "4k"/"2k" instead of silently clamping.
+    for bad_sz in ("3840x2160", "2560x1440", "4k", "2k", "128x128"):
+        try:
+            parse_size(bad_sz, step=16, minimum=256, maximum=2048, strict_bounds=True)
+            raise AssertionError(f"expected strict_bounds rejection for {bad_sz}")
+        except ValueError:
+            pass
+    # In-range non-multiples still snap cleanly under strict_bounds=True.
+    assert parse_size("1280x720", step=64, minimum=512, maximum=1920, strict_bounds=True) == (1280, 704)
     assert keyframe_size_for_video(832, 480)[0] > keyframe_size_for_video(832, 480)[1]
     assert keyframe_size_for_video(480, 832)[1] > keyframe_size_for_video(480, 832)[0]
     assert align_ltx_frames(None, 20.0, 24) == 481
@@ -1584,7 +1665,7 @@ def run_self_test() -> int:
     assert wf_il["ilxl_lora_0"]["class_type"] == "LoraLoader"
     assert "masterpiece" in wf_il["6"]["inputs"]["text"]
 
-    # Optional Anima Turbo v1.2 (CFG 1 zeros the negative; no quality-tag prefix)
+    # Plan C Anima Turbo v1.2 (CFG 1 zeros the negative; no quality-tag prefix)
     wf_an, s_an = build_anima_t2i_workflow("1girl, moonlit balcony", seed=11)
     assert s_an == 11 and wf_an["1"]["inputs"]["unet_name"] == DEFAULT_ANIMA_UNET
     assert wf_an["2"]["inputs"]["type"] == "stable_diffusion"

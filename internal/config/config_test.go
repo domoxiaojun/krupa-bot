@@ -428,6 +428,16 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 			t.Fatalf("expected ComfyUIPacksIsWan720(%q)=true", pack)
 		}
 	}
+	for _, pack := range []string{"adult", "adult_fp8", "wan22_hq", "wan22_fp8", "anime", "photo"} {
+		if !ComfyUIPacksHasHeavyVideo(pack) {
+			t.Fatalf("expected ComfyUIPacksHasHeavyVideo(%q)=true", pack)
+		}
+	}
+	for _, pack := range []string{"adult_img", "krea2", "ltx25", "all", "none"} {
+		if ComfyUIPacksHasHeavyVideo(pack) {
+			t.Fatalf("expected ComfyUIPacksHasHeavyVideo(%q)=false", pack)
+		}
+	}
 	for _, pack := range []string{"adult", "chroma,illustrious,wan22_hq", "chroma", "illustrious,wan22_hq", "all"} {
 		if ComfyUIPacksIsWan720(pack) {
 			t.Fatalf("expected ComfyUIPacksIsWan720(%q)=false", pack)

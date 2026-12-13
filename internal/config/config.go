@@ -226,11 +226,11 @@ func ComfyUIPacksIsWan720(raw string) bool {
 	return hasImage || hasChroma
 }
 
-// ComfyUIPacksHasHeavyVideo reports whether active ComfyUI packs include full FP16 Wan 2.2 14B (`adult` or `wan22_hq`).
+// ComfyUIPacksHasHeavyVideo reports whether active ComfyUI packs include Wan 2.2 14B (`adult`, `adult_fp8`, `wan22_hq`, `wan22_fp8`, `anime`, `photo`).
 func ComfyUIPacksHasHeavyVideo(raw string) bool {
 	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
 		p = strings.TrimSpace(p)
-		if p == "adult" || p == "wan22_hq" || p == "anime" || p == "photo" {
+		if p == "adult" || p == "adult_fp8" || p == "wan22_hq" || p == "wan22_fp8" || p == "anime" || p == "photo" {
 			return true
 		}
 	}

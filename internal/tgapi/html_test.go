@@ -478,6 +478,36 @@ func TestFormatLogSummaryAndExpandableHTML(t *testing.T) {
 			t.Fatalf("SmokeResult missing %q in %q", want, smokeOut)
 		}
 	}
+
+	// Verify ComfyUI tqdm progress collapsing preserves multi-pass boundaries (Wan 2.2 High-Noise -> Low-Noise).
+	comfyRaw := strings.Join([]string{
+		"2026-12-12T18:24:24Z [INFO] Model WAN21 prepared for dynamic VRAM loading. 27251MB Staged.",
+		"2026-12-12T18:26:45Z  10%|█         | 1/10 [02:21<21:09, 141.00s/it]",
+		"2026-12-12T18:45:00Z  90%|█████████ | 9/10 [21:10<02:22, 142.59s/it]",
+		"2026-12-12T18:47:21Z 100%|██████████| 10/10 [23:31<00:00, 141.12s/it]",
+		"2026-12-12T18:49:42Z  10%|█         | 1/10 [02:20<21:00, 140.00s/it]",
+		"2026-12-12T18:52:02Z  20%|██        | 2/10 [04:40<18:40, 140.00s/it]",
+		"2026-12-12T19:10:50Z [INFO] Prompt executed in 2798.12 seconds",
+	}, "\n")
+	comfySummary := FormatLogSummary(comfyRaw, loc, 12)
+	if len(comfySummary) != 4 {
+		t.Fatalf("expected 4 collapsed comfy events (load + pass1 + pass2 + done), got %d: %v", len(comfySummary), comfySummary)
+	}
+	if !strings.Contains(comfySummary[1], "🎨 采样进度 100% · 10/10") {
+		t.Fatalf("expected pass 1 completion preserved, got: %v", comfySummary)
+	}
+	if !strings.Contains(comfySummary[2], "🎨 采样进度 20% · 2/10") {
+		t.Fatalf("expected pass 2 latest progress collapsed, got: %v", comfySummary)
+	}
+	if !strings.Contains(comfySummary[3], "✅ 生成完成 · 耗时 2798.12 seconds") {
+		t.Fatalf("expected prompt executed summary, got: %v", comfySummary)
+	}
+	if diag := DiagnoseLogError("TimeoutError: ComfyUI prompt pid-1 timed out after 3600s", nil); !strings.Contains(diag, "ComfyUI 生成任务超时") {
+		t.Fatalf("expected ComfyUI timeout diagnosis, got: %q", diag)
+	}
+	if diag := DiagnoseLogError("torch.OutOfMemoryError: CUDA out of memory", nil); !strings.Contains(diag, "CUDA OOM") {
+		t.Fatalf("expected CUDA OOM diagnosis, got: %q", diag)
+	}
 }
 
 func TestDiagnosePlanAAndComfyUIErrors(t *testing.T) {

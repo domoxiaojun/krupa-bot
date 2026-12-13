@@ -173,17 +173,24 @@ var (
 	serverDL        = regexp.MustCompile(`\bdl=([\d.]+)`)
 	requestTiming   = regexp.MustCompile(`\bttft=([\d.]+s)\b`)
 	requestEnd      = regexp.MustCompile(`\bend=([\w-]+)`)
-	ragGatewayLine  = regexp.MustCompile(`^\[rag-gateway\]\s+(\S+)\s+(\S+)\s+->\s+(\S+)\s+status=(\d+)\s+([\d.]+ms)`)
-	llamaListenLine = regexp.MustCompile(`(?:main:\s+server is listening on|HTTP server listening on)\s+(\S+)`)
-	logSectionFile  = regexp.MustCompile(`^===\s+(.+?)\s+===$`)
-	logIssue        = regexp.MustCompile(`(?i)\b(err|error|failed|failure|fatal|panic|warn|warning|denied|unauthorized|forbidden|timeout|oom|exception)\b|\b(?:http(?:/\d\.\d)?[ =:]*(?:[45]\d\d)|status=(?:fail|[45]\d\d)|hard_fail=true)\b|\w+Error:|失败|异常`)
+	ragGatewayLine      = regexp.MustCompile(`^\[rag-gateway\]\s+(\S+)\s+(\S+)\s+->\s+(\S+)\s+status=(\d+)\s+([\d.]+ms)`)
+	llamaListenLine     = regexp.MustCompile(`(?:main:\s+server is listening on|HTTP server listening on)\s+(\S+)`)
+	tqdmProgressLine    = regexp.MustCompile(`^(?:([^\r\n|]{1,40}):\s*)?(\d{1,3})%\|[^|\r\n]*\|\s*([0-9.]+[A-Za-z]?)/([0-9.]+[A-Za-z]?)\s*\[([^\]]+)\]`)
+	comfyPromptExecLine = regexp.MustCompile(`^(?:\[INFO\]\s*)?Prompt executed in ([0-9.]+ seconds)`)
+	logSectionFile      = regexp.MustCompile(`^===\s+(.+?)\s+===$`)
+	logIssue            = regexp.MustCompile(`(?i)\b(err|error|failed|failure|fatal|panic|warn|warning|denied|unauthorized|forbidden|timeout|oom|exception)\b|\b(?:http(?:/\d\.\d)?[ =:]*(?:[45]\d\d)|status=(?:fail|[45]\d\d)|hard_fail=true)\b|\w+Error:|失败|异常`)
 )
 
 type logEventItem struct {
-	ts            string
-	html          string
-	pendingPrompt string
-	pendingCached string
+	ts             string
+	html           string
+	pendingPrompt  string
+	pendingCached  string
+	isProgress     bool
+	progressPrefix string
+	progressTotal  string
+	progressStep   int
+	progressPct    int
 }
 
 func formatCompactTokens(raw string) string {
@@ -370,6 +377,44 @@ func FormatLogSummary(raw string, loc *time.Location, maxEvents int) []string {
 		case llamaListenLine.MatchString(line):
 			m := llamaListenLine.FindStringSubmatch(line)
 			addEvent(ts, "[llama] 监听就绪 · "+m[1])
+		case tqdmProgressLine.MatchString(line):
+			m := tqdmProgressLine.FindStringSubmatch(line)
+			prefix := strings.TrimSpace(m[1])
+			pctVal, _ := strconv.Atoi(m[2])
+			curStr, totStr, timing := m[3], m[4], strings.TrimSpace(m[5])
+			stepVal, stepErr := strconv.Atoi(curStr)
+			label := "🎨 采样进度"
+			if prefix != "" {
+				label = "⏳ " + prefix
+			}
+			progMsg := fmt.Sprintf("%s %d%% · %s/%s [%s]", label, pctVal, curStr, totStr, timing)
+			item := logEventItem{
+				ts:             ts,
+				html:           formatTaggedLine(ts, Escape(truncateLogText(progMsg, 180))),
+				isProgress:     true,
+				progressPrefix: prefix,
+				progressTotal:  totStr,
+				progressStep:   stepVal,
+				progressPct:    pctVal,
+			}
+			// Collapse consecutive updates within the same pass, while preserving multi-pass boundaries
+			// (e.g. Wan 2.2 High-Noise 10/10 followed by Low-Noise 1/10 starts a new line).
+			if n := len(events); n > 0 && events[n-1].isProgress &&
+				events[n-1].progressPrefix == prefix &&
+				events[n-1].progressTotal == totStr {
+				samePass := pctVal >= events[n-1].progressPct
+				if stepErr == nil {
+					samePass = stepVal >= events[n-1].progressStep
+				}
+				if samePass {
+					events[n-1] = item
+					continue
+				}
+			}
+			events = append(events, item)
+		case comfyPromptExecLine.MatchString(line):
+			m := comfyPromptExecLine.FindStringSubmatch(line)
+			addEvent(ts, "✅ 生成完成 · 耗时 "+m[1])
 		case logIssue.MatchString(line) || strings.HasPrefix(line, "FAILED:"):
 			addIssue(ts, line)
 		case buildStep.MatchString(line):

@@ -56,7 +56,11 @@ def _probe_health(health_url: str, timeout: float) -> str:
     import urllib.parse
     import urllib.request
 
-    req = urllib.request.Request(health_url, method="GET")
+    req = urllib.request.Request(
+        health_url,
+        method="GET",
+        headers={"User-Agent": "colab-g4-keepalive/1.0"},
+    )
     parsed = urllib.parse.urlsplit(health_url)
     host = (parsed.hostname or "").lower()
     use_noproxy = host in ("127.0.0.1", "localhost", "::1")
@@ -207,6 +211,9 @@ def _ping_kernel(
         )
         try:
             ws = rt.kernel_client._manager.client
+            ready = getattr(ws, "connection_ready", None)
+            if ready is not None and callable(getattr(ready, "is_set", None)) and not ready.is_set():
+                return "ws_not_ready", False
             mid = ws.execute("pass", silent=True, store_history=False, allow_stdin=False)
             deadline = time.monotonic() + timeout
             status = "timeout"
@@ -506,6 +513,17 @@ def run_self_test() -> int:
                 "pass", silent=True, store_history=False, allow_stdin=False
             )
             rt_inst.stop.assert_called_once_with(shutdown_kernel=False)
+
+            # Unready websocket returns ws_not_ready without executing and still stops client.
+            ws_unready = mock.MagicMock()
+            ws_unready.connection_ready.is_set.return_value = False
+            rt_unready = mock.MagicMock()
+            rt_unready.kernel_client._manager.client = ws_unready
+            rt_cls.return_value = rt_unready
+            kst3, kok3 = _ping_kernel(sess, rt_cls, req_idle, 5.0)
+            self.assertEqual((kst3, kok3), ("ws_not_ready", False))
+            ws_unready.execute.assert_not_called()
+            rt_unready.stop.assert_called_once_with(shutdown_kernel=False)
 
         def test_full_cycle_missing_returns_2(self) -> None:
             with tempfile.TemporaryDirectory() as td:

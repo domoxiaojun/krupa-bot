@@ -105,6 +105,24 @@ ROUND=0
 
 now_utc() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --foreground --kill-after=2s "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --foreground --kill-after=2s "$secs" "$@"
+  else
+    python3 -B -c '
+import subprocess, sys
+try:
+    raise SystemExit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    raise SystemExit(124)
+' "$secs" "$@"
+  fi
+}
+
 log() {
   local line
   line="[grab_g4 $(date -u '+%H:%M:%SZ')] $*"
@@ -146,17 +164,17 @@ trap release_grab_lock EXIT
 printf 'running %s\n' "$(now_utc)" >"$STATE"
 log "start: account=$ACCOUNT session=$SESSION workdir=$WORKDIR max_rounds=$MAX_ROUNDS sleep=${SLEEP_SEC}s"
 
-colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
 
 while (( ROUND < MAX_ROUNDS )); do
   ROUND=$((ROUND + 1))
   printf 'round=%s at=%s\n' "$ROUND" "$(now_utc)" >"$STATE"
   log "=== round $ROUND/$MAX_ROUNDS ==="
 
-  SESS="$(colab -a "$ACCOUNT" sessions 2>&1 || true)"
+  SESS="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
   if ! printf '%s\n' "$SESS" | grep -qi 'No active sessions'; then
     log "residual session present — stopping before retry"
-    colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+    run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
     sleep 3
   fi
 
@@ -183,7 +201,7 @@ while (( ROUND < MAX_ROUNDS )); do
   fi
 
   log "start_g4 failed rc=$RC; cleaning and sleeping ${SLEEP_SEC}s"
-  colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+  run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
   sleep "$SLEEP_SEC"
 done
 

@@ -61,6 +61,7 @@ func (m *Manager) RunKeepaliveOnce(ctx context.Context) (*KeepaliveResult, int, 
 
 	cmd := exec.CommandContext(runCtx, m.cfg.ColabPython, args...)
 	cmd.Env = m.buildSubprocessEnv(true, nil)
+	defer configureProcessGroup(cmd, 0)()
 	outBytes, err := cmd.Output()
 	runMS := time.Since(tStart).Milliseconds()
 
