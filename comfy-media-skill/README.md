@@ -6,6 +6,8 @@
 2. **标准 MCP stdio Server**（`comfy_media.py mcp`，v2.1.0，7 个原生工具）：Claude Code、Codex、Cursor、Windsurf、Cline、Claude Desktop 等即插即用，含 `comfy_status`（直读 `/v1/models` 富元数据与 `/v1/models/{id}` 单模型详情）、`comfy_list_loras`、`comfy_generate_image`、`comfy_edit_image`、`comfy_generate_video`、`comfy_extend_video`（多段尾帧无损无缝长视频续写）与 `comfy_run_workflow`；生图/改图自动落盘并内联回传 `image` base64 视觉块，实现“生成 → 视觉看图验收 → 自动改图 → 图生视频 / 续写”闭环；
 3. **OpenAI 兼容 HTTP 协议**：服务端 `rag_gateway.py` 直接在同域 `/v1/*` 暴露 `/v1/models`、`/v1/models/{id}`、`/v1/loras`、`/v1/health`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`（+ `async: true` 轮询防 Cloudflare 100s 524），OpenWebUI / Cherry Studio / LobeChat / OpenAI SDK 零配置直连。
 
+方案 C 用 `noobai-xl`（NoobAI-XL V-Pred，Fair AI，不可售图），方案 D 用 `chroma1-hd`。两者都搭配 Wan 2.2 FP16，默认视频 `720x1280`。`anima-turbo` 与 `z-image` 仍可单独指定。
+
 ## 两步安装到本机（所有 Agent 共享）
 
 ```bash

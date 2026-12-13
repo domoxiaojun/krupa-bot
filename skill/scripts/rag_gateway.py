@@ -625,7 +625,7 @@ def load_instance_meta(meta_path: str) -> dict[str, Any]:
 
 def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     """Return canonical real-parameter specification for a ComfyUI media pack (derived from comfy_workflows)."""
-    has_t2i = any(p in active_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage"))
+    has_t2i = any(p in active_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai"))
     def_img_fam, def_img_id = resolve_image_backend("auto", active_packs) if has_t2i else ("", "")
     has_vid = any(p in active_packs for p in ("wan22_hq", "wan22_fp8", "ltx25"))
     def_vid_fam, def_vid_id = resolve_video_backend("auto", active_packs) if has_vid else ("", "")
@@ -677,7 +677,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
-            "aliases": ["illustrious", "wai", "anime", "sdxl", "noobai"],
+            "aliases": ["illustrious", "wai", "anime", "sdxl"],
             "default_for": ["image"] if def_img_id == "wai-illustrious" else [],
             "capabilities": {
                 "text_to_image": True,
@@ -709,6 +709,46 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             },
             "_primary_asset_kind": "checkpoints",
             "_primary_assets": [comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT],
+        }
+
+    if pack == "noobai":
+        return {
+            "id": "noobai-xl",
+            "task": "image_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "aliases": ["noobai", "noobai-vpred", "noobai-xl-vpred"],
+            "default_for": ["image"] if def_img_id == "noobai-xl" else [],
+            "capabilities": {
+                "text_to_image": True,
+                "image_to_image": True,
+                "inpainting": True,
+                "negative_prompt": True,
+                "loras": True,
+                "lora_targets": ["model", "clip"],
+            },
+            "parameters": {
+                "precision": "FP16",
+                "sampler": "euler",
+                "scheduler": "normal",
+                "prediction_type": "v_prediction",
+                "zsnr": True,
+                "clip_skip": -2,
+                "default_size": "832x1216",
+                "default_width": 832,
+                "default_height": 1216,
+                "size_step": 8,
+                "min_size": 512,
+                "max_size": 1536,
+                "default_steps": 30,
+                "default_cfg": 4.5,
+                "default_denoise": 0.6,
+                "default_inpaint_denoise": 0.75,
+                "max_loras": 6,
+            },
+            "weights": {"checkpoint": comfy_workflows.DEFAULT_NOOBAI_CKPT},
+            "_primary_asset_kind": "checkpoints",
+            "_primary_assets": [comfy_workflows.DEFAULT_NOOBAI_CKPT],
         }
     if pack == "krea2":
         return {
@@ -1455,8 +1495,8 @@ _COMFY_META_PACKS: dict[str, tuple[str, ...]] = {
     "adult": ("chroma", "illustrious", "wan22_hq"),
     "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
     "adult_img": ("chroma", "illustrious"),
-    "anime": ("anima", "wan22_hq"),
-    "photo": ("zimage", "wan22_hq"),
+    "anime": ("noobai", "wan22_hq"),
+    "photo": ("chroma", "wan22_hq"),
 }
 
 _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
@@ -1468,6 +1508,7 @@ _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
     "ltx25": "ltx-2.5",
     "anima": "anima-turbo",
     "zimage": "z-image",
+    "noobai": "noobai-xl",
 }
 
 
@@ -1492,12 +1533,14 @@ def _comfy_model_ids_for_packs(comfy_packs: str) -> list[str]:
 
 
 def _wan_portrait_720(active_packs: list[str]) -> bool:
-    """Plan C/D default Wan canvas is 720x1280. Plan B keeps 832x480."""
+    """Plan C/D default Wan canvas is 720x1280. Plan B (Illustrious present) keeps 832x480."""
     if "wan22_hq" not in active_packs:
         return False
-    if any(p in active_packs for p in ("chroma", "illustrious", "krea2", "ltx25")):
+    if any(p in active_packs for p in ("illustrious", "krea2", "ltx25")):
         return False
-    return "anima" in active_packs or "zimage" in active_packs
+    if any(p in active_packs for p in ("noobai", "anima", "zimage")):
+        return True
+    return "chroma" in active_packs
 
 
 def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tuple[str, str]:
@@ -1509,7 +1552,9 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
         return ("anima", "anima-turbo")
     if m in ("zimage", "z-image", "z-image-base", "zimage-base"):
         return ("zimage", "z-image")
-    if m in ("illustrious", "wai-illustrious", "wai", "anime", "sdxl", "noobai"):
+    if m in ("noobai", "noobai-xl", "noobai-vpred", "noobai-xl-vpred"):
+        return ("noobai", "noobai-xl")
+    if m in ("illustrious", "wai-illustrious", "wai", "anime", "sdxl"):
         return ("illustrious", "wai-illustrious")
     if m in ("krea2", "krea2-turbo", "krea"):
         return ("krea2", "krea2-turbo")
@@ -1518,6 +1563,7 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
         ("chroma", "chroma", "chroma1-hd"),
         ("zimage", "zimage", "z-image"),
         ("anima", "anima", "anima-turbo"),
+        ("noobai", "noobai", "noobai-xl"),
         ("illustrious", "illustrious", "wai-illustrious"),
         ("krea2", "krea2", "krea2-turbo"),
     ):
@@ -1562,7 +1608,7 @@ def validate_requested_comfy_pack(
     if not active_packs or family in active_packs:
         return
     if media_kind == "image":
-        valid_packs = ("chroma", "illustrious", "krea2", "anima", "zimage")
+        valid_packs = ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai")
     else:
         valid_packs = ("wan22_hq", "wan22_fp8", "ltx25")
     installed = [_COMFY_PACK_TO_MODEL_ID[p] for p in valid_packs if p in active_packs]
@@ -2492,6 +2538,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 default_size, step_align, size_max = (1024, 1280), 16, 1536
             elif family == "zimage":
                 default_size, step_align, size_max = (1024, 1536), 16, 2048
+            elif family == "noobai":
+                default_size, step_align, size_max = (832, 1216), 8, 1536
             else:
                 default_size, step_align, size_max = (1024, 1024), 16, 2048
             w, h = comfy_workflows.parse_size(
@@ -2527,6 +2575,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 steps = _opt_int(fields, "steps", 30) or 30
                 cfg_val = _opt_float(fields, "cfg", 4.0)
                 wf, used_seed = comfy_workflows.build_zimage_t2i_workflow(
+                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
+                    seed=seed, negative_prompt=neg, loras=loras,
+                )
+            elif family == "noobai":
+                steps = _opt_int(fields, "steps", 30) or 30
+                cfg_val = _opt_float(fields, "cfg", 4.5)
+                wf, used_seed = comfy_workflows.build_noobai_t2i_workflow(
                     prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
                     seed=seed, negative_prompt=neg, loras=loras,
                 )
@@ -2660,6 +2715,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
                     denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
                 )
+            elif family == "noobai":
+                steps = _opt_int(fields, "steps", 30) or 30
+                cfg_val = _opt_float(fields, "cfg", 4.5)
+                wf, used_seed = comfy_workflows.build_noobai_edit_workflow(
+                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
+                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
+                )
             elif family == "illustrious":
                 steps = _opt_int(fields, "steps", 28) or 28
                 cfg_val = _opt_float(fields, "cfg", 5.5)
@@ -2749,6 +2811,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
             )
         elif ff_family == "zimage":
             kf_wf, kf_seed = comfy_workflows.build_zimage_t2i_workflow(
+                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
+            )
+        elif ff_family == "noobai":
+            kf_wf, kf_seed = comfy_workflows.build_noobai_t2i_workflow(
                 kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
             )
         elif ff_family == "krea2":
@@ -2885,7 +2951,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
             # Wan 2.2 HQ (full FP16 I2V) without an input image automatically runs 2-stage T2I -> I2V!
             if family == "wan22_hq" and not uploaded_img:
-                if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage")):
+                if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai")):
                     return web.json_response(
                         {
                             "error": {
@@ -2913,6 +2979,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 style = str(fields.get("style") or "").strip().lower()
                 if fields.get("first_frame_model"):
                     ff_default = str(fields.get("first_frame_model"))
+                elif style == "anime" and "noobai" in active_comfy_packs:
+                    ff_default = "noobai"
                 elif style == "anime" and "anima" in active_comfy_packs:
                     ff_default = "anima"
                 elif style == "anime":
@@ -3933,14 +4001,20 @@ def run_self_test() -> int:
     assert resolve_video_backend("auto", _expand_comfy_packs("adult")) == ("wan22_hq", "wan2.2-hq")
     assert resolve_video_backend("auto", _expand_comfy_packs("adult_fp8")) == ("wan22_fp8", "wan2.2-fp8")
     assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25", "ltx-2.5")
-    assert _comfy_model_ids_for_packs("anime") == ["anima-turbo", "wan2.2-hq"]
-    assert _comfy_model_ids_for_packs("photo") == ["z-image", "wan2.2-hq"]
-    assert resolve_image_backend("auto", _expand_comfy_packs("anime")) == ("anima", "anima-turbo")
-    assert resolve_image_backend("auto", _expand_comfy_packs("photo")) == ("zimage", "z-image")
+    assert _comfy_model_ids_for_packs("anime") == ["noobai-xl", "wan2.2-hq"]
+    assert _comfy_model_ids_for_packs("photo") == ["chroma1-hd", "wan2.2-hq"]
+    assert resolve_image_backend("auto", _expand_comfy_packs("anime")) == ("noobai", "noobai-xl")
+    assert resolve_image_backend("auto", _expand_comfy_packs("photo")) == ("chroma", "chroma1-hd")
     assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("illustrious", "wai-illustrious")
-    wan_c = build_comfy_model_entry("wan22_hq", ["anima", "wan22_hq"])
+    assert resolve_image_backend("noobai", _expand_comfy_packs("anime")) == ("noobai", "noobai-xl")
+    wan_c = build_comfy_model_entry("wan22_hq", ["noobai", "wan22_hq"])
     assert wan_c["parameters"]["default_width"] == 720 and wan_c["parameters"]["default_height"] == 1280
-    assert wan_c["parameters"]["default_first_frame_model"] == "anima-turbo"
+    assert wan_c["parameters"]["default_first_frame_model"] == "noobai-xl"
+    wan_d = build_comfy_model_entry("wan22_hq", ["chroma", "wan22_hq"])
+    assert wan_d["parameters"]["default_width"] == 720 and wan_d["parameters"]["default_height"] == 1280
+    assert wan_d["parameters"]["default_first_frame_model"] == "chroma1-hd"
+    assert _wan_portrait_720(["noobai", "wan22_hq"]) and _wan_portrait_720(["chroma", "wan22_hq"])
+    assert not _wan_portrait_720(["chroma", "illustrious", "wan22_hq"])
     wan_b = build_comfy_model_entry("wan22_hq", ["chroma", "illustrious", "wan22_hq"])
     assert wan_b["parameters"]["default_width"] == 832 and wan_b["parameters"]["default_height"] == 480
 

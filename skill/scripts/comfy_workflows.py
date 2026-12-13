@@ -44,6 +44,7 @@ DEFAULT_CHROMA_NEGATIVE = (
 )
 
 DEFAULT_ILLUSTRIOUS_CKPT = "waiIllustriousSDXL_v170.safetensors"
+DEFAULT_NOOBAI_CKPT = "NoobAI-XL-Vpred-v1.0.safetensors"
 DEFAULT_ILLUSTRIOUS_QUALITY_PREFIX = "masterpiece, best quality, amazing quality, very aesthetic, absurdres"
 DEFAULT_ILLUSTRIOUS_NEGATIVE = (
     "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, "
@@ -51,13 +52,13 @@ DEFAULT_ILLUSTRIOUS_NEGATIVE = (
     "username, blurry, bad feet, ugly, duplicate, morbid, mutilated, censor"
 )
 
-# Plan C — Anima Turbo v1.2 (2B anime DiT, Qwen3-0.6B, Qwen-Image VAE)
+# Optional — Anima Turbo v1.2 (2B anime DiT, Qwen3-0.6B, Qwen-Image VAE)
 DEFAULT_ANIMA_UNET = "anima-turbo-v1.2.safetensors"
 DEFAULT_ANIMA_CLIP = "qwen_3_06b_base.safetensors"
 DEFAULT_ANIMA_VAE = "qwen_image_vae.safetensors"
 DEFAULT_ANIMA_NEGATIVE = "lowres, bad anatomy, bad hands, extra fingers, watermark, signature, text, blurry"
 
-# Plan D — Z-Image Base BF16 (6B undistilled photoreal, Lumina2 CLIP, Flux VAE)
+# Optional — Z-Image Base BF16 (6B undistilled photoreal, Lumina2 CLIP, Flux VAE)
 DEFAULT_ZIMAGE_UNET = "z_image_bf16.safetensors"
 DEFAULT_ZIMAGE_CLIP = "qwen_3_4b.safetensors"
 DEFAULT_ZIMAGE_VAE = "ae.safetensors"
@@ -765,7 +766,7 @@ def build_anima_edit_workflow(
 
 
 # ==============================================================================
-# 2c. Plan D — Z-Image Base BF16 (photoreal, CFG + negative prompt)
+# 2c. Optional — Z-Image Base BF16 (photoreal, CFG + negative prompt)
 # ==============================================================================
 
 def build_zimage_t2i_workflow(
@@ -871,6 +872,120 @@ def build_zimage_edit_workflow(
             "model": ["4", 0],
             "latent_image": latent_ref,
             "denoise": dn,
+        },
+    }
+    return wf, used_seed
+
+
+# ==============================================================================
+# 2d. Plan C — NoobAI-XL V-Pred 1.0 (explicit anime, Euler + v-prediction)
+# ==============================================================================
+
+def build_noobai_t2i_workflow(
+    prompt: str,
+    *,
+    width: int = 832,
+    height: int = 1216,
+    batch_size: int = 1,
+    steps: int = 30,
+    cfg: float = 4.5,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    ckpt_name: str = DEFAULT_NOOBAI_CKPT,
+    filename_prefix: str = "api_noobai_t2i",
+) -> tuple[dict[str, Any], int]:
+    """NoobAI-XL V-Pred: Euler only, ModelSamplingDiscrete v_prediction + ZSNR, CFG 4-5."""
+    used_seed = resolve_seed(seed)
+    w = align_multiple(width, 8, minimum=512, maximum=1536)
+    h = align_multiple(height, 8, minimum=512, maximum=1536)
+    n = max(1, min(4, int(batch_size)))
+    st = max(20, min(40, int(steps)))
+    cfg_val = max(3.0, min(6.0, float(cfg)))
+    pos = _format_illustrious_prompt(prompt)
+    neg = negative_prompt.strip() or DEFAULT_ILLUSTRIOUS_NEGATIVE
+    wf: dict[str, Any] = {
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_name}},
+        "5": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": n}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+        "29": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref, clip_ref = _chain_full_loras(wf, ["4", 0], ["4", 1], normalize_loras(loras), id_prefix="noob_lora")
+    wf["15"] = {
+        "class_type": "ModelSamplingDiscrete",
+        "inputs": {"model": model_ref, "sampling": "v_prediction", "zsnr": True},
+    }
+    wf["14"] = {"class_type": "CLIPSetLastLayer", "inputs": {"clip": clip_ref, "stop_at_clip_layer": -2}}
+    wf["6"] = {"class_type": "CLIPTextEncode", "inputs": {"text": pos, "clip": ["14", 0]}}
+    wf["7"] = {"class_type": "CLIPTextEncode", "inputs": {"text": neg, "clip": ["14", 0]}}
+    wf["3"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "euler",
+            "scheduler": "normal",
+            "denoise": 1.0,
+            "model": ["15", 0],
+            "positive": ["6", 0],
+            "negative": ["7", 0],
+            "latent_image": ["5", 0],
+        },
+    }
+    return wf, used_seed
+
+
+def build_noobai_edit_workflow(
+    prompt: str,
+    image_filename: str,
+    *,
+    mask_filename: Optional[str] = None,
+    mask_from_alpha: bool = True,
+    denoise: float = 0.6,
+    steps: int = 30,
+    cfg: float = 4.5,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    ckpt_name: str = DEFAULT_NOOBAI_CKPT,
+    filename_prefix: str = "api_noobai_edit",
+) -> tuple[dict[str, Any], int]:
+    used_seed = resolve_seed(seed)
+    dn = max(0.05, min(1.0, float(denoise)))
+    st = max(20, min(40, int(steps)))
+    cfg_val = max(3.0, min(6.0, float(cfg)))
+    pos = _format_illustrious_prompt(prompt)
+    neg = negative_prompt.strip() or DEFAULT_ILLUSTRIOUS_NEGATIVE
+    wf: dict[str, Any] = {
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_name}},
+        "20": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
+        "21": {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": ["4", 2]}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+        "29": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref, clip_ref = _chain_full_loras(wf, ["4", 0], ["4", 1], normalize_loras(loras), id_prefix="noob_lora")
+    wf["15"] = {
+        "class_type": "ModelSamplingDiscrete",
+        "inputs": {"model": model_ref, "sampling": "v_prediction", "zsnr": True},
+    }
+    wf["14"] = {"class_type": "CLIPSetLastLayer", "inputs": {"clip": clip_ref, "stop_at_clip_layer": -2}}
+    wf["6"] = {"class_type": "CLIPTextEncode", "inputs": {"text": pos, "clip": ["14", 0]}}
+    wf["7"] = {"class_type": "CLIPTextEncode", "inputs": {"text": neg, "clip": ["14", 0]}}
+    latent_ref = _attach_edit_mask(wf, ["21", 0], mask_filename, mask_from_alpha)
+    wf["3"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "euler",
+            "scheduler": "normal",
+            "denoise": dn,
+            "model": ["15", 0],
+            "positive": ["6", 0],
+            "negative": ["7", 0],
+            "latent_image": latent_ref,
         },
     }
     return wf, used_seed
@@ -1469,7 +1584,7 @@ def run_self_test() -> int:
     assert wf_il["ilxl_lora_0"]["class_type"] == "LoraLoader"
     assert "masterpiece" in wf_il["6"]["inputs"]["text"]
 
-    # Plan C Anima Turbo v1.2 (CFG 1 zeros the negative; no quality-tag prefix)
+    # Optional Anima Turbo v1.2 (CFG 1 zeros the negative; no quality-tag prefix)
     wf_an, s_an = build_anima_t2i_workflow("1girl, moonlit balcony", seed=11)
     assert s_an == 11 and wf_an["1"]["inputs"]["unet_name"] == DEFAULT_ANIMA_UNET
     assert wf_an["2"]["inputs"]["type"] == "stable_diffusion"
@@ -1479,6 +1594,13 @@ def run_self_test() -> int:
     assert "masterpiece" not in wf_an["6"]["inputs"]["text"]
     wf_an_ed, _ = build_anima_edit_workflow("same character, red dress", "src.png", cfg=3.0, seed=12)
     assert wf_an_ed["anima_neg"]["class_type"] == "CLIPTextEncode"
+
+    wf_nb, _ = build_noobai_t2i_workflow("1girl, explicit", seed=14)
+    assert wf_nb["4"]["inputs"]["ckpt_name"] == DEFAULT_NOOBAI_CKPT
+    assert wf_nb["15"]["inputs"]["sampling"] == "v_prediction" and wf_nb["15"]["inputs"]["zsnr"] is True
+    assert wf_nb["3"]["inputs"]["sampler_name"] == "euler"
+    assert wf_nb["3"]["inputs"]["cfg"] == 4.5 and wf_nb["3"]["inputs"]["steps"] == 30
+    assert wf_nb["5"]["inputs"]["width"] == 832 and wf_nb["5"]["inputs"]["height"] == 1216
 
     # Plan D Z-Image Base (lumina2 CLIP, real negative, CFG 4, 30 steps)
     wf_zi, _ = build_zimage_t2i_workflow("photoreal portrait, 50mm", seed=13)

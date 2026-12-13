@@ -865,7 +865,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Detailed English image generation prompt (or booru tags for wai-illustrious)."},
-                "model": {"type": "string", "description": "Target model: 'auto' (default), 'chroma1-hd' (realistic), 'wai-illustrious' (anime SDXL), 'anima-turbo' (Plan C anime), 'z-image' (Plan D photoreal), or 'krea2-turbo'."},
+                "model": {"type": "string", "description": "Target model: 'auto' (default), 'chroma1-hd' (realistic), 'wai-illustrious' (anime SDXL), 'noobai-xl' (Plan C anime), 'anima-turbo' (optional anime), 'z-image' (optional photoreal), or 'krea2-turbo'."},
                 "size": {"type": "string", "description": "WIDTHxHEIGHT or preset ('1024x1024', '3:4', '9:16', '16:9', 'portrait', 'landscape')."},
                 "width": {"type": "integer", "description": "Optional explicit output width (overrides size width)."},
                 "height": {"type": "integer", "description": "Optional explicit output height (overrides size height)."},
@@ -897,7 +897,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "image_path": {"type": "string", "description": "Path to the local input image (PNG/JPG/WEBP)."},
                 "prompt": {"type": "string", "description": "Detailed English prompt describing the desired edited result."},
-                "model": {"type": "string", "description": "Target model: 'auto' (default), 'chroma1-hd', 'wai-illustrious', 'anima-turbo', 'z-image', or 'krea2-turbo'."},
+                "model": {"type": "string", "description": "Target model: 'auto' (default), 'chroma1-hd', 'wai-illustrious', 'noobai-xl', 'anima-turbo', 'z-image', or 'krea2-turbo'."},
                 "mask_path": {"type": "string", "description": "Optional mask PNG (transparent alpha=0 or white pixels mark edit area)."},
                 "mask_channel": {"type": "string", "description": "Optional mask interpretation: 'auto' (default), 'alpha', or 'red'/'grayscale'."},
                 "denoise": {"type": "number", "description": "Edit strength 0.05..1.0 (default 0.60 img2img / 0.75 inpaint)."},
@@ -1450,10 +1450,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--model", default=None, help="Optional model ID / alias to retrieve full metadata via /v1/models/{id}")
     sub.add_parser("loras", help="List available .safetensors LoRAs on ComfyUI server")
 
-    p_t2i = sub.add_parser("t2i", help="Text-to-Image (auto / chroma1-hd / wai-illustrious / anima-turbo / z-image / krea2-turbo)")
+    p_t2i = sub.add_parser("t2i", help="Text-to-Image (auto / chroma1-hd / wai-illustrious / noobai-xl / anima-turbo / z-image / krea2-turbo)")
     p_t2i.add_argument("prompt")
     p_t2i.add_argument("-o", "--output", default=None)
-    p_t2i.add_argument("--model", default="auto", help="auto | chroma1-hd | wai-illustrious | anima-turbo | z-image | krea2-turbo")
+    p_t2i.add_argument("--model", default="auto", help="auto | chroma1-hd | wai-illustrious | noobai-xl | anima-turbo | z-image | krea2-turbo")
     p_t2i.add_argument("--size", default=None, help="WIDTHxHEIGHT or preset (3:4, 9:16, 16:9, portrait, landscape)")
     p_t2i.add_argument("--width", type=int, default=None)
     p_t2i.add_argument("--height", type=int, default=None)
@@ -1469,7 +1469,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_i2i.add_argument("image", help="Local input image path")
     p_i2i.add_argument("prompt")
     p_i2i.add_argument("-o", "--output", default=None)
-    p_i2i.add_argument("--model", default="auto", help="auto | chroma1-hd | wai-illustrious | anima-turbo | z-image | krea2-turbo")
+    p_i2i.add_argument("--model", default="auto", help="auto | chroma1-hd | wai-illustrious | noobai-xl | anima-turbo | z-image | krea2-turbo")
     p_i2i.add_argument("--mask", default=None, help="Optional mask PNG path")
     p_i2i.add_argument("--mask-channel", default="", help="Optional mask channel: auto | alpha | red | grayscale")
     p_i2i.add_argument("--denoise", type=float, default=None)
@@ -1495,7 +1495,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_t2v.add_argument("--fast", action="store_true", help="Wan 2.2 fast 4-step LightX2V LoRA mode")
     p_t2v.add_argument("--style", default="", help="Key-frame style for wan2.2-hq T2V: realistic | anime")
     p_t2v.add_argument("--first-frame-prompt", default="", help="Optional separate prompt for Step-1 keyframe")
-    p_t2v.add_argument("--first-frame-model", default="", help="Optional explicit Step-1 T2I model (chroma1-hd | wai-illustrious | anima-turbo | z-image | krea2-turbo)")
+    p_t2v.add_argument("--first-frame-model", default="", help="Optional explicit Step-1 T2I model (chroma1-hd | wai-illustrious | noobai-xl | anima-turbo | z-image | krea2-turbo)")
     p_t2v.add_argument("--lora", action="append", default=[], help="LoRA spec e.g. motion.safetensors:0.8:both")
     p_t2v.add_argument("--seed", type=int, default=-1)
     p_t2v.add_argument("--negative", default="")

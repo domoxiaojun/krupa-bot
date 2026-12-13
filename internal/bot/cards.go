@@ -1738,7 +1738,7 @@ var builtinCombos = []comboSpec{
 		RAGEnabled:     "0",
 		ComfyUIEnabled: "1",
 		ComfyUIPacks:   "anime",
-		Toast:          "已切到方案C二次元（Anima Turbo v1.2 + Wan2.2 FP16 720p，预留 52G），点「热重启生效」",
+		Toast:          "已切到方案C二次元（NoobAI-XL V-Pred + Wan2.2 FP16 720p，预留 52G），点「热重启生效」",
 	},
 	{
 		ID:             "plan_d_photo",
@@ -1750,7 +1750,7 @@ var builtinCombos = []comboSpec{
 		RAGEnabled:     "0",
 		ComfyUIEnabled: "1",
 		ComfyUIPacks:   "photo",
-		Toast:          "已切到方案D写实（Z-Image Base BF16 + Wan2.2 FP16 720p，预留 52G），点「热重启生效」",
+		Toast:          "已切到方案D写实（Chroma1-HD BF16 + Wan2.2 FP16 720p，预留 52G），点「热重启生效」",
 	},
 	{
 		ID:             "plan_a",
@@ -1883,9 +1883,9 @@ func comfyPackShortLabel(packs string) string {
 	case "adult_img":
 		return "成人双生图 (Chroma+二次元v17)"
 	case "anime":
-		return "方案C 二次元 (Anima Turbo v1.2 + Wan 720p)"
+		return "方案C 二次元 (NoobAI-XL V-Pred + Wan 720p)"
 	case "photo":
-		return "方案D 写实 (Z-Image Base + Wan 720p)"
+		return "方案D 写实 (Chroma1-HD + Wan 720p)"
 	case "all":
 		return "官方全套 (Krea2+LTX-2.5音视频)"
 	case "krea2":
@@ -1908,9 +1908,9 @@ func comfyPackDisplayLabel(packs string) string {
 	case "adult_img":
 		return "仅成人双生图 (Chroma BF16 + 二次元 v17 · 28G · 免HF)"
 	case "anime":
-		return "方案C 二次元 (Anima Turbo v1.2 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
+		return "方案C 二次元 (NoobAI-XL V-Pred + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
 	case "photo":
-		return "方案D 写实 (Z-Image Base BF16 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
+		return "方案D 写实 (Chroma1-HD BF16 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
 	case "all":
 		return "官方全套 (Krea2 + LTX-2.5 音视频 · 75G · LTX 需HF)"
 	case "krea2":
@@ -2255,8 +2255,8 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		"• <b>成人满血</b> (90G)：Chroma1-HD BF16 写实 + 二次元 v17 + Wan2.2 14B FP16 视频",
 		"• <b>成人 FP8</b> (92G)：同上双生图 + Wan2.2 T2V/I2V 双模型 FP8",
 		"• <b>仅成人双生图</b> (28G)：仅 Chroma1-HD + 二次元 v17（无视频，最省盘）",
-		"• <b>方案C 二次元</b>：Anima Turbo v1.2 + Wan 720p，推理让出到 52G",
-		"• <b>方案D 写实</b>：Z-Image Base BF16 + Wan 720p，配额与方案C相同",
+		"• <b>方案C 二次元</b>：NoobAI-XL V-Pred + Wan 720p，推理让出到 52G",
+		"• <b>方案D 写实</b>：Chroma1-HD + Wan 720p，配额与方案C相同",
 		"",
 		"<b>🏛 官方 SFW 系列</b>",
 		"• <b>官方全套</b> (75G)：Krea2 生图 + LTX-2.5 音视频（LTX 需 <code>/hf</code> 授权）",

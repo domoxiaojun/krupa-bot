@@ -335,7 +335,16 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             1_225_000_000,
         ),
     ),
-    # Plan C — Anima Turbo v1.2 (public HF, Comfy-native 2B anime DiT)
+    # Plan C — NoobAI-XL V-Pred 1.0 (explicit anime; Euler + v-prediction only)
+    "noobai": (
+        (
+            "Laxhar/noobai-XL-Vpred-1.0",
+            "NoobAI-XL-Vpred-v1.0.safetensors",
+            "models/checkpoints/NoobAI-XL-Vpred-v1.0.safetensors",
+            7_105_350_110,
+        ),
+    ),
+    # Optional — Anima Turbo v1.2 (not the Plan C default)
     "anima": (
         (
             "circlestone-labs/Anima",
@@ -356,7 +365,7 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             253_806_246,
         ),
     ),
-    # Plan D — Z-Image Base BF16 (Apache 2.0 photoreal; same ae.safetensors as Chroma)
+    # Optional — Z-Image Base BF16 (Apache 2.0 photoreal; same ae.safetensors as Chroma)
     "zimage": (
         (
             "Comfy-Org/Z-Image",
@@ -385,8 +394,8 @@ COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
     "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
     "adult_img": ("chroma", "illustrious"),
     # Plan C / D share Wan 2.2 FP16 with Plan B. They do not download a second video stack.
-    "anime": ("anima", "wan22_hq"),
-    "photo": ("zimage", "wan22_hq"),
+    "anime": ("noobai", "wan22_hq"),
+    "photo": ("chroma", "wan22_hq"),
 }
 
 # Optional comma-separated HuggingFace LoRAs to stage into ComfyUI/models/loras/
@@ -432,8 +441,9 @@ def _is_heavy_video_pack(raw: str = COMFYUI_PACKS) -> bool:
 
 
 def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
-    """Plan C/D: Anima or Z-Image plus Wan FP16, without Plan A/B image models.
+    """Plan C/D Wan canvas is 720p. Plan B (chroma + illustrious) stays at 480p.
 
+    Plan C is NoobAI + Wan. Plan D is Chroma + Wan without Illustrious.
     The LLM weights stay resident (~34 GiB NVFP4). A dedicated 80 GiB no-offload
     Wan process does not fit beside them, so this profile raises the Comfy slice
     to 52 GiB and defaults video to 720x1280 instead.
@@ -446,9 +456,11 @@ def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
         return False
     if "wan22_hq" not in packs:
         return False
-    if any(p in packs for p in ("chroma", "illustrious", "krea2", "ltx25")):
+    if any(p in packs for p in ("illustrious", "krea2", "ltx25")):
         return False
-    return "anima" in packs or "zimage" in packs
+    if "noobai" in packs or "anima" in packs or "zimage" in packs:
+        return True
+    return "chroma" in packs
 
 
 COMFYUI_HEAVY_VIDEO = _is_heavy_video_pack(COMFYUI_PACKS)
@@ -458,7 +470,7 @@ COMFYUI_WAN_720 = _is_wan_720_profile(COMFYUI_PACKS)
 # - Plan A (Krea-2 + LTX-2.5): reserve 28672 MiB (28 GiB w/ RAG; 32768 w/o RAG) -> 10240/10240 GPU experts + 4M nvfp4 KV
 # - Plan B (Adult Max-Quality w/ full FP16 Wan 2.2 14B): Basalt yields extra VRAM floor -> 43008 MiB (42 GiB w/o RAG;
 #   36864 w/ RAG) + max-running 2 so FP16 14B video never OOMs even under active long-context LLM sessions.
-# - Plan C/D (Anima or Z-Image + Wan FP16 720p): 53248 MiB (52 GiB) with RAG off and max-running 1.
+# - Plan C/D (NoobAI or Chroma + Wan FP16 720p): 53248 MiB (52 GiB) with RAG off and max-running 1.
 #   80 GiB no-offload is the dedicated-GPU figure; the 34 GiB LLM stays loaded on this card.
 if not COMFYUI_ENABLED:
     _DEFAULT_VRAM_RESERVE_MIB = 0

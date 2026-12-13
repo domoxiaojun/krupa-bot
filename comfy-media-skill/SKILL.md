@@ -1,7 +1,7 @@
 ---
 name: comfy-media
 description: >-
-  通过同域统一网关为任意 Agent（Pi、Claude Code、Codex、Cursor、OpenCode 等）提供多模型高质量图像生成、图像编辑/重绘、视频生成、多段尾帧长视频无缝续写与自定义 ComfyUI 工作流能力。支持方案 B 成人无审查满血套件（Chroma1-HD BF16 写实生图 + WAI-NSFW-Illustrious v15 FP16 二次元生图 + Wan 2.2 14B 满血 FP16 视频 + 自定义 LoRA）以及方案 A 官方套件（Krea-2 Turbo BF16 + LTX-2.5 INT8 带音频视频）。内置零依赖 CLI 与标准 MCP stdio Server。当用户要求生成图片、修改/重绘图片、生成视频或长视频续写时使用。
+  通过同域统一网关为任意 Agent（Pi、Claude Code、Codex、Cursor、OpenCode 等）提供多模型高质量图像生成、图像编辑/重绘、视频生成、多段尾帧长视频无缝续写与自定义 ComfyUI 工作流能力。支持方案 C（NoobAI-XL V-Pred）、方案 D（Chroma1-HD 720p）、方案 B 成人无审查满血套件（Chroma1-HD BF16 写实生图 + WAI-NSFW-Illustrious v15 FP16 二次元生图 + Wan 2.2 14B 满血 FP16 视频 + 自定义 LoRA）以及方案 A 官方套件（Krea-2 Turbo BF16 + LTX-2.5 INT8 带音频视频）。内置零依赖 CLI 与标准 MCP stdio Server。当用户要求生成图片、修改/重绘图片、生成视频或长视频续写时使用。
 ---
 
 # ComfyUI 跨 Agent 多模态生成 Skill（方案 A + 方案 B 成人满血）
@@ -12,10 +12,11 @@ description: >-
 
 | 模型 ID | 适用方案 / 强项 | 关键参数与特性 |
 | :--- | :--- | :--- |
-| **`chroma1-hd`** | **方案 B · 无审查写实摄影 & 复杂自然语言**（满血 BF16） | 26 步 `euler/beta` CFG 3.5（真实负向提示词生效），自然语言长 Prompt 遵循度极强，支持 `--lora` 与蒙版重绘 |
+| **`chroma1-hd`** | **方案 B / D · 无审查写实**（满血 BF16） | 26 步 `euler/beta` CFG 3.5（真实负向提示词生效），自然语言长 Prompt 遵循度极强，支持 `--lora` 与蒙版重绘。方案 D 与 Wan 720p 同开 |
 | **`wai-illustrious`** | **方案 B · 无审查二次元 / 动漫写实**（满血 FP16 SDXL） | 28 步 `euler_ancestral` CFG 5.5 + `CLIPSetLastLayer -2`，支持 Danbooru 标签 + 全功能 `LoraLoader`（同时 patch UNet+CLIP），默认 `896x1152` 竖图 |
-| **`anima-turbo`** | **方案 C · 二次元**（Anima Turbo v1.2） | 8 步 `euler/simple` CFG 1，AuraFlow shift 3，默认 `1024x1280`。不要加 `masterpiece`。视频默认 `720x1280` |
-| **`z-image`** | **方案 D · 三次元写实**（Z-Image Base BF16） | 30 步 `res_multistep/simple` CFG 4，CLIP 类型 `lumina2`，负面词生效，默认 `1024x1536`。视频默认 `720x1280` |
+| **`noobai-xl`** | **方案 C · 露骨二次元**（NoobAI-XL V-Pred 1.0） | Euler、`v_prediction` + ZSNR、CFG 4.5、30 步、CLIP skip -2，默认 `832x1216`。Fair AI 许可，不可售图。视频默认 `720x1280` |
+| **`anima-turbo`** | **可选二次元**（Anima Turbo v1.2，非方案 C 默认） | 8 步 `euler/simple` CFG 1，AuraFlow shift 3，默认 `1024x1280`。不要加 `masterpiece` |
+| **`z-image`** | **可选写实**（Z-Image Base BF16，非方案 D 默认） | 30 步 `res_multistep/simple` CFG 4，CLIP 类型 `lumina2`，负面词生效，默认 `1024x1536` |
 | **`wan2.2-hq`** | **方案 B · 无审查影视级视频**（Wan 2.2 14B 满血 FP16 MoE） | 默认 20 步 CFG 3.5 最高画质（`--fast` 可切 4 步 LightX2V LoRA `cfg=1.0` 极速预览），16fps `4k+1` 帧，内置 `VAEDecodeTiled`；无输入图时网关自动两段式 **T2I(Chroma/Illustrious ~1MP) → 卸载显存 → Wan 2.2 FP16 I2V** |
 | **`wan2.2-fp8`** | **方案 B 可选 · 原生 T2V + I2V 双全 FP8_scaled** | 原生支持文生视频与图生视频 + 4 步 LightX2V LoRA |
 | **`krea2-turbo`** | **方案 A · 官方极速写实生图/改图**（BF16 8 步） | 5–6 秒极速出图，适合常规 SFW 摄影/平面设计 |
@@ -136,6 +137,6 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
 2. **画幅务必显式匹配 Prompt**：竖屏人物务必传 `--size 3:4`（图）或 `--size 480x832` / `--size 576x768`（视频）；横屏传 `--size 16:9` 或 `--size 832x480`——切忌写着 `vertical` 却用横屏画布！
 3. **写实与二次元分别选对提示词风格**：
    - `chroma1-hd`：使用完整自然的英文摄影描述（主体、姿势、服装/皮肤质感、光影、镜头焦段、构图），无需堆砌 `masterpiece` 咒语；
-   - `wai-illustrious`：采用精准 Danbooru 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。
+   - `wai-illustrious` / `noobai-xl`：采用精准 Danbooru 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。NoobAI 只用 `euler`，不要改成 `euler_ancestral`。
 4. **先图后视频永远画质最高**：先用 `chroma1-hd` 或 `wai-illustrious` 画出满意且经视觉自检通过的 ~1MP 首帧图，再调用 `i2v` / `extend` 用 `wan2.2-hq` 生成 5s–20s 流畅动作视频（不加 `--fast` 为满血 20 步最高画质，加 `--fast` 可 25 秒快速验构图与动作）。
 5. **自定义 LoRA**：可在部署 `.env` 中设置 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"`，热重启自动拉取到 `ComfyUI/models/loras/`，再通过 `loras` 查询并传给 `--lora`。

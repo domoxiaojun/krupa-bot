@@ -164,7 +164,7 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 	switch norm {
 	case "all", "krea2,ltx25", "ltx25,krea2":
 		return "all", true
-	case "adult", "adult_fp8", "adult_img", "anime", "photo", "krea2", "ltx25", "chroma", "illustrious", "anima", "zimage", "wan22_hq", "wan22_fp8", "none":
+	case "adult", "adult_fp8", "adult_img", "anime", "photo", "krea2", "ltx25", "chroma", "illustrious", "anima", "zimage", "noobai", "wan22_hq", "wan22_fp8", "none":
 		return norm, true
 	}
 	if !strings.Contains(norm, ",") {
@@ -174,7 +174,7 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 		"all": true, "adult": true, "adult_fp8": true, "adult_img": true,
 		"anime": true, "photo": true,
 		"krea2": true, "ltx25": true, "chroma": true, "illustrious": true,
-		"anima": true, "zimage": true,
+		"anima": true, "zimage": true, "noobai": true,
 		"wan22_hq": true, "wan22_fp8": true, "none": true,
 	}
 	var parts []string
@@ -199,23 +199,31 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 }
 
 // ComfyUIPacksIsWan720 reports Plan C/D packs, which raise the Comfy VRAM slice for 720p Wan.
+// anime/photo are the stored meta names. Expanded chroma+wan22_hq is Plan D (720p);
+// chroma+illustrious+wan22_hq is Plan B and stays at 480p.
 func ComfyUIPacksIsWan720(raw string) bool {
 	hasImage := false
 	hasWan := false
+	hasChroma := false
 	blocked := false
 	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
 		switch strings.TrimSpace(p) {
 		case "anime", "photo":
 			return true
-		case "anima", "zimage":
+		case "anima", "zimage", "noobai":
 			hasImage = true
 		case "wan22_hq":
 			hasWan = true
-		case "chroma", "illustrious", "krea2", "ltx25", "adult", "adult_fp8", "all":
+		case "chroma":
+			hasChroma = true
+		case "illustrious", "krea2", "ltx25", "adult", "adult_fp8", "all":
 			blocked = true
 		}
 	}
-	return hasImage && hasWan && !blocked
+	if !hasWan || blocked {
+		return false
+	}
+	return hasImage || hasChroma
 }
 
 // ComfyUIPacksHasHeavyVideo reports whether active ComfyUI packs include full FP16 Wan 2.2 14B (`adult` or `wan22_hq`).
@@ -233,7 +241,7 @@ func ComfyUIPacksHasHeavyVideo(raw string) bool {
 func ComfyUIPacksIsAdult(raw string) bool {
 	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
 		switch strings.TrimSpace(p) {
-		case "adult", "adult_fp8", "adult_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "wan22_hq", "wan22_fp8":
+		case "adult", "adult_fp8", "adult_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "noobai", "wan22_hq", "wan22_fp8":
 			return true
 		}
 	}
