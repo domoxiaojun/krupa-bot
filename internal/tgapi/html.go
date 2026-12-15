@@ -401,6 +401,17 @@ func DiagnoseLogError(rawLog string, err error) string {
 		return "已达到本次抢卡时限。"
 	case strings.Contains(lower, "context canceled") || strings.Contains(lower, "signal: killed"):
 		return "任务已中断或取消。"
+	case strings.Contains(lower, "while allocating") ||
+		strings.Contains(lower, "allocation refused") ||
+		strings.Contains(lower, "too many active sessions") ||
+		strings.Contains(lower, "too many assignments"):
+		return "Google 侧 G4 分配暂时不可用（HTTP 503 容量或 412 配额限制）：Colab 会话尚未创建，请稍后重试「🚀 抢占部署」并等待容量恢复。"
+	case strings.Contains(lower, "no_active_session") ||
+		(strings.Contains(lower, "session '") && strings.Contains(lower, "not found")) ||
+		(strings.Contains(lower, "no active sessions") && (strings.Contains(lower, "exec") || strings.Contains(lower, "log"))):
+		return "当前没有活动的 Colab 会话（尚未抢占 G4 或原会话已释放），无法读取远端日志；请先点「🚀 抢占部署」。"
+	case strings.Contains(lower, "gpu 分配状态未确认") || strings.Contains(lower, "会话查询失败"):
+		return "查询 Colab 会话状态瞬时失败（网络或后端波动），请稍后重试部署。"
 	case strings.Contains(lower, "no such option: -a") || strings.Contains(lower, "requires colab-ext"):
 		return "当前环境的 colab CLI 缺少 colab-ext 多账号插件（不支持 -a），请在 Docker 容器内运行，或在账号页安装 colab-ext。"
 	case strings.Contains(lower, "eoferror") ||

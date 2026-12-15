@@ -561,7 +561,8 @@ cmd_logs() {
     *) echo "Unknown log target: $target (expected basalt|rag|comfyui|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
   esac
 
-  {
+  local logs_out="" logs_rc=0
+  logs_out="$({
     python3 -B -c 'import json, sys; print(f"paths = {json.dumps(sys.argv[2:])}\nlines = {int(sys.argv[1])}")' "$lines" "${rpaths[@]}"
     cat <<'PY'
 from pathlib import Path
@@ -576,7 +577,13 @@ for idx, raw_p in enumerate(paths):
     else:
         print("\n".join(p.read_text(errors="replace").splitlines()[-lines:]))
 PY
-  } | noproxy_colab_timeout 30 -a "$acc" exec -s "$sess" --timeout 25
+  } | noproxy_colab_timeout 30 -a "$acc" exec -s "$sess" --timeout 25 2>&1)" || logs_rc=$?
+  if (( logs_rc != 0 )) && grep -qE "Session '.*' not found|No active sessions|NO_ACTIVE_SESSION" <<<"$logs_out"; then
+    echo "[ctl_g4] NO_ACTIVE_SESSION: 当前没有活动的 Colab 会话（${acc}/${sess}），尚未抢占 G4 或会话已释放，无法读取远端 ${target} 日志；请先部署抢占 G4。"
+    return 1
+  fi
+  printf '%s\n' "$logs_out"
+  return "$logs_rc"
 }
 
 cmd_smoke() {

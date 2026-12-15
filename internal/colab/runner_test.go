@@ -861,6 +861,51 @@ done
 	}
 }
 
+func TestNoActiveSessionLogClassificationAndFetchLogs(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"[colab] Session 'g4_unbound' not found.", true},
+		{"[colab] NO_ACTIVE_SESSION: 当前没有活动的 Colab 会话（acc1/g4_unbound）", true},
+		{"[colab] No active sessions found on server.", true},
+		{"[colab] Session 'g4_unbound' appears to be lost (404/401).", false},
+		{"2026-12-15 INFO Basalt ready", false},
+	} {
+		if got := IsNoActiveSessionLog(tc.text); got != tc.want {
+			t.Fatalf("IsNoActiveSessionLog(%q)=%v, want %v", tc.text, got, tc.want)
+		}
+	}
+
+	tmp := t.TempDir()
+	scripts := filepath.Join(tmp, "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\necho \"[colab] Session 'g4_unbound' not found.\" >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(scripts, "ctl_g4.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, ColabPython: "python3", Location: time.UTC}
+	st, _ := config.LoadState(tmp)
+	mgr := NewManager(cfg, st)
+	out, err := mgr.FetchLogs(context.Background(), "boot", 10)
+	if !errors.Is(err, ErrNoActiveSession) {
+		t.Fatalf("expected ErrNoActiveSession, got err=%v out=%q", err, out)
+	}
+	if !strings.Contains(out, "not found") {
+		t.Fatalf("expected raw output preserved, got %q", out)
+	}
+
+	// Non-session failures must not be misclassified as ErrNoActiveSession.
+	if err := os.WriteFile(filepath.Join(scripts, "ctl_g4.sh"), []byte("#!/bin/sh\necho 'some other failure' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.FetchLogs(context.Background(), "boot", 10); err == nil || errors.Is(err, ErrNoActiveSession) {
+		t.Fatalf("unexpected classification for generic failure: %v", err)
+	}
+}
+
 func TestFetchLogsKillsOrphanedPipelineOnTimeout(t *testing.T) {
 	work := t.TempDir()
 	scripts := filepath.Join(work, "scripts")

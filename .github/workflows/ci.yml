@@ -40,3 +40,5 @@ jobs:
           BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid SSH_TUNNEL_HOST=ci.example.invalid TUNNEL_MODE=both uv run --no-project python skill/scripts/boot_g4.py --dry-run
       - name: Run multi-instance CLI fixture tests
         run: bash tests/instances.sh
+      - name: Run start_g4 retry and offline log regression
+        run: bash tests/start_g4_retry.sh

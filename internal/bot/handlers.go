@@ -799,6 +799,9 @@ func (b *Bot) logsCard(ctx context.Context, target string, lines int, expanded b
 	for _, src := range logSources {
 		if src.id == target {
 			logText, err := b.mgr.FetchLogs(ctx, target, lines)
+			if errors.Is(err, colab.ErrNoActiveSession) {
+				return renderNoSessionLogsView(target, lines, expanded, b.state.Snapshot(), time.Now().In(loc))
+			}
 			if b.cfg.WorkDir != "" {
 				logText = strings.ReplaceAll(logText, b.cfg.WorkDir, "$WORKDIR")
 			}
@@ -1759,7 +1762,7 @@ func (b *Bot) launchStreamTaskWithEnv(
 				(strings.Contains(rawAll, "KEEPING G4 session") || strings.Contains(rawAll, "KEEPING verified G4 session"))
 			if keptG4 {
 				txt += "\n" + tgapi.QuoteBlock(
-					"⚠️ <b>已保留刚抢到的 G4 会话（正在计费）</b>\n" +
+					"⚠️ <b>已保留刚抢到的 G4 会话（正在计费）</b>\n"+
 						"已编译的引擎与已下载的权重均已保留，避免重新排队。排查或改配置后点「🚀 重试部署」可复用本机秒续；暂不需要请立即点「🛑 释放 G4」。",
 				)
 			}

@@ -1034,6 +1034,34 @@ func TestModelsCardKVDtypeButtonsAndLength(t *testing.T) {
 	}
 }
 
+func TestRenderNoSessionLogsCard(t *testing.T) {
+	cst := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 15, 10, 35, 54, 0, cst)
+	st := config.BotStateData{ActiveAccount: "acc1", SessionName: "g4_unbound"}
+	body, kb := renderNoSessionLogsView("boot", 50, false, st, now)
+	for _, want := range []string{"当前没有活动的 Colab 会话", "acc1", "g4_unbound", "🚀 抢占部署", "10:35:54 CST"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("no-session logs card missing %q:\n%s", want, body)
+		}
+	}
+	for _, unwanted := range []string{"读取日志失败", "exit status", "not found"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("no-session logs card should not contain %q:\n%s", unwanted, body)
+		}
+	}
+	foundDeploy := false
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if btn.CallbackData == "act:deploy" {
+				foundDeploy = true
+			}
+		}
+	}
+	if !foundDeploy {
+		t.Fatalf("expected deploy button in no-session logs card: %+v", kb.InlineKeyboard)
+	}
+}
+
 func TestRenderLogsCardExpandableFormattedAndTimestamp(t *testing.T) {
 	var rawLines []string
 	for i := 0; i < 10; i++ {

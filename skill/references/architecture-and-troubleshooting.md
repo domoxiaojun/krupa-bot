@@ -103,4 +103,6 @@ COLAB_WORKDIR="$PWD" ./scripts/ctl_g4.sh restart-basalt
 | 两台 G4 同时连同一个 Named Tunnel | 切换账号前未停旧隧道 | 始终通过 `stop_g4.sh`（先杀远端隧道再 `colab stop`）停机 |
 | `ssh-tunnel` 报错 `remote port forwarding failed for listen port 18060` | VPS 上旧的僵死 `sshd` 会话仍占着 `18060`，或 `sshd_config` 禁用了端口转发 | 检查 VPS `sshd_config` 设置 `AllowTcpForwarding remote` 与 `ClientAliveInterval 30`；在 VPS 用 `ss -lntp \| grep 18060` 清理残留旧 `sshd` 进程 |
 | `ssh-tunnel` 报错 `Host key verification failed` | 启用了 `SSH_TUNNEL_STRICT_HOST_KEY=yes` 但 `ssh-tunnel.known_hosts` 缺失或过期 | 用 `ssh-keyscan -p <PORT> -H <HOST> > ssh-tunnel.known_hosts` 更新主机公钥文件 |
+| `Backend returned HTTP 503 while allocating G4` / `Allocation refused (precondition failed)` | Google 侧 G4 容量暂不可用或配额受限，会话未创建 | 受管模式 `start_g4.sh` 会自动重试并对账，不要切换其他 GPU（规则禁止降级卡）；确认无活动会话后等待容量恢复再重试部署。临时的 `sessions` 查询失败只会进入待对账重试，不会中止部署；列表中的 `[?]` 孤儿分配会被自动释放避免重复计费 |
+| 查看日志报 `Session '<name>' not found` / `NO_ACTIVE_SESSION` | 当前账号没有活动 Colab 会话（尚未抢占或已释放） | 这是无会话时的预期状态；Telegram 日志页会直接提示并给出「🚀 抢占部署」按钮，先部署抢占 G4 后再读取远端日志 |
 | 外部图片 URL 在公网调用被拒绝 | 通过 Cloudflare Tunnel 进入的请求被 Basalt 判为 remote | 客户端优先传 `data:` base64 图片块，或通过 `BASALT_EXTRA_ARGS="--image-url-host <host>"` 放行指定域名（本 Skill 不加 `--image-remote-only`） |

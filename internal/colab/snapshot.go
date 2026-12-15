@@ -1210,6 +1210,20 @@ func (m *Manager) FetchHardwareFast(ctx context.Context, account, session string
 	}
 }
 
+// ErrNoActiveSession indicates the target Colab session does not exist server-side
+// (not yet allocated or already released), so remote log/exec operations cannot run.
+var ErrNoActiveSession = errors.New("no active Colab session")
+
+// IsNoActiveSessionLog reports whether command output says the target Colab
+// session is absent (never allocated, released, or reaped by the backend).
+func IsNoActiveSessionLog(text string) bool {
+	low := strings.ToLower(text)
+	if strings.Contains(low, "no_active_session") || strings.Contains(low, "no active sessions") {
+		return true
+	}
+	return strings.Contains(low, "session '") && strings.Contains(low, "not found")
+}
+
 // FetchLogs retrieves remote/local logs via ctl_g4.sh.
 func (m *Manager) FetchLogs(ctx context.Context, target string, lines int) (string, error) {
 	st := m.state.Snapshot()
@@ -1221,7 +1235,11 @@ func (m *Manager) FetchLogs(ctx context.Context, target string, lines int) (stri
 	cmd.Env = m.buildSubprocessEnv(true, nil)
 	defer configureProcessGroup(cmd, 0)()
 	out, err := cmd.CombinedOutput()
-	return m.redact(string(out)), err
+	text := m.redact(string(out))
+	if err != nil && IsNoActiveSessionLog(text) {
+		return text, fmt.Errorf("%w: %v", ErrNoActiveSession, err)
+	}
+	return text, err
 }
 
 func nonEmptyFile(path string) bool {

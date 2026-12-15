@@ -2376,13 +2376,13 @@ func RenderLogsCard(target string, lines int, logBody string) (string, *tgapi.In
 	return renderLogsView(target, lines, logBody, false, nil, time.Now())
 }
 
-func renderLogsView(target string, lines int, raw string, expanded bool, fetchErr error, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
-	if now.IsZero() {
-		now = time.Now()
-	}
-	loc := now.Location()
-	var srcRow1, srcRow2 []tgapi.InlineKeyboardButton
-	label := target
+type logSourceLayout struct {
+	label string
+	row1  []tgapi.InlineKeyboardButton
+	row2  []tgapi.InlineKeyboardButton
+}
+
+func logsSourceLayoutFor(target string, lines int) logSourceLayout {
 	callback := func(src string, n int, details bool) string {
 		cb := fmt.Sprintf("tab:logs:%s:%d", src, n)
 		if details {
@@ -2390,19 +2390,76 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 		}
 		return cb
 	}
+	layout := logSourceLayout{label: target}
 	for idx, src := range logSources {
 		btn := tgapi.InlineKeyboardButton{Text: src.label, CallbackData: callback(src.id, lines, false)}
 		if src.id == target {
-			label = src.label
+			layout.label = src.label
 			btn.Style = "primary"
 		}
 		if idx < 4 {
-			srcRow1 = append(srcRow1, btn)
+			layout.row1 = append(layout.row1, btn)
 		} else {
-			srcRow2 = append(srcRow2, btn)
+			layout.row2 = append(layout.row2, btn)
 		}
 	}
-	header := fmt.Sprintf("<b>🗂 控制台 › 🖥 总览 › 📜 %s日志</b> · 最近 %d 行\n<i>任务=抢占部署 · 推理=Basalt · RAG=向量重排 · 生图/视频=ComfyUI · 隧道=CF/SSH · 启动=boot · 保活=心跳</i>", tgapi.Escape(label), lines)
+	return layout
+}
+
+func logsHeader(layout logSourceLayout, lines int) string {
+	return fmt.Sprintf("<b>🗂 控制台 › 🖥 总览 › 📜 %s日志</b> · 最近 %d 行\n<i>任务=抢占部署 · 推理=Basalt · RAG=向量重排 · 生图/视频=ComfyUI · 隧道=CF/SSH · 启动=boot · 保活=心跳</i>", tgapi.Escape(layout.label), lines)
+}
+
+// renderNoSessionLogsView explains that remote logs cannot be fetched because
+// no Colab session is currently allocated, instead of surfacing a raw CLI error.
+func renderNoSessionLogsView(target string, lines int, expanded bool, st config.BotStateData, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	layout := logsSourceLayoutFor(target, lines)
+	header := logsHeader(layout, lines)
+	callback := func(src string, n int, details bool) string {
+		cb := fmt.Sprintf("tab:logs:%s:%d", src, n)
+		if details {
+			cb += ":raw"
+		}
+		return cb
+	}
+	note := strings.Join([]string{
+		header,
+		"",
+		"⚪ <b>当前没有活动的 Colab 会话</b>",
+		tgapi.QuoteBlock(fmt.Sprintf("账号: <code>%s</code> · 会话: <code>%s</code>\n尚未抢占 G4 或原会话已释放，因此无法读取远端 %s 日志。\n点击下方「🚀 抢占部署」重新抢卡；就绪后再查看日志。",
+			tgapi.Escape(st.ActiveAccount), tgapi.Escape(st.SessionName), tgapi.Escape(layout.label))),
+		"",
+		fmt.Sprintf("<i>🕒 采集于 %s</i>", now.Format("15:04:05 MST")),
+	}, "\n")
+	kb := appendNav([][]tgapi.InlineKeyboardButton{
+		layout.row1,
+		layout.row2,
+		{
+			{Text: "🚀 抢占部署", CallbackData: "act:deploy", Style: "success"},
+			{Text: "🔄 刷新", CallbackData: callback(target, lines, expanded)},
+		},
+	})
+	return note, kb
+}
+
+func renderLogsView(target string, lines int, raw string, expanded bool, fetchErr error, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	loc := now.Location()
+	layout := logsSourceLayoutFor(target, lines)
+	srcRow1, srcRow2 := layout.row1, layout.row2
+	callback := func(src string, n int, details bool) string {
+		cb := fmt.Sprintf("tab:logs:%s:%d", src, n)
+		if details {
+			cb += ":raw"
+		}
+		return cb
+	}
+	header := logsHeader(layout, lines)
 	if fetchErr != nil {
 		header += "\n⚠️ 读取日志失败 · " + tgapi.Escape(fetchErr.Error())
 	} else if diag := tgapi.DiagnoseLogError(raw, nil); diag != "" {

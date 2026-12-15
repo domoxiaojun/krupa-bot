@@ -144,6 +144,91 @@ acquire_start_lock() {
   START_LOCK_OWNED=1
 }
 
+# Query sessions with bounded retries. Transient Colab backend/network failures
+# must not abort a managed deployment before the allocation loop can reconcile.
+sessions_query() {
+  local tries="${1:-3}" delay="${2:-10}" out="" rc=0 i
+  for ((i = 1; i <= tries; i++)); do
+    set +e
+    out="$(run_with_timeout 30 colab -a "$ACCOUNT" sessions 2>&1)"
+    rc=$?
+    set -e
+    if [[ $rc -eq 0 ]]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if (( i < tries )); then
+      log "sessions 查询失败 (rc=$rc, 第 $i/$tries 次)，${delay}s 后重试..."
+      sleep "$delay"
+    fi
+  done
+  printf '%s\n' "$out"
+  return 1
+}
+
+# Release orphan server-side assignments printed as "[?] <endpoint> | ...".
+# They have no local session record, so they cannot belong to any named instance;
+# leaving them stacks billing and blocks new allocations with 412/precondition errors.
+release_orphan_assignments() {
+  local listing="$1" line endpoint released=0
+  while IFS= read -r line; do
+    case "$line" in
+      "[?] "*)
+        endpoint="$(printf '%s' "$line" | awk '{print $2}')"
+        [[ -n "$endpoint" ]] || continue
+        log "释放孤儿分配 (无本地会话记录): $endpoint"
+        run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$endpoint" >/dev/null 2>&1 || true
+        released=$((released + 1))
+        ;;
+    esac
+  done <<<"$listing"
+  if (( released > 0 )); then
+    sleep 2
+  fi
+  return 0
+}
+
+# Classify a sessions listing against the requested session:
+# ours = requested G4 session is live, none = no active sessions, other = other session(s) present.
+classify_sessions_listing() {
+  local listing="$1"
+  if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$listing"; then
+    printf 'ours'
+  elif grep -qE '^(\[colab\] )?No active sessions' <<<"$listing" || [[ -z "${listing//[[:space:]]/}" ]]; then
+    printf 'none'
+  else
+    printf 'other'
+  fi
+}
+
+# Reconcile allocation state without treating transient query failures as fatal.
+# Returns: 0 = our G4 session is live, 1 = no active sessions, 2 = other sessions, 3 = unknown.
+reconcile_session() {
+  local out=""
+  if ! out="$(sessions_query 3 10)"; then
+    return 3
+  fi
+  if grep -q '^\[?\] ' <<<"$out"; then
+    release_orphan_assignments "$out"
+    if ! out="$(sessions_query 3 10)"; then
+      return 3
+    fi
+  fi
+  case "$(classify_sessions_listing "$out")" in
+    ours)
+      return 0
+      ;;
+    none)
+      return 1
+      ;;
+    other)
+      log "sessions 列表: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-240)"
+      return 2
+      ;;
+  esac
+  return 3
+}
+
 # The orchestrator's account and session identify the winning allocation even
 # when a legacy workdir .env contains defaults for another account.
 REQUESTED_ACCOUNT="${COLAB_ACCOUNT:-}"
@@ -351,6 +436,11 @@ cleanup() {
     return 0
   fi
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+    local cleanup_listing=""
+    cleanup_listing="$(sessions_query 2 5 || true)"
+    if grep -q '^\[?\] ' <<<"$cleanup_listing"; then
+      release_orphan_assignments "$cleanup_listing"
+    fi
     log "checking release of $ACCOUNT/$SESSION"
     STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || { log "ERROR: GPU 释放未确认"; exit 24; }
     return
@@ -418,14 +508,34 @@ run_with_timeout 30 colab -a "$ACCOUNT" usage || true
 REUSE_SESSION="${COLAB_REUSE_SESSION:-0}"
 
 log "preflight sessions ($ACCOUNT):"
-SESS_OUT="$(run_with_timeout 30 colab -a "$ACCOUNT" sessions 2>&1)" || { log "ERROR: 会话查询失败"; exit 2; }
-printf '%s\n' "$SESS_OUT"
-if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
-  if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$SESS_OUT"; then
-    REUSE_SESSION=1
-  elif ! grep -qE '^(\[colab\] )?No active sessions' <<<"$SESS_OUT"; then
-    log "ERROR: 无法确认账号空闲或已存在其他会话，请检查账号状态"; exit 2
+SESS_OK=1
+if ! SESS_OUT="$(sessions_query 3 10)"; then
+  SESS_OK=0
+  log "WARNING: 会话查询失败，最近输出: $(printf '%s' "$SESS_OUT" | tail -n 2 | tr '\n' ' ' | cut -c1-240)"
+else
+  printf '%s\n' "$SESS_OUT"
+  if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]] && grep -q '^\[?\] ' <<<"$SESS_OUT"; then
+    release_orphan_assignments "$SESS_OUT"
+    if SESS_OUT="$(sessions_query 2 5)"; then
+      printf '%s\n' "$SESS_OUT"
+    else
+      SESS_OK=0
+      log "WARNING: 释放孤儿分配后会话查询失败"
+    fi
   fi
+fi
+if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+  if (( SESS_OK == 1 )); then
+    if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$SESS_OUT"; then
+      REUSE_SESSION=1
+    elif ! grep -qE '^(\[colab\] )?No active sessions' <<<"$SESS_OUT"; then
+      log "ERROR: 无法确认账号空闲或已存在其他会话，请检查账号状态"; exit 2
+    fi
+  else
+    log "WARNING: 账号会话状态暂不可确认，直接进入受管分配重试循环"
+  fi
+elif (( SESS_OK == 0 )); then
+  log "ERROR: 会话查询失败"; exit 2
 fi
 if [[ "$REUSE_SESSION" == "1" ]]; then
   if ! printf '%s\n' "$SESS_OUT" | awk -v name="[$SESSION]" '$1 == name {found=1} END {exit !found}'; then
@@ -437,12 +547,17 @@ if [[ "$REUSE_SESSION" == "1" ]]; then
     exit 2
   fi
   log "reusing already-allocated G4 session $ACCOUNT/$SESSION (no new allocate)"
-elif ! printf '%s\n' "$SESS_OUT" | grep -qi 'No active sessions'; then
+elif (( SESS_OK == 1 )) && ! printf '%s\n' "$SESS_OUT" | grep -qi 'No active sessions'; then
   log "stopping residual sessions on $ACCOUNT"
   run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
   sleep 2
-  SESS_OUT2="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
+  SESS_OUT2="$(sessions_query 2 5 || true)"
   printf '%s\n' "$SESS_OUT2"
+  if grep -q '^\[?\] ' <<<"$SESS_OUT2"; then
+    release_orphan_assignments "$SESS_OUT2"
+    SESS_OUT2="$(sessions_query 2 5 || true)"
+    printf '%s\n' "$SESS_OUT2"
+  fi
   if ! printf '%s\n' "$SESS_OUT2" | grep -qi 'No active sessions'; then
     log "ERROR: residual billing sessions remain — refuse to stack"
     run_with_timeout 25 colab -a "$ACCOUNT" usage || true
@@ -456,6 +571,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   attempt=0
   retry_start=$SECONDS
   wall_limit=0
+  RECON_PENDING=0
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-15}}"
@@ -467,46 +583,94 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   while true; do
     if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
       remaining=$((wall_limit - (SECONDS - retry_start)))
-      if (( wall_limit > 0 && remaining <= 0 )); then break; fi
+      if (( wall_limit > 0 && remaining <= 0 )); then
+        if [[ "$RECON_PENDING" == "1" ]]; then
+          log "分配时限已到，最后对账一次会话状态..."
+          RECON_RC=0
+          reconcile_session || RECON_RC=$?
+          if (( RECON_RC == 0 )); then
+            NEW_RC=0
+          else
+            (( RECON_RC == 1 )) && OWNS_NEW_SESSION=0
+            break
+          fi
+        else
+          break
+        fi
+      fi
     elif (( attempt >= 5 )); then break; fi
-    attempt=$((attempt + 1))
-    log "G4 allocate attempt $attempt"
-    set +e
-    OWNS_NEW_SESSION=1
-    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
-      call_timeout="$attempt_timeout"
-      if (( wall_limit > 0 && remaining < call_timeout )); then
-        call_timeout="$remaining"
-      fi
-      run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 && "$RECON_PENDING" == "1" ]]; then
+      RECON_RC=0
+      reconcile_session || RECON_RC=$?
+      case "$RECON_RC" in
+        0)
+          RECON_PENDING=0
+          NEW_RC=0
+          log "G4 session $SESSION detected live after reconcile; proceeding"
+          ;;
+        1)
+          RECON_PENDING=0
+          OWNS_NEW_SESSION=0
+          ;;
+        2)
+          OWNS_NEW_SESSION=0
+          log "ERROR: 账号出现其他会话，停止申请"; exit 2
+          ;;
+        *)
+          log "WARNING: GPU 分配状态暂不可确认（sessions 查询失败）；${retry_delay}s 后继续对账"
+          sleep "$retry_delay"
+          continue
+          ;;
+      esac
     else
-      run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
-    fi
-    NEW_RC=$?
-    set -e
-    if [[ $NEW_RC -eq 124 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
-      log "G4 allocate timed out after 120s"
-      run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
-      OWNS_NEW_SESSION=0
-    fi
-    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 && $NEW_RC != 0 ]]; then
-      if [[ $NEW_RC -eq 124 ]]; then
-        log "G4 allocate attempt $attempt timed out after ${call_timeout}s; reconciling sessions..."
-      fi
-      listing="$(run_with_timeout 30 colab -a "$ACCOUNT" sessions)" || { log "ERROR: GPU 分配状态未确认"; exit 6; }
-      if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$listing"; then
-        log "G4 session $SESSION detected live after timeout/non-zero rc; proceeding"
-        NEW_RC=0
-      elif grep -qE '^(\[colab\] )?No active sessions' <<<"$listing"; then
-        OWNS_NEW_SESSION=0
+      attempt=$((attempt + 1))
+      log "G4 allocate attempt $attempt"
+      set +e
+      OWNS_NEW_SESSION=1
+      if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+        call_timeout="$attempt_timeout"
+        if (( wall_limit > 0 && remaining < call_timeout )); then
+          call_timeout="$remaining"
+        fi
+        run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
       else
-        OWNS_NEW_SESSION=0
-        log "ERROR: 账号出现其他会话，停止申请"; exit 2
+        run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
       fi
-    elif [[ $NEW_RC -ne 0 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
-      listing="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
-      if grep -qE '^(\[colab\] )?No active sessions' <<<"$listing"; then
+      NEW_RC=$?
+      set -e
+      if [[ $NEW_RC -eq 124 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
+        log "G4 allocate timed out after 120s"
+        run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
         OWNS_NEW_SESSION=0
+      fi
+      if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 && $NEW_RC != 0 ]]; then
+        if [[ $NEW_RC -eq 124 ]]; then
+          log "G4 allocate attempt $attempt timed out after ${call_timeout}s; reconciling sessions..."
+        fi
+        RECON_RC=0
+        reconcile_session || RECON_RC=$?
+        case "$RECON_RC" in
+          0)
+            NEW_RC=0
+            log "G4 session $SESSION detected live after timeout/non-zero rc; proceeding"
+            ;;
+          1)
+            OWNS_NEW_SESSION=0
+            ;;
+          2)
+            OWNS_NEW_SESSION=0
+            log "ERROR: 账号出现其他会话，停止申请"; exit 2
+            ;;
+          *)
+            RECON_PENDING=1
+            log "WARNING: GPU 分配状态暂不可确认（sessions 查询失败），进入待对账重试"
+            ;;
+        esac
+      elif [[ $NEW_RC -ne 0 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
+        listing="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
+        if grep -qE '^(\[colab\] )?No active sessions' <<<"$listing"; then
+          OWNS_NEW_SESSION=0
+        fi
       fi
     fi
     if [[ $NEW_RC -eq 0 ]]; then
