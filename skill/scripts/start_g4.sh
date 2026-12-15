@@ -44,10 +44,66 @@ curl_endpoint() {
   esac
 }
 
+parse_dotenv_val() {
+  local rhs="$1"
+  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
+  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
+  while (( i < n )); do
+    ch="${rhs:i:1}"
+    if (( in_sq )); then
+      if [[ "$ch" == "'" ]]; then
+        in_sq=0; after_q=1
+      else
+        out+="$ch"
+      fi
+    elif (( in_dq )); then
+      if [[ "$ch" == '"' ]]; then
+        in_dq=0; after_q=1
+      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
+        next="${rhs:i+1:1}"
+        case "$next" in
+          '"'|'\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
+          *) out+="$ch" ;;
+        esac
+      else
+        out+="$ch"
+      fi
+    else
+      if [[ "$ch" == "'" ]]; then
+        in_sq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '"' ]]; then
+        in_dq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
+        out+="${rhs:i+1:1}"
+        ws_start=-1; after_q=0
+        i=$((i + 1))
+      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
+        if (( ws_start >= 0 )); then
+          out="${out:0:ws_start}"
+          ws_start=-1
+        fi
+        break
+      elif [[ "$ch" == ' ' || "$ch" == $'\t' ]]; then
+        (( ws_start < 0 )) && ws_start=${#out}
+        out+="$ch"
+        after_q=0
+      else
+        ws_start=-1; after_q=0
+        out+="$ch"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if (( ws_start >= 0 )); then
+    out="${out:0:ws_start}"
+  fi
+  REPLY="$out"
+}
+
 load_dotenv_defaults() {
   local f="$1"
   [[ -f "$f" ]] || return 0
-  local line key val first last
+  local line key val REPLY
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -60,16 +116,8 @@ load_dotenv_defaults() {
     key="${line%%=*}"
     key="${key%"${key##*[![:space:]]}"}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if (( ${#val} >= 2 )); then
-      first="${val:0:1}"
-      last="${val:${#val}-1:1}"
-      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
-        val="${val:1:${#val}-2}"
-      fi
-    fi
+    parse_dotenv_val "${line#*=}"
+    val="$REPLY"
     if [[ -z "${!key+x}" ]]; then
       printf -v "$key" '%s' "$val"
       # shellcheck disable=SC2163
@@ -102,17 +150,45 @@ TOKEN_FILE="${CF_TUNNEL_TOKEN_FILE:-$WORKDIR/cf-tunnel.token}"
 SIBLING_KEY="${SIBLING_KEY:-}"
 CLEANED=0
 OWNS_NEW_SESSION=0
+ALLOC_UNCERTAIN=0
 HANDOFF_OK=0
 G4_ALLOCATED=0
 HARDWARE_FUSE_FAILED=0
 USER_CANCELED=0
 START_LOCK_OWNED=0
+ALLOC_LOCK_FD_OPEN=0
+ALLOC_LOCK_ACTIVE=0
 LOG_DIR="$WORKDIR/logs"
 mkdir -p "$LOG_DIR"
 START_LOCK_FILE="$LOG_DIR/start_g4.lock"
 START_LOCK_DIR="$LOG_DIR/start_g4.lockdir"
 
 log() { printf '[start_g4] %s\n' "$*"; }
+
+init_account_alloc_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  local lock_dir="${XDG_CONFIG_HOME:-$HOME/.config}/colab-cli"
+  if ! mkdir -p "$lock_dir" 2>/dev/null; then
+    lock_dir="$LOG_DIR"
+  fi
+  local lock_file="$lock_dir/alloc_${ACCOUNT}.lock"
+  exec 8>"$lock_file"
+  ALLOC_LOCK_FD_OPEN=1
+}
+
+lock_account_alloc() {
+  if (( ALLOC_LOCK_FD_OPEN == 1 && ALLOC_LOCK_ACTIVE == 0 )); then
+    flock 8
+    ALLOC_LOCK_ACTIVE=1
+  fi
+}
+
+unlock_account_alloc() {
+  if (( ALLOC_LOCK_FD_OPEN == 1 && ALLOC_LOCK_ACTIVE == 1 )); then
+    flock -u 8 2>/dev/null || true
+    ALLOC_LOCK_ACTIVE=0
+  fi
+}
 
 acquire_start_lock() {
   if command -v flock >/dev/null 2>&1; then
@@ -204,29 +280,33 @@ classify_sessions_listing() {
 # Reconcile allocation state without treating transient query failures as fatal.
 # Returns: 0 = our G4 session is live, 1 = no active sessions, 2 = other sessions, 3 = unknown.
 reconcile_session() {
-  local out=""
+  local out="" was_locked="$ALLOC_LOCK_ACTIVE" rc=3
+  (( was_locked == 0 )) && lock_account_alloc
   if ! out="$(sessions_query 3 10)"; then
+    (( was_locked == 0 )) && unlock_account_alloc
     return 3
   fi
   if grep -q '^\[?\] ' <<<"$out"; then
     release_orphan_assignments "$out"
     if ! out="$(sessions_query 3 10)"; then
+      (( was_locked == 0 )) && unlock_account_alloc
       return 3
     fi
   fi
   case "$(classify_sessions_listing "$out")" in
     ours)
-      return 0
+      rc=0
       ;;
     none)
-      return 1
+      rc=1
       ;;
     other)
       log "sessions 列表: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-240)"
-      return 2
+      rc=2
       ;;
   esac
-  return 3
+  (( was_locked == 0 )) && unlock_account_alloc
+  return "$rc"
 }
 
 # The orchestrator's account and session identify the winning allocation even
@@ -389,14 +469,16 @@ PY
 # shellcheck disable=SC2329
 cleanup() {
   local ec=$?
+  trap '' INT TERM
   if [[ "$CLEANED" -eq 1 ]]; then
     return 0
   fi
   CLEANED=1
+  unlock_account_alloc
   if (( START_LOCK_OWNED == 1 )) && [[ -d "${START_LOCK_DIR:-}" ]]; then
     rm -rf "$START_LOCK_DIR" 2>/dev/null || true
   fi
-  if [[ "$HANDOFF_OK" -eq 1 && "$ec" -eq 0 ]]; then
+  if [[ "$HANDOFF_OK" -eq 1 ]]; then
     log "handoff OK — leaving session ${SESSION:-} running"
     return 0
   fi
@@ -437,10 +519,12 @@ cleanup() {
   fi
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     local cleanup_listing=""
+    lock_account_alloc
     cleanup_listing="$(sessions_query 2 5 || true)"
     if grep -q '^\[?\] ' <<<"$cleanup_listing"; then
       release_orphan_assignments "$cleanup_listing"
     fi
+    unlock_account_alloc
     log "checking release of $ACCOUNT/$SESSION"
     STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || { log "ERROR: GPU 释放未确认"; exit 24; }
     return
@@ -468,6 +552,7 @@ trap on_signal INT TERM
 
 ensure_env
 acquire_start_lock
+init_account_alloc_lock
 
 if [[ ! -f "$BOOT_PY" ]]; then
   log "ERROR: missing $BOOT_PY"
@@ -505,10 +590,13 @@ fi
 log "preflight usage ($ACCOUNT):"
 run_with_timeout 30 colab -a "$ACCOUNT" usage || true
 
-REUSE_SESSION="${COLAB_REUSE_SESSION:-0}"
+REQUESTED_REUSE_SESSION="${COLAB_REUSE_SESSION:-0}"
+REUSE_SESSION="$REQUESTED_REUSE_SESSION"
+PREFLIGHT_RECON_PENDING=0
 
 log "preflight sessions ($ACCOUNT):"
 SESS_OK=1
+lock_account_alloc
 if ! SESS_OUT="$(sessions_query 3 10)"; then
   SESS_OK=0
   log "WARNING: 会话查询失败，最近输出: $(printf '%s' "$SESS_OUT" | tail -n 2 | tr '\n' ' ' | cut -c1-240)"
@@ -528,24 +616,32 @@ if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
   if (( SESS_OK == 1 )); then
     if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$SESS_OUT"; then
       REUSE_SESSION=1
-    elif ! grep -qE '^(\[colab\] )?No active sessions' <<<"$SESS_OUT"; then
+    elif [[ "$REQUESTED_REUSE_SESSION" != "1" ]] && ! grep -qE '^(\[colab\] )?No active sessions' <<<"$SESS_OUT"; then
+      unlock_account_alloc
       log "ERROR: 无法确认账号空闲或已存在其他会话，请检查账号状态"; exit 2
     fi
   else
+    PREFLIGHT_RECON_PENDING=1
+    REUSE_SESSION=0
     log "WARNING: 账号会话状态暂不可确认，直接进入受管分配重试循环"
   fi
 elif (( SESS_OK == 0 )); then
+  unlock_account_alloc
   log "ERROR: 会话查询失败"; exit 2
 fi
 if [[ "$REUSE_SESSION" == "1" ]]; then
   if ! printf '%s\n' "$SESS_OUT" | awk -v name="[$SESSION]" '$1 == name {found=1} END {exit !found}'; then
+    unlock_account_alloc
     log "ERROR: COLAB_REUSE_SESSION=1 but session $SESSION not found on $ACCOUNT"
     exit 2
   fi
   if ! printf '%s\n' "$SESS_OUT" | awk -v name="[$SESSION]" '$1 == name' | grep -q 'Hardware: G4'; then
+    unlock_account_alloc
     log "ERROR: session $SESSION on $ACCOUNT is not G4 - refusing (no other-GPU fallback)"
     exit 2
   fi
+  G4_ALLOCATED=1
+  OWNS_NEW_SESSION=0
   log "reusing already-allocated G4 session $ACCOUNT/$SESSION (no new allocate)"
 elif (( SESS_OK == 1 )) && ! printf '%s\n' "$SESS_OUT" | grep -qi 'No active sessions'; then
   log "stopping residual sessions on $ACCOUNT"
@@ -553,17 +649,14 @@ elif (( SESS_OK == 1 )) && ! printf '%s\n' "$SESS_OUT" | grep -qi 'No active ses
   sleep 2
   SESS_OUT2="$(sessions_query 2 5 || true)"
   printf '%s\n' "$SESS_OUT2"
-  if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]] && grep -q '^\[?\] ' <<<"$SESS_OUT2"; then
-    release_orphan_assignments "$SESS_OUT2"
-    SESS_OUT2="$(sessions_query 2 5 || true)"
-    printf '%s\n' "$SESS_OUT2"
-  fi
   if ! printf '%s\n' "$SESS_OUT2" | grep -qi 'No active sessions'; then
+    unlock_account_alloc
     log "ERROR: residual billing sessions remain — refuse to stack"
     run_with_timeout 25 colab -a "$ACCOUNT" usage || true
     exit 2
   fi
 fi
+unlock_account_alloc
 
 if [[ "$REUSE_SESSION" != "1" ]]; then
   log "creating G4 session: $SESSION"
@@ -571,7 +664,8 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   attempt=0
   retry_start=$SECONDS
   wall_limit=0
-  RECON_PENDING=0
+  RECON_PENDING="$PREFLIGHT_RECON_PENDING"
+  ALLOC_UNCERTAIN=0
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-15}}"
@@ -589,9 +683,34 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
           RECON_RC=0
           reconcile_session || RECON_RC=$?
           if (( RECON_RC == 0 )); then
+            RECON_PENDING=0
+            ALLOC_UNCERTAIN=0
             NEW_RC=0
+            if (( attempt == 0 )); then
+              REUSE_SESSION=1
+              OWNS_NEW_SESSION=0
+              G4_ALLOCATED=1
+              log "reusing already-allocated G4 session $ACCOUNT/$SESSION detected after final reconcile (no new allocate)"
+              break
+            fi
+            OWNS_NEW_SESSION=1
+          elif (( RECON_RC == 1 )); then
+            RECON_PENDING=0
+            ALLOC_UNCERTAIN=0
+            OWNS_NEW_SESSION=0
+            if (( attempt == 0 )) && [[ "$REQUESTED_REUSE_SESSION" == "1" ]]; then
+              log "ERROR: COLAB_REUSE_SESSION=1 but session $SESSION not found on $ACCOUNT"
+              exit 2
+            fi
+            break
+          elif (( RECON_RC == 2 )); then
+            ALLOC_UNCERTAIN=0
+            OWNS_NEW_SESSION=0
+            log "ERROR: 账号出现其他会话，停止申请"; exit 2
           else
-            (( RECON_RC == 1 )) && OWNS_NEW_SESSION=0
+            if (( ALLOC_UNCERTAIN == 0 && G4_ALLOCATED == 0 )); then
+              OWNS_NEW_SESSION=0
+            fi
             break
           fi
         else
@@ -605,26 +724,58 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       case "$RECON_RC" in
         0)
           RECON_PENDING=0
+          ALLOC_UNCERTAIN=0
           NEW_RC=0
+          if (( attempt == 0 )); then
+            REUSE_SESSION=1
+            OWNS_NEW_SESSION=0
+            G4_ALLOCATED=1
+            log "reusing already-allocated G4 session $ACCOUNT/$SESSION detected after reconcile (no new allocate)"
+            break
+          fi
+          OWNS_NEW_SESSION=1
+          G4_ALLOCATED=1
           log "G4 session $SESSION detected live after reconcile; proceeding"
+          break
           ;;
         1)
           RECON_PENDING=0
+          ALLOC_UNCERTAIN=0
           OWNS_NEW_SESSION=0
+          if (( attempt == 0 )) && [[ "$REQUESTED_REUSE_SESSION" == "1" ]]; then
+            log "ERROR: COLAB_REUSE_SESSION=1 but session $SESSION not found on $ACCOUNT"
+            exit 2
+          fi
+          if (( wall_limit > 0 )); then
+            remaining=$((wall_limit - (SECONDS - retry_start)))
+            if (( remaining <= 0 )); then break; fi
+          fi
           ;;
         2)
+          ALLOC_UNCERTAIN=0
           OWNS_NEW_SESSION=0
           log "ERROR: 账号出现其他会话，停止申请"; exit 2
           ;;
         *)
-          log "WARNING: GPU 分配状态暂不可确认（sessions 查询失败）；${retry_delay}s 后继续对账"
-          sleep "$retry_delay"
+          if (( ALLOC_UNCERTAIN == 0 && G4_ALLOCATED == 0 )); then
+            OWNS_NEW_SESSION=0
+          fi
+          delay=$retry_delay
+          if (( wall_limit > 0 )); then
+            remaining=$((wall_limit - (SECONDS - retry_start)))
+            if (( remaining <= 0 )); then break; fi
+            if (( delay > remaining )); then delay=$remaining; fi
+          fi
+          log "WARNING: GPU 分配状态暂不可确认（sessions 查询失败）；${delay}s 后继续对账"
+          sleep "$delay"
           continue
           ;;
       esac
-    else
+    fi
+    if [[ $NEW_RC -ne 0 ]]; then
       attempt=$((attempt + 1))
       log "G4 allocate attempt $attempt"
+      lock_account_alloc
       set +e
       OWNS_NEW_SESSION=1
       if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
@@ -638,10 +789,16 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       fi
       NEW_RC=$?
       set -e
+      if (( NEW_RC == 0 )); then
+        ALLOC_UNCERTAIN=0
+      elif (( NEW_RC == 124 || NEW_RC >= 128 )); then
+        ALLOC_UNCERTAIN=1
+      fi
       if [[ $NEW_RC -eq 124 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
         log "G4 allocate timed out after 120s"
         run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
         OWNS_NEW_SESSION=0
+        ALLOC_UNCERTAIN=0
       fi
       if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 && $NEW_RC != 0 ]]; then
         if [[ $NEW_RC -eq 124 ]]; then
@@ -652,26 +809,37 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         case "$RECON_RC" in
           0)
             NEW_RC=0
+            OWNS_NEW_SESSION=1
+            ALLOC_UNCERTAIN=0
+            RECON_PENDING=0
             log "G4 session $SESSION detected live after timeout/non-zero rc; proceeding"
             ;;
           1)
             OWNS_NEW_SESSION=0
+            ALLOC_UNCERTAIN=0
+            RECON_PENDING=0
             ;;
           2)
             OWNS_NEW_SESSION=0
+            ALLOC_UNCERTAIN=0
+            unlock_account_alloc
             log "ERROR: 账号出现其他会话，停止申请"; exit 2
             ;;
           *)
             RECON_PENDING=1
+            if (( ALLOC_UNCERTAIN == 0 && G4_ALLOCATED == 0 )); then
+              OWNS_NEW_SESSION=0
+            fi
             log "WARNING: GPU 分配状态暂不可确认（sessions 查询失败），进入待对账重试"
             ;;
         esac
       elif [[ $NEW_RC -ne 0 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
         listing="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
-        if grep -qE '^(\[colab\] )?No active sessions' <<<"$listing"; then
+        if grep -qE '^(\[colab\] )?No active sessions' <<<"$listing" || (( ALLOC_UNCERTAIN == 0 && G4_ALLOCATED == 0 )); then
           OWNS_NEW_SESSION=0
         fi
       fi
+      unlock_account_alloc
     fi
     if [[ $NEW_RC -eq 0 ]]; then
       G4_ALLOCATED=1
@@ -693,6 +861,13 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     fi
   done
   if [[ $NEW_RC -ne 0 ]]; then
+    if (( G4_ALLOCATED == 0 && ALLOC_UNCERTAIN == 0 )); then
+      OWNS_NEW_SESSION=0
+    fi
+    if (( attempt == 0 )) && [[ "$REQUESTED_REUSE_SESSION" == "1" ]]; then
+      log "ERROR: COLAB_REUSE_SESSION=1 could not verify session $SESSION on $ACCOUNT"
+      exit 2
+    fi
     log "ERROR: could not allocate G4 after retries (capacity/entitlement). No other-GPU fallback."
     exit 6
   fi
@@ -782,44 +957,110 @@ if [[ "$TUNNEL_MODE" != "cf" ]]; then
   export SSH_TUNNEL_BIND_ADDR SSH_TUNNEL_REMOTE_PORT
 fi
 log "building remote.env (nonce=$BOOT_NONCE tunnel_mode=$TUNNEL_MODE) and uploading boot_g4.py + tunnel credentials + .env"
-WORKDIR_ENV="$ENV_FILE" REMOTE_ENV_OUT="$LOG_DIR/remote.env" python3 - <<'PY'
+WORKDIR_ENV="$ENV_FILE" REMOTE_ENV_OUT="$LOG_DIR/remote.env" python3 -B - <<'PY'
 import os
 import re
 import shlex
 import sys
+import tempfile
 from pathlib import Path
+
+re_key = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+def parse_dotenv_val(rhs: str) -> str:
+    rhs = rhs.lstrip(" \t")
+    n = len(rhs)
+    i = 0
+    in_sq = False
+    in_dq = False
+    after_q = False
+    ws_start = None
+    out = []
+    while i < n:
+        ch = rhs[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+                after_q = True
+            else:
+                out.append(ch)
+        elif in_dq:
+            if ch == '"':
+                in_dq = False
+                after_q = True
+            elif ch == "\\" and i + 1 < n and rhs[i + 1] in ('"', "\\", "$", "`"):
+                out.append(rhs[i + 1])
+                i += 1
+            else:
+                out.append(ch)
+        else:
+            if ch == "'":
+                in_sq = True
+                ws_start = None
+                after_q = False
+            elif ch == '"':
+                in_dq = True
+                ws_start = None
+                after_q = False
+            elif ch == "\\" and i + 1 < n:
+                out.append(rhs[i + 1])
+                ws_start = None
+                after_q = False
+                i += 1
+            elif ch == "#" and ((not out and not after_q) or ws_start is not None or after_q):
+                if ws_start is not None:
+                    del out[ws_start:]
+                    ws_start = None
+                break
+            elif ch in (" ", "\t"):
+                if ws_start is None:
+                    ws_start = len(out)
+                out.append(ch)
+                after_q = False
+            else:
+                ws_start = None
+                after_q = False
+                out.append(ch)
+        i += 1
+    if ws_start is not None:
+        del out[ws_start:]
+    return "".join(out)
 
 env_path = Path(os.environ["WORKDIR_ENV"])
 out_path = Path(os.environ["REMOTE_ENV_OUT"])
 vals = {}
 if env_path.is_file():
     for line in env_path.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or "=" not in s:
+        s = line.lstrip(" \t").rstrip("\r")
+        if not s or s.startswith("#"):
             continue
-        if s.startswith("export "):
-            s = s[7:].strip()
+        if s.startswith(("export ", "export\t")):
+            s = s[6:].lstrip(" \t")
+        if "=" not in s:
+            continue
         k, v = s.split("=", 1)
         k = k.strip()
-        v = v.strip()
-        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-            v = v[1:-1]
-        vals[k] = v
+        if not re_key.match(k):
+            continue
+        vals[k] = parse_dotenv_val(v)
 
 passthrough_exact = {
     "BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE", "AUTO_PRUNE_INACTIVE_MODELS",
     "COMFYUI_EXTRA_LORAS", "COMFYUI_IDLE_UNLOAD_SEC",
 }
-passthrough_prefixes = ("BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
+passthrough_prefixes = (
+    "BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS",
+    "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_", "HF_DOWNLOAD_",
+)
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
-re_key = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+allow_empty_override = {"COMFYUI_EXTRA_LORAS", "COMFYUI_EXTRA_ARGS", "BASALT_EXTRA_ARGS"}
 lines = []
 seen = {}
 for k, v in vals.items():
     if k in passthrough_exclude or not re_key.match(k):
         continue
     if k in passthrough_exact or k.startswith(passthrough_prefixes):
-        if k in os.environ and os.environ[k] != "":
+        if k in os.environ and (os.environ[k] != "" or k in allow_empty_override):
             v = os.environ[k]
         if "\n" in v or "\r" in v:
             print(f"ERROR: newline not allowed in env {k}", file=sys.stderr)
@@ -829,7 +1070,7 @@ for k, v in vals.items():
 for k, v in os.environ.items():
     if k in passthrough_exclude or not re_key.match(k):
         continue
-    if k not in seen and (k in passthrough_exact or k.startswith(passthrough_prefixes)) and v != "":
+    if k not in seen and (k in passthrough_exact or k.startswith(passthrough_prefixes)) and (v != "" or k in allow_empty_override):
         if "\n" in v or "\r" in v:
             print(f"ERROR: newline not allowed in env {k}", file=sys.stderr)
             sys.exit(1)
@@ -840,10 +1081,20 @@ if not seen.get("BASALT_KEY", "").strip():
     print(f"ERROR: BASALT_KEY missing in environment and {env_path}", file=sys.stderr)
     sys.exit(1)
 
-fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    fh.write("\n".join(lines) + "\n")
-out_path.chmod(0o600)
+out_path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(prefix=".remote.env.", dir=str(out_path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.chmod(tmp_name, 0o600)
+    os.replace(tmp_name, out_path)
+    os.chmod(out_path, 0o600)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
 print("remote.env ready (keys:", len(lines), ")")
 PY
 
@@ -1161,8 +1412,8 @@ fi
 
 if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
   log "running end-to-end auth & protocol smoke checks (mode=${TUNNEL_MODE} endpoint=${ENDPOINT_URL})"
-  c_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/v1/models")"
-  c_bad="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -H 'Authorization: Bearer invalid-probe-key' "${ENDPOINT_URL}/v1/models")"
+  c_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/v1/models" || true)"
+  c_bad="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -H 'Authorization: Bearer invalid-probe-key' "${ENDPOINT_URL}/v1/models" || true)"
   log "auth gate check: unauth=$c_unauth wrong_key=$c_bad (expected 401/401)"
   if [[ "$c_unauth" != "401" || "$c_bad" != "401" ]]; then
     log "ERROR: auth gate check failed (unauth=$c_unauth wrong_key=$c_bad)"
@@ -1174,26 +1425,26 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
   c_oai="$(curl_endpoint -s -o "$oai_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
     "${ENDPOINT_URL}/v1/chat/completions" \
     -H "$AUTH_HEADER" -H "Content-Type: application/json" \
-    -d "$oai_req")"
+    -d "$oai_req" || true)"
   log "OpenAI /v1/chat/completions status=$c_oai"
   if [[ "$c_oai" != "200" ]]; then
     log "ERROR: OpenAI smoke failed: $(head -c 300 "$oai_tmp" 2>/dev/null || true)"
     exit 9
   fi
-  uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" openai "$LOG_DIR/smoke_openai.json" || exit 9
+  python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" openai "$LOG_DIR/smoke_openai.json" || exit 9
 
   ant_req="$(MODEL_ALIAS="$MODEL_ALIAS" python3 -c 'import json,os; print(json.dumps({"model":os.environ["MODEL_ALIAS"],"max_tokens":256,"messages":[{"role":"user","content":"Reply with OK only."}]}))')"
   ant_tmp="$LOG_DIR/smoke_anthropic.json"
   c_ant="$(curl_endpoint -s -o "$ant_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
     "${ENDPOINT_URL}/v1/messages" \
     -H "x-api-key: ${BASALT_KEY}" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" \
-    -d "$ant_req")"
+    -d "$ant_req" || true)"
   log "Anthropic /v1/messages status=$c_ant"
   if [[ "$c_ant" != "200" ]]; then
     log "ERROR: Anthropic smoke failed: $(head -c 300 "$ant_tmp" 2>/dev/null || true)"
     exit 9
   fi
-  uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" anthropic "$LOG_DIR/smoke_anthropic.json" || exit 9
+  python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" anthropic "$LOG_DIR/smoke_anthropic.json" || exit 9
 
   c_health="$(curl_endpoint -s -o "$LOG_DIR/smoke_health.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || true)"
   log "Health /health status=$c_health"
@@ -1205,7 +1456,7 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
     *) rag_smoke=1 ;;
   esac
   if [[ "$rag_smoke" == "1" ]]; then
-    c_emb_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/embeddings" -H "Content-Type: application/json" -d '{}')"
+    c_emb_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/embeddings" -H "Content-Type: application/json" -d '{}' || true)"
     log "RAG auth gate /v1/embeddings unauth=$c_emb_unauth (expected 401)"
     [[ "$c_emb_unauth" == "401" ]] || { log "ERROR: /v1/embeddings expected HTTP 401 without key, got $c_emb_unauth"; exit 9; }
 
@@ -1214,15 +1465,15 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
     c_emb="$(curl_endpoint -s -o "$emb_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
       "${ENDPOINT_URL}/v1/embeddings" \
       -H "$AUTH_HEADER" -H "Content-Type: application/json" \
-      -d "$emb_req")"
+      -d "$emb_req" || true)"
     log "RAG /v1/embeddings status=$c_emb"
     if [[ "$c_emb" != "200" ]]; then
       log "ERROR: /v1/embeddings smoke failed: $(head -c 300 "$emb_tmp" 2>/dev/null || true)"
       exit 9
     fi
-    uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" embeddings "$emb_tmp" || exit 9
+    python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" embeddings "$emb_tmp" || exit 9
 
-    c_rr_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/rerank" -H "Content-Type: application/json" -d '{}')"
+    c_rr_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/rerank" -H "Content-Type: application/json" -d '{}' || true)"
     log "RAG auth gate /v1/rerank unauth=$c_rr_unauth (expected 401)"
     [[ "$c_rr_unauth" == "401" ]] || { log "ERROR: /v1/rerank expected HTTP 401 without key, got $c_rr_unauth"; exit 9; }
 
@@ -1231,13 +1482,13 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
     c_rr="$(curl_endpoint -s -o "$rr_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
       "${ENDPOINT_URL}/v1/rerank" \
       -H "$AUTH_HEADER" -H "Content-Type: application/json" \
-      -d "$rr_req")"
+      -d "$rr_req" || true)"
     log "RAG /v1/rerank status=$c_rr"
     if [[ "$c_rr" != "200" ]]; then
       log "ERROR: /v1/rerank smoke failed: $(head -c 300 "$rr_tmp" 2>/dev/null || true)"
       exit 9
     fi
-    uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" rerank "$rr_tmp" || exit 9
+    python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" rerank "$rr_tmp" || exit 9
   fi
 
   comfy_smoke=0
@@ -1246,14 +1497,14 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
   esac
   if [[ "$comfy_smoke" == "1" ]]; then
     comfy_auth_key="${COMFYUI_KEY:-$BASALT_KEY}"
-    c_comfy_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/system_stats")"
+    c_comfy_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/system_stats" || true)"
     log "ComfyUI auth gate /system_stats unauth=$c_comfy_unauth (expected 401)"
     [[ "$c_comfy_unauth" == "401" ]] || { log "ERROR: /system_stats expected HTTP 401 without key, got $c_comfy_unauth"; exit 9; }
 
     comfy_tmp="$LOG_DIR/smoke_comfyui.json"
     c_comfy="$(curl_endpoint -s -o "$comfy_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 30 \
       "${ENDPOINT_URL}/system_stats" \
-      -H "Authorization: Bearer ${comfy_auth_key}")"
+      -H "Authorization: Bearer ${comfy_auth_key}" || true)"
     log "ComfyUI /system_stats status=$c_comfy"
     if [[ "$c_comfy" != "200" ]]; then
       log "ERROR: ComfyUI /system_stats smoke failed: $(head -c 300 "$comfy_tmp" 2>/dev/null || true)"
@@ -1272,6 +1523,7 @@ fi
 rm -f "$LOG_DIR/manual_stop"
 log "deploy success — decoupled tmux services active on $ACCOUNT/$SESSION"
 HANDOFF_OK=1
+trap '' INT TERM
 
 KA="$KA_DIR/start-keepalive-g4.sh"
 if [[ "${COLAB_SKIP_DAEMON_KEEPALIVE:-0}" == "1" ]]; then
@@ -1279,7 +1531,11 @@ if [[ "${COLAB_SKIP_DAEMON_KEEPALIVE:-0}" == "1" ]]; then
 elif [[ -x "$KA" ]]; then
   log "ensuring 3-layer box-side keepalive for $ACCOUNT/$SESSION"
   set +e
-  KA_OUT="$(COLAB_WORKDIR="$WORKDIR" "$KA" "$ACCOUNT" "$SESSION" 7>&- 2>&1)"
+  if (( ALLOC_LOCK_FD_OPEN == 1 )); then
+    KA_OUT="$(COLAB_WORKDIR="$WORKDIR" "$KA" "$ACCOUNT" "$SESSION" 7>&- 8>&- 2>&1)"
+  else
+    KA_OUT="$(COLAB_WORKDIR="$WORKDIR" "$KA" "$ACCOUNT" "$SESSION" 7>&- 2>&1)"
+  fi
   KA_RC=$?
   set -e
   while IFS= read -r l; do log "keepalive: $l"; done <<<"$KA_OUT"
@@ -1290,8 +1546,6 @@ else
   log "WARNING: keepalive launcher missing: $KA"
 fi
 
-trap - EXIT
-trap on_signal INT TERM
 run_with_timeout 25 colab -a "$ACCOUNT" sessions || true
 run_with_timeout 25 colab -a "$ACCOUNT" usage || true
 exit 0

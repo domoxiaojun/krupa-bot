@@ -314,6 +314,11 @@ func (f *Fleet) saveInstanceSetup(ctx context.Context, cq *tgapi.CallbackQuery, 
 	if err == nil {
 		f.selectInstance(actor.user, d.name)
 		body, kb = f.panel(ctx, d.name)
+		if actor.chat > 0 && cq.Message != nil {
+			if delID := f.root.panels.replaceActive(actor.chat, actor.thread, cq.Message.MessageID); delID != 0 {
+				_ = f.root.tg.DeleteMessage(ctx, actor.chat, delID)
+			}
+		}
 		body = "✅ 实例配置已保存\n\n" + body
 	} else {
 		body, kb = f.renderInstanceSetup(d)

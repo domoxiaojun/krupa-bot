@@ -4,6 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: colab-g4-tgbot
+    init: true
     restart: unless-stopped
     stop_grace_period: 4m15s
     env_file:

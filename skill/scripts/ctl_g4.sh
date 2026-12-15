@@ -15,15 +15,71 @@ else
   WORKDIR="$SCRIPT_DIR"
 fi
 
+parse_dotenv_val() {
+  local rhs="$1"
+  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
+  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
+  while (( i < n )); do
+    ch="${rhs:i:1}"
+    if (( in_sq )); then
+      if [[ "$ch" == "'" ]]; then
+        in_sq=0; after_q=1
+      else
+        out+="$ch"
+      fi
+    elif (( in_dq )); then
+      if [[ "$ch" == '"' ]]; then
+        in_dq=0; after_q=1
+      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
+        next="${rhs:i+1:1}"
+        case "$next" in
+          '"'|'\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
+          *) out+="$ch" ;;
+        esac
+      else
+        out+="$ch"
+      fi
+    else
+      if [[ "$ch" == "'" ]]; then
+        in_sq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '"' ]]; then
+        in_dq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
+        out+="${rhs:i+1:1}"
+        ws_start=-1; after_q=0
+        i=$((i + 1))
+      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
+        if (( ws_start >= 0 )); then
+          out="${out:0:ws_start}"
+          ws_start=-1
+        fi
+        break
+      elif [[ "$ch" == ' ' || "$ch" == $'\t' ]]; then
+        (( ws_start < 0 )) && ws_start=${#out}
+        out+="$ch"
+        after_q=0
+      else
+        ws_start=-1; after_q=0
+        out+="$ch"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if (( ws_start >= 0 )); then
+    out="${out:0:ws_start}"
+  fi
+  REPLY="$out"
+}
+
 load_dotenv_defaults() {
   local f="$1"
   [[ -f "$f" ]] || return 0
-  local line key val first last
+  local line key val REPLY
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* ]]; then
+    if [[ "$line" == export[[:space:]]* || "$line" == export$'\t'* ]]; then
       line="${line#export}"
       line="${line#"${line%%[![:space:]]*}"}"
     fi
@@ -31,16 +87,8 @@ load_dotenv_defaults() {
     key="${line%%=*}"
     key="${key%"${key##*[![:space:]]}"}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if (( ${#val} >= 2 )); then
-      first="${val:0:1}"
-      last="${val:${#val}-1:1}"
-      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
-        val="${val:1:${#val}-2}"
-      fi
-    fi
+    parse_dotenv_val "${line#*=}"
+    val="$REPLY"
     if [[ -z "${!key+x}" ]]; then
       printf -v "$key" '%s' "$val"
       # shellcheck disable=SC2163
@@ -54,11 +102,7 @@ load_dotenv_defaults "$WORKDIR/.env"
 SCRIPTS_ROOT="$SCRIPT_DIR"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/apply_model_preset.sh"
-if [[ -d "$SCRIPT_DIR/keepalive" ]]; then
-  KA_RUN_DIR="$SCRIPT_DIR/keepalive"
-else
-  KA_RUN_DIR="$WORKDIR/logs"
-fi
+KA_RUN_DIR="$WORKDIR/logs"
 LOG_DIR="$WORKDIR/logs"
 mkdir -p "$LOG_DIR"
 
@@ -178,33 +222,91 @@ import tempfile
 from pathlib import Path
 
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+def parse_dotenv_val(rhs: str) -> str:
+    rhs = rhs.lstrip(" \t")
+    n = len(rhs)
+    i = 0
+    in_sq = False
+    in_dq = False
+    after_q = False
+    ws_start = None
+    out = []
+    while i < n:
+        ch = rhs[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+                after_q = True
+            else:
+                out.append(ch)
+        elif in_dq:
+            if ch == '"':
+                in_dq = False
+                after_q = True
+            elif ch == "\\" and i + 1 < n and rhs[i + 1] in ('"', "\\", "$", "`"):
+                out.append(rhs[i + 1])
+                i += 1
+            else:
+                out.append(ch)
+        else:
+            if ch == "'":
+                in_sq = True
+                ws_start = None
+                after_q = False
+            elif ch == '"':
+                in_dq = True
+                ws_start = None
+                after_q = False
+            elif ch == "\\" and i + 1 < n:
+                out.append(rhs[i + 1])
+                ws_start = None
+                after_q = False
+                i += 1
+            elif ch == "#" and ((not out and not after_q) or ws_start is not None or after_q):
+                if ws_start is not None:
+                    del out[ws_start:]
+                    ws_start = None
+                break
+            elif ch in (" ", "\t"):
+                if ws_start is None:
+                    ws_start = len(out)
+                out.append(ch)
+                after_q = False
+            else:
+                ws_start = None
+                after_q = False
+                out.append(ch)
+        i += 1
+    if ws_start is not None:
+        del out[ws_start:]
+    return "".join(out)
+
 env_path = Path(os.environ["WORKDIR_ENV"])
 out_path = Path(os.environ["REMOTE_ENV_OUT"])
 vals = {}
 if env_path.is_file():
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        s = raw_line.strip()
+        s = raw_line.lstrip(" \t").rstrip("\r")
         if not s or s.startswith("#"):
             continue
         if s.startswith("export ") or s.startswith("export\t"):
-            s = s[6:].lstrip()
+            s = s[6:].lstrip(" \t")
         if "=" not in s:
             continue
         k, v = s.split("=", 1)
         k = k.strip()
         if not KEY_RE.match(k):
             continue
-        v = v.strip()
-        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
-            v = v[1:-1]
-        vals[k] = v
+        vals[k] = parse_dotenv_val(v)
 
 passthrough_exact = {
     "BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE", "AUTO_PRUNE_INACTIVE_MODELS",
     "COMFYUI_EXTRA_LORAS", "COMFYUI_IDLE_UNLOAD_SEC",
 }
-passthrough_prefixes = ("BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_")
+passthrough_prefixes = ("BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_", "HF_DOWNLOAD_")
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
+allow_empty_override = {"COMFYUI_EXTRA_LORAS", "COMFYUI_EXTRA_ARGS", "BASALT_EXTRA_ARGS"}
 lines = []
 seen = {}
 
@@ -222,13 +324,13 @@ for k, v in vals.items():
     if k in passthrough_exclude:
         continue
     if k in passthrough_exact or k.startswith(passthrough_prefixes):
-        if k in os.environ and os.environ[k] != "":
+        if k in os.environ and (os.environ[k] != "" or k in allow_empty_override):
             v = os.environ[k]
         emit(k, v)
 for k, v in os.environ.items():
     if k in passthrough_exclude:
         continue
-    if k not in seen and (k in passthrough_exact or k.startswith(passthrough_prefixes)) and v != "":
+    if k not in seen and (k in passthrough_exact or k.startswith(passthrough_prefixes)) and (v != "" or k in allow_empty_override):
         emit(k, v)
 
 if not seen.get("BASALT_KEY", "").strip():
@@ -260,7 +362,7 @@ verify_model_endpoint() {
   code=$(curl "${opts[@]}" -o /dev/null -w '%{http_code}' "$url") || { echo "$label endpoint: connection failed" >&2; return 1; }
   [[ "$code" == 401 ]] || { echo "$label endpoint: expected unauthenticated HTTP 401, got $code" >&2; return 1; }
   if ! curl "${opts[@]}" --fail -H "Authorization: Bearer ${BASALT_KEY:?BASALT_KEY required}" "$url" |
-    uv run --offline --no-project python -B -c 'import json,sys; sys.exit(0 if any(m.get("id") == sys.argv[1] for m in json.load(sys.stdin)["data"]) else 1)' "$MODEL_ALIAS"; then
+    python3 -B -c 'import json,sys; sys.exit(0 if any(m.get("id") == sys.argv[1] for m in json.load(sys.stdin)["data"]) else 1)' "$MODEL_ALIAS"; then
     echo "$label endpoint: authenticated model $MODEL_ALIAS unavailable" >&2
     return 1
   fi
@@ -269,7 +371,11 @@ verify_model_endpoint() {
 
 verify_ssh_endpoint() {
   local base="${SSH_TUNNEL_URL:-http://${SSH_CONNECT_HOST}:${SSH_TUNNEL_REMOTE_PORT}}"
-  verify_model_endpoint SSH "$base" --noproxy '*' -H 'Host: 127.0.0.1'
+  local host_hdr="127.0.0.1"
+  if [[ -n "${SSH_TUNNEL_URL:-}" ]]; then
+    host_hdr="$(python3 -B -c 'import sys, urllib.parse; u = urllib.parse.urlsplit(sys.argv[1]); print(u.hostname or "127.0.0.1")' "$SSH_TUNNEL_URL")"
+  fi
+  verify_model_endpoint SSH "$base" --noproxy '*' -H "Host: ${host_hdr}"
 }
 
 verify_both_endpoints() {
@@ -300,6 +406,7 @@ finally:
         except FileNotFoundError:
             pass
 PYATTACH
+  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env || true
   verify_both_endpoints
 }
 
@@ -316,7 +423,7 @@ cmd_status() {
   done
 
   echo "=== Remote Runtime ($acc/$sess) ==="
-  if run_with_timeout 20 colab -a "$acc" sessions 2>&1 | awk -v name="[$sess]" '$1 == name {found=1} END {exit !found}'; then
+  if noproxy_colab_timeout 20 -a "$acc" sessions </dev/null 2>&1 | awk -v name="[$sess]" '$1 == name {found=1} END {exit !found}'; then
     noproxy_colab_timeout 45 -a "$acc" exec -s "$sess" --timeout 30 <<'PY' || true
 import subprocess
 from pathlib import Path
@@ -348,6 +455,7 @@ except OSError as exc:
 PY
   fi
   local hc mc
+  rm -f "$LOG_DIR/ctl_health.json" "$LOG_DIR/ctl_models.json"
   hc="$(curl_endpoint -s -o "$LOG_DIR/ctl_health.json" -w '%{http_code}' --connect-timeout 8 --max-time 15 "${ENDPOINT_URL}/health" || true)"
   echo "/health -> HTTP $hc $(tr -d '\n' < "$LOG_DIR/ctl_health.json" 2>/dev/null | head -c 200)"
   if [[ -n "$BASALT_KEY" ]]; then
@@ -486,13 +594,18 @@ if lock_path.exists():
                     os.killpg(pg, signal.SIGKILL)
                 except OSError:
                     pass
+        acquired = False
         for _ in range(25):
             try:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                acquired = True
                 break
             except BlockingIOError:
                 time.sleep(0.2)
+        if not acquired:
+            print("[ctl_g4] ERROR: .boot_g4.lock remains held by another boot_g4.py; refusing concurrent restart", flush=True)
+            raise SystemExit(75)
     finally:
         lf.close()
 
@@ -508,13 +621,30 @@ if rc != 0:
     raise SystemExit(rc)
 PY
   } | noproxy_colab_timeout 1830 -a "$acc" exec -s "$sess" --timeout 1800
-  if [[ "$TUNNEL_MODE" == both ]]; then
-    verify_both_endpoints
-    return
+  local _rv_ok=0 _rv_try=1 _health_json="$LOG_DIR/restart_health.json" _models_json="$LOG_DIR/restart_models.json"
+  while (( _rv_try <= 12 )); do
+    if [[ "$TUNNEL_MODE" == both ]]; then
+      if verify_both_endpoints >/dev/null 2>&1 && \
+        curl_endpoint -fsS --fail --connect-timeout 5 --max-time 10 -o "$_health_json" "${ENDPOINT_URL}/health" >/dev/null 2>&1 && \
+        python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if bool(d.get("loaded", True)) and str(d.get("status","")).lower()=="ok" else 1)' "$_health_json" >/dev/null 2>&1; then
+        _rv_ok=1; break
+      fi
+    else
+      if curl_endpoint -fsS --fail --connect-timeout 5 --max-time 10 -H "Authorization: Bearer ${BASALT_KEY:?BASALT_KEY required}" -o "$_models_json" "${ENDPOINT_URL}/v1/models" >/dev/null 2>&1 && \
+        python3 -B -c 'import json,sys; a=sys.argv[2]; sys.exit(0 if any(m.get("id") == a for m in json.load(open(sys.argv[1])).get("data", [])) else 1)' "$_models_json" "$MODEL_ALIAS" >/dev/null 2>&1 && \
+        curl_endpoint -fsS --fail --connect-timeout 5 --max-time 10 -o "$_health_json" "${ENDPOINT_URL}/health" >/dev/null 2>&1 && \
+        python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if bool(d.get("loaded", True)) and str(d.get("status","")).lower()=="ok" else 1)' "$_health_json" >/dev/null 2>&1; then
+        _rv_ok=1; break
+      fi
+    fi
+    sleep 5
+    _rv_try=$((_rv_try + 1))
+  done
+  if (( _rv_ok != 1 )); then
+    echo "[ctl_g4] post-restart endpoint verification failed after retries" >&2
+    return 1
   fi
-  echo "[ctl_g4] endpoint (${TUNNEL_MODE}) /health check:"
-  curl_endpoint -fsS --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || return 1
-  echo
+  echo "[ctl_g4] post-restart endpoint (${TUNNEL_MODE}) verified: /health loaded=true & model ${MODEL_ALIAS} ready"
 }
 
 cmd_logs() {
@@ -575,10 +705,13 @@ for idx, raw_p in enumerate(paths):
     if not p.is_file():
         print("missing:", p)
     else:
-        print("\n".join(p.read_text(errors="replace").splitlines()[-lines:]))
+        from collections import deque
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            tail = deque(fh, maxlen=lines)
+        print("".join(tail).rstrip("\n"))
 PY
   } | noproxy_colab_timeout 30 -a "$acc" exec -s "$sess" --timeout 25 2>&1)" || logs_rc=$?
-  if (( logs_rc != 0 )) && grep -qE "Session '.*' not found|No active sessions|NO_ACTIVE_SESSION" <<<"$logs_out"; then
+  if (( logs_rc != 0 )) && grep -qE "Session '.*' not found|appears to be lost|No active sessions|NO_ACTIVE_SESSION" <<<"$logs_out"; then
     echo "[ctl_g4] NO_ACTIVE_SESSION: 当前没有活动的 Colab 会话（${acc}/${sess}），尚未抢占 G4 或会话已释放，无法读取远端 ${target} 日志；请先部署抢占 G4。"
     return 1
   fi
@@ -592,12 +725,12 @@ cmd_smoke() {
   echo "smoke target: mode=${TUNNEL_MODE} endpoint=${ENDPOINT_URL}"
 
   local c_unauth c_bad c_models c_oai c_ant c_health oai_body ant_body
-  c_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/v1/models")"
-  c_bad="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -H 'Authorization: Bearer invalid-probe-key' "${ENDPOINT_URL}/v1/models")"
+  c_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/v1/models" || true)"
+  c_bad="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -H 'Authorization: Bearer invalid-probe-key' "${ENDPOINT_URL}/v1/models" || true)"
   echo "auth_gate: unauth=$c_unauth wrong_key=$c_bad (expected 401/401)"
   [[ "$c_unauth" == "401" && "$c_bad" == "401" ]]
 
-  c_models="$(curl_endpoint -s -o "$LOG_DIR/smoke_models.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 -H "$auth_hdr" "${ENDPOINT_URL}/v1/models")"
+  c_models="$(curl_endpoint -s -o "$LOG_DIR/smoke_models.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 -H "$auth_hdr" "${ENDPOINT_URL}/v1/models" || true)"
   echo "/v1/models: HTTP $c_models"
   [[ "$c_models" == "200" ]]
   MODELS_JSON="$LOG_DIR/smoke_models.json" EXPECTED_ALIAS="$MODEL_ALIAS" \
@@ -619,24 +752,24 @@ PY
   c_oai="$(curl_endpoint -s -o "$LOG_DIR/smoke_openai.json" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
     "${ENDPOINT_URL}/v1/chat/completions" \
     -H "$auth_hdr" -H "Content-Type: application/json" \
-    -d "$oai_body")"
+    -d "$oai_body" || true)"
   if [[ "$c_oai" != "200" ]]; then
     echo "OpenAI /v1/chat/completions: HTTP $c_oai"
     return 1
   fi
-  uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" openai "$LOG_DIR/smoke_openai.json" || return 1
+  python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" openai "$LOG_DIR/smoke_openai.json" || return 1
   echo "OpenAI /v1/chat/completions: HTTP $c_oai"
 
   ant_body="$(python3 -B -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "max_tokens": 256, "messages": [{"role": "user", "content": "Reply with OK only."}]}))' "$MODEL_ALIAS")"
   c_ant="$(curl_endpoint -s -o "$LOG_DIR/smoke_anthropic.json" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
     "${ENDPOINT_URL}/v1/messages" \
     -H "x-api-key: ${BASALT_KEY}" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" \
-    -d "$ant_body")"
+    -d "$ant_body" || true)"
   if [[ "$c_ant" != "200" ]]; then
     echo "Anthropic /v1/messages: HTTP $c_ant"
     return 1
   fi
-  uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" anthropic "$LOG_DIR/smoke_anthropic.json" || return 1
+  python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" anthropic "$LOG_DIR/smoke_anthropic.json" || return 1
   echo "Anthropic /v1/messages: HTTP $c_ant"
 
   c_health="$(curl_endpoint -s -o "$LOG_DIR/smoke_health.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || true)"
@@ -655,7 +788,7 @@ PY
   fi
   if [[ "$rag_smoke" == "1" ]]; then
     local c_emb_unauth c_emb emb_req c_rr_unauth c_rr rr_req
-    c_emb_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/embeddings" -H "Content-Type: application/json" -d '{}')"
+    c_emb_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/embeddings" -H "Content-Type: application/json" -d '{}' || true)"
     echo "/v1/embeddings unauth: HTTP $c_emb_unauth (expected 401)"
     [[ "$c_emb_unauth" == "401" ]]
 
@@ -663,15 +796,15 @@ PY
     c_emb="$(curl_endpoint -s -o "$LOG_DIR/smoke_embeddings.json" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
       "${ENDPOINT_URL}/v1/embeddings" \
       -H "$auth_hdr" -H "Content-Type: application/json" \
-      -d "$emb_req")"
+      -d "$emb_req" || true)"
     if [[ "$c_emb" != "200" ]]; then
       echo "/v1/embeddings: HTTP $c_emb"
       return 1
     fi
-    uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" embeddings "$LOG_DIR/smoke_embeddings.json" || return 1
+    python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" embeddings "$LOG_DIR/smoke_embeddings.json" || return 1
     echo "/v1/embeddings: HTTP $c_emb"
 
-    c_rr_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/rerank" -H "Content-Type: application/json" -d '{}')"
+    c_rr_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/rerank" -H "Content-Type: application/json" -d '{}' || true)"
     echo "/v1/rerank unauth: HTTP $c_rr_unauth (expected 401)"
     [[ "$c_rr_unauth" == "401" ]]
 
@@ -679,12 +812,12 @@ PY
     c_rr="$(curl_endpoint -s -o "$LOG_DIR/smoke_rerank.json" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
       "${ENDPOINT_URL}/v1/rerank" \
       -H "$auth_hdr" -H "Content-Type: application/json" \
-      -d "$rr_req")"
+      -d "$rr_req" || true)"
     if [[ "$c_rr" != "200" ]]; then
       echo "/v1/rerank: HTTP $c_rr"
       return 1
     fi
-    uv run --no-project --offline python -B "$SCRIPTS_ROOT/check_smoke_reply.py" rerank "$LOG_DIR/smoke_rerank.json" || return 1
+    python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" rerank "$LOG_DIR/smoke_rerank.json" || return 1
     echo "/v1/rerank: HTTP $c_rr"
   fi
 
@@ -699,13 +832,13 @@ PY
   fi
   if [[ "$comfy_smoke" == "1" ]]; then
     local comfy_auth_key="${COMFYUI_KEY:-$BASALT_KEY}" c_comfy_unauth c_comfy
-    c_comfy_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/system_stats")"
+    c_comfy_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/system_stats" || true)"
     echo "ComfyUI /system_stats unauth: HTTP $c_comfy_unauth (expected 401)"
     [[ "$c_comfy_unauth" == "401" ]]
 
     c_comfy="$(curl_endpoint -s -o "$LOG_DIR/smoke_comfyui.json" -w '%{http_code}' --connect-timeout 15 --max-time 30 \
       "${ENDPOINT_URL}/system_stats" \
-      -H "Authorization: Bearer ${comfy_auth_key}")"
+      -H "Authorization: Bearer ${comfy_auth_key}" || true)"
     if [[ "$c_comfy" != "200" ]]; then
       echo "ComfyUI /system_stats: HTTP $c_comfy"
       return 1
@@ -924,7 +1057,9 @@ if br_path.is_file():
         boot_ready = {
             "alias": br.get("alias", ""),
             "model": br.get("model", ""),
+            "hf_repo": br.get("hf_repo", ""),
             "kv_dtype": br.get("kv_dtype", ""),
+            "kv_pool": br.get("kv_pool", ""),
             "tunnel_mode": br.get("tunnel_mode", ""),
             "rag_enabled": bool(br.get("rag_enabled", False)),
             "rag_profile": br.get("rag_profile", ""),
@@ -1045,7 +1180,7 @@ for line in reversed(raw.splitlines()):
 
 if not parsed:
     low = raw.lower()
-    if skip_preflight and any(k in low for k in ("session not found", "no active session", "not found", "does not exist")):
+    if skip_preflight and any(k in low for k in ("session not found", "no active session", "appears to be lost", "not found", "does not exist")):
         if json_mode:
             print(json.dumps({"ok": False, "status": "offline", "account": acc, "session": sess}))
         else:

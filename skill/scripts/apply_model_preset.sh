@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Sourced after the workdir .env. Explicit Telegram selections apply to this run.
-if [[ -n "${COLAB_BOT_PRESET_HF_REPO:-}" ]]; then
+if [[ -n "${COLAB_BOT_PRESET_HF_REPO:-}" || -n "${COLAB_BOT_PRESET_FILE:-}" || -n "${COLAB_BOT_PRESET_ALIAS:-}" ]]; then
+  : "${COLAB_BOT_PRESET_HF_REPO:?missing selected model HF repo}"
+  : "${COLAB_BOT_PRESET_FILE:?missing selected model filename}"
+  : "${COLAB_BOT_PRESET_ALIAS:?missing selected model alias}"
   export MODEL_SOURCE=hf
   export MODEL_HF_REPO="$COLAB_BOT_PRESET_HF_REPO"
-  export MODEL_NAME="${COLAB_BOT_PRESET_FILE:?missing selected model filename}"
-  export MODEL_ALIAS="${COLAB_BOT_PRESET_ALIAS:?missing selected model alias}"
+  export MODEL_NAME="$COLAB_BOT_PRESET_FILE"
+  export MODEL_ALIAS="$COLAB_BOT_PRESET_ALIAS"
 fi
 if [[ -n "${COLAB_BOT_KV_DTYPE:-}" ]]; then
   export BASALT_KV_DTYPE="$COLAB_BOT_KV_DTYPE"

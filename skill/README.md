@@ -31,7 +31,7 @@ colab-g4-basalt/
     ├── stop_g4.sh                               # 优雅停机（manual_stop、停隧道、停会话）
     ├── rag_gateway.py                           # 统一 18060 HTTP/WS 网关（全模式常驻、/v1/models 真实参数自动补全 + 分流 Basalt/RAG/ComfyUI + OpenAI /v1/images & /v1/videos & /v1/loras，含 --self-test）
     ├── comfy_workflows.py                       # 方案 B（Chroma1-HD BF16 / WAI-Illustrious v17 FP16 / Wan 2.2 14B FP16 & FP8）与方案 A（Krea-2 Turbo BF16 / LTX-2.5 INT8）工作流构造器（零依赖，含 --self-test）
-    ├── comfy_media.py                           # 跨 Agent 通用零依赖 CLI + MCP stdio Server（v2.1.0，7 工具：状态与 /v1/models 富元数据/LoRA/生图/改图/视频/多段尾帧续写/自定义工作流）
+    ├── comfy_media.py                           # 跨 Agent 通用零依赖 CLI + MCP stdio Server（v2.2.0，10 工具：状态与 /v1/models 富元数据/LoRA/生图/改图/视频/视频列表/视频续看/视频取消/多段尾帧续写/自定义工作流）
     ├── boot_g4.py                               # 远端并行编译+HF拉取、tmux解耦(cf/ssh/both隧道)、.boot_ready、--dry-run
     ├── colab_probe.py                           # 单进程快速账号/余额/会话探针
     ├── grab_g4.sh                               # 单账号循环抢占

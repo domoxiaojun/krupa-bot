@@ -78,6 +78,8 @@ async def _start_app(app: web.Application) -> tuple[web.AppRunner, str]:
 class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._runners: list[web.AppRunner] = []
+        gw._BASALT_FILE_META_CACHE.clear()
+        gw._INSTANCE_META_CACHE.clear()
         self._tmpdir = tempfile.TemporaryDirectory(prefix="gw_live_test_")
         self.work = Path(self._tmpdir.name)
         self.api_key = "test-live-secret-key-9999"
@@ -98,6 +100,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             "kv": "nvfp4",
             "props_delay": 0.0,
             "comfy_loras_delay": 0.0,
+            "comfyui_version": "0.3.99",
             "counts": {"props": 0, "status": 0, "metrics": 0, "embed_props": 0, "comfy_loras": 0},
         }
 
@@ -264,7 +267,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
         c_app = web.Application()
 
         async def c_stats(_req: web.Request) -> web.Response:
-            return web.json_response({"system": {"comfyui_version": "0.3.99"}})
+            return web.json_response({"system": {"comfyui_version": self.state["comfyui_version"]}})
 
         async def c_diff(_req: web.Request) -> web.Response:
             return web.json_response(
@@ -284,10 +287,25 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(self.state["comfy_loras_delay"])
             return web.json_response(["style_a.safetensors", "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"])
 
+        async def c_text_encoders(_req: web.Request) -> web.Response:
+            return web.json_response([
+                "t5xxl_fp8_e4m3fn_scaled.safetensors",
+                "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+            ])
+
+        async def c_vae(_req: web.Request) -> web.Response:
+            return web.json_response(["ae.safetensors", "wan_2.1_vae.safetensors"])
+
+        async def c_upscale(_req: web.Request) -> web.Response:
+            return web.json_response([])
+
         c_app.router.add_get("/system_stats", c_stats)
         c_app.router.add_get("/models/diffusion_models", c_diff)
         c_app.router.add_get("/models/checkpoints", c_ckpts)
         c_app.router.add_get("/models/loras", c_loras)
+        c_app.router.add_get("/models/text_encoders", c_text_encoders)
+        c_app.router.add_get("/models/vae", c_vae)
+        c_app.router.add_get("/models/latent_upscale_models", c_upscale)
         c_runner, self.comfy_url = await _start_app(c_app)
         self._runners.append(c_runner)
 
@@ -301,6 +319,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             boot.COMFYUI_PACKS,
             boot.BASALT_VRAM_RESERVE_MIB,
             boot.BASALT_RAM_RESERVE_MIB,
+            boot.COMFYUI_RESERVE_VRAM,
         )
         try:
             boot.MODEL_SOURCE = "hf"
@@ -329,6 +348,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
                 boot.COMFYUI_PACKS,
                 boot.BASALT_VRAM_RESERVE_MIB,
                 boot.BASALT_RAM_RESERVE_MIB,
+                boot.COMFYUI_RESERVE_VRAM,
             ) = orig_vals
 
         # 5. Start full gateway (Basalt + RAG + Plan B ComfyUI)
@@ -464,6 +484,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             self.state["status_value"] = "loaded"
             self.state["created"] = 1797060200
             self.state["props_delay"] = 3.0
+            self.state["comfyui_version"] = "0.3.100"
             self.state["comfy_loras_delay"] = 3.0
             t0 = time.monotonic()
             async with client.get(f"{self.gw_url}/v1/models", headers=hdrs) as r:
@@ -475,6 +496,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(slow_q["meta"]["elastic_kv_ceiling"], 2097152, "/v1/status data must survive slow /props")
             self.assertEqual(slow_q["meta"]["n_layer"], 40, ".basalt header via instance_meta must survive slow /props")
             self.assertEqual(slow_q["basalt"]["expert_slots"], 10240, "/metrics data must survive slow /props")
+            self.assertEqual(self.state["counts"]["comfy_loras"], 2, "slow /models/loras must actually run on aux cache miss")
 
             # 7. Empty Basalt `data: []` must NOT trigger blocking /props
             self.state["props_delay"] = 0.0
@@ -505,6 +527,17 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             async with client.get(f"{self.pure_url}/v1/models/foo%2520bar", headers=hdrs) as r:
                 self.assertEqual(r.status, 200)
                 self.assertEqual((await r.json())["id"], "foo%20bar")
+            # 9. Missing secondary VAE weight must report assets_ready=False
+            missing_vae = gw.build_comfy_model_entry(
+                "chroma",
+                ["chroma"],
+                comfy_probe={
+                    "diffusion_models": [comfy_workflows.DEFAULT_CHROMA_UNET],
+                    "text_encoders": [comfy_workflows.DEFAULT_CHROMA_CLIP],
+                    "vae": [],
+                },
+            )
+            self.assertFalse(missing_vae["comfyui"]["assets_ready"])
 
 
 if __name__ == "__main__":

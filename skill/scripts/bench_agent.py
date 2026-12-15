@@ -345,10 +345,11 @@ def fmt_int(val: Optional[float]) -> str:
 
 
 def fmt_delta(val: Optional[float], base: Optional[float], higher_is_better: bool = True) -> str:
-    _ = higher_is_better
     if val is None or base is None or base == 0:
         return ""
     pct = ((val - base) / abs(base)) * 100.0
+    if pct != 0 and (pct > 0) != higher_is_better:
+        return f" ({pct:+.1f}% {'bad' if higher_is_better else 'faster'})"
     sign = "+" if pct >= 0 else ""
     return f" ({sign}{pct:.1f}%)"
 
@@ -431,23 +432,7 @@ def calculate_prorated_refund(
 ) -> int:
     """Compute the prorated refund in integer cents for a mid-cycle cancellation."""
     if amount_cents <= 0 or total_period_seconds <= 0 or remaining_seconds <= 0:
-        if args.strict_gate:
-        q = scenarios_out.get("quality")
-        if isinstance(q, dict) and not q.get("gate_passed", False):
-            return 2
-        b = scenarios_out.get("burst")
-        if isinstance(b, dict):
-            for lvl in b.get("levels") or []:
-                s = lvl.get("summary") or {}
-                if not s.get("isolation_passed", True) or (s.get("error_requests", 0) > 0 and s.get("ok_requests", 0) == 0):
-                    return 2
-        p = scenarios_out.get("prefix")
-        if isinstance(p, dict):
-            for ent in p.get("entries") or []:
-                if not ((ent.get("cold") or {}).get("ok", True)):
-                    return 2
-
-    return 0
+        return 0
     unused_ratio = remaining_seconds / total_period_seconds
     unused_ratio = max(0.0, min(1.0, unused_ratio))
     return round(amount_cents * unused_ratio * 100)
@@ -925,7 +910,7 @@ def split_reasoning_and_content(
         extracted_thoughts: List[str] = []
         cleaned_parts: List[str] = []
         cursor = 0
-        for om, cm in zip(open_matches, close_matches, strict=True):
+        for om, cm in zip(open_matches, close_matches):
             if om.start() < cursor or cm.start() < om.end():
                 issues.append("overlapping_or_inverted_think_tag")
                 return reasoning_field, content_field, "malformed_think_tags", issues
@@ -1422,7 +1407,8 @@ class OpenAIClient:
                     for item in tc_deltas:
                         if not isinstance(item, dict):
                             continue
-                        idx = int(item.get("index", 0))
+                        raw_idx = item.get("index")
+                        idx = int(raw_idx) if raw_idx is not None else 0
                         entry = tool_calls_acc.setdefault(
                             idx,
                             {
@@ -2957,7 +2943,7 @@ class _PureRefundEvaluator:
 
     @staticmethod
     def _ensure_num(val: Any) -> Any:
-        if isinstance(val, (int, float)):
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
             if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
                 raise _UnsafePatchASTError("non_finite_number")
             if isinstance(val, int) and abs(val) > 10**18:
@@ -3062,7 +3048,7 @@ class _PureRefundEvaluator:
             raise _UnsafePatchASTError("unsupported_boolop")
         if isinstance(expr, ast.Compare):
             left = self.eval_expr(expr.left, env)
-            for op, comp in zip(expr.ops, expr.comparators, strict=True):
+            for op, comp in zip(expr.ops, expr.comparators):
                 right = self.eval_expr(comp, env)
                 fn = _ALLOWED_PATCH_CMPOPS.get(type(op))
                 if fn is None:
@@ -4253,16 +4239,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         q = scenarios_out.get("quality")
         if isinstance(q, dict) and not q.get("gate_passed", False):
             return 2
+        t_gate = scenarios_out.get("trajectory")
+        if isinstance(t_gate, dict):
+            if t_gate.get("turns_completed", 0) < t_gate.get("turns_requested", 0):
+                return 2
         b = scenarios_out.get("burst")
         if isinstance(b, dict):
+            if b.get("error_requests", 0) > 0:
+                return 2
             for lvl in b.get("levels") or []:
                 s = lvl.get("summary") or {}
-                if not s.get("isolation_passed", True) or (s.get("error_requests", 0) > 0 and s.get("ok_requests", 0) == 0):
+                if not s.get("isolation_passed", True) or s.get("error_requests", 0) > 0:
                     return 2
         p = scenarios_out.get("prefix")
         if isinstance(p, dict):
             for ent in p.get("entries") or []:
                 if not ((ent.get("cold") or {}).get("ok", True)):
+                    return 2
+                if not ((ent.get("warm") or {}).get("ok", True)):
                     return 2
 
     return 0

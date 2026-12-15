@@ -353,7 +353,7 @@ func (b *Bot) saveNumericSetting(field, raw string) error {
 func renderSettingsCard(st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
 	lines := []string{
 		"绑定账号: " + tgapi.Code(st.ActiveAccount) + " · 会话 " + tgapi.Code(st.SessionName),
-		"• <b>🎛 模型方案</b>：一键切方案B成人/方案A官方/纯推理，或分级微调模型/KV/生图/RAG",
+		"• <b>🎛 模型方案</b>：一键切方案B/C/D（成人/二次元/写实）或方案A官方/纯推理，或分级微调模型/KV/生图/RAG",
 		"• <b>⏰ 保活重抢</b>：配置三层保活、20h 自动重抢、每日定时启停与 CCU 预警",
 		"• <b>🔗 连接接入</b>：复制 API 入口地址，执行部署/热重启/重编/停机",
 	}

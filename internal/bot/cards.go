@@ -1894,6 +1894,20 @@ func comfyPackShortLabel(packs string) string {
 		return "仅LTX-2.5音视频 (需HF)"
 	case "none":
 		return "仅空壳 (不拉权重)"
+	case "noobai":
+		return "NoobAI-XL V-Pred (二次元生图)"
+	case "chroma":
+		return "Chroma1-HD (写实生图 BF16)"
+	case "illustrious":
+		return "WAI-Illustrious v17 (二次元生图)"
+	case "anima":
+		return "Anima Turbo (二次元生图)"
+	case "zimage":
+		return "Z-Image (快速生图)"
+	case "wan22_hq":
+		return "Wan2.2 14B FP16 (720p 视频)"
+	case "wan22_fp8":
+		return "Wan2.2 14B FP8 (快速视频)"
 	default:
 		return packs
 	}
@@ -1919,6 +1933,20 @@ func comfyPackDisplayLabel(packs string) string {
 		return "仅官方视频 (LTX-2.5 INT8 音视频 · 40G · 需HF)"
 	case "none":
 		return "仅空壳 (仅启 ComfyUI 服务，不自动拉模型)"
+	case "noobai":
+		return "NoobAI-XL V-Pred 二次元生图 (~12G · 免HF)"
+	case "chroma":
+		return "Chroma1-HD 写实生图 BF16 (~18G · 免HF)"
+	case "illustrious":
+		return "WAI-Illustrious v17 二次元生图 (~6.5G · 免HF)"
+	case "anima":
+		return "Anima Turbo 二次元生图 (~3G · 免HF)"
+	case "zimage":
+		return "Z-Image Turbo 生图 (~6G · 免HF)"
+	case "wan22_hq":
+		return "Wan2.2 14B FP16 视频 (~54G · 免HF)"
+	case "wan22_fp8":
+		return "Wan2.2 14B FP8 视频 (~28G · 免HF)"
 	default:
 		return packs
 	}
@@ -1971,12 +1999,43 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 				diffs = append(diffs, "生图视频包")
 			}
 		}
+		if br.HFRepo != "" && strings.EqualFold(snap.Env.ModelSource, "hf") && snap.Env.ModelHFRepo != "" &&
+			!strings.EqualFold(strings.TrimSpace(br.HFRepo), strings.TrimSpace(snap.Env.ModelHFRepo)) {
+			diffs = append(diffs, "权重仓库")
+		}
+		if br.Alias != "" && snap.Env.ModelAlias != "" && strings.TrimSpace(br.Alias) != strings.TrimSpace(snap.Env.ModelAlias) {
+			diffs = append(diffs, "模型别名")
+		}
+		if br.TunnelMode != "" && snap.Env.TunnelMode != "" {
+			wantT := strings.ToLower(strings.TrimSpace(snap.Env.TunnelMode))
+			gotT := strings.ToLower(strings.TrimSpace(br.TunnelMode))
+			if gotT != wantT && !(gotT == "both" && (wantT == "cf" || wantT == "ssh")) {
+				diffs = append(diffs, "隧道模式")
+			}
+		}
+		if br.KVPool != "" && snap.Env.BasaltKVPool != "" {
+			if kvPoolMarker := "--kv-pool " + strings.TrimSpace(snap.Env.BasaltKVPool); !strings.Contains(snap.EngineFeatures, kvPoolMarker) {
+				diffs = append(diffs, "KV底限")
+			}
+		}
 		if len(diffs) > 0 {
 			return fmt.Sprintf("🟡 有未生效改动 (%s) · 点「🔄 热重启生效」", strings.Join(diffs, "/")), true
 		}
 		return "🟢 已与运行中实例一致", false
 	}
 
+	if snap.ModelAlias != "" && len(snap.Models) > 0 {
+		found := false
+		for _, m := range snap.Models {
+			if m == snap.ModelAlias {
+				found = true
+				break
+			}
+		}
+		if !found {
+			diffs = append(diffs, "模型/别名")
+		}
+	}
 	if snap.RAG != nil && wantRAG != snap.RAG.Enabled {
 		diffs = append(diffs, "RAG")
 	}
@@ -2117,10 +2176,12 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	b.WriteString(tgapi.QuoteBlock(strings.Join(statusLines, "\n")) + "\n\n")
 
 	guideLines := []string{
-		"<b>📚 一键切整套方案（左列=🔓无审查 · 右列=🏛官方）</b>",
+		"<b>📚 一键切整套方案（6 套组合 · 按显存与画质自动配置）</b>",
 		"• <b>🔥 方案B · 成人全套</b>：Unbound v1.3 NVFP4(44.6G) + Chroma写实 + 二次元v17 + Wan2.2 FP16，关RAG留42G显存，<b>免HF</b>",
+		"• <b>🌸 方案C · 二次元</b>：NoobAI-XL V-Pred + Wan2.2 14B FP16 720p 视频，无RAG 52G / 含RAG 42G 预留，<b>免HF</b>",
+		"• <b>📷 方案D · 写实</b>：Chroma1-HD BF16 + Wan2.2 14B FP16 720p 视频，与方案C同配额，<b>免HF</b>",
 		"• <b>🏛 方案A · 官方全套</b>：官方 NVFP4(34.4G) + RAG Q6 + Krea2 + LTX-2.5 音视频（LTX 需 <code>/hf</code>）",
-		"• <b>🔓/🏛 纯推理满血</b>：61.9G MXFP8 独享 + RAG Q8 + 16 并发，关闭生图（左无审查 / 右官方）",
+		"• <b>🔓/🏛 纯推理满血</b>：61.9G MXFP8 独享 + RAG Q8 + 16 并发，关闭生图",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 
@@ -2347,7 +2408,7 @@ func RenderModelsRAGCard(snap colab.Snapshot, st config.BotStateData) (string, *
 	guideLines := []string{
 		"<b>📖 什么时候开 / 关？</b>",
 		"• <b>开启</b>：需要知识库向量检索与重排时开启（纯推理用 Q8_0 ~10.5G；开启 ComfyUI 自动切精简 Q6_K ~7.5G）",
-		"• <b>关闭</b>：不使用检索，或跑 <b>方案B Wan2.2 FP16</b> 重视频时关闭，把显存完整留给生图与对话",
+		"• <b>关闭</b>：不使用检索，或跑 <b>方案B/C/D Wan2.2 FP16</b> 重视频时关闭，把显存完整留给生图与对话",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 
@@ -2468,13 +2529,10 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 	footer := fmt.Sprintf("<i>🕒 采集于 %s</i>", now.Format("15:04:05 MST"))
 	var body string
 	toggle := "查看明细"
-	if expanded || target == "task" {
+	if expanded {
 		cleaned := tgapi.LocalizeLogTimestamps(tgapi.CleanLogOutput(raw, ""), loc)
 		body = tgapi.SafeExpandableLog(header, cleaned, footer, 3850)
 		toggle = "查看摘要"
-		if target == "task" && !expanded {
-			toggle = "查看明细"
-		}
 	} else {
 		maxEvents := 12
 		if lines >= 100 {

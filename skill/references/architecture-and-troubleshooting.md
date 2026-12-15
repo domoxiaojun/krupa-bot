@@ -4,8 +4,8 @@
 
 - **默认行为（`MODEL_SOURCE=hf`，`COLAB_MOUNT_DRIVE=0`）**：
   - `start_g4.sh` 默认跳过 `colab drivemount`，新账号仅需 `colab account add --no-drive` 即可直接抢 G4；
-  - `boot_g4.py` 使用 `ThreadPoolExecutor(max_workers=2)` **并行运行**两路任务：
-    1. 源码编译 `jesdga95/basalt` `main >= fc721dec2`（`v0.7.3+`，仅编 `qwen4exp` 与 `sm_120`，约 `71s`）；
+  - `boot_g4.py` 使用 `ThreadPoolExecutor(max_workers=4)` **并行运行**两路任务：
+    1. 源码编译 `jesdga95/basalt` `main >= e9273b75d`（`v0.7.3+`，含 `qwen4exp --kv-pool` 预留底限，仅编 `qwen4exp` 与 `sm_120`，约 `71s`）；
     2. 通过 `huggingface_hub[hf_xet]` 下载 `57.62 GiB`（`61.87 GB`）模型（默认 `jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-MXFP8.basalt`，并发直连约 `215 MB/s`）并拉取静态 `cloudflared`（约 `3s`）。
   - 下载前会通过 HEAD 检查 `X-Linked-Size` / `Content-Length`，本地已存在同大小模型时直接跳过重复下载；若开启 `COLAB_MOUNT_DRIVE=1`，编译后的 `basalt-main-<sha>-sm120.tar.gz` 还会通过 `.tmp -> fsync -> os.replace -> sync` 原子回存 Drive。
 - **回退 Drive（`MODEL_SOURCE=drive` 或 `auto`）**：若需使用未上传 HuggingFace 的私有 Drive 模型，可设 `MODEL_SOURCE=drive`；拷贝过程每 25% 输出进度日志，防止长时间静默被误判卡死。
@@ -106,3 +106,7 @@ COLAB_WORKDIR="$PWD" ./scripts/ctl_g4.sh restart-basalt
 | `Backend returned HTTP 503 while allocating G4` / `Allocation refused (precondition failed)` | Google 侧 G4 容量暂不可用或配额受限，会话未创建 | 受管模式 `start_g4.sh` 会自动重试并对账，不要切换其他 GPU（规则禁止降级卡）；确认无活动会话后等待容量恢复再重试部署。临时的 `sessions` 查询失败只会进入待对账重试，不会中止部署；列表中的 `[?]` 孤儿分配会被自动释放避免重复计费 |
 | 查看日志报 `Session '<name>' not found` / `NO_ACTIVE_SESSION` | 当前账号没有活动 Colab 会话（尚未抢占或已释放） | 这是无会话时的预期状态；Telegram 日志页会直接提示并给出「🚀 抢占部署」按钮，先部署抢占 G4 后再读取远端日志 |
 | 外部图片 URL 在公网调用被拒绝 | 通过 Cloudflare Tunnel 进入的请求被 Basalt 判为 remote | 客户端优先传 `data:` base64 图片块，或通过 `BASALT_EXTRA_ARGS="--image-url-host <host>"` 放行指定域名（本 Skill 不加 `--image-remote-only`） |
+
+
+## 说明
+- `comfy_media.py` 当前版本 `v2.2.0`，提供 10 个 MCP 工具（含 `comfy_list_videos` / `comfy_watch_video` / `comfy_cancel_video` / `comfy_extend_video`）；`/v1/models` 与 `.boot_ready` 会回传 `hf_repo` 与 `kv_pool`，并兼容方案 C（anime）与方案 D（photo）720p 配额（无 RAG 52 GiB / 含 RAG 42 GiB 预留，`--reserve-vram 3`/`4`）。

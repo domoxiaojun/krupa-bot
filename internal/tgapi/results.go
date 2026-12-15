@@ -150,12 +150,12 @@ func SmokeResult(lines []string) string {
 		}
 		if m := httpCheck.FindStringSubmatch(line); m != nil {
 			label := map[string]string{
-				"/v1/models":                "模型列表",
+				"/v1/models":                  "模型列表",
 				"OpenAI /v1/chat/completions": "OpenAI 对话",
-				"Anthropic /v1/messages":    "Anthropic 对话",
-				"/v1/embeddings":            "向量编码",
-				"/v1/rerank":                "语义重排",
-				"/health":                   "健康检查",
+				"Anthropic /v1/messages":      "Anthropic 对话",
+				"/v1/embeddings":              "向量编码",
+				"/v1/rerank":                  "语义重排",
+				"/health":                     "健康检查",
 			}[m[1]]
 			icon := "✅"
 			if m[2] != "200" {
@@ -168,14 +168,14 @@ func SmokeResult(lines []string) string {
 }
 
 var (
-	buildStep       = regexp.MustCompile(`^\[(\d+/\d+)\] (Building|Linking)\b`)
-	tunnelConn      = regexp.MustCompile(`Registered tunnel connection connIndex=(\d+)`)
-	requestStats    = regexp.MustCompile(`\[server\] request prompt (\d+) cached (\d+) output (\d+)\b`)
-	serverDoneStats = regexp.MustCompile(`\[server\]\s+(s\d+)\s+done\s+pp=(\d+)/(\d+)c\s+([\d.]+s)(?:\s+([\d.]+t/s))?\s+tg=(\d+)(?:\s+([\d.]+t/s))?`)
-	serverAcc       = regexp.MustCompile(`\bacc=([\d.]+%)`)
-	serverDL        = regexp.MustCompile(`\bdl=([\d.]+)`)
-	requestTiming   = regexp.MustCompile(`\bttft=([\d.]+s)\b`)
-	requestEnd      = regexp.MustCompile(`\bend=([\w-]+)`)
+	buildStep           = regexp.MustCompile(`^\[(\d+/\d+)\] (Building|Linking)\b`)
+	tunnelConn          = regexp.MustCompile(`Registered tunnel connection connIndex=(\d+)`)
+	requestStats        = regexp.MustCompile(`\[server\] request prompt (\d+) cached (\d+) output (\d+)\b`)
+	serverDoneStats     = regexp.MustCompile(`\[server\]\s+(s\d+)\s+done\s+pp=(\d+)/(\d+)c\s+([\d.]+s)(?:\s+([\d.]+t/s))?\s+tg=(\d+)(?:\s+([\d.]+t/s))?`)
+	serverAcc           = regexp.MustCompile(`\bacc=([\d.]+%)`)
+	serverDL            = regexp.MustCompile(`\bdl=([\d.]+)`)
+	requestTiming       = regexp.MustCompile(`\bttft=([\d.]+s)\b`)
+	requestEnd          = regexp.MustCompile(`\bend=([\w-]+)`)
 	ragGatewayLine      = regexp.MustCompile(`^\[rag-gateway\]\s+(\S+)\s+(\S+)\s+->\s+(\S+)\s+status=(\d+)\s+([\d.]+ms)`)
 	llamaListenLine     = regexp.MustCompile(`(?:main:\s+server is listening on|HTTP server listening on)\s+(\S+)`)
 	tqdmProgressLine    = regexp.MustCompile(`^(?:([^\r\n|]{1,40}):\s*)?(\d{1,3})%\|[^|\r\n]*\|\s*([0-9.]+[A-Za-z]?)/([0-9.]+[A-Za-z]?)\s*\[([^\]]+)\]`)

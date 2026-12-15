@@ -14,10 +14,66 @@ else
   WORKDIR="$SCRIPT_DIR"
 fi
 
+parse_dotenv_val() {
+  local rhs="$1"
+  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
+  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
+  while (( i < n )); do
+    ch="${rhs:i:1}"
+    if (( in_sq )); then
+      if [[ "$ch" == "'" ]]; then
+        in_sq=0; after_q=1
+      else
+        out+="$ch"
+      fi
+    elif (( in_dq )); then
+      if [[ "$ch" == '"' ]]; then
+        in_dq=0; after_q=1
+      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
+        next="${rhs:i+1:1}"
+        case "$next" in
+          '"'|'\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
+          *) out+="$ch" ;;
+        esac
+      else
+        out+="$ch"
+      fi
+    else
+      if [[ "$ch" == "'" ]]; then
+        in_sq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '"' ]]; then
+        in_dq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
+        out+="${rhs:i+1:1}"
+        ws_start=-1; after_q=0
+        i=$((i + 1))
+      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
+        if (( ws_start >= 0 )); then
+          out="${out:0:ws_start}"
+          ws_start=-1
+        fi
+        break
+      elif [[ "$ch" == ' ' || "$ch" == $'\t' ]]; then
+        (( ws_start < 0 )) && ws_start=${#out}
+        out+="$ch"
+        after_q=0
+      else
+        ws_start=-1; after_q=0
+        out+="$ch"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if (( ws_start >= 0 )); then
+    out="${out:0:ws_start}"
+  fi
+  REPLY="$out"
+}
+
 load_dotenv_defaults() {
   local f="$1"
   [[ -f "$f" ]] || return 0
-  local line key val first last
+  local line key val REPLY
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -30,16 +86,8 @@ load_dotenv_defaults() {
     key="${line%%=*}"
     key="${key%"${key##*[![:space:]]}"}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if (( ${#val} >= 2 )); then
-      first="${val:0:1}"
-      last="${val:${#val}-1:1}"
-      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
-        val="${val:1:${#val}-2}"
-      fi
-    fi
+    parse_dotenv_val "${line#*=}"
+    val="$REPLY"
     if [[ -z "${!key+x}" ]]; then
       printf -v "$key" '%s' "$val"
       # shellcheck disable=SC2163
@@ -164,25 +212,33 @@ trap release_grab_lock EXIT
 printf 'running %s\n' "$(now_utc)" >"$STATE"
 log "start: account=$ACCOUNT session=$SESSION workdir=$WORKDIR max_rounds=$MAX_ROUNDS sleep=${SLEEP_SEC}s"
 
-run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
-
 while (( ROUND < MAX_ROUNDS )); do
   ROUND=$((ROUND + 1))
   printf 'round=%s at=%s\n' "$ROUND" "$(now_utc)" >"$STATE"
   log "=== round $ROUND/$MAX_ROUNDS ==="
 
-  SESS="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
-  if ! printf '%s\n' "$SESS" | grep -qi 'No active sessions'; then
-    log "residual session present — stopping before retry"
-    run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
-    sleep 3
+  REUSE_FLAG=0
+  SESS="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1)"
+  SESS_RC=$?
+  if (( SESS_RC == 0 )); then
+    if awk -v name="[$SESSION]" '$1 == name && /Hardware: G4([ |]|$)/ {ok=1} END {exit !ok}' <<<"$SESS"; then
+      REUSE_FLAG=1
+      log "existing G4 session $ACCOUNT/$SESSION detected — reusing with COLAB_REUSE_SESSION=1"
+    elif awk -v name="[$SESSION]" '$1 == name {ok=1} END {exit !ok}' <<<"$SESS"; then
+      log "non-G4 session $ACCOUNT/$SESSION present — stopping before retry"
+      run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+      sleep 3
+    fi
+  else
+    log "WARN: pre-round colab sessions check failed (rc=$SESS_RC); delegating to start_g4.sh"
   fi
 
   set +e
   COLAB_WORKDIR="$WORKDIR" COLAB_ACCOUNT="$ACCOUNT" COLAB_SESSION="$SESSION" \
+    COLAB_REUSE_SESSION="$REUSE_FLAG" \
     "$SCRIPTS_ROOT/start_g4.sh" >>"$LOG" 2>&1
   RC=$?
-  set -e
+  set +e
 
   if [[ $RC -eq 0 ]]; then
     log "SUCCESS: start_g4 exited 0 on round $ROUND"
@@ -192,7 +248,7 @@ while (( ROUND < MAX_ROUNDS )); do
       curl_endpoint -sS -m 20 -H "Authorization: Bearer ${BASALT_KEY}" \
         "${ENDPOINT_URL}/v1/models" >>"$LOG" 2>&1
       CURL_RC=$?
-      set -e
+      set +e
       log "curl ${ENDPOINT_URL}/v1/models rc=$CURL_RC"
     else
       log "WARN: BASALT_KEY unset; skipping /v1/models smoke curl"
@@ -200,8 +256,7 @@ while (( ROUND < MAX_ROUNDS )); do
     exit 0
   fi
 
-  log "start_g4 failed rc=$RC; cleaning and sleeping ${SLEEP_SEC}s"
-  run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
+  log "start_g4 failed rc=$RC; sleeping ${SLEEP_SEC}s before retry"
   sleep "$SLEEP_SEC"
 done
 

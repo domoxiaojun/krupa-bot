@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -471,8 +472,8 @@ func (s *Scheduler) tickCCU(ctx context.Context, now time.Time) {
 		s.mu.Unlock()
 		if shouldAlert && s.notify != nil {
 			s.notify(ctx, fmt.Sprintf(
-				"🪫 <b>CCU 低水位预警</b>\n账号: <code>%s</code>\n当前余量: <code>%.2f CCU</code> (阈值 <code>%.0f</code>)\n请检查此实例绑定账号的余额。",
-				tgapi.Escape(acc.Account), acc.Balance, st.CCUAlertThreshold,
+				"🪫 <b>CCU 低水位预警</b>\n账号: <code>%s</code>\n当前余量: <code>%.2f CCU</code> (阈值 <code>%s</code>)\n请检查此实例绑定账号的余额。",
+				tgapi.Escape(acc.Account), acc.Balance, strconv.FormatFloat(st.CCUAlertThreshold, 'f', -1, 64),
 			), nil)
 		}
 	}

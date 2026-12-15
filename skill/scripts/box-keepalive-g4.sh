@@ -39,15 +39,71 @@ else
   fi
 fi
 
+parse_dotenv_val() {
+  local rhs="$1"
+  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
+  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
+  while (( i < n )); do
+    ch="${rhs:i:1}"
+    if (( in_sq )); then
+      if [[ "$ch" == "'" ]]; then
+        in_sq=0; after_q=1
+      else
+        out+="$ch"
+      fi
+    elif (( in_dq )); then
+      if [[ "$ch" == '"' ]]; then
+        in_dq=0; after_q=1
+      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
+        next="${rhs:i+1:1}"
+        case "$next" in
+          '"'|'\\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
+          *) out+="$ch" ;;
+        esac
+      else
+        out+="$ch"
+      fi
+    else
+      if [[ "$ch" == "'" ]]; then
+        in_sq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '"' ]]; then
+        in_dq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
+        out+="${rhs:i+1:1}"
+        ws_start=-1; after_q=0
+        i=$((i + 1))
+      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
+        if (( ws_start >= 0 )); then
+          out="${out:0:ws_start}"
+          ws_start=-1
+        fi
+        break
+      elif [[ "$ch" == ' ' || "$ch" == $'\\t' ]]; then
+        (( ws_start < 0 )) && ws_start=${#out}
+        out+="$ch"
+        after_q=0
+      else
+        ws_start=-1; after_q=0
+        out+="$ch"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if (( ws_start >= 0 )); then
+    out="${out:0:ws_start}"
+  fi
+  REPLY="$out"
+}
+
 load_dotenv_defaults() {
   local f="$1"
   [[ -f "$f" ]] || return 0
-  local line key val first last
+  local line key val REPLY
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* ]]; then
+    if [[ "$line" == export[[:space:]]* || "$line" == export$'\t'* ]]; then
       line="${line#export}"
       line="${line#"${line%%[![:space:]]*}"}"
     fi
@@ -55,16 +111,8 @@ load_dotenv_defaults() {
     key="${line%%=*}"
     key="${key%"${key##*[![:space:]]}"}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if (( ${#val} >= 2 )); then
-      first="${val:0:1}"
-      last="${val:${#val}-1:1}"
-      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
-        val="${val:1:${#val}-2}"
-      fi
-    fi
+    parse_dotenv_val "${line#*=}"
+    val="$REPLY"
     if [[ -z "${!key+x}" ]]; then
       printf -v "$key" '%s' "$val"
       # shellcheck disable=SC2163
@@ -79,6 +127,16 @@ ACCOUNT="${COLAB_KEEPALIVE_ACCOUNT:-${COLAB_ACCOUNT:-acc1}}"
 SESSION="${COLAB_KEEPALIVE_SESSION:-${COLAB_SESSION:-g4_unbound}}"
 INTERVAL_SEC="${COLAB_KEEPALIVE_INTERVAL:-240}"
 MISSING_LIMIT="${COLAB_KEEPALIVE_MISSING_LIMIT:-2}"
+if [[ ! "$INTERVAL_SEC" =~ ^[0-9]+$ ]] || (( 10#$INTERVAL_SEC < 10 )); then
+  echo "ERROR: invalid COLAB_KEEPALIVE_INTERVAL='$INTERVAL_SEC' (expected integer >= 10)" >&2
+  exit 2
+fi
+if [[ ! "$MISSING_LIMIT" =~ ^[0-9]+$ ]] || (( 10#$MISSING_LIMIT < 1 )); then
+  echo "ERROR: invalid COLAB_KEEPALIVE_MISSING_LIMIT='$MISSING_LIMIT' (expected integer >= 1)" >&2
+  exit 2
+fi
+INTERVAL_SEC=$((10#$INTERVAL_SEC))
+MISSING_LIMIT=$((10#$MISSING_LIMIT))
 AUTO_REGRAB="${COLAB_KEEPALIVE_AUTO_REGRAB:-0}"
 BASALT_PORT="${BASALT_PORT:-18060}"
 TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
@@ -114,11 +172,7 @@ if [[ ! -f "$KA_PY" ]]; then
   KA_PY="$SCRIPT_DIR/keepalive_3layer.py"
 fi
 
-if [[ "$SCRIPT_BASE" == "keepalive" ]]; then
-  RUN_DIR="$KA_DIR"
-else
-  RUN_DIR="$WORKDIR/logs"
-fi
+RUN_DIR="$WORKDIR/logs"
 mkdir -p "$RUN_DIR" "$WORKDIR/logs"
 
 TAG="keepalive-${ACCOUNT}-${SESSION}"
@@ -247,17 +301,16 @@ trigger_auto_regrab() {
     log "manual_stop flag present ($MANUAL_STOP_FILE) — skipping auto-regrab"
     return 0
   fi
+  local wall_sec="${COLAB_ALLOC_MAX_WALL_SEC:-7200}"
   if command -v flock >/dev/null 2>&1; then
-    (
-      exec 8>"$REGRAB_LOCK"
-      flock -n 8 || exit 0
-      log "launching background auto-regrab: $grab_script"
-      COLAB_MANAGED_INSTANCE=1 COLAB_ACCOUNT="$ACCOUNT" COLAB_SESSION="$SESSION" COLAB_WORKDIR="$WORKDIR" \
-        nohup "$grab_script" >> "$WORKDIR/logs/auto_regrab.nohup.out" 2>&1 < /dev/null 8>&- 9>&- &
-    )
-  else
-    log "launching background auto-regrab: $grab_script"
+    log "launching background auto-regrab: $grab_script (wall_limit=${wall_sec}s)"
     COLAB_MANAGED_INSTANCE=1 COLAB_ACCOUNT="$ACCOUNT" COLAB_SESSION="$SESSION" COLAB_WORKDIR="$WORKDIR" \
+      COLAB_ALLOC_MAX_WALL_SEC="$wall_sec" \
+      nohup flock -n "$REGRAB_LOCK" "$grab_script" >> "$WORKDIR/logs/auto_regrab.nohup.out" 2>&1 < /dev/null 9>&- &
+  else
+    log "launching background auto-regrab: $grab_script (wall_limit=${wall_sec}s)"
+    COLAB_MANAGED_INSTANCE=1 COLAB_ACCOUNT="$ACCOUNT" COLAB_SESSION="$SESSION" COLAB_WORKDIR="$WORKDIR" \
+      COLAB_ALLOC_MAX_WALL_SEC="$wall_sec" \
       nohup "$grab_script" >> "$WORKDIR/logs/auto_regrab.nohup.out" 2>&1 < /dev/null 9>&- &
   fi
 }

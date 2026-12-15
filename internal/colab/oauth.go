@@ -170,6 +170,11 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 	for k, v := range m.cfg.Overrides {
 		envMap[k] = v
 	}
+	if strings.TrimSpace(envMap["BASALT_CONVERSATION_CACHE_MIB"]) == "" {
+		if legacy := strings.TrimSpace(envMap["BASALT_CONV_CACHE_MIB"]); legacy != "" {
+			envMap["BASALT_CONVERSATION_CACHE_MIB"] = legacy
+		}
+	}
 	if hfTok, _ := m.cfg.HFToken(); hfTok != "" {
 		envMap["HF_TOKEN"] = hfTok
 	}

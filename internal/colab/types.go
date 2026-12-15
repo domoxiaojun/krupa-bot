@@ -219,6 +219,10 @@ type EnvStatus struct {
 	HFTokenSource       string
 	ManualStopLocked    bool
 	WorkEnvExists       bool
+	ModelSource         string
+	ModelHFRepo         string
+	ModelAlias          string
+	BasaltKVPool        string
 }
 
 // AccountUsage summarizes colab usage & active sessions for one account.
@@ -270,20 +274,20 @@ type ModelFileInfo struct {
 
 // HostMetrics captures remote Colab VM CPU, load, RAM, and disk usage.
 type HostMetrics struct {
-	CPUCores       int             `json:"cpu_cores"`
-	Load1m         float64         `json:"load_1m"`
-	Load5m         float64         `json:"load_5m"`
-	Load15m        float64         `json:"load_15m"`
-	UptimeSec      float64         `json:"uptime_sec"`
-	MemTotalBytes  int64           `json:"mem_total_bytes"`
-	MemUsedBytes   int64           `json:"mem_used_bytes"`
-	MemCacheBytes  int64           `json:"mem_cache_bytes"`
-	MemAvailBytes  int64           `json:"mem_avail_bytes"`
-	DiskMount      string          `json:"disk_mount"`
-	DiskTotalBytes int64           `json:"disk_total_bytes"`
-	DiskUsedBytes  int64           `json:"disk_used_bytes"`
-	DiskFreeBytes  int64           `json:"disk_free_bytes"`
-	DiskUsedPct    float64         `json:"disk_used_pct"`
+	CPUCores        int             `json:"cpu_cores"`
+	Load1m          float64         `json:"load_1m"`
+	Load5m          float64         `json:"load_5m"`
+	Load15m         float64         `json:"load_15m"`
+	UptimeSec       float64         `json:"uptime_sec"`
+	MemTotalBytes   int64           `json:"mem_total_bytes"`
+	MemUsedBytes    int64           `json:"mem_used_bytes"`
+	MemCacheBytes   int64           `json:"mem_cache_bytes"`
+	MemAvailBytes   int64           `json:"mem_avail_bytes"`
+	DiskMount       string          `json:"disk_mount"`
+	DiskTotalBytes  int64           `json:"disk_total_bytes"`
+	DiskUsedBytes   int64           `json:"disk_used_bytes"`
+	DiskFreeBytes   int64           `json:"disk_free_bytes"`
+	DiskUsedPct     float64         `json:"disk_used_pct"`
 	ModelBytes      int64           `json:"model_bytes"`
 	RAGModelBytes   int64           `json:"rag_model_bytes,omitempty"`
 	ComfyModelBytes int64           `json:"comfy_model_bytes,omitempty"`
@@ -323,7 +327,9 @@ type ComfyUIHealthInfo struct {
 type BootReadyInfo struct {
 	Alias          string `json:"alias"`
 	Model          string `json:"model"`
+	HFRepo         string `json:"hf_repo,omitempty"`
 	KVDtype        string `json:"kv_dtype,omitempty"`
+	KVPool         string `json:"kv_pool,omitempty"`
 	TunnelMode     string `json:"tunnel_mode"`
 	RAGEnabled     bool   `json:"rag_enabled,omitempty"`
 	RAGProfile     string `json:"rag_profile,omitempty"`
@@ -388,16 +394,16 @@ type Snapshot struct {
 	ModelHFRepo      string
 	ModelName        string
 	ModelAlias       string
-	KVDtype          string         `json:"kv_dtype,omitempty"`
-	EngineFeatures   string         `json:"engine_features,omitempty"`
-	RAGEnabled     bool               `json:"rag_enabled,omitempty"`
-	EmbedAlias     string             `json:"embed_alias,omitempty"`
-	RerankAlias    string             `json:"rerank_alias,omitempty"`
-	RAG            *RAGHealthInfo     `json:"rag,omitempty"`
-	ComfyUIEnabled bool               `json:"comfyui_enabled,omitempty"`
-	ComfyUIPacks   string             `json:"comfyui_packs,omitempty"`
-	ComfyUI        *ComfyUIHealthInfo `json:"comfyui,omitempty"`
-	Env            EnvStatus
+	KVDtype          string             `json:"kv_dtype,omitempty"`
+	EngineFeatures   string             `json:"engine_features,omitempty"`
+	RAGEnabled       bool               `json:"rag_enabled,omitempty"`
+	EmbedAlias       string             `json:"embed_alias,omitempty"`
+	RerankAlias      string             `json:"rerank_alias,omitempty"`
+	RAG              *RAGHealthInfo     `json:"rag,omitempty"`
+	ComfyUIEnabled   bool               `json:"comfyui_enabled,omitempty"`
+	ComfyUIPacks     string             `json:"comfyui_packs,omitempty"`
+	ComfyUI          *ComfyUIHealthInfo `json:"comfyui,omitempty"`
+	Env              EnvStatus
 	Bench            *BenchSummary
 	Hardware         *HardwareTelemetry
 }
@@ -416,8 +422,9 @@ type activeTask struct {
 }
 
 type snapCall struct {
-	done chan struct{}
-	snap Snapshot
+	done   chan struct{}
+	snap   Snapshot
+	forced bool
 }
 
 type hwCall struct {

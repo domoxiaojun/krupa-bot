@@ -29,10 +29,20 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
       - name: Check shell syntax
-        run: bash -n skill/scripts/*.sh deploy/*.sh tests/*.sh
+        run: |
+          bash -n sync-skill.sh skill/scripts/*.sh deploy/*.sh tests/*.sh
+          sh -n deploy/tunnel-receiver.sh
+      - name: Verify skill mirrors
+        run: |
+          cmp -s skill/scripts/comfy_media.py comfy-media-skill/scripts/comfy_media.py
       - name: Run Python self-tests and dry-runs
         run: |
           uv run --no-project python deploy/patch-colab-cli.py --self-test
+          uv run --no-project python skill/scripts/rag_gateway.py --self-test
+          uv run --no-project python skill/scripts/comfy_workflows.py --self-test
+          uv run --no-project python skill/scripts/comfy_media.py --self-test
+          uv run --no-project python -m unittest tests/tunnel_lifecycle.py
+          uv run --no-project --with aiohttp python -m unittest tests/models_enrichment_test.py
           uv run --no-project python skill/scripts/colab_probe.py --self-test
           uv run --no-project python skill/scripts/keepalive_3layer.py --self-test
           BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid TUNNEL_MODE=cf uv run --no-project python skill/scripts/boot_g4.py --dry-run

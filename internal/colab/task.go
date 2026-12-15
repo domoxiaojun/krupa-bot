@@ -145,6 +145,11 @@ func (m *Manager) StartTask(
 		}
 	}
 	if scriptRel == "start_g4.sh" {
+		if msg, corrErr := m.EnsureValidModelComfyCombo(); corrErr != nil {
+			return corrErr
+		} else if msg != "" {
+			m.emitTaskEvent("COMBO_AUTO_CORRECT", msg)
+		}
 		args = nil
 		merged := make(map[string]string, len(extraEnv)+3)
 		for k, v := range extraEnv {
@@ -254,6 +259,7 @@ func (m *Manager) StartTask(
 			if scriptRel == "start_g4.sh" {
 				if m.observeDeployLine(cur, line) {
 					m.InvalidateAllCaches()
+					m.activateGrabKeepalive(cur, m.state.Snapshot().ActiveAccount)
 				}
 			}
 		}
@@ -279,7 +285,7 @@ func (m *Manager) StartTask(
 		} else if errors.Is(taskCtx.Err(), context.DeadlineExceeded) && waitErr != nil {
 			waitErr = fmt.Errorf("任务执行超时: %w", context.DeadlineExceeded)
 		}
-		if scriptRel == "start_g4.sh" && waitErr == nil {
+		if scriptRel == "start_g4.sh" && (waitErr == nil || cur.g4Allocated) {
 			m.activateGrabKeepalive(cur, m.state.Snapshot().ActiveAccount)
 		}
 		m.finishTask(cur, waitErr)

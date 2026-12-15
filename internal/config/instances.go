@@ -37,6 +37,11 @@ func (c *Config) DeploymentVars() map[string]string {
 		dir = c.BaseDir
 	}
 	vars := ReadEnvFile(filepath.Join(dir, ".env"))
+	if c.BaseDir != "" && c.WorkDir != "" && c.WorkDir != c.BaseDir {
+		for k, v := range ReadEnvFile(filepath.Join(c.WorkDir, ".env")) {
+			vars[k] = v
+		}
+	}
 	for k, v := range c.Overrides {
 		vars[k] = v
 	}
@@ -182,6 +187,16 @@ func (c *Config) SaveInstance(i Instance, preset string) (*Config, *BotState, er
 		return nil, nil, err
 	}
 	defer os.RemoveAll(tmp)
+	if pd, ok := LookupPreset(preset); ok && IsMXFP8Model(pd.FileName, pd.HFRepo) {
+		if rawComfy := strings.TrimSpace(child.DeploymentVars()["COMFYUI_ENABLED"]); rawComfy == "1" {
+			packs := child.DeploymentVars()["COMFYUI_PACKS"]
+			if ComfyUIPacksIsAdult(packs) || IsUnboundModel(preset, pd.FileName, pd.HFRepo) {
+				preset = "unbound-nvfp4-q8ple"
+			} else {
+				preset = "official-nvfp4"
+			}
+		}
+	}
 	state := DefaultState(filepath.Join(tmp, "bot_state.json"))
 	if err = state.Update(func(s *BotStateData) {
 		s.ActiveAccount = i.Account

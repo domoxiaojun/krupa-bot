@@ -262,30 +262,46 @@ def normalize_loras(raw_loras: Any) -> list[dict[str, Any]]:
         if isinstance(item, str):
             # Format: "name.safetensors" or "name.safetensors:0.8" or "name.safetensors:0.8:high"
             parts = item.split(":")
-            name = parts[0].strip()
+            if len(parts) > 3:
+                raise ValueError(f"invalid LoRA spec (unexpected ':'): {item!r}")
+            raw_name = parts[0]
             strength = float(parts[1]) if len(parts) >= 2 and parts[1].strip() else 1.0
             target = parts[2].strip().lower() if len(parts) >= 3 and parts[2].strip() else "both"
             strength_clip = strength
         elif isinstance(item, dict):
-            name = str(item.get("name") or item.get("lora_name") or "").strip()
-            strength = float(item.get("strength", item.get("strength_model", 1.0)))
-            strength_clip = float(item.get("strength_clip", strength))
+            raw_name = str(item.get("name") or item.get("lora_name") or "")
+            raw_sm = item.get("strength", item.get("strength_model", 1.0))
+            if isinstance(raw_sm, bool):
+                raise ValueError(f"invalid boolean LoRA strength: {item!r}")
+            strength = float(raw_sm)
+            raw_sc = item.get("strength_clip", strength)
+            if isinstance(raw_sc, bool):
+                raise ValueError(f"invalid boolean LoRA strength_clip: {item!r}")
+            strength_clip = float(raw_sc)
             target = str(item.get("target") or "both").strip().lower()
         else:
             raise ValueError(f"unsupported LoRA entry: {item!r}")
 
-        if not name:
+        norm = raw_name.replace("\\", "/").strip()
+        if not norm:
             raise ValueError("LoRA name must not be empty")
-        if name.startswith(("/", "\\")) or ".." in Path(name).parts:
-            raise ValueError(f"invalid LoRA path (traversal forbidden): {name!r}")
-        if not name.lower().endswith(".safetensors"):
-            raise ValueError(f"only .safetensors LoRA files are allowed: {name!r}")
-        if target not in ("both", "high", "low"):
-            raise ValueError(f"invalid LoRA target {target!r} (expected both|high|low)")
+        if (
+            norm.startswith("/")
+            or ":" in norm
+            or any(ord(c) < 32 for c in norm)
+            or any(seg in ("", ".", "..") for seg in norm.split("/"))
+        ):
+            raise ValueError(f"invalid LoRA path (traversal forbidden): {raw_name!r}")
+        if not norm.lower().endswith(".safetensors"):
+            raise ValueError(f"only .safetensors LoRA files are allowed: {raw_name!r}")
+        if not (math.isfinite(strength) and math.isfinite(strength_clip)):
+            raise ValueError(f"LoRA strength must be finite (got {strength!r}, {strength_clip!r})")
+        if target not in ("both", "high", "low", "model", "clip"):
+            raise ValueError(f"invalid LoRA target {target!r} (expected both|high|low|model|clip)")
 
         cleaned.append(
             {
-                "name": name.replace("\\", "/"),
+                "name": norm,
                 "strength_model": max(-3.0, min(3.0, strength)),
                 "strength_clip": max(-3.0, min(3.0, strength_clip)),
                 "target": target,
@@ -305,8 +321,22 @@ def _chain_model_only_loras(
     cur = model_ref
     for idx, spec in enumerate(loras):
         target = spec.get("target", "both")
-        if branch != "both" and target != "both" and target != branch:
-            continue
+        if branch == "both":
+            if target in ("high", "low"):
+                raise ValueError(
+                    f"LoRA target {target!r} is only supported on dual-expert Wan 2.2 video workflows"
+                )
+            if target == "clip":
+                raise ValueError(
+                    "LoRA target 'clip' is not supported on UNET-only workflows (expected model|both)"
+                )
+        else:
+            if target == "clip":
+                raise ValueError(
+                    "Wan 2.2 video LoRAs only target diffusion model weights (both|high|low|model)"
+                )
+            if target not in ("both", "model", branch):
+                continue
         nid = f"{id_prefix}_{idx}"
         wf[nid] = {
             "class_type": "LoraLoaderModelOnly",
@@ -330,6 +360,13 @@ def _chain_full_loras(
 ) -> tuple[list[Any], list[Any]]:
     cur_m, cur_c = model_ref, clip_ref
     for idx, spec in enumerate(loras):
+        target = spec.get("target", "both")
+        if target in ("high", "low"):
+            raise ValueError(
+                f"LoRA target {target!r} is only supported on dual-expert Wan 2.2 video workflows"
+            )
+        sm = 0.0 if target == "clip" else spec["strength_model"]
+        sc = 0.0 if target == "model" else spec["strength_clip"]
         nid = f"{id_prefix}_{idx}"
         wf[nid] = {
             "class_type": "LoraLoader",
@@ -337,8 +374,8 @@ def _chain_full_loras(
                 "model": cur_m,
                 "clip": cur_c,
                 "lora_name": spec["name"],
-                "strength_model": spec["strength_model"],
-                "strength_clip": spec["strength_clip"],
+                "strength_model": sm,
+                "strength_clip": sc,
             },
         }
         cur_m, cur_c = [nid, 0], [nid, 1]
@@ -362,19 +399,21 @@ def _png_alpha_has_transparency(
     color_type: int,
     idat_bytes: bytes,
 ) -> Optional[bool]:
-    """Decompress 8-bit GrayAlpha (4) or RGBA (6) PNG scanlines and check if any pixel has alpha < 255."""
-    if bit_depth != 8 or color_type not in (4, 6) or width <= 0 or height <= 0:
+    """Decompress 8/16-bit GrayAlpha (4) or RGBA (6) PNG scanlines and check if any pixel is non-opaque."""
+    if bit_depth not in (8, 16) or color_type not in (4, 6) or width <= 0 or height <= 0:
         return None
     if width * height > 64_000_000:
         return None
-    bpp = 2 if color_type == 4 else 4
+    sample_bytes = 2 if bit_depth == 16 else 1
+    bpp = (2 if color_type == 4 else 4) * sample_bytes
     stride = width * bpp
     expected_len = height * (1 + stride)
     try:
-        raw = zlib.decompress(idat_bytes)
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(idat_bytes, expected_len + 1)
     except zlib.error:
         return None
-    if len(raw) < expected_len:
+    if len(raw) != expected_len or decomp.unconsumed_tail:
         return None
 
     prev = bytearray(stride)
@@ -405,15 +444,20 @@ def _png_alpha_has_transparency(
         else:
             return None
 
-        for idx in range(bpp - 1, stride, bpp):
-            if cur[idx] < 255:
-                return True
+        if sample_bytes == 1:
+            for idx in range(bpp - 1, stride, bpp):
+                if cur[idx] < 255:
+                    return True
+        else:
+            for idx in range(bpp - 2, stride, bpp):
+                if cur[idx] != 255 or cur[idx + 1] != 255:
+                    return True
         prev = cur
     return False
 
 
 def png_has_alpha(data: bytes) -> bool:
-    """Return True iff PNG carries actual transparent pixels (alpha < 255 or non-opaque tRNS)."""
+    """Return True iff PNG carries actual transparent pixels (alpha < max or non-opaque tRNS)."""
     if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
         return False
     if data[12:16] != b"IHDR":
@@ -425,6 +469,8 @@ def png_has_alpha(data: bytes) -> bool:
     pos = 8
     while pos + 12 <= len(data):
         length = struct.unpack(">I", data[pos : pos + 4])[0]
+        if pos + 12 + length > len(data):
+            break
         ctype = data[pos + 4 : pos + 8]
         cdata = data[pos + 8 : pos + 8 + length]
         if ctype == b"IDAT":
@@ -1620,25 +1666,91 @@ def run_self_test() -> int:
     assert align_wan_frames(None, 10.0, 16) == 161
 
     # LoRA sanitization security checks
-    loras = normalize_loras(["style.safetensors:0.8", {"name": "sub/motion.safetensors", "strength": 0.9, "target": "high"}])
-    assert len(loras) == 2 and loras[1]["target"] == "high"
-    for bad in ("../evil.safetensors", "/etc/passwd.safetensors", "bad.ckpt"):
+    loras = normalize_loras(
+        [
+            "style.safetensors:0.8",
+            {"name": "sub\\motion.safetensors", "strength": 0.9, "target": "high"},
+            {"name": "unet_only.safetensors", "strength": 0.7, "target": "model"},
+            {"name": "clip_only.safetensors", "strength": 0.6, "target": "clip"},
+        ]
+    )
+    assert len(loras) == 4 and loras[1]["name"] == "sub/motion.safetensors" and loras[1]["target"] == "high"
+    for bad in (
+        "../evil.safetensors",
+        "foo\\..\\..\\evil.safetensors",
+        "sub/./evil.safetensors",
+        "sub//evil.safetensors",
+        "C:\\evil.safetensors",
+        "evil\x00.safetensors",
+        "/etc/passwd.safetensors",
+        "bad.ckpt",
+        "style.safetensors:nan",
+        "style.safetensors:inf",
+        {"name": "style.safetensors", "strength": float("nan")},
+        {"name": "style.safetensors", "strength_clip": float("-inf")},
+        {"name": "style.safetensors", "strength": True},
+        {"name": "style.safetensors", "strength_clip": False},
+    ):
         try:
             normalize_loras([bad])
-            raise AssertionError(f"expected rejection for {bad}")
+            raise AssertionError(f"expected rejection for {bad!r}")
         except ValueError:
             pass
 
-    def _make_png(w: int, h: int, color_type: int, pixel_bytes: bytes) -> bytes:
+    # Verify target="model" and target="clip" across SDXL full LoraLoader, UNET-only image, and Wan 2.2 dual-expert
+    wf_il_targets, _ = build_illustrious_t2i_workflow(
+        "1girl",
+        loras=[
+            {"name": "m.safetensors", "strength": 0.8, "target": "model"},
+            {"name": "c.safetensors", "strength": 0.5, "target": "clip"},
+        ],
+        seed=1,
+    )
+    assert wf_il_targets["ilxl_lora_0"]["inputs"]["strength_model"] == 0.8
+    assert wf_il_targets["ilxl_lora_0"]["inputs"]["strength_clip"] == 0.0
+    assert wf_il_targets["ilxl_lora_1"]["inputs"]["strength_model"] == 0.0
+    assert wf_il_targets["ilxl_lora_1"]["inputs"]["strength_clip"] == 0.5
+
+    wf_ch_m, _ = build_chroma_t2i_workflow(
+        "portrait", loras=[{"name": "m.safetensors", "strength": 0.75, "target": "model"}], seed=2
+    )
+    assert wf_ch_m["chroma_lora_0"]["inputs"]["strength_model"] == 0.75
+    for bad_img_target in ("high", "low", "clip"):
+        try:
+            build_chroma_t2i_workflow("portrait", loras=[{"name": "m.safetensors", "target": bad_img_target}], seed=2)
+            raise AssertionError(f"expected ValueError for Chroma target={bad_img_target}")
+        except ValueError:
+            pass
+
+    wf_wan_m, _, _ = build_wan22_video_workflow(
+        "motion", image_filename="k.png", loras=[{"name": "m.safetensors", "strength": 0.7, "target": "model"}], seed=3
+    )
+    assert "wan_hi_lora_0" in wf_wan_m and "wan_lo_lora_0" in wf_wan_m
+    try:
+        build_wan22_video_workflow(
+            "motion", image_filename="k.png", loras=[{"name": "c.safetensors", "target": "clip"}], seed=3
+        )
+        raise AssertionError("expected ValueError for Wan target='clip'")
+    except ValueError:
+        pass
+
+    def _make_png(w: int, h: int, color_type: int, pixel_bytes: bytes, *, bit_depth: int = 8, raw_zlib: Optional[bytes] = None) -> bytes:
         def _chunk(tag: bytes, payload: bytes) -> bytes:
             return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
-        ihdr = struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0)
-        idat = zlib.compress(b"\x00" + pixel_bytes)
+        ihdr = struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, 0)
+        idat = raw_zlib if raw_zlib is not None else zlib.compress(b"\x00" + pixel_bytes)
         return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
     assert png_has_alpha(_make_png(1, 1, 6, bytes([255, 255, 255, 0])))
     assert not png_has_alpha(_make_png(1, 1, 6, bytes([255, 255, 255, 255])))
     assert not png_has_alpha(_make_png(1, 1, 2, bytes([255, 255, 255])))
+    # 16-bit RGBA opaque vs transparent
+    assert not png_has_alpha(_make_png(1, 1, 6, b"\x12\x34\x56\x78\x9a\xbc\xff\xff", bit_depth=16))
+    assert png_has_alpha(_make_png(1, 1, 6, b"\x12\x34\x56\x78\x9a\xbc\xff\xfe", bit_depth=16))
+    # Oversized zlib stream (bomb protection): _png_alpha_has_transparency bounds decompression and returns None (fail-open True)
+    bomb_zlib = zlib.compress(b"\x00" * 4096)
+    assert _png_alpha_has_transparency(1, 1, 8, 6, bomb_zlib) is None
+    assert png_has_alpha(_make_png(1, 1, 6, b"", raw_zlib=bomb_zlib)) is True
 
     # Plan A Krea-2 & LTX-2.5
     wf_t2i, s1 = build_krea2_t2i_workflow("cyberpunk ramen shop", seed=42)

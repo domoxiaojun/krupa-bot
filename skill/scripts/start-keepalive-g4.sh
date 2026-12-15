@@ -28,15 +28,71 @@ else
   WORKDIR="$SCRIPT_DIR"
 fi
 
+parse_dotenv_val() {
+  local rhs="$1"
+  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
+  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
+  while (( i < n )); do
+    ch="${rhs:i:1}"
+    if (( in_sq )); then
+      if [[ "$ch" == "'" ]]; then
+        in_sq=0; after_q=1
+      else
+        out+="$ch"
+      fi
+    elif (( in_dq )); then
+      if [[ "$ch" == '"' ]]; then
+        in_dq=0; after_q=1
+      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
+        next="${rhs:i+1:1}"
+        case "$next" in
+          '"'|'\\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
+          *) out+="$ch" ;;
+        esac
+      else
+        out+="$ch"
+      fi
+    else
+      if [[ "$ch" == "'" ]]; then
+        in_sq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '"' ]]; then
+        in_dq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
+        out+="${rhs:i+1:1}"
+        ws_start=-1; after_q=0
+        i=$((i + 1))
+      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
+        if (( ws_start >= 0 )); then
+          out="${out:0:ws_start}"
+          ws_start=-1
+        fi
+        break
+      elif [[ "$ch" == ' ' || "$ch" == $'\\t' ]]; then
+        (( ws_start < 0 )) && ws_start=${#out}
+        out+="$ch"
+        after_q=0
+      else
+        ws_start=-1; after_q=0
+        out+="$ch"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if (( ws_start >= 0 )); then
+    out="${out:0:ws_start}"
+  fi
+  REPLY="$out"
+}
+
 load_dotenv_defaults() {
   local f="$1"
   [[ -f "$f" ]] || return 0
-  local line key val first last
+  local line key val REPLY
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* ]]; then
+    if [[ "$line" == export[[:space:]]* || "$line" == export$'\t'* ]]; then
       line="${line#export}"
       line="${line#"${line%%[![:space:]]*}"}"
     fi
@@ -44,16 +100,8 @@ load_dotenv_defaults() {
     key="${line%%=*}"
     key="${key%"${key##*[![:space:]]}"}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if (( ${#val} >= 2 )); then
-      first="${val:0:1}"
-      last="${val:${#val}-1:1}"
-      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
-        val="${val:1:${#val}-2}"
-      fi
-    fi
+    parse_dotenv_val "${line#*=}"
+    val="$REPLY"
     if [[ -z "${!key+x}" ]]; then
       printf -v "$key" '%s' "$val"
       # shellcheck disable=SC2163
@@ -67,13 +115,8 @@ load_dotenv_defaults "$WORKDIR/.env"
 SESSION="${2:-${COLAB_SESSION:-g4_unbound}}"
 PEERS="${COLAB_KEEPALIVE_PEERS:-$ACCOUNT}"
 
-if [[ "$SCRIPT_BASE" == "keepalive" ]]; then
-  RUN_DIR="$SCRIPT_DIR"
-  DAEMON="$SCRIPT_DIR/box-keepalive-g4.sh"
-else
-  RUN_DIR="$WORKDIR/logs"
-  DAEMON="$SCRIPT_DIR/box-keepalive-g4.sh"
-fi
+RUN_DIR="$WORKDIR/logs"
+DAEMON="$SCRIPT_DIR/box-keepalive-g4.sh"
 mkdir -p "$RUN_DIR"
 
 TAG="keepalive-${ACCOUNT}-${SESSION}"
@@ -92,13 +135,15 @@ running_pid() {
   printf '%s\n' "$p"
 }
 
-for other in $PEERS; do
-  [[ "$other" == "$ACCOUNT" ]] && continue
-  if p="$(running_pid "$other")"; then
-    echo "stopping keepalive for $other (pid $p)"
-    kill -TERM "$p" 2>/dev/null || true
-  fi
-done
+if [[ "${COLAB_KILL_PEER_KEEPALIVES:-0}" == "1" ]]; then
+  for other in $PEERS; do
+    [[ "$other" == "$ACCOUNT" ]] && continue
+    if p="$(running_pid "$other")"; then
+      echo "stopping keepalive for $other (pid $p)"
+      kill -TERM "$p" 2>/dev/null || true
+    fi
+  done
+fi
 
 if p="$(running_pid "$ACCOUNT")"; then
   echo "keepalive already running for $ACCOUNT/$SESSION pid=$p"

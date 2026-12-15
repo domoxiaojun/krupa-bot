@@ -284,3 +284,24 @@ func TestOverdueStopRetriesUntilReleaseConfirmed(t *testing.T) {
 		t.Fatal("confirmed release was not persisted", st)
 	}
 }
+
+func TestFractionalCCUAlertThresholdFormatting(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	if err := st.Update(func(d *config.BotStateData) { d.CCUAlertThreshold = 12.5 }); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+	fb := &fakeBackend{snap: colab.Snapshot{Accounts: []colab.AccountUsage{{Account: "acc1", Balance: 10.25, HasBalance: true}}}}
+	var alerts []string
+	sched := New(cfg, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+	sched.tickCCU(context.Background(), time.Now())
+	if len(alerts) != 1 {
+		t.Fatalf("expected one CCU alert, got %d", len(alerts))
+	}
+	if !strings.Contains(alerts[0], "12.5") {
+		t.Fatalf("fractional threshold truncated/misformatted: %q", alerts[0])
+	}
+}

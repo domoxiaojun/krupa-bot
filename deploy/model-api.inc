@@ -19,14 +19,15 @@ location ^~ /v1/ {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header Connection "";
 
-    # 支持大上下文、高清 base64/multipart 图像上传与长耗时 LTX-2.5 视频渲染
+    # 支持大上下文、高清 base64/multipart 图像上传与长耗时 LTX-2.5 / Wan 720p 视频渲染
+    gzip off;
     client_max_body_size 512m;
     proxy_buffering off;
     proxy_request_buffering off;
     proxy_cache off;
     proxy_connect_timeout 10s;
-    proxy_read_timeout 900s;
-    proxy_send_timeout 900s;
+    proxy_read_timeout 3900s;
+    proxy_send_timeout 3900s;
 }
 
 # 2. 统一健康检查与 Basalt 指标（/health 无鉴权；/metrics 由网关透传校验）
@@ -73,7 +74,7 @@ location = /ws {
 }
 
 # 4. ComfyUI 程序化接口与媒体读取（供 comfy_media.py workflow、/view 下载与浏览器登录页使用）
-location ~ ^/(?:_comfy_auth(?:/.*)?|system_stats|prompt|queue|free|interrupt|view|view_metadata|embeddings|extensions|object_info(?:/.*)?|history(?:/.*)?|upload/.*|models(?:/.*)?|api/.*)$ {
+location ~ ^/(?:_comfy_auth(?:/.*)?|system_stats|prompt|queue|free|interrupt|view|view_metadata|embeddings|extensions|object_info(?:/.*)?|history(?:/.*)?|upload/.*|models(?:/.*)?|api/.*|rerank|reranking|embedding|props|slots|tokenize|detokenize|userdata(?:/.*)?|internal(?:/.*)?|users(?:/.*)?)$ {
     proxy_pass http://127.0.0.1:18090;
     proxy_http_version 1.1;
     proxy_set_header Host 127.0.0.1;
@@ -83,11 +84,12 @@ location ~ ^/(?:_comfy_auth(?:/.*)?|system_stats|prompt|queue|free|interrupt|vie
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header Connection "";
 
+    gzip off;
     client_max_body_size 512m;
     proxy_buffering off;
     proxy_request_buffering off;
     proxy_cache off;
     proxy_connect_timeout 10s;
-    proxy_read_timeout 900s;
-    proxy_send_timeout 900s;
+    proxy_read_timeout 3900s;
+    proxy_send_timeout 3900s;
 }

@@ -16,15 +16,71 @@ else
   WORKDIR="$SCRIPT_DIR"
 fi
 
+parse_dotenv_val() {
+  local rhs="$1"
+  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
+  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
+  while (( i < n )); do
+    ch="${rhs:i:1}"
+    if (( in_sq )); then
+      if [[ "$ch" == "'" ]]; then
+        in_sq=0; after_q=1
+      else
+        out+="$ch"
+      fi
+    elif (( in_dq )); then
+      if [[ "$ch" == '"' ]]; then
+        in_dq=0; after_q=1
+      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
+        next="${rhs:i+1:1}"
+        case "$next" in
+          '"'|'\\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
+          *) out+="$ch" ;;
+        esac
+      else
+        out+="$ch"
+      fi
+    else
+      if [[ "$ch" == "'" ]]; then
+        in_sq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '"' ]]; then
+        in_dq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
+        out+="${rhs:i+1:1}"
+        ws_start=-1; after_q=0
+        i=$((i + 1))
+      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
+        if (( ws_start >= 0 )); then
+          out="${out:0:ws_start}"
+          ws_start=-1
+        fi
+        break
+      elif [[ "$ch" == ' ' || "$ch" == $'\\t' ]]; then
+        (( ws_start < 0 )) && ws_start=${#out}
+        out+="$ch"
+        after_q=0
+      else
+        ws_start=-1; after_q=0
+        out+="$ch"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if (( ws_start >= 0 )); then
+    out="${out:0:ws_start}"
+  fi
+  REPLY="$out"
+}
+
 load_dotenv_defaults() {
   local f="$1"
   [[ -f "$f" ]] || return 0
-  local line key val first last
+  local line key val REPLY
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* ]]; then
+    if [[ "$line" == export[[:space:]]* || "$line" == export$'\t'* ]]; then
       line="${line#export}"
       line="${line#"${line%%[![:space:]]*}"}"
     fi
@@ -32,16 +88,8 @@ load_dotenv_defaults() {
     key="${line%%=*}"
     key="${key%"${key##*[![:space:]]}"}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if (( ${#val} >= 2 )); then
-      first="${val:0:1}"
-      last="${val:${#val}-1:1}"
-      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
-        val="${val:1:${#val}-2}"
-      fi
-    fi
+    parse_dotenv_val "${line#*=}"
+    val="$REPLY"
     if [[ -z "${!key+x}" ]]; then
       printf -v "$key" '%s' "$val"
       # shellcheck disable=SC2163
@@ -100,10 +148,18 @@ release_socks_lock() {
 
 alive() {
   if command -v ss >/dev/null 2>&1; then
-    ss -lnt 2>/dev/null | grep -qE "127\.0\.0\.1:${PORT}([[:space:]]|$)"
-  else
-    lsof -iTCP:"${PORT}" -sTCP:LISTEN -nP >/dev/null 2>&1
+    ss -lnt 2>/dev/null | grep -qE "127\.0\.0\.1:${PORT}([[:space:]]|$)" && return 0
   fi
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -iTCP:"${PORT}" -sTCP:LISTEN -nP >/dev/null 2>&1 && return 0
+  fi
+  python3 -B -c 'import socket, sys
+try:
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1.0)
+    s.close()
+    sys.exit(0)
+except OSError:
+    sys.exit(1)' "$PORT" >/dev/null 2>&1
 }
 
 acquire_socks_lock
@@ -121,7 +177,7 @@ if [[ -f "$PIDFILE" ]]; then
       alive && exit 0
     done
     old_cmd="$(ps -p "$old_pid" -o command= 2>/dev/null || true)"
-    if [[ "$old_cmd" == *"ssh"* && "$old_cmd" == *"127.0.0.1:${PORT}"* ]]; then
+    if [[ "$old_cmd" == *"$SSH_TARGET"* || ( "$old_cmd" == *"ssh"* && "$old_cmd" == *"${PORT}"* ) ]]; then
       echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') stopping unhealthy ssh socks pid=$old_pid" >> "$LOG"
       kill -TERM "$old_pid" 2>/dev/null || true
       sleep 1
@@ -142,6 +198,7 @@ nohup bash -c '
   ssh_target="$3"
   while true; do
     ssh -i "$ssh_key" -o IdentitiesOnly=yes -o BatchMode=yes \
+      -o StrictHostKeyChecking="${US_SOCKS_STRICT_HOST_KEY:-accept-new}" \
       -o ControlMaster=no -o ControlPath=none -o ControlPersist=no \
       -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
       -o ConnectTimeout=10 -N -D "127.0.0.1:${port}" -- "$ssh_target"

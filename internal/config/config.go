@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -208,8 +209,12 @@ func ComfyUIPacksIsWan720(raw string) bool {
 	blocked := false
 	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
 		switch strings.TrimSpace(p) {
-		case "anime", "photo":
-			return true
+		case "anime":
+			hasImage = true
+			hasWan = true
+		case "photo":
+			hasChroma = true
+			hasWan = true
 		case "anima", "zimage", "noobai":
 			hasImage = true
 		case "wan22_hq":
@@ -521,6 +526,7 @@ type EffectiveEnv struct {
 	BasaltVision            string
 	BasaltVRAMReserveMiB    string
 	BasaltRAMReserveMiB     string
+	BasaltKVPool            string
 	LlamaRAGEnabled         string
 	LlamaEmbedAlias         string
 	LlamaRerankAlias        string
@@ -575,7 +581,11 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	defConv := "65536"
 	defCkpt := "32768"
 	defVision := "0"
-	if heavyVideo {
+	if wan720 {
+		defConv = "12288"
+		defCkpt = "12288"
+		defVision = "dynamic"
+	} else if heavyVideo {
 		defConv = "16384"
 		defCkpt = "12288"
 		defVision = "dynamic"
@@ -617,8 +627,12 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	if comfyOn {
 		vramRes := strings.TrimSpace(e.BasaltVRAMReserveMiB)
 		if vramRes == "" || vramRes == "0" {
-			if wan720 && !ragOn {
-				vramRes = "53248"
+			if wan720 {
+				if ragOn {
+					vramRes = "43008"
+				} else {
+					vramRes = "53248"
+				}
 			} else if heavyVideo {
 				if ragOn {
 					vramRes = "36864"
@@ -640,6 +654,38 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 			packs = "all"
 		}
 		parts = append(parts, fmt.Sprintf("ComfyUI(%s)", packs))
+		kvPool := strings.TrimSpace(e.BasaltKVPool)
+		if kvPool == "" {
+			kvTier := "fp16"
+			lowKv := strings.ToLower(kv)
+			switch {
+			case lowKv == "nvfp4" || lowKv == "q4_0":
+				kvTier = "q4"
+			case lowKv == "k8v4" || lowKv == "k8v5":
+				kvTier = "k8v"
+			case lowKv == "int8":
+				kvTier = "int8"
+			}
+			var table map[string]int
+			switch {
+			case wan720 && ragOn:
+				table = map[string]int{"q4": 393216, "k8v": 262144, "int8": 196608, "fp16": 131072}
+			case wan720:
+				table = map[string]int{"q4": 524288, "k8v": 393216, "int8": 262144, "fp16": 131072}
+			case heavyVideo && ragOn:
+				table = map[string]int{"q4": 786432, "k8v": 524288, "int8": 393216, "fp16": 196608}
+			case heavyVideo:
+				table = map[string]int{"q4": 1048576, "k8v": 786432, "int8": 524288, "fp16": 262144}
+			case ragOn:
+				table = map[string]int{"q4": 1048576, "k8v": 1048576, "int8": 786432, "fp16": 393216}
+			default:
+				table = map[string]int{"q4": 1048576, "k8v": 1048576, "int8": 1048576, "fp16": 524288}
+			}
+			kvPool = strconv.Itoa(table[kvTier])
+		}
+		parts = append(parts, "--kv-pool "+kvPool)
+	} else if kvPool := strings.TrimSpace(e.BasaltKVPool); kvPool != "" {
+		parts = append(parts, "--kv-pool "+kvPool)
 	}
 	return strings.Join(parts, " · ")
 }
@@ -651,6 +697,7 @@ func LoadFromEnv() (*Config, error) {
 	tzName := envOrDefault("TZ", "Asia/Singapore")
 	loc, err := time.LoadLocation(tzName)
 	if err != nil {
+		log.Printf("[config] WARN: TZ=%q not found in zoneinfo (%v); falling back to UTC+8", tzName, err)
 		loc = time.FixedZone("UTC+8", 8*3600)
 	}
 
@@ -988,6 +1035,7 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		BasaltVision:            get("BASALT_VISION", ""),
 		BasaltVRAMReserveMiB:    get("BASALT_VRAM_RESERVE_MIB", ""),
 		BasaltRAMReserveMiB:     get("BASALT_RAM_RESERVE_MIB", ""),
+		BasaltKVPool:            get("BASALT_KV_POOL", ""),
 		LlamaRAGEnabled:         get("LLAMA_RAG_ENABLED", "1"),
 		LlamaEmbedAlias:         get("LLAMA_EMBED_ALIAS", "qwen3-embed"),
 		LlamaRerankAlias:        get("LLAMA_RERANK_ALIAS", "qwen3-rerank"),

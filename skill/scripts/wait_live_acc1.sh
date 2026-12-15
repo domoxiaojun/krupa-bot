@@ -23,15 +23,71 @@ else
   WORKDIR="$SCRIPT_DIR"
 fi
 
+parse_dotenv_val() {
+  local rhs="$1"
+  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
+  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
+  while (( i < n )); do
+    ch="${rhs:i:1}"
+    if (( in_sq )); then
+      if [[ "$ch" == "'" ]]; then
+        in_sq=0; after_q=1
+      else
+        out+="$ch"
+      fi
+    elif (( in_dq )); then
+      if [[ "$ch" == '"' ]]; then
+        in_dq=0; after_q=1
+      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
+        next="${rhs:i+1:1}"
+        case "$next" in
+          '"'|'\\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
+          *) out+="$ch" ;;
+        esac
+      else
+        out+="$ch"
+      fi
+    else
+      if [[ "$ch" == "'" ]]; then
+        in_sq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '"' ]]; then
+        in_dq=1; ws_start=-1; after_q=0
+      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
+        out+="${rhs:i+1:1}"
+        ws_start=-1; after_q=0
+        i=$((i + 1))
+      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
+        if (( ws_start >= 0 )); then
+          out="${out:0:ws_start}"
+          ws_start=-1
+        fi
+        break
+      elif [[ "$ch" == ' ' || "$ch" == $'\\t' ]]; then
+        (( ws_start < 0 )) && ws_start=${#out}
+        out+="$ch"
+        after_q=0
+      else
+        ws_start=-1; after_q=0
+        out+="$ch"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if (( ws_start >= 0 )); then
+    out="${out:0:ws_start}"
+  fi
+  REPLY="$out"
+}
+
 load_dotenv_defaults() {
   local f="$1"
   [[ -f "$f" ]] || return 0
-  local line key val first last
+  local line key val REPLY
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* ]]; then
+    if [[ "$line" == export[[:space:]]* || "$line" == export$'\t'* ]]; then
       line="${line#export}"
       line="${line#"${line%%[![:space:]]*}"}"
     fi
@@ -39,16 +95,8 @@ load_dotenv_defaults() {
     key="${line%%=*}"
     key="${key%"${key##*[![:space:]]}"}"
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    if (( ${#val} >= 2 )); then
-      first="${val:0:1}"
-      last="${val:${#val}-1:1}"
-      if [[ ( "$first" == '"' && "$last" == '"' ) || ( "$first" == "'" && "$last" == "'" ) ]]; then
-        val="${val:1:${#val}-2}"
-      fi
-    fi
+    parse_dotenv_val "${line#*=}"
+    val="$REPLY"
     if [[ -z "${!key+x}" ]]; then
       printf -v "$key" '%s' "$val"
       # shellcheck disable=SC2163
@@ -104,8 +152,13 @@ MODEL_ALIAS="${MODEL_ALIAS:-qwen4}"
 LOG_DIR="$WORKDIR/logs"
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/wait_live_${ACCOUNT}.log"
-KEY="${BASALT_KEY:-}"
+: "${BASALT_KEY:?BASALT_KEY required in $WORKDIR/.env or environment}"
+KEY="$BASALT_KEY"
 WAIT_MAX_SEC="${WAIT_MAX_SEC:-3600}"
+if [[ ! "$WAIT_MAX_SEC" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: invalid WAIT_MAX_SEC='$WAIT_MAX_SEC' (expected integer >= 0)" >&2
+  exit 2
+fi
 
 run_with_timeout() {
   local secs="$1"
@@ -135,9 +188,9 @@ while true; do
     exit 124
   fi
 
-  sess="$(run_with_timeout 90 colab -a "$ACCOUNT" sessions 2>&1 || true)"
+  sess="$(run_with_timeout 90 env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab -a "$ACCOUNT" sessions 2>&1 || true)"
   if ! printf '%s\n' "$sess" | awk -v name="[$SESSION]" '$1 == name {found=1} END {exit !found}'; then
-    if printf '%s\n' "$sess" | grep -qi 'No active sessions'; then
+    if printf '%s\n' "$sess" | grep -qiE 'No active sessions|^\[.*\] .* \| Hardware:'; then
       log "SESSION_GONE($ACCOUNT/$SESSION): $(printf '%s' "$sess" | tr '\n' ' ')"
       exit 3
     fi

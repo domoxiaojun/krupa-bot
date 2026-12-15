@@ -2,15 +2,24 @@
 
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import TypeAlias, cast
 
 Json: TypeAlias = 'None | bool | int | float | str | list[Json] | dict[str, Json]'
+_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
 
 
 def _is_real_number(val: Json) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _strip_think_blocks(text: str) -> str:
+    cleaned = _THINK_CLOSED_RE.sub("", text)
+    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 def has_answer(protocol: str, payload: Json) -> bool:
@@ -41,9 +50,10 @@ def has_answer(protocol: str, payload: Json) -> bool:
         return (
             0 in scores
             and 1 in scores
-            and scores[0] > 1e-6
-            and scores[1] > 1e-6
-            and scores[0] > scores[1]
+            and _is_real_number(scores[0])
+            and _is_real_number(scores[1])
+            and scores[0] > 1e-3
+            and (scores[0] - scores[1]) > 1e-3
         )
     content = payload.get("content")
     if protocol == "openai":
@@ -55,7 +65,14 @@ def has_answer(protocol: str, payload: Json) -> bool:
             return False
         content = message.get("content")
         if isinstance(content, str):
-            return bool(content.strip())
+            return bool(_strip_think_blocks(content))
+        return isinstance(content, list) and any(
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(text := block.get("text"), str)
+            and bool(_strip_think_blocks(text))
+            for block in content
+        )
     elif protocol != "anthropic":
         return False
     return isinstance(content, list) and any(
@@ -68,7 +85,9 @@ def has_answer(protocol: str, payload: Json) -> bool:
 
 
 if __name__ == "__main__":
-    protocol, filename = sys.argv[1:]
+    if len(sys.argv) < 3:
+        sys.exit("ERROR: 用法: check_smoke_reply.py <openai|anthropic|embeddings|rerank> <response.json>")
+    protocol, filename = sys.argv[1], sys.argv[2]
     try:
         data = cast(Json, json.loads(Path(filename).read_text(encoding="utf-8")))
         valid = has_answer(protocol, data)

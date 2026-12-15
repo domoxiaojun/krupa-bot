@@ -7,6 +7,8 @@ silently skip a safety fix on version upgrades.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import importlib.util
 import os
 import py_compile
 import site
@@ -17,13 +19,53 @@ from pathlib import Path
 
 
 def _replace_once(path: Path, old: str, new: str, label: str) -> None:
-    text = path.read_text(encoding="utf-8")
+    _replace_once._texts = getattr(_replace_once, "_texts", {})
+    key = str(path)
+    text = _replace_once._texts.get(key)
+    if text is None:
+        text = path.read_text(encoding="utf-8")
+        _replace_once._texts[key] = text
     if new in text:
         return
     count = text.count(old)
     if count != 1:
         raise RuntimeError(f"{path}: expected 1 occurrence for {label!r}, found {count}")
-    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    _replace_once._texts[key] = text.replace(old, new, 1)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _locate_site_dir(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit)
+    for spec_name, rel in (
+        ("colab_cli", Path("colab_cli") / "commands" / "execution.py"),
+        ("jupyter_kernel_client", Path("jupyter_kernel_client") / "wsclient.py"),
+    ):
+        spec = importlib.util.find_spec(spec_name)
+        if spec and spec.submodule_search_locations:
+            root = Path(next(iter(spec.submodule_search_locations)))
+            if rel.parts[0] == spec_name:
+                candidate = (root / Path(*rel.parts[1:])).resolve()
+                if candidate.is_file():
+                    return root.parent
+    for sp in site.getsitepackages():
+        root = Path(sp)
+        if (root / "colab_cli" / "commands" / "execution.py").is_file():
+            return root
+    return Path(site.getsitepackages()[0])
 
 
 def patch_site_packages(site_dir: Path) -> None:
@@ -35,6 +77,8 @@ def patch_site_packages(site_dir: Path) -> None:
     for p in (exec_py, common_py, wsclient_py, client_py):
         if not p.is_file():
             raise FileNotFoundError(f"expected package file missing: {p}")
+
+    _replace_once._texts = {}
 
     # 1. execution.py: bound prelude execute_code timeout & always call runtime.stop() on failure.
     _replace_once(
@@ -115,11 +159,11 @@ def patch_site_packages(site_dir: Path) -> None:
         self.connection_thread.start()
 
         _connect_wait = 25.0 if (self.timeout is None or self.timeout == 10) else min(max(float(self.timeout), 5.0), 30.0)
-        _deadline = time.monotonic() + _connect_wait
+        _deadline = __import__("time").monotonic() + _connect_wait
         while not self.connection_ready.is_set():
             if self.connection_thread is None or not self.connection_thread.is_alive():
                 break
-            _left = _deadline - time.monotonic()
+            _left = _deadline - __import__("time").monotonic()
             if _left <= 0:
                 break
             self.connection_ready.wait(timeout=min(0.2, _left))
@@ -202,6 +246,12 @@ import os""",
                     self.stream = self._open()
         super().emit(record)
 
+    def _open(self):
+        stream = super()._open()
+        with contextlib.suppress(OSError):
+            make_private(self.baseFilename)
+        return stream
+
     def doRollover(self):  # noqa: N802
         lock_path = f"{self.baseFilename}.lock"
         try:
@@ -211,7 +261,7 @@ import os""",
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                if os.path.exists(self.baseFilename) and os.path.getsize(self.baseFilename) < self.maxBytes:
+                if not os.path.exists(self.baseFilename) or os.path.getsize(self.baseFilename) < self.maxBytes:
                     if self.stream:
                         self.stream.close()
                         self.stream = None
@@ -219,6 +269,8 @@ import os""",
                         self.stream = self._open()
                     return
                 super().doRollover()
+                with contextlib.suppress(OSError):
+                    make_private(self.baseFilename)
             except OSError:
                 with contextlib.suppress(OSError):
                     if self.stream is None and not self.delay:
@@ -257,6 +309,20 @@ def setup_logging(log_to_stderr: bool):
         "common.py locked rotating file handler + quiet default level",
     )
 
+    texts = _replace_once._texts
+    for p in (exec_py, common_py, wsclient_py, client_py):
+        compile(texts.get(str(p), p.read_text(encoding="utf-8")), str(p), "exec")
+    lock_file = site_dir / ".patch-colab-cli.lock"
+    with open(lock_file, "a+", encoding="utf-8") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        try:
+            for p in (exec_py, common_py, wsclient_py, client_py):
+                new_text = texts.get(str(p))
+                if new_text is not None and p.read_text(encoding="utf-8") != new_text:
+                    _atomic_write(p, new_text)
+        finally:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+    _replace_once._texts = {}
     for p in (exec_py, common_py, wsclient_py, client_py):
         py_compile.compile(str(p), doraise=True)
 
@@ -391,7 +457,7 @@ def main() -> int:
     if args.self_test:
         return _run_self_test()
 
-    target = Path(args.site_dir) if args.site_dir else Path(site.getsitepackages()[0])
+    target = _locate_site_dir(args.site_dir)
     patch_site_packages(target)
     print(f"[patch-colab-cli] patched and verified {target}")
     return 0

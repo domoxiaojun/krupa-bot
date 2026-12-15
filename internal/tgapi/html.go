@@ -386,7 +386,7 @@ func DiagnoseLogError(rawLog string, err error) string {
 	case strings.Contains(lower, "insufficient disk space"):
 		return "Colab NVMe 磁盘空间不足：请先点「🧹 清理旧权重」或将 ComfyUI 切换为「仅 Krea2」/「仅 LTX2.5」。"
 	case strings.Contains(lower, "comfyui_enabled=1 is incompatible with mxfp8"):
-		return "MXFP8 权重与 ComfyUI 不能同时开启，请先点「⚡ 方案A全开」或切换至 NVFP4 权重。"
+		return "MXFP8 权重与 ComfyUI 不能同时开启，请先点「🎛 模型与方案」切换至 NVFP4 方案或关闭 ComfyUI。"
 	case strings.Contains(lower, "comfyui tmux exited early"):
 		return "ComfyUI 进程异常退出，请查看「📜 日志 → 生图」定位具体报错。"
 	case strings.Contains(lower, "cuda out of memory") || strings.Contains(lower, "outofmemoryerror"):

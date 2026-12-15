@@ -24,11 +24,99 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_=-]{36,}")
+_DEFAULT_HTTP_TIMEOUT_SEC = 15.0
+_FUTURE_RESULT_TIMEOUT_SEC = 20.0
+
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s\"']+")
+_QUERY_TOKEN_RE = re.compile(
+    r"(?i)(\b(?:access_token|id_token|refresh_token|api_key|token|key)=)[^&\s\"'#]+"
+)
+_TOKEN_RE = re.compile(
+    r"(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*|ya29\.[A-Za-z0-9_.-]{12,}|[A-Za-z0-9_=-]{36,})"
+)
 
 
 def _redact(text: str) -> str:
-    return _TOKEN_RE.sub("<redacted>", str(text or ""))
+    if not text:
+        return ""
+    masked = _BEARER_RE.sub(r"\1<redacted>", str(text))
+    masked = _QUERY_TOKEN_RE.sub(r"\1<redacted>", masked)
+    return _TOKEN_RE.sub("<redacted>", masked)
+
+
+def _is_auth_refresh_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ in ("RefreshError", "DefaultCredentialsError"):
+            return True
+        resp = getattr(cur, "response", None)
+        code = (
+            getattr(resp, "status_code", None)
+            or getattr(cur, "status_code", None)
+            or getattr(cur, "code", None)
+        )
+        if code in (401, 403):
+            return True
+        low = f"{type(cur).__name__}: {cur}".lower()
+        if any(
+            tok in low
+            for tok in (
+                "refresherror",
+                "invalid_grant",
+                "expired or revoked",
+                "not authenticated",
+                "unauthenticated",
+                "401 client error",
+                "403 client error",
+            )
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _wrap_session_default_timeout(
+    sess: Any, default_timeout: float = _DEFAULT_HTTP_TIMEOUT_SEC
+) -> None:
+    req_fn = getattr(sess, "request", None)
+    if not callable(req_fn) or getattr(sess, "_colab_probe_timeout_wrapped", False):
+        return
+
+    def _timed_request(method: Any, url: Any, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = default_timeout
+        return req_fn(method, url, **kwargs)
+
+    with contextlib.suppress(Exception):
+        sess.request = _timed_request
+        sess._colab_probe_timeout_wrapped = True
+
+
+def _make_timed_google_auth_request(
+    default_timeout: float = _DEFAULT_HTTP_TIMEOUT_SEC,
+) -> tuple[Any, Any]:
+    from google.auth.transport.requests import Request as _GoogleAuthRequest
+
+    base_req = _GoogleAuthRequest()
+    inner_sess = getattr(base_req, "session", None)
+    if inner_sess is not None:
+        _wrap_session_default_timeout(inner_sess, default_timeout)
+
+    def _timed_auth_request(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = default_timeout
+        return base_req(*args, **kwargs)
+
+    def _close_req() -> None:
+        if inner_sess is not None and callable(getattr(inner_sess, "close", None)):
+            with contextlib.suppress(Exception):
+                inner_sess.close()
+
+    return _timed_auth_request, _close_req
 
 
 def _decode_jwt_email(id_token: Any) -> str:
@@ -170,104 +258,150 @@ def _probe_via_sdk(
             "sessions_raw": "",
         }
 
-    # Ensure credentials are refreshed once before concurrent API calls so
-    # requests.AuthorizedSession does not race on token refresh.
-    creds = getattr(auth_sess, "credentials", None)
-    if creds is not None and not getattr(creds, "valid", True) and callable(getattr(creds, "refresh", None)):
-        with contextlib.suppress(Exception):
-            from google.auth.transport.requests import Request as _GoogleAuthRequest
+    try:
+        _wrap_session_default_timeout(auth_sess, _DEFAULT_HTTP_TIMEOUT_SEC)
 
-            creds.refresh(_GoogleAuthRequest())
+        # Ensure credentials are refreshed once before concurrent API calls so
+        # requests.AuthorizedSession does not race on token refresh.
+        creds = getattr(auth_sess, "credentials", None)
+        if creds is not None and not getattr(creds, "valid", True) and callable(getattr(creds, "refresh", None)):
+            try:
+                timed_req, close_req = _make_timed_google_auth_request(_DEFAULT_HTTP_TIMEOUT_SEC)
+            except Exception:  # noqa: BLE001
+                timed_req, close_req = None, lambda: None
+            try:
+                if timed_req is not None:
+                    creds.refresh(timed_req)
+                else:
+                    creds.refresh(None)
+            except Exception as exc:  # noqa: BLE001
+                if _is_auth_refresh_error(exc):
+                    return {
+                        "auth_state": "unauthenticated",
+                        "auth_note": "未登录",
+                        "usage_raw": _redact(f"{type(exc).__name__}: {exc}"),
+                        "sessions_raw": "unauthenticated",
+                    }
+                return {
+                    "auth_state": "error",
+                    "auth_note": _redact(str(exc))[:36],
+                    "usage_raw": _redact(f"{type(exc).__name__}: {exc}"),
+                    "sessions_raw": "",
+                }
+            finally:
+                close_req()
 
-    client = colab_client.Client(colab_client.Prod(), auth_sess)
-    result: dict[str, Any] = {
-        "auth_state": "ok",
-        "auth_note": "",
-        "sessions": sorted(ep_to_name.values()),
-    }
+        client = colab_client.Client(colab_client.Prod(), auth_sess)
+        result: dict[str, Any] = {
+            "auth_state": "ok",
+            "auth_note": "",
+            "sessions": sorted(ep_to_name.values()),
+        }
 
-    def _call_ccu():
-        return client.get_consumption_user_info()
+        def _call_ccu():
+            return client.get_consumption_user_info()
 
-    def _call_assignments():
-        return client.list_assignments()
+        def _call_assignments():
+            return client.list_assignments()
 
-    ccu_val = None
-    ccu_err: Exception | None = None
-    assign_val = None
-    assign_err: Exception | None = None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fut_ccu = pool.submit(_call_ccu)
-        fut_assign = pool.submit(_call_assignments)
+        ccu_val = None
+        ccu_err: Exception | None = None
+        assign_val = None
+        assign_err: Exception | None = None
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         try:
-            ccu_val = fut_ccu.result()
-        except Exception as exc:  # noqa: BLE001
-            ccu_err = exc
-        try:
-            assign_val = fut_assign.result()
-        except Exception as exc:  # noqa: BLE001
-            assign_err = exc
+            fut_ccu = pool.submit(_call_ccu)
+            fut_assign = pool.submit(_call_assignments)
+            try:
+                ccu_val = fut_ccu.result(timeout=_FUTURE_RESULT_TIMEOUT_SEC)
+            except Exception as exc:  # noqa: BLE001
+                ccu_err = exc
+            try:
+                assign_val = fut_assign.result(timeout=_FUTURE_RESULT_TIMEOUT_SEC)
+            except Exception as exc:  # noqa: BLE001
+                assign_err = exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
-    if ccu_err is None and ccu_val is not None:
-        result.update(
-            balance=ccu_val.paid_compute_units_balance,
-            has_balance=True,
-            rate_per_hr=ccu_val.consumption_rate_hourly,
-            has_rate=True,
-            usage_raw=(
-                f"Available compute units: {ccu_val.paid_compute_units_balance:.2f}\n"
-                f"Consumption rate: {ccu_val.consumption_rate_hourly:.2f}/hr\n"
-                f"Active assignments: {ccu_val.assignments_count}"
-            ),
-        )
-    else:
-        result.update(auth_state="error", auth_note="余额查询失败", usage_raw=_redact(str(ccu_err)))
+        if (
+            ccu_val is None
+            and assign_val is None
+            and (_is_auth_refresh_error(ccu_err) or _is_auth_refresh_error(assign_err))
+        ):
+            err_obj = ccu_err if _is_auth_refresh_error(ccu_err) else assign_err
+            return {
+                "auth_state": "unauthenticated",
+                "auth_note": "未登录",
+                "usage_raw": _redact(f"{type(err_obj).__name__}: {err_obj}"),
+                "sessions_raw": "unauthenticated",
+            }
 
-    if assign_err is None and assign_val is not None:
-        lines: list[str] = []
-        sess_labels: list[str] = []
-        active_g4 = False
-        any_active_g4 = False
-        has_orphan_g4 = False
-        active_hw = ""
-        for a in assign_val:
-            ep = getattr(a, "endpoint", "")
-            raw_acc = getattr(a, "accelerator", "")
-            accel = getattr(raw_acc, "value", str(raw_acc))
-            sname = ep_to_name.get(ep, "?")
-            line = f"[{sname}] {ep} | Hardware: {accel}"
-            lines.append(line)
-            sess_tag = sname if sname != "?" else (ep or "remote")
-            sess_labels.append(f"{sess_tag} ({accel or 'unknown'})")
-            if not active_hw:
-                active_hw = f"Hardware: {accel}"
-            if accel.upper() == "G4":
-                any_active_g4 = True
-                if sname == "?":
-                    has_orphan_g4 = True
-                elif sname == session_name:
-                    active_g4 = True
+        if ccu_err is None and ccu_val is not None:
+            result.update(
+                balance=ccu_val.paid_compute_units_balance,
+                has_balance=True,
+                rate_per_hr=ccu_val.consumption_rate_hourly,
+                has_rate=True,
+                usage_raw=(
+                    f"Available compute units: {ccu_val.paid_compute_units_balance:.2f}\n"
+                    f"Consumption rate: {ccu_val.consumption_rate_hourly:.2f}/hr\n"
+                    f"Active assignments: {ccu_val.assignments_count}"
+                ),
+            )
+        else:
+            result.update(auth_state="error", auth_note="余额查询失败", usage_raw=_redact(str(ccu_err)))
+
+        if assign_err is None and assign_val is not None:
+            lines: list[str] = []
+            sess_labels: list[str] = []
+            active_g4 = False
+            any_active_g4 = False
+            has_orphan_g4 = False
+            active_hw = ""
+            for a in assign_val:
+                ep = getattr(a, "endpoint", "")
+                raw_acc = getattr(a, "accelerator", "")
+                accel = getattr(raw_acc, "value", str(raw_acc))
+                sname = ep_to_name.get(ep, "?")
+                line = f"[{sname}] {ep} | Hardware: {accel}"
+                lines.append(line)
+                sess_tag = sname if sname != "?" else (ep or "remote")
+                sess_labels.append(f"{sess_tag} ({accel or 'unknown'})")
+                if accel.upper() == "G4":
+                    any_active_g4 = True
+                    if not active_g4:
+                        active_hw = f"Hardware: {accel}"
+                    if sname == "?":
+                        has_orphan_g4 = True
+                    elif sname == session_name:
+                        active_g4 = True
+                        active_hw = f"Hardware: {accel}"
+                elif not active_hw:
                     active_hw = f"Hardware: {accel}"
-        sess_raw = "\n".join(lines) if lines else "No active sessions"
-        result.update(
-            active_g4=active_g4,
-            any_active_g4=any_active_g4,
-            has_orphan_g4=has_orphan_g4,
-            active_hw=active_hw,
-            sessions_raw=sess_raw,
-            sessions=sess_labels,
-        )
-    else:
-        note = "会话查询失败" if result["auth_state"] == "ok" else "余额和会话查询失败"
-        result.update(auth_state="error", auth_note=note, sessions_raw=_redact(str(assign_err)))
+            sess_raw = "\n".join(lines) if lines else "No active sessions"
+            result.update(
+                active_g4=active_g4,
+                any_active_g4=any_active_g4,
+                has_orphan_g4=has_orphan_g4,
+                active_hw=active_hw,
+                sessions_raw=sess_raw,
+                sessions=sess_labels,
+            )
+        else:
+            note = "会话查询失败" if result["auth_state"] == "ok" else "余额和会话查询失败"
+            result.update(auth_state="error", auth_note=note, sessions_raw=_redact(str(assign_err)))
 
-    if not existing_email:
-        detected_email = _resolve_email_from_session(
-            auth_sess, existing_email, hooks=hooks, ext_mod=ext_mod, account=account
-        )
-        if detected_email:
-            result["email"] = detected_email
-    return result
+        if not existing_email:
+            detected_email = _resolve_email_from_session(
+                auth_sess, existing_email, hooks=hooks, ext_mod=ext_mod, account=account
+            )
+            if detected_email:
+                result["email"] = detected_email
+        return result
+    finally:
+        if callable(getattr(auth_sess, "close", None)):
+            with contextlib.suppress(Exception):
+                auth_sess.close()
 
 
 def probe_accounts(
@@ -579,6 +713,60 @@ def run_self_test() -> int:
                     # 3) Empty email with JWT id_token decodes locally and persists via update_account_meta.
                     self.assertEqual(backfilled[1]["email"], "jwtuser@gmail.com")
                     self.assertEqual(updated_meta, [("acc3", {"email": "jwtuser@gmail.com"})])
+
+                    # 4) RefreshError on invalid creds immediately returns unauthenticated and closes session.
+                    class RefreshError(Exception):
+                        pass
+
+                    closed_sessions: list[bool] = []
+                    expired_creds = types.SimpleNamespace(
+                        valid=False,
+                        refresh=mock.MagicMock(side_effect=RefreshError("invalid_grant: token revoked")),
+                    )
+                    expired_sess = types.SimpleNamespace(
+                        credentials=expired_creds,
+                        close=lambda: closed_sessions.append(True),
+                    )
+                    auth_mod.get_credentials = lambda *_a, **_k: expired_sess
+                    client_spy = mock.MagicMock()
+                    with mock.patch.object(client_mod, "Client", client_spy):
+                        unauth_acc = probe_accounts(["acc1"], "g4_unbound")["accounts"][0]
+                    self.assertEqual(unauth_acc["auth_state"], "unauthenticated")
+                    client_spy.assert_not_called()
+                    self.assertEqual(closed_sessions, [True])
+
+                    # 5) Multiple assignments prefer any G4 in active_hw even when non-G4 comes first.
+                    multi_sess = types.SimpleNamespace(
+                        credentials=types.SimpleNamespace(valid=True, token="", id_token=None),
+                        request=lambda method, url, **kw: kw,
+                        close=lambda: closed_sessions.append(True),
+                    )
+                    auth_mod.get_credentials = lambda *_a, **_k: multi_sess
+                    multi_client = mock.MagicMock()
+                    multi_client.get_consumption_user_info.return_value = types.SimpleNamespace(
+                        paid_compute_units_balance=99.0,
+                        consumption_rate_hourly=12.0,
+                        assignments_count=2,
+                    )
+                    multi_client.list_assignments.return_value = [
+                        types.SimpleNamespace(endpoint="ep-cpu", accelerator="CPU"),
+                        types.SimpleNamespace(endpoint="ep-orphan-g4", accelerator="G4"),
+                    ]
+                    with mock.patch.object(client_mod, "Client", return_value=multi_client):
+                        multi_acc = probe_accounts(["acc1"], "g4_unbound")["accounts"][0]
+                    self.assertTrue(multi_acc["any_active_g4"])
+                    self.assertTrue(multi_acc["has_orphan_g4"])
+                    self.assertFalse(multi_acc["active_g4"])
+                    self.assertEqual(multi_acc["active_hw"], "Hardware: G4")
+                    self.assertEqual(multi_sess.request("GET", "https://example.com")["timeout"], _DEFAULT_HTTP_TIMEOUT_SEC)
+
+                    # 6) Secret redaction covers Bearer, JWT, and URL query tokens.
+                    red = _redact(
+                        "Bearer short_tok https://x?token=tok1&key=k2&access_token=ya29.a0AfH6SMBx123 "
+                        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.c2ln"
+                    )
+                    for leak in ("short_tok", "tok1", "k2", "ya29.a0AfH6SMBx123", "eyJhbGciOiJub25lIn0"):
+                        self.assertNotIn(leak, red)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_KeepTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

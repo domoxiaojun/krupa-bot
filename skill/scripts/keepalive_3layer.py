@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ipaddress
 import json
 import os
 import queue
@@ -27,8 +28,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from unittest import mock
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_=-]{36,}")
 _BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s\"']+")
+_QUERY_TOKEN_RE = re.compile(
+    r"(?i)(\b(?:access_token|id_token|refresh_token|api_key|token|key)=)[^&\s\"'#]+"
+)
+_TOKEN_RE = re.compile(
+    r"(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*|ya29\.[A-Za-z0-9_.-]{12,}|[A-Za-z0-9_=-]{36,})"
+)
 
 _DEFAULT_TUN_ENDPOINT = "/tun/m"
 _DEFAULT_ACCEPT_JSON = ("Accept", "application/json")
@@ -36,11 +42,64 @@ _DEFAULT_AGENT_HEADER = ("X-Colab-Client-Agent", "colab-cli")
 
 
 def redact_secrets(text: str) -> str:
-    """Mask bearer tokens and long credential-like strings from log output."""
+    """Mask bearer tokens, JWTs, query tokens, and long credential-like strings from log output."""
     if not text:
         return ""
     masked = _BEARER_RE.sub(r"\1<redacted>", str(text))
+    masked = _QUERY_TOKEN_RE.sub(r"\1<redacted>", masked)
     return _TOKEN_RE.sub("<redacted>", masked)
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    """Return True when `exc` represents OAuth RefreshError or HTTP 401/403 authentication failure."""
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ in ("RefreshError", "DefaultCredentialsError"):
+            return True
+        resp = getattr(cur, "response", None)
+        code = (
+            getattr(resp, "status_code", None)
+            or getattr(cur, "status_code", None)
+            or getattr(cur, "code", None)
+        )
+        if code in (401, 403):
+            return True
+        low = f"{type(cur).__name__}: {cur}".lower()
+        if any(
+            tok in low
+            for tok in (
+                "refresherror",
+                "invalid_grant",
+                "expired or revoked",
+                "not authenticated",
+                "unauthenticated",
+                "401 client error",
+                "403 client error",
+                "http 401",
+                "http 403",
+                "status_code=401",
+                "status_code=403",
+            )
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _should_bypass_proxy(host: str) -> bool:
+    """Return True for localhost, loopback, RFC1918 private, or link-local IP literals."""
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return False
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        return False
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -63,7 +122,7 @@ def _probe_health(health_url: str, timeout: float) -> str:
     )
     parsed = urllib.parse.urlsplit(health_url)
     host = (parsed.hostname or "").lower()
-    use_noproxy = host in ("127.0.0.1", "localhost", "::1")
+    use_noproxy = _should_bypass_proxy(host)
     try:
         if use_noproxy:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -199,7 +258,12 @@ def _ping_kernel(
             headers=k_headers,
             timeout=timeout,
         )
-        k_info = k_resp.json() if k_resp.status_code == 200 else {}
+        try:
+            k_info = k_resp.json() if k_resp.status_code == 200 else {}
+        finally:
+            if callable(getattr(k_resp, "close", None)):
+                with contextlib.suppress(Exception):
+                    k_resp.close()
         if k_info.get("execution_state") == "busy":
             return "busy_skip", True
 
@@ -251,8 +315,8 @@ def run_keepalive_cycle(
     """Run one 3-layer keepalive cycle.
 
     Returns (exit_code, redacted_result_dict):
-      0 -> session verified active and at least one core heartbeat succeeded
-      1 -> transient/network/error or both TFE and Kernel failed
+      0 -> session verified active and TFE core heartbeat succeeded
+      1 -> transient/network/error or TFE heartbeat failed
       2 -> confirmed missing locally or in remote Colab assignments
       3 -> idle standby (no local session entry)
       4 -> account not registered or not authenticated
@@ -324,7 +388,7 @@ def run_keepalive_cycle(
                 }
             except Exception as exc:  # noqa: BLE001
                 msg = str(exc)
-                if "not authenticated" in msg.lower() or "eof" in msg.lower():
+                if _is_auth_error(exc) or "eof" in msg.lower():
                     return 4, {
                         "ok": False,
                         "status": "unauthenticated",
@@ -333,8 +397,25 @@ def run_keepalive_cycle(
                         "error": f"account not logged in; run /login ({redact_secrets(msg)})",
                     }
                 raise
+            if callable(getattr(auth_sess, "close", None)):
+                stack.callback(auth_sess.close)
             prod = colab_client.Prod()
-            assignments = colab_client.Client(prod, auth_sess).list_assignments()
+            try:
+                assignments = colab_client.Client(prod, auth_sess).list_assignments()
+            except Exception as exc:  # noqa: BLE001
+                if _is_auth_error(exc):
+                    return 4, {
+                        "ok": False,
+                        "status": "unauthenticated",
+                        "reason": "auth_expired_or_denied",
+                        "account": resolved_acct,
+                        "session": session_name,
+                        "error": (
+                            f"account authentication expired or rejected; run /login "
+                            f"({redact_secrets(f'{type(exc).__name__}: {exc}')})"
+                        ),
+                    }
+                raise
             by_ep = {a.endpoint: a for a in assignments}
 
             sess_obj, token_state = _refresh_session_token(
@@ -349,29 +430,42 @@ def run_keepalive_cycle(
                     "session": session_name,
                 }
 
+            http_sess = requests.Session() if callable(getattr(requests, "Session", None)) else requests
+            if http_sess is not requests and callable(getattr(http_sess, "close", None)):
+                stack.callback(http_sess.close)
+
             tfe_status, tfe_ok = _ping_tfe(
                 auth_sess, prod.domain, tun_ep, sess_obj.endpoint, common_headers, timeout
             )
             kernel_status, kernel_ok = _ping_kernel(
-                sess_obj, ColabRuntime, requests, timeout
+                sess_obj, ColabRuntime, http_sess, timeout
             )
             health_status = _probe_health(health_url or "", timeout)
 
-            any_ok = tfe_ok or kernel_ok
             payload: dict[str, Any] = {
-                "ok": any_ok,
+                "ok": tfe_ok,
                 "account": resolved_acct,
                 "session": session_name,
                 "token": token_state,
                 "tfe": tfe_status,
+                "tfe_ok": tfe_ok,
                 "kernel": kernel_status,
+                "kernel_ok": kernel_ok,
             }
             if health_url:
                 payload["health"] = health_status
-            if any_ok and not (tfe_ok and kernel_ok):
+            health_degraded = bool(health_url and health_status != "200")
+            if (tfe_ok and (not kernel_ok or health_degraded)) or (not tfe_ok and kernel_ok):
                 payload["partial"] = True
+            if not tfe_ok:
+                payload["status"] = "tfe_failed" if kernel_ok else "heartbeat_failed"
+                payload["error"] = (
+                    f"TFE keep-alive failed ({tfe_status}); kernel={kernel_status}"
+                    if kernel_ok
+                    else f"TFE ({tfe_status}) and kernel ({kernel_status}) heartbeats failed"
+                )
 
-            return (0 if any_ok else 1), payload
+            return (0 if tfe_ok else 1), payload
     except Exception as exc:  # noqa: BLE001
         return 1, {
             "ok": False,
@@ -435,6 +529,115 @@ def run_self_test() -> int:
             out = redact_secrets(secret)
             self.assertNotIn("secret_token_123", out)
             self.assertIn("<redacted>", out)
+            jwt = "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImFAZXhhbXBsZS5jb20ifQ.c2lnMTIz"
+            qurl = f"https://host/api?token=short_tok_99&access_token=ya29.a0AfH6SMBx123456&key=mykey123&jwt={jwt}"
+            red_q = redact_secrets(qurl)
+            for leak in ("short_tok_99", "ya29.a0AfH6SMBx123456", "mykey123", "eyJhbGciOiJub25lIn0", "c2lnMTIz"):
+                self.assertNotIn(leak, red_q)
+
+        def test_should_bypass_proxy_private_and_loopback(self) -> None:
+            for h in ("127.0.0.1", "localhost", "::1", "10.0.0.8", "172.16.5.4", "192.168.1.20"):
+                self.assertTrue(_should_bypass_proxy(h), h)
+            for pub in ("gpu.example.com", "8.8.8.8", "colab.research.google.com"):
+                self.assertFalse(_should_bypass_proxy(pub), pub)
+
+        def test_refresh_error_and_tfe_failure_and_health_partial(self) -> None:
+            class RefreshError(Exception):
+                pass
+
+            now = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+            state_mod = types.ModuleType("colab_cli.state")
+
+            class _HasStore:
+                def __init__(self, path=None):
+                    self.path = path
+
+                @contextlib.contextmanager
+                def _lock_shared(self):
+                    yield io.StringIO()
+
+                @contextlib.contextmanager
+                def _lock_exclusive(self):
+                    yield io.StringIO()
+
+                def _load_raw(self, _f):
+                    return {
+                        "g4_unbound": _FakeSession(
+                            "g4_unbound", "tok", "https://rt", "ep-1", now + timedelta(hours=1)
+                        )
+                    }
+
+                def _save_raw(self, _f, _s):
+                    pass
+
+            state_mod.StateStore = _HasStore  # type: ignore[attr-defined]
+            closed_flags: list[str] = []
+            auth_sess = mock.MagicMock()
+            auth_sess.close.side_effect = lambda: closed_flags.append("auth")
+            auth_mod = types.ModuleType("colab_cli.auth")
+            auth_mod.AuthProvider = types.SimpleNamespace(OAUTH2="oauth2", ADC="adc")  # type: ignore[attr-defined]
+            auth_mod.get_credentials = lambda *a, **k: auth_sess  # type: ignore[attr-defined]
+
+            client_mod = types.ModuleType("colab_cli.client")
+            client_mod.TUN_ENDPOINT = "/tun/m"  # type: ignore[attr-defined]
+            client_mod.ACCEPT_JSON_HEADER = {"key": "Accept", "value": "application/json"}  # type: ignore[attr-defined]
+            client_mod.COLAB_CLIENT_AGENT_HEADER = {"key": "X-Colab-Client-Agent", "value": "colab-cli"}  # type: ignore[attr-defined]
+            client_mod.Prod = lambda: types.SimpleNamespace(domain="https://colab.research.google.com")  # type: ignore[attr-defined]
+            client_mod.Client = lambda *a, **k: types.SimpleNamespace(
+                list_assignments=mock.MagicMock(side_effect=RefreshError("invalid_grant"))
+            )  # type: ignore[attr-defined]
+            rt_mod = types.ModuleType("colab_cli.runtime")
+            rt_mod.ColabRuntime = mock.MagicMock()  # type: ignore[attr-defined]
+            req_sess = mock.MagicMock()
+            req_sess.close.side_effect = lambda: closed_flags.append("http")
+            req_sess.get.return_value = types.SimpleNamespace(
+                status_code=200, json=lambda: {"execution_state": "busy"}, close=lambda: None
+            )
+            req_mod = types.ModuleType("requests")
+            req_mod.Session = lambda: req_sess  # type: ignore[attr-defined]
+            fake_mods = {
+                "requests": req_mod,
+                "colab_cli": types.ModuleType("colab_cli"),
+                "colab_cli.state": state_mod,
+                "colab_cli.auth": auth_mod,
+                "colab_cli.client": client_mod,
+                "colab_cli.runtime": rt_mod,
+            }
+            with mock.patch.dict(sys.modules, fake_mods):
+                rc_ref, p_ref = run_keepalive_cycle(account="acc1", session_name="g4_unbound")
+                self.assertEqual(rc_ref, 4)
+                self.assertEqual(p_ref["status"], "unauthenticated")
+                self.assertIn("auth", closed_flags)
+
+                # Dead TFE + live kernel must NOT return rc=0 or rc=2 (missing); returns rc=1 with partial=True & tfe_ok=False.
+                closed_flags.clear()
+                assign_obj = _FakeAssignment(
+                    "ep-1", _FakeProxyInfo("tok", "https://rt", now + timedelta(hours=1))
+                )
+                client_mod.Client = lambda *a, **k: types.SimpleNamespace(
+                    list_assignments=lambda: [assign_obj]
+                )  # type: ignore[attr-defined]
+                auth_sess.get.return_value = types.SimpleNamespace(status_code=502)
+                rc_tfe, p_tfe = run_keepalive_cycle(account="acc1", session_name="g4_unbound")
+                self.assertEqual(rc_tfe, 1)
+                self.assertFalse(p_tfe["ok"])
+                self.assertFalse(p_tfe["tfe_ok"])
+                self.assertTrue(p_tfe["kernel_ok"])
+                self.assertTrue(p_tfe["partial"])
+                self.assertEqual(sorted(closed_flags), ["auth", "http"])
+
+                # Healthy TFE + healthy kernel + non-200 health_url sets partial=True while keeping rc=0.
+                auth_sess.get.return_value = types.SimpleNamespace(status_code=200)
+                with mock.patch(f"{__name__}._probe_health", return_value="502"):
+                    rc_h, p_h = run_keepalive_cycle(
+                        account="acc1",
+                        session_name="g4_unbound",
+                        health_url="http://10.0.0.5:18060/health",
+                    )
+                self.assertEqual(rc_h, 0)
+                self.assertTrue(p_h["ok"])
+                self.assertEqual(p_h["health"], "502")
+                self.assertTrue(p_h["partial"])
 
         def test_token_kept_and_refreshed_naive_and_aware(self) -> None:
             now = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)

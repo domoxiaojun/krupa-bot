@@ -31,6 +31,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import types
 import sys
 import tempfile
 import threading
@@ -249,6 +250,23 @@ def _normalize_media_download_url(base_url: str, raw_url: str) -> str:
     return u
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip authorization headers when redirecting to a different scheme/host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and (old.scheme.lower(), old.netloc.lower()) != (new.scheme.lower(), new.netloc.lower()):
+            for hdr in list(new_req.headers):
+                if hdr.lower() in ("authorization", "proxy-authorization", "x-comfy-key"):
+                    del new_req.headers[hdr]
+            for hdr in list(new_req.unredirected_hdrs):
+                if hdr.lower() in ("authorization", "proxy-authorization", "x-comfy-key"):
+                    del new_req.unredirected_hdrs[hdr]
+        return new_req
+
+
 def _http_request(
     method: str,
     url: str,
@@ -257,12 +275,16 @@ def _http_request(
     body: Optional[bytes] = None,
     timeout: float = 300.0,
 ) -> tuple[int, bytes, str]:
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"unsupported URL scheme for media request: {url!r}")
     req = urllib.request.Request(url, data=body, method=method.upper())
     req.add_header("User-Agent", f"{SERVER_NAME}/{SERVER_VERSION}")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             ctype = resp.headers.get("Content-Type", "")
             return resp.status, resp.read(), ctype
     except urllib.error.HTTPError as exc:
@@ -635,16 +657,24 @@ class ComfyMediaClient:
             else:
                 dl_url = _normalize_media_download_url(self.base_url, str(item.get("url") or ""))
                 if dl_url:
-                    hdrs = {"Authorization": f"Bearer {self.api_key}"}
-                    if self.comfy_key and self.comfy_key != self.api_key:
+                    base_p = urllib.parse.urlsplit(self.base_url)
+                    dl_p = urllib.parse.urlsplit(dl_url)
+                    same_origin = (base_p.scheme.lower(), base_p.netloc.lower()) == (dl_p.scheme.lower(), dl_p.netloc.lower())
+                    hdrs = {"Authorization": f"Bearer {self.api_key}"} if same_origin else {}
+                    if same_origin and self.comfy_key and self.comfy_key != self.api_key:
                         hdrs["X-Comfy-Key"] = self.comfy_key
                     try:
                         _st, raw, _ct = _http_request("GET", dl_url, headers=hdrs, timeout=300.0)
-                    except _HTTPErrorResponse:
-                        if self.comfy_key and self.comfy_key != self.api_key:
-                            _st, raw, _ct = _http_request(
-                                "GET", dl_url, headers={"Authorization": f"Bearer {self.comfy_key}"}, timeout=300.0
-                            )
+                    except _HTTPErrorResponse as exc:
+                        if exc.status in (401, 403) and same_origin and self.comfy_key and self.comfy_key != self.api_key:
+                            try:
+                                _st, raw, _ct = _http_request(
+                                    "GET", dl_url, headers={"Authorization": f"Bearer {self.comfy_key}"}, timeout=300.0
+                                )
+                            except _HTTPErrorResponse:
+                                raw = None
+                        elif exc.status in (401, 403):
+                            raw = None
                         else:
                             raise
             if raw is None and poll_path:
@@ -1145,10 +1175,24 @@ class ComfyMediaClient:
                     if not (persistent and last_frame.is_file() and last_frame.stat().st_size > 0):
                         assert ffmpeg_bin
                         tmp_frame = td_path / f".last_{idx:02d}.tmp.png"
-                        subprocess.check_call(
-                            [ffmpeg_bin, "-y", "-v", "error", "-sseof", "-0.1", "-i", str(seg_path), "-update", "1", "-frames:v", "1", str(tmp_frame)]
-                        )
-                        os.replace(tmp_frame, last_frame)
+                        try:
+                            subprocess.run(
+                                [ffmpeg_bin, "-y", "-v", "error", "-sseof", "-1", "-i", str(seg_path),
+                                 "-map", "0:v:0", "-update", "1", str(tmp_frame)],
+                                check=False, capture_output=True,
+                            )
+                            if not tmp_frame.is_file() or tmp_frame.stat().st_size == 0:
+                                tmp_frame.unlink(missing_ok=True)
+                                subprocess.run(
+                                    [ffmpeg_bin, "-y", "-v", "error", "-i", str(seg_path),
+                                     "-map", "0:v:0", "-update", "1", str(tmp_frame)],
+                                    check=False, capture_output=True,
+                                )
+                            if not tmp_frame.is_file() or tmp_frame.stat().st_size == 0:
+                                raise RuntimeError(f"failed to extract final frame from segment {idx + 1}")
+                            os.replace(tmp_frame, last_frame)
+                        finally:
+                            tmp_frame.unlink(missing_ok=True)
                     cur_img = str(last_frame)
 
             dst = _resolve_output_path(output_path, prefix="extended", ext="mp4")
@@ -1161,13 +1205,23 @@ class ComfyMediaClient:
                 assert ffmpeg_bin
                 # Drop frame 0 of segments 2..N to prevent a 1-frame freeze at every boundary seam.
                 ffprobe_bin = shutil.which("ffprobe")
-                has_audio = False
-                if ffprobe_bin:
+
+                def _segment_has_audio(seg_path: Path) -> bool:
+                    if ffprobe_bin:
+                        probe = subprocess.run(
+                            [ffprobe_bin, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(seg_path)],
+                            capture_output=True, text=True,
+                        )
+                        return bool(probe.stdout.strip())
                     probe = subprocess.run(
-                        [ffprobe_bin, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(seg_files[0])],
+                        [ffmpeg_bin, "-hide_banner", "-i", str(seg_path)],
                         capture_output=True, text=True,
                     )
-                    has_audio = bool(probe.stdout.strip())
+                    return "Stream #" in probe.stderr and "Audio:" in probe.stderr
+
+                has_audio = all(_segment_has_audio(sf) for sf in seg_files)
+                eff_fps = float(fps or 16)
+                audio_trim = 1.0 / max(1.0, eff_fps)
                 inputs: list[str] = []
                 filters: list[str] = []
                 concat_refs: list[str] = []
@@ -1178,7 +1232,10 @@ class ComfyMediaClient:
                     else:
                         filters.append(f"[{idx}:v]select='gte(n,1)',setpts=PTS-STARTPTS[v{idx}]")
                     if has_audio:
-                        filters.append(f"[{idx}:a]asetpts=PTS-STARTPTS[a{idx}]")
+                        if idx == 0:
+                            filters.append(f"[{idx}:a]asetpts=PTS-STARTPTS[a{idx}]")
+                        else:
+                            filters.append(f"[{idx}:a]atrim=start={audio_trim:.6f},asetpts=PTS-STARTPTS[a{idx}]")
                         concat_refs.append(f"[v{idx}][a{idx}]")
                     else:
                         concat_refs.append(f"[v{idx}]")
@@ -1435,6 +1492,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "timeout_sec": {"type": "number", "description": "Optional client polling timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)."},
                 "detach": {"type": "boolean", "description": "Submit async job and return job_id immediately without waiting (use comfy_watch_video to download later)."},
                 "force": {"type": "boolean", "description": "Bypass duplicate-job protection (default false auto-attaches to an identical active job)."},
+                "cancel_on_exit": {"type": "boolean", "description": "Cancel the remote video job when this tool call is interrupted or times out (default false in MCP so host call timeouts do not destroy running 720p renders)."},
             },
             "required": ["prompt"],
         },
@@ -1550,7 +1608,7 @@ def dispatch_mcp_request(
     method = str(req.get("method") or "")
     params = req.get("params") if isinstance(req.get("params"), dict) else {}
 
-    if method.startswith("notifications/"):
+    if "id" not in req or method.startswith("notifications/"):
         return None
 
     def ok(result: Any) -> dict[str, Any]:
@@ -1660,6 +1718,7 @@ def dispatch_mcp_request(
                     timeout_sec=float(args["timeout_sec"]) if args.get("timeout_sec") is not None else None,
                     detach=bool(args.get("detach", False)),
                     force=bool(args.get("force", False)),
+                    cancel_on_exit=bool(args.get("cancel_on_exit", False)),
                 )
                 content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
             elif name == "comfy_list_videos":
@@ -1706,8 +1765,13 @@ def dispatch_mcp_request(
                 )
                 content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
                 if bool(args.get("return_images", True)):
+                    max_inline = int(os.environ.get("COMFY_MCP_MAX_IMAGE_BYTES", "2000000"))
                     for f in res.get("files") or []:
-                        if f.get("b64_json") and str(f.get("mime_type", "")).startswith("image/"):
+                        if (
+                            f.get("b64_json")
+                            and str(f.get("mime_type", "")).startswith("image/")
+                            and int(f.get("bytes") or 0) <= max_inline
+                        ):
                             content.append(
                                 {"type": "image", "data": f["b64_json"], "mimeType": f["mime_type"]}
                             )
@@ -1751,15 +1815,36 @@ def run_mcp_stdio(args: argparse.Namespace) -> int:
             continue
 
         framed = False
-        if stripped.lower().startswith(b"content-length:"):
+        body = b""
+        if b":" in stripped and not stripped.startswith((b"{", b"[")):
             framed = True
-            length = int(stripped.split(b":", 1)[1].strip())
+            headers = [stripped]
             while True:
                 hdr = stdin_buf.readline()
                 if not hdr or hdr in (b"\r\n", b"\n"):
                     break
-            body = stdin_buf.read(length)
-            if not body:
+                headers.append(hdr.strip())
+            length = None
+            for h in headers:
+                if h.lower().startswith(b"content-length:"):
+                    try:
+                        length = int(h.split(b":", 1)[1].strip())
+                    except ValueError:
+                        length = None
+                    break
+            if length is None or length < 0:
+                write_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid Content-Length"}}, framed)
+                continue
+            chunks: list[bytes] = []
+            remaining = length
+            while remaining > 0:
+                chunk = stdin_buf.read(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            body = b"".join(chunks)
+            if len(body) < length and not body:
                 return 0
         else:
             body = stripped
@@ -1774,7 +1859,19 @@ def run_mcp_stdio(args: argparse.Namespace) -> int:
             resp = dispatch_mcp_request(req, client_factory=make_client)
             if resp is not None:
                 write_msg(resp, framed)
-    return 0
+        elif isinstance(req, list):
+            responses: list[dict[str, Any]] = []
+            for item in req:
+                if not isinstance(item, dict):
+                    responses.append({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                    continue
+                resp_item = dispatch_mcp_request(item, client_factory=make_client)
+                if resp_item is not None:
+                    responses.append(resp_item)
+            if responses:
+                write_msg(responses, framed)  # type: ignore[arg-type]
+        else:
+            write_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}, framed)
 
 
 def run_self_test() -> int:
@@ -2103,6 +2200,59 @@ def run_self_test() -> int:
         finally:
             globals()["_http_json"] = orig_http_json
             test_client.cancel_video = orig_cancel  # type: ignore[method-assign]
+
+        # 4) Security & MCP protocol self-tests
+        try:
+            _http_request("GET", "file:///etc/passwd")
+            raise AssertionError("expected ValueError for file:// URL")
+        except ValueError:
+            pass
+
+        # Redirect handler strips Authorization when crossing origins, keeps it same-origin
+        h = _SafeRedirectHandler()
+        req_same = urllib.request.Request("https://gw.example/a", headers={"Authorization": "Bearer secret"})
+        nr_same = h.redirect_request(req_same, None, 302, "Found", {}, "https://gw.example/b")
+        assert nr_same is not None and nr_same.headers.get("Authorization") == "Bearer secret"
+        req_cross = urllib.request.Request("https://gw.example/a", headers={"Authorization": "Bearer secret", "X-Comfy-Key": "ck"})
+        nr_cross = h.redirect_request(req_cross, None, 302, "Found", {}, "https://evil.example/b")
+        assert nr_cross is not None
+        assert nr_cross.headers.get("Authorization") is None and nr_cross.headers.get("X-Comfy-Key") is None
+
+        # MCP notification without id must return None
+        assert dispatch_mcp_request({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {}}, client_factory=_FakeClient) is None
+        # MCP generate_video defaults cancel_on_exit=False
+        recorded_calls.clear()
+        gv_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 91, "method": "tools/call", "params": {"name": "comfy_generate_video", "arguments": {"prompt": "test clip"}}},
+            client_factory=_FakeClient,
+        )
+        assert gv_resp and not gv_resp["result"]["isError"], gv_resp
+        gv_call = [c for c in recorded_calls if c[0] == "generate_video"][-1][1]
+        assert gv_call.get("cancel_on_exit") is False, gv_call
+        # MCP stdio handles Content-Type before Content-Length
+        import io as _io
+        framed_payload = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}).encode("utf-8")
+        wire = (
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(framed_payload)}\r\n\r\n".encode("ascii")
+            + framed_payload
+        )
+        old_stdin, old_stdout = sys.stdin, sys.stdout
+        try:
+            sin = _io.BytesIO(wire)
+            sout = _io.BytesIO()
+            sin_buf = _io.BufferedReader(sin)
+            class _W:
+                buffer = sout
+            sys.stdin = types.SimpleNamespace(buffer=sin_buf)
+            sys.stdout = _W()
+            ns = argparse.Namespace(base_url="https://demo.example.com", api_key="k", comfy_key="", env_file="")
+            rc = run_mcp_stdio(ns)
+            assert rc == 0
+            out_bytes = sout.getvalue()
+            assert b"Content-Length:" in out_bytes and b'"id": 77' in out_bytes, out_bytes
+        finally:
+            sys.stdin, sys.stdout = old_stdin, old_stdout
 
     print("COMFY_MEDIA_SELF_TEST_OK")
     return 0

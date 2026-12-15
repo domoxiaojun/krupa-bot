@@ -4,7 +4,7 @@ WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/g4bot ./cmd/g4bot
+RUN CGO_ENABLED=0 go build -tags timetzdata -trimpath -ldflags="-s -w" -o /out/g4bot ./cmd/g4bot
 
 # Stage 2: Minimal Debian runtime with google-colab-cli + colab-ext + bundled skill
 FROM debian:bookworm-slim
@@ -53,6 +53,6 @@ RUN chmod +x /app/g4bot /app/skill/scripts/*.sh /app/skill/scripts/*.py && \
 EXPOSE 18092
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD sh -c 'port="${HTTP_LISTEN##*:}"; case "$port" in ""|*[!0-9]*) port=18092;; esac; curl -fsS "http://127.0.0.1:${port}/healthz" || exit 1'
+  CMD sh -c 'port="${HTTP_LISTEN##*:}"; case "$port" in ""|*[!0-9]*) port=18092;; esac; curl --noproxy '*' -fsS "http://127.0.0.1:${port}/healthz" || exit 1'
 
 ENTRYPOINT ["/app/g4bot"]

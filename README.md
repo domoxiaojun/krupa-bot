@@ -2,7 +2,7 @@
 
 基于 **Go（纯标准库、零第三方依赖、静态单二进制常驻 ~10 MB 内存）** 与 **Docker Compose** 部署的高性能、低占用 Colab G4 Basalt 运维与交互 Telegram Bot。
 
-完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= fc721dec2 (v0.7.3+)` + 1M 上下文 + `--vision 0`（GPU 0 视觉常驻）+ `llama.cpp` RAG (`Qwen3-Embedding-4B` / `Qwen3-Reranker-4B` 统一 `18060` 入口) + Named Cloudflare Tunnel，明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互特性。
+完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= e9273b75d (v0.7.3+ --kv-pool)` + 1M 上下文 + `--vision 0`（GPU 0 视觉常驻）+ `llama.cpp` RAG (`Qwen3-Embedding-4B` / `Qwen3-Reranker-4B` 统一 `18060` 入口) + Named Cloudflare Tunnel，明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互特性。
 
 ---
 
@@ -162,7 +162,7 @@ docker compose logs -f g4bot
   - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `wan2.2-fp8` / `ltx-2.5`，支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
   - `GET https://<域名>/v1/models`、`GET https://<域名>/v1/models/{id}`（全模式自动补全真实上下文/量化/显存/默认参数与 ComfyUI 权重就绪状态）、`GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`
 - **跨全 Agent 通用 Skill + MCP Server**（见 [comfy-media-skill/](./comfy-media-skill/)）：
-  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`（v2.1.0），既是 CLI 又是标准 **MCP stdio Server**（8 个工具，含 `comfy_cancel_video`。每个新任务先调用 `comfy_status({})`，按实时模型选择，不假定方案 A/B/C/D。支持 `/v1/models` 富元数据与单模型详查 `comfy_status`、`comfy_list_loras`、生图/改图/视频全参数透传与多段尾帧无损无缝长视频续写 `comfy_extend_video`）。
+  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`（v2.2.0），既是 CLI 又是标准 **MCP stdio Server**（10 个工具：`comfy_status`、`comfy_list_loras`、`comfy_generate_image`、`comfy_edit_image`、`comfy_generate_video`、`comfy_list_videos`、`comfy_watch_video`、`comfy_cancel_video`、`comfy_extend_video`、`comfy_run_workflow`；每个新任务先调用 `comfy_status({})`，按实时模型选择，不假定方案 A/B/C/D；支持 `GET/DELETE /v1/videos/generations[/{id}]`、`/v1/models` 富元数据与单模型详查、视频防重异步与断点续接、多段尾帧无损无缝长视频续写）。
   - 安装全局 Skill 到本机（Pi / Claude Code / Codex / OpenCode 自动发现）：
     ```bash
     mkdir -p ~/.agents/skills/comfy-media

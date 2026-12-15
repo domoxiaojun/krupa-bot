@@ -125,6 +125,7 @@ type Bot struct {
 
 	loginMu      sync.Mutex
 	pendingLogin map[int64]pendingLogin
+	loginAliases map[string]struct{}
 	hfLogins     *hfLoginStore
 
 	cancelUIMu  sync.Mutex
@@ -146,6 +147,7 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 		tg:             tg,
 		mgr:            mgr,
 		pendingLogin:   make(map[int64]pendingLogin),
+		loginAliases:   make(map[string]struct{}),
 		hfLogins:       newHFLoginStore(),
 		cancelUIFns:    make(map[int64]func()),
 		seenMap:        make(map[int64]struct{}),
@@ -155,6 +157,81 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 		updateSem:      make(chan struct{}, 32),
 		updateSettings: state.Update,
 	}
+}
+
+// callbackPeers returns configured keepalive peers plus recently used login aliases
+// so hashed >38-char account callbacks resolve before login-accounts.txt is updated.
+func (b *Bot) callbackPeers() []string {
+	if b == nil || b.cfg == nil {
+		return nil
+	}
+	base := b.cfg.EffectiveDeployment().KeepalivePeers
+	b.loginMu.Lock()
+	aliases := make([]string, 0, len(b.loginAliases))
+	for a := range b.loginAliases {
+		aliases = append(aliases, a)
+	}
+	b.loginMu.Unlock()
+	seen := make(map[string]struct{}, len(base)+len(aliases))
+	out := make([]string, 0, len(base)+len(aliases))
+	for _, a := range append(append([]string(nil), base...), aliases...) {
+		key := strings.ToLower(strings.TrimSpace(a))
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, a)
+	}
+	return out
+}
+
+// hasActiveLogin reports whether uid has an unexpired pending OAuth login, purging stale entries.
+func (b *Bot) hasActiveLogin(uid int64) bool {
+	if b == nil {
+		return false
+	}
+	now := time.Now()
+	b.loginMu.Lock()
+	for owner, pend := range b.pendingLogin {
+		if !pend.busy && !now.Before(pend.expiresAt) {
+			delete(b.pendingLogin, owner)
+		}
+	}
+	pend, ok := b.pendingLogin[uid]
+	active := ok && (pend.busy || now.Before(pend.expiresAt))
+	b.loginMu.Unlock()
+	return active || (b.hfLogins != nil && b.hfLogins.hasActive(uid))
+}
+
+// ensureValidComfyModelCombo applies rule #413 auto-correction when ComfyUI is enabled
+// while an MXFP8 weight is active: adult/unbound packs -> unbound-nvfp4-q8ple, official -> official-nvfp4.
+func (b *Bot) ensureValidComfyModelCombo() (string, error) {
+	if b == nil || b.mgr == nil || !b.mgr.ComfyUIEnabled() {
+		return "", nil
+	}
+	_, _, mRepo, mName, _ := b.mgr.ModelDeployment()
+	if !config.IsMXFP8Model(mName, mRepo) {
+		return "", nil
+	}
+	st := b.state.Snapshot()
+	packs := st.ComfyUIPacks
+	if packs == "" {
+		packs = b.cfg.EffectiveDeployment().ComfyUIPacks
+	}
+	targetID, targetLabel := "official-nvfp4", "官方 NVFP4 (34.4G)"
+	if config.ComfyUIPacksIsAdult(packs) || config.IsUnboundModel(st.ModelPreset, mName, mRepo) {
+		targetID, targetLabel = "unbound-nvfp4-q8ple", "无审查 NVFP4 (44.6G)"
+	}
+	if err := b.updateSettings(func(s *config.BotStateData) {
+		s.ModelPreset = targetID
+		s.ModelPresetSelected = true
+	}); err != nil {
+		return "", err
+	}
+	return "已自动切换至" + targetLabel + "以配合 ComfyUI(" + packs + ")", nil
 }
 
 func (b *Bot) sendSingletonPanel(ctx context.Context, chatID, threadID int64, body string, kb *tgapi.InlineKeyboardMarkup) (*tgapi.Message, error) {
@@ -627,8 +704,24 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "请用 /use 实例名 选择目标，再发送 /deploy。"})
 			return
 		}
-		b.launchStreamTaskWithEnv(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"})
+		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "❌ 自动修正模型/ComfyUI 组合失败: " + tgapi.Escape(err.Error())})
+			return
+		} else if switched != "" {
+			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "ℹ️ " + tgapi.Escape(switched) + "，开始部署。"})
+		}
+		var keepEnv map[string]string
+		if b.cfg.RootValue("COLAB_KEEP_G4_ON_BOOT_FAIL", "") == "" {
+			keepEnv = map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"}
+		}
+		b.launchStreamTaskWithEnv(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, keepEnv)
 	case "restart":
+		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "❌ 自动修正模型/ComfyUI 组合失败: " + tgapi.Escape(err.Error())})
+			return
+		} else if switched != "" {
+			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "ℹ️ " + tgapi.Escape(switched) + "，开始热重启。"})
+		}
 		b.launchStreamTask(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "热重启 Basalt", "ctl_g4.sh", []string{"restart-basalt", b.state.Snapshot().ActiveAccount, b.state.Snapshot().SessionName})
 
 	case "stop":
@@ -781,7 +874,7 @@ func (b *Bot) logsCard(ctx context.Context, target string, lines int, expanded b
 		if b.cfg.WorkDir != "" {
 			logText = strings.ReplaceAll(logText, b.cfg.WorkDir, "$WORKDIR")
 		}
-		body, kb := renderLogsView("task", lines, logText, true, nil, time.Now().In(loc))
+		body, kb := renderLogsView("task", lines, logText, expanded, nil, time.Now().In(loc))
 		if task.Running && kb != nil {
 			cancelText := "⏹ 取消当前任务 (" + task.Name + ")"
 			if task.Name == "部署模型" {
@@ -969,7 +1062,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	chatID := cq.Message.Chat.ID
 	msgID := cq.Message.MessageID
 	seq := b.nextCardSeq(chatID, msgID)
-	data, matched, ok := resolveAccountCallback(cq.Data, b.cfg.EffectiveDeployment().KeepalivePeers, "acc:login:", "fleet:acc:")
+	data, matched, ok := resolveAccountCallback(cq.Data, b.callbackPeers(), "acc:login:", "fleet:acc:")
 	if matched && !ok {
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "账号已变更，请刷新面板", false)
 		return
@@ -1369,10 +1462,14 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "授权已结束或正在处理", false)
 			return
 		}
+		accountsCb, homeCb := "tab:accounts", "tab:home"
+		if b.fleet != nil {
+			accountsCb, homeCb = "fleet:accounts", "fleet:list"
+		}
 		editCard("已取消登录", "⏹ 已取消本次账号登录。", &tgapi.InlineKeyboardMarkup{
 			InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-				{Text: "💳 返回账号管理", CallbackData: "tab:accounts", Style: "primary"},
-				{Text: "🏠 主控面板", CallbackData: "tab:home"},
+				{Text: "💳 返回账号管理", CallbackData: accountsCb, Style: "primary"},
+				{Text: "🏠 主控面板", CallbackData: homeCb},
 			}},
 		})
 
@@ -1479,8 +1576,19 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
 
 	case data == "act:deploy":
-		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "正在启动实例部署", false)
-		b.launchStreamTaskWithEnv(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"})
+		toast := "正在启动实例部署"
+		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "自动修正模型/ComfyUI 组合失败: "+err.Error(), true)
+			return
+		} else if switched != "" {
+			toast = switched + "，正在启动实例部署"
+		}
+		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
+		var keepEnv map[string]string
+		if b.cfg.RootValue("COLAB_KEEP_G4_ON_BOOT_FAIL", "") == "" {
+			keepEnv = map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"}
+		}
+		b.launchStreamTaskWithEnv(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, keepEnv)
 	case data == "act:attach_ssh":
 		if b.cfg.EffectiveDeployment().TunnelMode != "both" {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "该实例未配置双入口", true)
@@ -1490,20 +1598,26 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		st := b.state.Snapshot()
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "接入 SSH 副入口", "ctl_g4.sh", []string{"attach-ssh", st.ActiveAccount, st.SessionName})
 	case data == "act:restart_basalt":
-		if _, _, mRepo, mName, _ := b.mgr.ModelDeployment(); b.mgr.ComfyUIEnabled() && config.IsMXFP8Model(mName, mRepo) {
-			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "MXFP8 与 ComfyUI 不能同时开启，请先点「方案B/方案A」或切换至 NVFP4 权重", true)
+		toast := "开始热重启服务..."
+		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "自动修正模型/ComfyUI 组合失败: "+err.Error(), true)
 			return
+		} else if switched != "" {
+			toast = switched + "，开始热重启服务..."
 		}
-		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "开始热重启服务...", false)
+		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
 		st := b.state.Snapshot()
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "热重启服务", "ctl_g4.sh", []string{"restart-basalt", st.ActiveAccount, st.SessionName})
 
 	case data == "act:rebuild_basalt":
-		if _, _, mRepo, mName, _ := b.mgr.ModelDeployment(); b.mgr.ComfyUIEnabled() && config.IsMXFP8Model(mName, mRepo) {
-			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "MXFP8 与 ComfyUI 不能同时开启，请先点「方案B/方案A」或切换至 NVFP4 权重", true)
+		toast := "开始重编 Basalt main..."
+		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "自动修正模型/ComfyUI 组合失败: "+err.Error(), true)
 			return
+		} else if switched != "" {
+			toast = switched + "，开始重编 Basalt main..."
 		}
-		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "开始重编 Basalt main...", false)
+		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
 		st := b.state.Snapshot()
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "重编 Basalt main", "ctl_g4.sh", []string{"rebuild-basalt", st.ActiveAccount, st.SessionName})
 
@@ -1644,8 +1758,8 @@ func (b *Bot) launchStreamTaskWithEnv(
 		updater.MarkCancelling(context.Background(), fmt.Sprintf("⏳ <b>正在取消：%s...</b>\n<i>%s</i>", tgapi.Escape(title), note))
 	}
 	b.tg.RegisterDraftCancel(chatID, updater.DraftID(), func() {
-		markCancelling()
 		cancelTask()
+		markCancelling()
 	})
 	startedAt := time.Now()
 	_ = updater.Start(parentCtx, fmt.Sprintf("⏳ <b>正在启动：%s...</b>", tgapi.Escape(title)), cancelMarkup)
@@ -1697,7 +1811,7 @@ func (b *Bot) launchStreamTaskWithEnv(
 					)
 				}
 			} else {
-				txt = fmt.Sprintf("🔄 <b>%s</b> · %s\n%s", tgapi.Escape(title), formatElapsed(time.Since(startedAt)), stage)
+				txt = fmt.Sprintf("🔄 <b>%s</b> · %s\n%s", tgapi.Escape(title), formatElapsed(time.Since(startedAt)), tgapi.Escape(stage))
 			}
 			updater.Push(context.Background(), txt, cancelMarkup)
 		},
@@ -1836,6 +1950,9 @@ func (b *Bot) launchStreamTaskWithEnv(
 		taskStartedNano = tsNano
 		taskStartedMu.Unlock()
 		b.registerCancelUI(tsNano, markCancelling)
+		if cur := b.mgr.TaskState(); !cur.Running || cur.StartedAt.UnixNano() != tsNano {
+			b.unregisterCancelUI(tsNano)
+		}
 	}
 }
 
@@ -1880,6 +1997,12 @@ func (b *Bot) startLoginFlow(ctx context.Context, chatID, threadID, uid int64, a
 		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: uid, Text: "账号别名最多 64 个字符，以英文字母或数字开头，可含 . _ @ -，不能含连续两个点。"})
 		return
 	}
+	b.loginMu.Lock()
+	if b.loginAliases == nil {
+		b.loginAliases = make(map[string]struct{})
+	}
+	b.loginAliases[acc] = struct{}{}
+	b.loginMu.Unlock()
 	login, ok := b.reserveLogin(uid, acc)
 	if !ok {
 		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: uid, Text: "你或该账号已有授权进行中。请完成当前授权，或用 /cancel 取消自己的授权。"})

@@ -642,7 +642,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		}
 		data, matched, ok := resolveAccountCallback(
 			cq.Data,
-			f.root.cfg.EffectiveDeployment().KeepalivePeers,
+			f.root.callbackPeers(),
 			"fleet:acc:", "fleet:check:", "fleet:bind:", "fleet:note:", "fleet:clear_note:",
 		)
 		if matched && !ok {
@@ -654,6 +654,9 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			name, action, ok := strings.Cut(data[2:], ":")
 			target := f.get(name)
 			if ok && target != nil {
+				if f.selected(cq.From.ID) == nil {
+					f.selectInstance(cq.From.ID, name)
+				}
 				copy := *cq
 				copy.Data = action
 				if strings.HasPrefix(action, "acc:login:") {
@@ -792,6 +795,20 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 				target.handleCallback(ctx, cq)
 				return true
 			}
+			body, kb, stale = f.cardSWR(ctx, 0)
+			toast = "请先选择要管理的实例"
+			if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.card(bgCtx, 0, true)
+				}
+			}
+		case data == "tab:accounts":
+			body, kb, stale = f.accountsCardSWR(ctx, 0)
+			if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.accountsCard(bgCtx, 0, true)
+				}
+			}
 		case data == "act:cancel_login" || strings.HasPrefix(data, "cancel:login:") || strings.HasPrefix(data, "acc:login:") || strings.HasPrefix(data, "hf:"):
 			return false
 		default:
@@ -822,12 +839,23 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 	if cmd == "login" || cmd == "hf" {
 		return false
 	}
-	f.root.loginMu.Lock()
-	_, pending := f.root.pendingLogin[uid]
-	f.root.loginMu.Unlock()
-	if !pending {
-		pending = f.root.hfLogins.hasActive(uid)
+	if cmd == "cancel" && !f.root.hasActiveLogin(uid) {
+		if target := f.selected(uid); target == nil || target.mgr == nil || !target.mgr.TaskState().Running {
+			var running *Bot
+			count := 0
+			for _, name := range f.list() {
+				if inst := f.get(name); inst != nil && inst.mgr != nil && inst.mgr.TaskState().Running {
+					running = inst
+					count++
+				}
+			}
+			if count == 1 {
+				running.handleMessage(ctx, m)
+				return true
+			}
+		}
 	}
+	pending := f.root.hasActiveLogin(uid)
 	isMenuShortcut := text == menuHome || text == "🏠 主控面板" ||
 		text == menuGrab || text == "🗂 实例列表" || text == "🚀 双号抢卡" || text == "🚀 多账号抢卡" ||
 		text == menuAccounts || text == "💳 账号配额" ||

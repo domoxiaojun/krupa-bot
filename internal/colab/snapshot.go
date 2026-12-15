@@ -315,6 +315,10 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	snap.Env.HasHFToken = eff.HasHFToken
 	snap.Env.HFUsername = eff.HFUsername
 	snap.Env.HFTokenSource = eff.HFTokenSource
+	snap.Env.ModelSource = modelSource
+	snap.Env.ModelHFRepo = modelHFRepo
+	snap.Env.ModelAlias = modelAlias
+	snap.Env.BasaltKVPool = eff.BasaltKVPool
 	snap.Env.BotUptime = time.Since(m.startedAt)
 	_, manualStopErr := os.Stat(filepath.Join(m.cfg.WorkDir, "logs", "manual_stop"))
 	snap.Env.ManualStopLocked = manualStopErr == nil
@@ -380,7 +384,7 @@ func (m *Manager) CollectSnapshotCached(ctx context.Context, forceRefresh bool) 
 		m.snapMu.Unlock()
 		return m.withLocalOverlay(snap)
 	}
-	if fl := m.snapFlight; fl != nil {
+	if fl := m.snapFlight; fl != nil && (!forceRefresh || fl.forced) {
 		m.snapMu.Unlock()
 		select {
 		case <-fl.done:
@@ -396,7 +400,7 @@ func (m *Manager) CollectSnapshotCached(ctx context.Context, forceRefresh bool) 
 			return Snapshot{CollectedAt: time.Now()}
 		}
 	}
-	fl := &snapCall{done: make(chan struct{})}
+	fl := &snapCall{done: make(chan struct{}), forced: forceRefresh}
 	m.snapFlight = fl
 	m.snapMu.Unlock()
 
@@ -729,6 +733,10 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 			HFTokenSource:    eff.HFTokenSource,
 			ManualStopLocked: manualStopErr == nil,
 			WorkEnvExists:    nonEmptyFile(filepath.Join(m.cfg.WorkDir, ".env")),
+			ModelSource:      modelSource,
+			ModelHFRepo:      modelHFRepo,
+			ModelAlias:       modelAlias,
+			BasaltKVPool:     eff.BasaltKVPool,
 		},
 	}
 

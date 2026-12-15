@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import json
 import os
@@ -32,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 WORK = Path(os.environ.get("COLAB_REMOTE_WORK", "/content/work"))
 DEPLOY_DIR = Path(os.environ.get("COLAB_REMOTE_DIR", "/content/colab-g4-basalt"))
@@ -49,6 +50,12 @@ BOOT_NONCE = (
     os.environ.get("BOOT_NONCE", "").strip()
     or f"boot-{int(time.time())}-{os.getpid()}"
 )
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
 def _parse_bool_env(env_name: str, default_val: bool) -> bool:
     raw = os.environ.get(env_name, "").strip().lower()
     if not raw:
@@ -107,40 +114,12 @@ COMFYUI_EXTRA_ARGS = os.environ.get("COMFYUI_EXTRA_ARGS", "").strip()
 AUTO_PRUNE_INACTIVE_MODELS = _parse_bool_env("AUTO_PRUNE_INACTIVE_MODELS", True)
 
 MAX_CONTEXT = _parse_positive_int("BASALT_MAX_CONTEXT", 1048576)
-KV_DTYPE = os.environ.get("BASALT_KV_DTYPE", "int8").strip().lower() or "int8"
+_RAW_KV_DTYPE = os.environ.get("BASALT_KV_DTYPE", "").strip()
+if not _RAW_KV_DTYPE:
+    _RAW_KV_DTYPE = os.environ.get("BASALT_KV_CACHE", "int8").strip()
+KV_DTYPE = _RAW_KV_DTYPE.lower() or "int8"
 VISION_MODE = os.environ.get("BASALT_VISION", "").strip() or ("dynamic" if COMFYUI_ENABLED else "0")
 PORT = _parse_positive_int("BASALT_PORT", 18060, max_val=65535)
-
-LLAMA_RAG_ENABLED = _parse_bool_env("LLAMA_RAG_ENABLED", True)
-LLAMA_RAG_PROFILE_RAW = os.environ.get("LLAMA_RAG_PROFILE", "auto").strip().lower() or "auto"
-LLAMA_RAG_COMPACT = (LLAMA_RAG_PROFILE_RAW == "compact") or (
-    LLAMA_RAG_PROFILE_RAW == "auto" and COMFYUI_ENABLED
-)
-
-BASALT_INTERNAL_PORT = _parse_positive_int("BASALT_INTERNAL_PORT", 18069, max_val=65535)
-LLAMA_EMBED_PORT = _parse_positive_int("LLAMA_EMBED_PORT", 18061, max_val=65535)
-LLAMA_RERANK_PORT = _parse_positive_int("LLAMA_RERANK_PORT", 18062, max_val=65535)
-LLAMA_CPP_REPO = os.environ.get("LLAMA_CPP_REPO", "https://github.com/ggml-org/llama.cpp").strip()
-LLAMA_EMBED_HF_REPO = os.environ.get(
-    "LLAMA_EMBED_HF_REPO", "Qwen/Qwen3-Embedding-4B-GGUF"
-).strip()
-LLAMA_EMBED_MODEL = os.environ.get(
-    "LLAMA_EMBED_MODEL",
-    "Qwen3-Embedding-4B-Q6_K.gguf" if LLAMA_RAG_COMPACT else "Qwen3-Embedding-4B-Q8_0.gguf",
-).strip()
-LLAMA_EMBED_ALIAS = os.environ.get("LLAMA_EMBED_ALIAS", "qwen3-embed").strip() or "qwen3-embed"
-LLAMA_RERANK_HF_REPO = os.environ.get(
-    "LLAMA_RERANK_HF_REPO", "Voodisss/Qwen3-Reranker-4B-GGUF-llama_cpp"
-).strip()
-LLAMA_RERANK_MODEL = os.environ.get(
-    "LLAMA_RERANK_MODEL",
-    "Qwen3-Reranker-4B-Q6_K.gguf" if LLAMA_RAG_COMPACT else "Qwen3-Reranker-4B-Q8_0.gguf",
-).strip()
-LLAMA_RERANK_ALIAS = os.environ.get("LLAMA_RERANK_ALIAS", "qwen3-rerank").strip() or "qwen3-rerank"
-LLAMA_CTX_SIZE = _parse_positive_int("LLAMA_CTX_SIZE", 8192 if LLAMA_RAG_COMPACT else 32768)
-LLAMA_BATCH_SIZE = _parse_positive_int("LLAMA_BATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
-LLAMA_UBATCH_SIZE = _parse_positive_int("LLAMA_UBATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
-LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 2 if LLAMA_RAG_COMPACT else 4)
 
 # Plan A & Plan B (Adult Max-Quality) ComfyUI model packs:
 # (hf_repo, hf_path, relative_target_under_ComfyUI, approx_bytes)
@@ -466,6 +445,44 @@ def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
 COMFYUI_HEAVY_VIDEO = _is_heavy_video_pack(COMFYUI_PACKS)
 COMFYUI_WAN_720 = _is_wan_720_profile(COMFYUI_PACKS)
 
+LLAMA_RAG_ENABLED = _parse_bool_env("LLAMA_RAG_ENABLED", True)
+LLAMA_RAG_PROFILE_RAW = os.environ.get("LLAMA_RAG_PROFILE", "auto").strip().lower() or "auto"
+LLAMA_RAG_PROFILE = LLAMA_RAG_PROFILE_RAW
+if (COMFYUI_HEAVY_VIDEO or COMFYUI_WAN_720) and LLAMA_RAG_PROFILE == "full":
+    log(
+        "[boot_g4] WARNING: LLAMA_RAG_PROFILE=full (~10.5 GiB Q8_0) with heavy video ComfyUI "
+        "would overcommit GPU VRAM; coercing LLAMA_RAG_PROFILE to 'compact'"
+    )
+    LLAMA_RAG_PROFILE = "compact"
+LLAMA_RAG_COMPACT = (LLAMA_RAG_PROFILE == "compact") or (
+    LLAMA_RAG_PROFILE == "auto" and COMFYUI_ENABLED
+)
+
+BASALT_INTERNAL_PORT = _parse_positive_int("BASALT_INTERNAL_PORT", 18069, max_val=65535)
+LLAMA_EMBED_PORT = _parse_positive_int("LLAMA_EMBED_PORT", 18061, max_val=65535)
+LLAMA_RERANK_PORT = _parse_positive_int("LLAMA_RERANK_PORT", 18062, max_val=65535)
+LLAMA_CPP_REPO = os.environ.get("LLAMA_CPP_REPO", "https://github.com/ggml-org/llama.cpp").strip()
+LLAMA_EMBED_HF_REPO = os.environ.get(
+    "LLAMA_EMBED_HF_REPO", "Qwen/Qwen3-Embedding-4B-GGUF"
+).strip()
+LLAMA_EMBED_MODEL = os.environ.get(
+    "LLAMA_EMBED_MODEL",
+    "Qwen3-Embedding-4B-Q6_K.gguf" if LLAMA_RAG_COMPACT else "Qwen3-Embedding-4B-Q8_0.gguf",
+).strip()
+LLAMA_EMBED_ALIAS = os.environ.get("LLAMA_EMBED_ALIAS", "qwen3-embed").strip() or "qwen3-embed"
+LLAMA_RERANK_HF_REPO = os.environ.get(
+    "LLAMA_RERANK_HF_REPO", "Voodisss/Qwen3-Reranker-4B-GGUF-llama_cpp"
+).strip()
+LLAMA_RERANK_MODEL = os.environ.get(
+    "LLAMA_RERANK_MODEL",
+    "Qwen3-Reranker-4B-Q6_K.gguf" if LLAMA_RAG_COMPACT else "Qwen3-Reranker-4B-Q8_0.gguf",
+).strip()
+LLAMA_RERANK_ALIAS = os.environ.get("LLAMA_RERANK_ALIAS", "qwen3-rerank").strip() or "qwen3-rerank"
+LLAMA_CTX_SIZE = _parse_positive_int("LLAMA_CTX_SIZE", 8192 if LLAMA_RAG_COMPACT else 32768)
+LLAMA_BATCH_SIZE = _parse_positive_int("LLAMA_BATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
+LLAMA_UBATCH_SIZE = _parse_positive_int("LLAMA_UBATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
+LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 2 if LLAMA_RAG_COMPACT else 4)
+
 # Empirically calibrated on RTX PRO 6000 Blackwell (94.97 GiB VRAM):
 # - Plan A (Krea-2 + LTX-2.5): reserve 28672 MiB (28 GiB w/ RAG; 32768 w/o RAG) -> 10240/10240 GPU experts + 4M nvfp4 KV
 # - Plan B (Adult Max-Quality w/ full FP16 Wan 2.2 14B): Basalt yields extra VRAM floor -> 43008 MiB (42 GiB w/o RAG;
@@ -488,7 +505,7 @@ BASALT_CONVERSATION_CACHE_MIN_FREE_MIB = _parse_nonneg_int(
 )
 COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
     "COMFYUI_RESERVE_VRAM",
-    ("4" if LLAMA_RAG_ENABLED else "2")
+    ("4" if LLAMA_RAG_ENABLED else "3")
     if COMFYUI_WAN_720
     else (("6" if LLAMA_RAG_ENABLED else "4") if COMFYUI_HEAVY_VIDEO else ("6" if LLAMA_RAG_ENABLED else "8")),
 )
@@ -580,8 +597,26 @@ def parse_kv_pool_setting(
             max_context=max_context,
             max_running=max_running,
         )
-    if s.lower() in ("on", "off", "full"):
-        return s.lower()
+    low = s.lower()
+    if low == "full":
+        if comfy_enabled:
+            clamped = resolve_default_kv_pool(
+                comfy_enabled=comfy_enabled,
+                heavy_video=heavy_video,
+                wan_720=wan_720,
+                rag_enabled=rag_enabled,
+                kv_dtype=kv_dtype,
+                max_context=max_context,
+                max_running=max_running,
+            )
+            log(
+                f"[boot_g4] WARNING: BASALT_KV_POOL=full would starve ComfyUI co-residency VRAM; "
+                f"auto-clamping to {clamped}"
+            )
+            return clamped
+        return "full"
+    if low in ("on", "off"):
+        return low
     if not _RE_BASALT_KV_POOL.match(s):
         raise SystemExit(
             f"[boot_g4] FATAL: invalid BASALT_KV_POOL={raw!r} "
@@ -688,6 +723,7 @@ ALLOWED_HOSTS_RAW = (
 _APT_LOCK = threading.Lock()
 _HF_TOOL_LOCK = threading.Lock()
 _VENV_LOCK = threading.Lock()
+_ENV_INSTALL_LOCK = threading.RLock()
 _CHILD_PGIDS_LOCK = threading.Lock()
 _ACTIVE_CHILD_PGIDS: set[int] = set()
 _APT_BIN_MAP = {
@@ -723,12 +759,22 @@ def _kill_pgid(pgid: int, grace_sec: float = 3.0) -> None:
 
 
 def _cleanup_active_children(*, from_signal: bool = False) -> None:
-    if from_signal:
-        pgids = list(_ACTIVE_CHILD_PGIDS)
+    acquired = _CHILD_PGIDS_LOCK.acquire(blocking=not from_signal)
+    if acquired:
+        try:
+            pgids: tuple[int, ...] = tuple(_ACTIVE_CHILD_PGIDS)
+            if not from_signal:
+                _ACTIVE_CHILD_PGIDS.clear()
+        finally:
+            _CHILD_PGIDS_LOCK.release()
     else:
-        with _CHILD_PGIDS_LOCK:
-            pgids = list(_ACTIVE_CHILD_PGIDS)
-            _ACTIVE_CHILD_PGIDS.clear()
+        pgids = ()
+        for _ in range(4):
+            try:
+                pgids = tuple(_ACTIVE_CHILD_PGIDS)
+                break
+            except RuntimeError:
+                continue
     for pgid in pgids:
         _kill_pgid(pgid, grace_sec=1.5)
 
@@ -779,10 +825,6 @@ CF_RELEASE_URL = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download/"
     "cloudflared-linux-amd64"
 )
-
-
-def log(msg: str) -> None:
-    print(msg, flush=True)
 
 
 def validate_tunnel_mode(mode: str) -> str:
@@ -874,22 +916,17 @@ def resolve_endpoint_url(
 def parse_allowed_hosts(raw: str, tunnel_mode: str = "cf") -> list[str]:
     source = (raw or "").strip()
     if not source:
-        if tunnel_mode == "ssh":
-            return ["127.0.0.1", "localhost"]
-        return [PUBLIC_HOST, "127.0.0.1", "localhost"]
-
-    hosts = [h.strip() for h in source.split(",") if h.strip()]
-    if tunnel_mode == "both" and PUBLIC_HOST and PUBLIC_HOST not in hosts:
-        hosts.insert(0, PUBLIC_HOST)
-    if tunnel_mode in ("ssh", "both"):
-        for req in ("127.0.0.1", "localhost"):
-            if req not in hosts:
-                hosts.append(req)
-    return hosts or (
-        ["127.0.0.1", "localhost"]
-        if tunnel_mode == "ssh"
-        else [PUBLIC_HOST, "127.0.0.1", "localhost"]
-    )
+        hosts = [] if tunnel_mode == "ssh" else ([PUBLIC_HOST] if PUBLIC_HOST else [])
+    else:
+        hosts = [h.strip() for h in source.split(",") if h.strip()]
+        if not hosts and tunnel_mode != "ssh" and PUBLIC_HOST:
+            hosts = [PUBLIC_HOST]
+        elif tunnel_mode == "both" and PUBLIC_HOST and PUBLIC_HOST not in hosts:
+            hosts.insert(0, PUBLIC_HOST)
+    for req in ("127.0.0.1", "localhost"):
+        if req not in hosts:
+            hosts.append(req)
+    return hosts
 
 
 def hardware_fuse() -> str:
@@ -979,13 +1016,14 @@ def locate_drive_file(pattern: str, required: bool = True) -> Optional[Path]:
 
 
 def _prepend_path_dir(bin_dir: Path) -> None:
-    if not bin_dir.is_dir():
-        return
-    cur = os.environ.get("PATH", "")
-    parts = [p for p in cur.split(os.pathsep) if p]
-    target = str(bin_dir)
-    if target not in parts:
-        os.environ["PATH"] = target + (os.pathsep + cur if cur else "")
+    with _ENV_INSTALL_LOCK:
+        if not bin_dir.is_dir():
+            return
+        cur = os.environ.get("PATH", "")
+        parts = [p for p in cur.split(os.pathsep) if p]
+        target = str(bin_dir)
+        if target not in parts:
+            os.environ["PATH"] = target + (os.pathsep + cur if cur else "")
 
 
 def _apt_binary_name(pkg: str) -> str:
@@ -1071,46 +1109,47 @@ def _create_venv(
 
 def _try_install_ninja_wheel() -> bool:
     """Fast-path ninja installation via PyPI wheel (~1-2s) to bypass slow/hung apt mirrors."""
-    venv_bin = Path("/opt/envs/basalt/bin")
-    _prepend_path_dir(venv_bin)
-    if shutil.which("ninja"):
-        return True
-
-    log("[boot_g4] installing ninja wheel (fast path, skipping apt-get)...")
-    uv_bin = shutil.which("uv")
-    venv_dir = Path("/opt/envs/basalt")
-    venv_py = venv_dir / "bin" / "python"
-    try:
-        if uv_bin:
-            if not venv_py.is_file():
-                _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
-            if venv_py.is_file():
-                _run_timed_pg(
-                    [uv_bin, "pip", "install", "--python", str(venv_py), "ninja"],
-                    timeout_sec=90,
-                    check=True,
-                )
-            else:
-                _run_timed_pg(
-                    [uv_bin, "pip", "install", "--system", "--break-system-packages", "ninja"],
-                    timeout_sec=90,
-                    check=True,
-                )
-        else:
-            rc = _run_timed_pg(
-                [sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "ninja"],
-                timeout_sec=90,
-                check=False,
-            )
-            if rc != 0:
-                _run_timed_pg([sys.executable, "-m", "pip", "install", "-q", "ninja"], timeout_sec=90, check=True)
+    with _ENV_INSTALL_LOCK:
+        venv_bin = Path("/opt/envs/basalt/bin")
         _prepend_path_dir(venv_bin)
         if shutil.which("ninja"):
-            log(f"[boot_g4] ninja wheel ready: {shutil.which('ninja')}")
             return True
-    except Exception as exc:  # noqa: BLE001
-        log(f"[boot_g4] WARNING: ninja wheel install failed ({exc}); falling back to apt-get")
-    return False
+
+        log("[boot_g4] installing ninja wheel (fast path, skipping apt-get)...")
+        uv_bin = shutil.which("uv")
+        venv_dir = Path("/opt/envs/basalt")
+        venv_py = venv_dir / "bin" / "python"
+        try:
+            if uv_bin:
+                if not venv_py.is_file():
+                    _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
+                if venv_py.is_file():
+                    _run_timed_pg(
+                        [uv_bin, "pip", "install", "--python", str(venv_py), "ninja"],
+                        timeout_sec=90,
+                        check=True,
+                    )
+                else:
+                    _run_timed_pg(
+                        [uv_bin, "pip", "install", "--system", "--break-system-packages", "ninja"],
+                        timeout_sec=90,
+                        check=True,
+                    )
+            else:
+                rc = _run_timed_pg(
+                    [sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "ninja"],
+                    timeout_sec=90,
+                    check=False,
+                )
+                if rc != 0:
+                    _run_timed_pg([sys.executable, "-m", "pip", "install", "-q", "ninja"], timeout_sec=90, check=True)
+            _prepend_path_dir(venv_bin)
+            if shutil.which("ninja"):
+                log(f"[boot_g4] ninja wheel ready: {shutil.which('ninja')}")
+                return True
+        except Exception as exc:  # noqa: BLE001
+            log(f"[boot_g4] WARNING: ninja wheel install failed ({exc}); falling back to apt-get")
+        return False
 
 
 def _ensure_apt_packages(packages: list[str]) -> bool:
@@ -1639,18 +1678,19 @@ def ensure_basalt_python(pkg_root: Path) -> str:
 
     req = pkg_root / "requirements.txt"
     if req.is_file():
-        uv_bin = _find_uv_binary()
-        venv_dir = Path("/opt/envs/basalt")
-        venv_py = venv_dir / "bin" / "python"
-        if uv_bin:
-            if not venv_py.is_file():
-                _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
-            _run_timed_pg([uv_bin, "pip", "install", "--python", str(venv_py), "-r", str(req)], timeout_sec=300, check=True)
+        with _ENV_INSTALL_LOCK:
+            uv_bin = _find_uv_binary()
+            venv_dir = Path("/opt/envs/basalt")
+            venv_py = venv_dir / "bin" / "python"
+            if uv_bin:
+                if not venv_py.is_file():
+                    _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
+                _run_timed_pg([uv_bin, "pip", "install", "--python", str(venv_py), "-r", str(req)], timeout_sec=300, check=True)
+                return str(venv_py)
+            if not venv_py.is_file() or not _venv_has_pip(venv_py):
+                _create_venv(venv_dir, system_site_packages=False, with_pip=True, recreate=True)
+            _run_timed_pg([str(venv_py), "-m", "pip", "install", "-q", "-r", str(req)], timeout_sec=300, check=True)
             return str(venv_py)
-        if not venv_py.is_file():
-            _create_venv(venv_dir, system_site_packages=False, with_pip=True)
-        _run_timed_pg([str(venv_py), "-m", "pip", "install", "-q", "-r", str(req)], timeout_sec=300, check=True)
-        return str(venv_py)
     return sys.executable
 
 
@@ -1671,12 +1711,13 @@ def ensure_gateway_python(preferred_python: str) -> str:
             return cand
 
     target = seen[0] if seen else sys.executable
-    uv_bin = shutil.which("uv")
-    log(f"[boot_g4] installing aiohttp into gateway python: {target}")
-    if uv_bin:
-        subprocess.check_call([uv_bin, "pip", "install", "--python", target, "aiohttp"])
-    else:
-        subprocess.check_call([target, "-m", "pip", "install", "-q", "aiohttp"])
+    with _ENV_INSTALL_LOCK:
+        uv_bin = shutil.which("uv")
+        log(f"[boot_g4] installing aiohttp into gateway python: {target}")
+        if uv_bin:
+            subprocess.check_call([uv_bin, "pip", "install", "--python", target, "aiohttp"])
+        else:
+            subprocess.check_call([target, "-m", "pip", "install", "-q", "aiohttp"])
     return target
 
 
@@ -1720,26 +1761,81 @@ def _hf_expected_size(repo: str, filename: str, token: str = "") -> Optional[int
     return size
 
 
+def _min_valid_basalt_bytes(model_name: str = MODEL_NAME) -> int:
+    """Return minimum valid byte threshold for a complete .basalt weight file (1 GiB only for generic unknown files)."""
+    low = (model_name or "").strip().lower()
+    if "mxfp8" in low:
+        return 50 << 30
+    if "q8ple" in low or "q8_0" in low:
+        return 38 << 30
+    if low.endswith(".basalt"):
+        return 25 << 30
+    return 1 << 30
+
+
+def _has_incomplete_marker_for(target_root: Path, dst: Path) -> bool:
+    """Return True if an incomplete/temporary download marker accompanies `dst`."""
+    for sib in (
+        dst.parent / f".{dst.name}.tmp",
+        dst.parent / f"{dst.name}.tmp",
+        dst.parent / f"{dst.name}.part",
+        dst.parent / f"{dst.name}.incomplete",
+        dst.parent / f".{dst.name}.incomplete",
+    ):
+        if sib.exists():
+            return True
+    dl_cache = target_root / ".cache" / "huggingface" / "download"
+    if dl_cache.is_dir():
+        for p in dl_cache.rglob("*.incomplete"):
+            if dst.name in p.name or dst.stem in p.name:
+                return True
+    return _has_incomplete_hf_downloads(target_root)
+
+
 def _preflight_hf_assets(allow_skip_if_present: bool = False) -> None:
     """Fast HEAD check (<2s) for planned HF downloads so gated/missing files fail before long builds/pulls."""
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     force = os.environ.get("MODEL_FORCE_REDOWNLOAD", "0") == "1"
-    checks: list[tuple[str, str, Optional[Path], bool]] = []
+    checks: list[tuple[str, str, Optional[Path], Path, int, bool]] = []
 
     if MODEL_SOURCE == "hf":
-        checks.append((MODEL_HF_REPO, MODEL_NAME, WORK / MODEL_NAME, False))
+        checks.append((
+            MODEL_HF_REPO,
+            MODEL_NAME,
+            WORK / MODEL_NAME,
+            WORK,
+            _min_valid_basalt_bytes(MODEL_NAME),
+            False,
+        ))
     if LLAMA_RAG_ENABLED:
-        checks.append((LLAMA_EMBED_HF_REPO, LLAMA_EMBED_MODEL, WORK / LLAMA_EMBED_MODEL, True))
-        checks.append((LLAMA_RERANK_HF_REPO, LLAMA_RERANK_MODEL, WORK / LLAMA_RERANK_MODEL, True))
+        checks.append((LLAMA_EMBED_HF_REPO, LLAMA_EMBED_MODEL, WORK / LLAMA_EMBED_MODEL, WORK, 100 << 20, True))
+        checks.append((LLAMA_RERANK_HF_REPO, LLAMA_RERANK_MODEL, WORK / LLAMA_RERANK_MODEL, WORK, 100 << 20, True))
     if COMFYUI_ENABLED:
         models_root = COMFYUI_DIR / "models"
-        for repo, hf_path, target_path, _ in _iter_comfyui_pack_files(COMFYUI_DIR):
-            checks.append((repo, hf_path, target_path if target_path.is_file() else (models_root / hf_path), False))
+        for repo, hf_path, target_path, approx_bytes in _iter_comfyui_pack_files(COMFYUI_DIR):
+            min_valid = max(10 << 20, int(approx_bytes * 0.9))
+            cand_path = target_path if target_path.is_file() else (models_root / hf_path)
+            checks.append((repo, hf_path, cand_path, models_root, min_valid, False))
 
-    for repo, fname, local_path, case_fallback in checks:
-        if (not force) and local_path is not None and local_path.is_file() and local_path.stat().st_size > (10 << 20):
-            if allow_skip_if_present:
+    for repo, fname, local_path, target_root, min_valid_bytes, case_fallback in checks:
+        if not force:
+            if (
+                local_path is not None
+                and local_path.is_file()
+                and local_path.stat().st_size >= min_valid_bytes
+                and not _has_incomplete_marker_for(target_root, local_path)
+            ):
                 continue
+            if case_fallback and allow_skip_if_present and target_root.is_dir():
+                want_norm = _norm_gguf_name(fname)
+                if any(
+                    c.is_file()
+                    and _norm_gguf_name(c.name) == want_norm
+                    and c.stat().st_size >= min_valid_bytes
+                    and not _has_incomplete_marker_for(target_root, c)
+                    for c in target_root.glob("*.gguf")
+                ):
+                    continue
         _, status = _hf_probe_file(repo, fname, token=hf_token)
         if status == 404 and case_fallback:
             resolved = _resolve_hf_gguf_filename(repo, fname, token=hf_token)
@@ -1823,28 +1919,41 @@ def _ensure_hf_tooling() -> tuple[Optional[str], str]:
                 hf_sib = Path(py_cand).parent / "hf"
                 return (str(hf_sib) if hf_sib.is_file() else None), py_cand
 
-        venv_dir = Path("/opt/envs/basalt")
-        venv_py = venv_dir / "bin" / "python"
-        uv_bin = shutil.which("uv")
-        log("[boot_g4] installing huggingface_hub[hf_xet] into /opt/envs/basalt")
-        if uv_bin:
-            if not venv_py.is_file():
-                _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
-            _run_timed_pg(
-                [uv_bin, "pip", "install", "--python", str(venv_py), "huggingface_hub[hf_xet]"],
-                timeout_sec=180,
-                check=True,
-            )
-        else:
-            if not venv_py.is_file():
-                _create_venv(venv_dir, system_site_packages=False, with_pip=True)
-            _run_timed_pg(
-                [str(venv_py), "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]"],
-                timeout_sec=180,
-                check=True,
-            )
-        hf_sib = venv_dir / "bin" / "hf"
-        return (str(hf_sib) if hf_sib.is_file() else None), str(venv_py)
+        with _ENV_INSTALL_LOCK:
+            venv_dir = Path("/opt/envs/basalt")
+            venv_py = venv_dir / "bin" / "python"
+            if _python_has_hf_xet(str(venv_py)):
+                hf_sib = venv_dir / "bin" / "hf"
+                return (str(hf_sib) if hf_sib.is_file() else None), str(venv_py)
+            uv_bin = shutil.which("uv")
+            log("[boot_g4] installing huggingface_hub[hf_xet] into /opt/envs/basalt")
+            if uv_bin:
+                if not venv_py.is_file():
+                    _create_venv(venv_dir, system_site_packages=False, with_pip=False, preferred_python="3.12")
+                _run_timed_pg(
+                    [uv_bin, "pip", "install", "--python", str(venv_py), "huggingface_hub[hf_xet]"],
+                    timeout_sec=180,
+                    check=True,
+                )
+            else:
+                has_pip = venv_py.is_file() and (
+                    subprocess.call(
+                        [str(venv_py), "-m", "pip", "--version"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    == 0
+                )
+                if not has_pip:
+                    _create_venv(venv_dir, system_site_packages=False, with_pip=True, recreate=True)
+                _run_timed_pg(
+                    [str(venv_py), "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]"],
+                    timeout_sec=180,
+                    check=True,
+                )
+            hf_sib = venv_dir / "bin" / "hf"
+            return (str(hf_sib) if hf_sib.is_file() else None), str(venv_py)
 
 
 def _file_written_bytes(path: Path) -> int:
@@ -2007,7 +2116,11 @@ def _download_from_hf(
     dst = target_root / effective_name
 
     if allow_skip_if_present and not force:
-        if dst.is_file() and dst.stat().st_size > min_skip_bytes:
+        if (
+            dst.is_file()
+            and dst.stat().st_size >= min_skip_bytes
+            and not _has_incomplete_marker_for(target_root, dst)
+        ):
             log(
                 f"[boot_g4] reusing staged asset for fast restart: {dst} "
                 f"({dst.stat().st_size / (1024**3):.2f} GiB)"
@@ -2016,7 +2129,12 @@ def _download_from_hf(
         if case_insensitive_fallback:
             want_norm = _norm_gguf_name(filename)
             for cand in sorted(target_root.glob("*.gguf")):
-                if cand.is_file() and _norm_gguf_name(cand.name) == want_norm and cand.stat().st_size > min_skip_bytes:
+                if (
+                    cand.is_file()
+                    and _norm_gguf_name(cand.name) == want_norm
+                    and cand.stat().st_size >= min_skip_bytes
+                    and not _has_incomplete_marker_for(target_root, cand)
+                ):
                     log(
                         f"[boot_g4] reusing staged GGUF for fast restart: {cand} "
                         f"({cand.stat().st_size / (1024**3):.2f} GiB)"
@@ -2034,7 +2152,7 @@ def _download_from_hf(
 
     if dst.is_file() and not force:
         local_sz = dst.stat().st_size
-        if expected_size is not None and local_sz == expected_size:
+        if expected_size is not None and local_sz == expected_size and not _has_incomplete_marker_for(target_root, dst):
             log(
                 f"[boot_g4] HF asset already staged ({local_sz / (1024**3):.2f} GiB, "
                 f"size matches), skipping download: {dst.name}"
@@ -2042,9 +2160,8 @@ def _download_from_hf(
             return dst
         if (
             expected_size is None
-            and local_sz > min_skip_bytes
-            and not (dst.parent / f".{dst.name}.tmp").exists()
-            and not _has_incomplete_hf_downloads(target_root)
+            and local_sz >= min_skip_bytes
+            and not _has_incomplete_marker_for(target_root, dst)
         ):
             log(
                 f"[boot_g4] HF asset already staged ({local_sz / (1024**3):.2f} GiB), "
@@ -2236,7 +2353,7 @@ def download_model_hf() -> Path:
     return _download_from_hf(
         MODEL_HF_REPO,
         MODEL_NAME,
-        min_skip_bytes=1 << 30,
+        min_skip_bytes=_min_valid_basalt_bytes(MODEL_NAME),
         allow_skip_if_present=False,
         case_insensitive_fallback=False,
         clear_cache_after=COMFYUI_ENABLED,
@@ -2307,7 +2424,12 @@ def _estimate_missing_model_bytes(comfy_dir: Path) -> int:
     """Estimate bytes still missing on disk for Basalt + RAG + selected ComfyUI model packs."""
     need = 0
     basalt_dst = WORK / MODEL_NAME
-    if not (basalt_dst.is_file() and basalt_dst.stat().st_size > (1 << 30)):
+    min_basalt = _min_valid_basalt_bytes(MODEL_NAME)
+    if not (
+        basalt_dst.is_file()
+        and basalt_dst.stat().st_size >= min_basalt
+        and not _has_incomplete_marker_for(WORK, basalt_dst)
+    ):
         low = MODEL_NAME.lower()
         if "mxfp8" in low:
             need += 62_000_000_000
@@ -2384,8 +2506,8 @@ def _prune_inactive_models_for_space(comfy_dir: Path) -> int:
         shutil.rmtree(comfy_temp, ignore_errors=True)
     # Reclaim intermediate CMake/source build directories once packaged binaries already exist.
     for pkg_marker, build_dir in (
-        (WORK / "basalt_pkg" / "bin" / "basalt", WORK / "basalt_src" / "build"),
-        (WORK / "llama_pkg" / "bin" / "llama-server", WORK / "llama_src" / "build"),
+        (WORK / "basalt_pkg" / "bin" / "basalt", WORK / "basalt-src" / "build"),
+        (WORK / "llama_pkg" / "bin" / "llama-server", WORK / "llama.cpp-src" / "build"),
     ):
         if pkg_marker.is_file() and build_dir.is_dir():
             shutil.rmtree(build_dir, ignore_errors=True)
@@ -2400,6 +2522,8 @@ def _prune_inactive_comfy_packs_for_space(comfy_dir: Path) -> int:
         for pack_name in (resolve_comfyui_packs(COMFYUI_PACKS) if COMFYUI_ENABLED else ())
         for _repo, _hf_path, rel_target, _approx in COMFYUI_PACK_SPECS[pack_name]
     }
+    if COMFYUI_ENABLED:
+        keep_rel |= {rel_target for _, _, rel_target in _parse_extra_lora_specs()}
     freed = 0
     for pack_files in COMFYUI_PACK_SPECS.values():
         for _repo, _hf_path, rel_target, _approx in pack_files:
@@ -2626,9 +2750,26 @@ def stage_comfyui_models(comfy_dir: Path, *, allow_skip_if_present: bool = False
             clear_cache_after=True,
         )
         if dst.resolve() != target_path.resolve():
+            src_parent = dst.parent
             target_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(dst), str(target_path))
             dst = target_path
+            cur_dir = src_parent
+            models_root_res = models_root.resolve()
+            while cur_dir.is_dir():
+                try:
+                    cur_res = cur_dir.resolve()
+                except OSError:
+                    break
+                if cur_res == models_root_res or models_root_res not in cur_res.parents:
+                    break
+                if any(cur_dir.iterdir()):
+                    break
+                try:
+                    cur_dir.rmdir()
+                except OSError:
+                    break
+                cur_dir = cur_dir.parent
         staged.append(dst)
     # Remove empty intermediate HF subdirectories (e.g. models/split_files, models/Illustrious) after moves.
     for sub in ("split_files", "Illustrious"):
@@ -2685,7 +2826,14 @@ def stage_model_drive() -> Path:
 
 def stage_model(allow_skip_if_present: bool = False) -> Path:
     dst = WORK / MODEL_NAME
-    if allow_skip_if_present and dst.is_file() and dst.stat().st_size > (1 << 30):
+    force = os.environ.get("MODEL_FORCE_REDOWNLOAD", "0") == "1"
+    if (
+        allow_skip_if_present
+        and not force
+        and dst.is_file()
+        and dst.stat().st_size >= _min_valid_basalt_bytes(MODEL_NAME)
+        and not _has_incomplete_marker_for(WORK, dst)
+    ):
         log(f"[boot_g4] reusing already staged model for fast restart: {dst}")
         return dst
 
@@ -2873,6 +3021,14 @@ def _effective_basalt_defaults() -> dict[str, str]:
         def_ckpt_pool = "32768"
         def_conv_cache = "65536"
         def_conv_slots = "32"
+    raw_conv_cache = os.environ.get("BASALT_CONVERSATION_CACHE_MIB")
+    if raw_conv_cache is None or not raw_conv_cache.strip():
+        raw_conv_cache = os.environ.get("BASALT_CONV_CACHE_MIB")
+    conv_cache_mib = (
+        raw_conv_cache.strip()
+        if (raw_conv_cache is not None and raw_conv_cache.strip())
+        else def_conv_cache
+    )
     return {
         "max_running": os.environ.get("BASALT_MAX_RUNNING", def_max_running),
         "drafter": os.environ.get("BASALT_DRAFTER", "dflash2"),
@@ -2882,7 +3038,7 @@ def _effective_basalt_defaults() -> dict[str, str]:
         "checkpoint_pool_mib": os.environ.get("BASALT_CHECKPOINT_POOL_MIB", def_ckpt_pool),
         "prompt_cache_root": os.environ.get("BASALT_PROMPT_CACHE_ROOT", "2048"),
         "prompt_cache_every": os.environ.get("BASALT_PROMPT_CACHE_EVERY", "2048"),
-        "conversation_cache_mib": os.environ.get("BASALT_CONVERSATION_CACHE_MIB", def_conv_cache),
+        "conversation_cache_mib": conv_cache_mib,
         "conversation_cache_slots": os.environ.get("BASALT_CONVERSATION_CACHE_SLOTS", def_conv_slots),
         "conversation_cache_eviction": os.environ.get("BASALT_CONVERSATION_CACHE_EVICTION", "value"),
         "vram_reserve_mib": str(BASALT_VRAM_RESERVE_MIB) if BASALT_VRAM_RESERVE_MIB > 0 else "",
@@ -3119,7 +3275,7 @@ def _write_timestamped_runner(
             "[[ -n \"$line\" ]] && TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; "
             "else rc=$?; "
             "[[ -n \"$line\" ]] && TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; "
-            "(( rc > 128 )) && continue; break; fi; done"
+            "(( rc == 142 )) && continue; break; fi; done"
         )
         lines += [
             "if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then",
@@ -3329,9 +3485,14 @@ def write_gateway_runner(
         gw_hash = h.hexdigest()[:16]
     env_lines = (f"# gateway_sha256={gw_hash}",) if gw_hash else ()
     if comfy_enabled:
-        # Include the timeout in runner change detection and detached launches.
+        # Include timeouts and ComfyUI input dir in runner change detection and detached launches.
         timeout_raw = os.environ.get("COMFYUI_VIDEO_TIMEOUT_SEC", "3600")
         env_lines += (f"export COMFYUI_VIDEO_TIMEOUT_SEC={shlex.quote(timeout_raw)}",)
+        idle_raw = os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "").strip()
+        if idle_raw:
+            env_lines += (f"export COMFYUI_IDLE_UNLOAD_SEC={shlex.quote(idle_raw)}",)
+        comfy_input_dir = str((Path(os.environ["COMFYUI_DIR"]) if os.environ.get("COMFYUI_DIR", "").strip() else (WORK / "ComfyUI")) / "input")
+        env_lines += (f"export COMFYUI_INPUT_DIR={shlex.quote(comfy_input_dir)}",)
     return _write_timestamped_runner(
         work_dir / "run_rag_gateway.sh",
         work_dir,
@@ -3389,13 +3550,15 @@ def write_cf_tunnel_runner(
     token_path: Path,
 ) -> tuple[Path, bool]:
     cf_runner = work_dir / "run_cloudflared.sh"
+    cf_log = shlex.quote(str(log_dir / "cloudflared.log"))
     content = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         f"TUNNEL_TOKEN=\"$(tr -d '\\r\\n' < {shlex.quote(str(token_path))})\"\n"
         "export TUNNEL_TOKEN\n"
+        f"printf '[%s] [cf-tunnel] starting\\n' \"$(date -u '+%Y-%m-%dT%H:%M:%SZ')\" >> {cf_log}\n"
         f"exec {shlex.quote(str(cf_bin))} tunnel --no-autoupdate run "
-        f">> {shlex.quote(str(log_dir / 'cloudflared.log'))} 2>&1\n"
+        f">> {cf_log} 2>&1\n"
     )
     changed = _write_if_changed(cf_runner, content, mode=0o755)
     return cf_runner, changed
@@ -3566,8 +3729,66 @@ def _kill_tunnel_session(tunnel_mode: str) -> bool:
     return had
 
 
+def _collect_matching_pids(pats: tuple[str, ...]) -> set[int]:
+    my_pid = os.getpid()
+    found: set[int] = set()
+    for pat in pats:
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-f", pat],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        for tok in (proc.stdout or "").split():
+            if tok.isdigit():
+                pid = int(tok)
+                if pid > 0 and pid != my_pid:
+                    found.add(pid)
+    return found
+
+
+def _wait_gpu_pids_cleared(pids: set[int], timeout_sec: float = 12.0) -> None:
+    """Poll nvidia-smi compute apps until none of `pids` still hold GPU/VMM allocations (fail-open if absent)."""
+    if not pids or shutil.which("nvidia-smi") is None:
+        return
+    deadline = time.monotonic() + max(timeout_sec, 0.1)
+    while True:
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            return
+        if proc.returncode != 0:
+            return
+        gpu_pids = {
+            int(tok.strip())
+            for tok in (proc.stdout or "").splitlines()
+            if tok.strip().isdigit()
+        }
+        remaining = pids & gpu_pids
+        if not remaining:
+            return
+        if time.monotonic() >= deadline:
+            log(
+                f"[boot_g4] WARNING: GPU PIDs {sorted(remaining)} still visible in nvidia-smi "
+                f"after {timeout_sec:.1f}s CUDA VMM teardown wait"
+            )
+            return
+        time.sleep(0.3)
+
+
 def _kill_named_service(session: str, pats: tuple[str, ...], pid_name: str, wait_port: int = 0) -> bool:
-    had = False
+    killed_pids = _collect_matching_pids(pats)
+    had = bool(killed_pids)
     if shutil.which("tmux") and _tmux_has(session):
         log(f"[boot_g4] stopping tmux session {session}")
         subprocess.run(["tmux", "kill-session", "-t", session], check=False)
@@ -3579,25 +3800,39 @@ def _kill_named_service(session: str, pats: tuple[str, ...], pid_name: str, wait
     if pid_file.is_file():
         try:
             pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(pid, 15)
-            had = True
+            if pid > 0 and pid != os.getpid():
+                killed_pids.add(pid)
+                os.kill(pid, signal.SIGTERM)
+                had = True
         except Exception:  # noqa: BLE001
             pass
         pid_file.unlink(missing_ok=True)
     if had or (wait_port > 0 and _port_open(wait_port)):
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            alive = any(
-                subprocess.call(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
-                for pat in pats
-            )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            live_now = _collect_matching_pids(pats)
+            killed_pids |= live_now
             port_busy = wait_port > 0 and _port_open(wait_port)
-            if not alive and not port_busy:
+            if not live_now and not port_busy:
                 break
             time.sleep(0.3)
-        for pat in pats:
-            if subprocess.call(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+        survivors = _collect_matching_pids(pats)
+        killed_pids |= survivors
+        if survivors:
+            for pat in pats:
                 subprocess.run(["pkill", "-KILL", "-f", pat], check=False)
+            for spid in survivors:
+                with contextlib.suppress(OSError):
+                    os.kill(spid, signal.SIGKILL)
+            kill_deadline = time.monotonic() + 8.0
+            while time.monotonic() < kill_deadline:
+                live_after = _collect_matching_pids(pats)
+                killed_pids |= live_after
+                port_busy = wait_port > 0 and _port_open(wait_port)
+                if not live_after and not port_busy:
+                    break
+                time.sleep(0.25)
+        _wait_gpu_pids_cleared(killed_pids)
     return had
 
 
@@ -3616,6 +3851,12 @@ def _service_healthy(session: str, proc_pat: str, port: int, use_tmux: bool) -> 
 
 
 def _stop_old_basalt(wait_ports: tuple[int, ...]) -> None:
+    basalt_pats = (
+        r"serve\.server",
+        rf"{re.escape(str(WORK / 'basalt_pkg'))}/bin/basalt(-vision)?\b",
+        r"(^|/)basalt(-vision)?([[:space:]]|$)",
+    )
+    killed_pids = _collect_matching_pids(basalt_pats)
     if shutil.which("tmux") and _tmux_has("basalt-server"):
         log("[boot_g4] stopping existing tmux session basalt-server")
         subprocess.run(["tmux", "kill-session", "-t", "basalt-server"], check=False)
@@ -3623,28 +3864,40 @@ def _stop_old_basalt(wait_ports: tuple[int, ...]) -> None:
     if pid_file.is_file():
         try:
             pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(pid, 15)
+            if pid > 0 and pid != os.getpid():
+                killed_pids.add(pid)
+                os.kill(pid, signal.SIGTERM)
         except Exception:  # noqa: BLE001
             pass
         pid_file.unlink(missing_ok=True)
-    # Also terminate stray serve.server instances so port frees cleanly
-    subprocess.run(["pkill", "-TERM", "-f", "serve\\.server"], check=False)
-    deadline = time.time() + 45
-    while time.time() < deadline:
-        serve_up = (
-            subprocess.call(
-                ["pgrep", "-f", "serve\\.server"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            == 0
-        )
+    # Also terminate stray serve.server and C++ basalt/basalt-vision instances so VRAM & ports free cleanly.
+    killed_pids |= _collect_matching_pids(basalt_pats)
+    for pat in basalt_pats:
+        subprocess.run(["pkill", "-TERM", "-f", pat], check=False)
+    deadline = time.monotonic() + 45.0
+    while time.monotonic() < deadline:
+        live_now = _collect_matching_pids(basalt_pats)
+        killed_pids |= live_now
         ports_busy = any(_port_open(p) for p in wait_ports)
-        if not serve_up and not ports_busy:
-            return
-        time.sleep(1)
-    subprocess.run(["pkill", "-KILL", "-f", "serve\\.server"], check=False)
-    time.sleep(1)
+        if not live_now and not ports_busy:
+            break
+        time.sleep(0.5)
+    survivors = _collect_matching_pids(basalt_pats)
+    killed_pids |= survivors
+    if survivors or any(_port_open(p) for p in wait_ports):
+        for pat in basalt_pats:
+            subprocess.run(["pkill", "-KILL", "-f", pat], check=False)
+        for spid in survivors:
+            with contextlib.suppress(OSError):
+                os.kill(spid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 8.0
+        while time.monotonic() < kill_deadline:
+            live_after = _collect_matching_pids(basalt_pats)
+            killed_pids |= live_after
+            if not live_after and not any(_port_open(p) for p in wait_ports):
+                break
+            time.sleep(0.3)
+    _wait_gpu_pids_cleared(killed_pids)
 
 
 def wait_for_handover(
@@ -3790,6 +4043,7 @@ def _launch_decoupled_services(
     rag_services: Optional[dict[str, tuple[Path, bool]]] = None,
     comfy_runner: Optional[tuple[Path, bool]] = None,
     gateway_runner: Optional[tuple[Path, bool]] = None,
+    instance_meta_writer: Optional[Callable[[], Path]] = None,
 ) -> bool:
     use_tmux = shutil.which("tmux") is not None or _ensure_apt_packages(["tmux"])
 
@@ -3858,6 +4112,9 @@ def _launch_decoupled_services(
         start_runner("comfyui", c_runner, "comfyui.pid", use_tmux)
         _wait_local_comfyui_ok(use_tmux, timeout_sec=180)
 
+    if instance_meta_writer is not None:
+        instance_meta_writer()
+
     if gateway_runner is not None:
         gw_runner, gw_changed = gateway_runner
         _ensure_named_service(
@@ -3884,6 +4141,11 @@ def _launch_decoupled_services(
                 _kill_tunnel_session(kind)
         for kind, (runner, changed) in runners.items():
             ensure_tunnel_runner(kind, runner, changed, use_tmux)
+    else:
+        for kind, (runner, changed) in runners.items():
+            if not _tunnel_alive(kind):
+                log(f"[boot_g4] tunnel {kind} is not alive during hot restart; reviving before .boot_ready")
+                ensure_tunnel_runner(kind, runner, changed, use_tmux)
     return use_tmux
 
 
@@ -3956,21 +4218,26 @@ def wait_for_health(
 def wait_for_tunnel_ready(tunnel_mode: str, timeout_sec: int = 30) -> None:
     if tunnel_mode == "cf":
         cf_log = LOG_DIR / "cloudflared.log"
-        deadline = time.time() + 15
+        deadline = time.time() + timeout_sec
         stable_hits = 0
         while time.time() < deadline:
             if _tunnel_alive("cf"):
                 tail_err = ""
+                attempt_lines: list[str] = []
                 if cf_log.is_file():
-                    tail_lines = cf_log.read_text(errors="replace").splitlines()[-10:]
-                    tail_err = "\n".join(tail_lines).lower()
+                    recent = cf_log.read_text(errors="replace").splitlines()[-200:]
+                    joined = "\n".join(recent)
+                    if "[cf-tunnel] starting" in joined:
+                        joined = joined.rsplit("[cf-tunnel] starting", 1)[-1]
+                    attempt_lines = [ln for ln in joined.splitlines() if ln.strip()]
+                    tail_err = "\n".join(attempt_lines).lower()
                 if any(
                     bad in tail_err
                     for bad in ("invalid tunnel token", "failed to parse", "unauthorized")
                 ):
                     raise SystemExit(
                         "[boot_g4] FATAL: cloudflared rejected tunnel token:\n"
-                        + "\n".join(tail_lines)
+                        + "\n".join(attempt_lines[-20:])
                     )
                 stable_hits += 1
                 if stable_hits >= 2:
@@ -3992,7 +4259,7 @@ def wait_for_tunnel_ready(tunnel_mode: str, timeout_sec: int = 30) -> None:
         if _tunnel_alive("ssh"):
             tail_low = ""
             if ssh_log.is_file():
-                recent = ssh_log.read_text(errors="replace").splitlines()[-8:]
+                recent = ssh_log.read_text(errors="replace").splitlines()[-200:]
                 # A successful reconnect is quiet. Previous attempts share this log.
                 tail_low = "\n".join(recent).lower().rsplit("[ssh-tunnel] connecting ", 1)[-1]
             if any(
@@ -4038,7 +4305,9 @@ def write_boot_ready(
         "alias": MODEL_ALIAS,
         "model": MODEL_NAME,
         "model_source": MODEL_SOURCE,
+        "hf_repo": MODEL_HF_REPO if MODEL_SOURCE == "hf" else "",
         "kv_dtype": KV_DTYPE,
+        "kv_pool": BASALT_KV_POOL,
         "port": PORT,
         "basalt_port": basalt_listen_port(),
         "gateway_enabled": gateway_enabled(),
@@ -4220,7 +4489,9 @@ def run_dry_run() -> int:
             "alias": MODEL_ALIAS,
             "model": MODEL_NAME,
             "model_source": MODEL_SOURCE,
+            "hf_repo": MODEL_HF_REPO if MODEL_SOURCE == "hf" else "",
             "kv_dtype": KV_DTYPE,
+            "kv_pool": BASALT_KV_POOL,
             "port": PORT,
             "basalt_port": basalt_listen_port(),
             "gateway_enabled": gateway_enabled(),
@@ -4335,7 +4606,20 @@ def run_dry_run() -> int:
             max_context=1048576, max_running=1,
         ) == "524288"
         assert parse_kv_pool_setting("on", comfy_enabled=True) == "on"
-        assert parse_kv_pool_setting("full", comfy_enabled=True) == "full"
+        assert parse_kv_pool_setting("full", comfy_enabled=False) == "full"
+        assert (
+            parse_kv_pool_setting(
+                "full",
+                comfy_enabled=True,
+                heavy_video=True,
+                wan_720=False,
+                rag_enabled=False,
+                kv_dtype="nvfp4",
+                max_context=1048576,
+                max_running=2,
+            )
+            == "1048576"
+        )
         assert parse_kv_pool_setting("512k", comfy_enabled=True) == "512k"
         assert parse_kv_pool_setting("1M", comfy_enabled=True) == "1M"
         assert _basalt_help_supports_kv_pool_floor("  --kv-pool on|full|N  back every slot's KV")
@@ -4665,14 +4949,17 @@ def main() -> int:
         embed_staged_path = rag_model_pair[0] if rag_model_pair is not None else None
         rerank_staged_path = rag_model_pair[1] if rag_model_pair is not None else None
         comfy_effective_dir = comfy_install_pair[0] if comfy_install_pair is not None else COMFYUI_DIR
-        instance_meta_path = write_instance_meta(
-            WORK,
-            comfy_dir=comfy_effective_dir,
-            embed_model_path=embed_staged_path,
-            rerank_model_path=rerank_staged_path,
-            rag_enabled=LLAMA_RAG_ENABLED,
-            comfy_enabled=COMFYUI_ENABLED,
-        )
+        instance_meta_path = WORK / "instance_meta.json"
+
+        def _write_meta_now() -> Path:
+            return write_instance_meta(
+                WORK,
+                comfy_dir=comfy_effective_dir,
+                embed_model_path=embed_staged_path,
+                rerank_model_path=rerank_staged_path,
+                rag_enabled=LLAMA_RAG_ENABLED,
+                comfy_enabled=COMFYUI_ENABLED,
+            )
 
         gateway_runner_pair: Optional[tuple[Path, bool]] = None
         if gateway_enabled():
@@ -4708,6 +4995,7 @@ def main() -> int:
             rag_services=rag_services,
             comfy_runner=comfy_runner_pair,
             gateway_runner=gateway_runner_pair,
+            instance_meta_writer=_write_meta_now,
         )
         ready_timeout = int(os.environ.get("BASALT_READY_TIMEOUT", "300"))
         wait_for_health(
