@@ -553,7 +553,7 @@ elif (( SESS_OK == 1 )) && ! printf '%s\n' "$SESS_OUT" | grep -qi 'No active ses
   sleep 2
   SESS_OUT2="$(sessions_query 2 5 || true)"
   printf '%s\n' "$SESS_OUT2"
-  if grep -q '^\[?\] ' <<<"$SESS_OUT2"; then
+  if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]] && grep -q '^\[?\] ' <<<"$SESS_OUT2"; then
     release_orphan_assignments "$SESS_OUT2"
     SESS_OUT2="$(sessions_query 2 5 || true)"
     printf '%s\n' "$SESS_OUT2"
