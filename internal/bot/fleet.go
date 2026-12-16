@@ -115,11 +115,16 @@ func (f *Fleet) attach(name string, cfg *config.Config, st *config.BotState) *Bo
 	}
 	child.updateSettings = func(update func(*config.BotStateData)) error {
 		f.mu.RLock()
-		defer f.mu.RUnlock()
-		if f.bots[name] != child {
+		ok := f.bots[name] == child
+		f.mu.RUnlock()
+		if !ok {
 			return fmt.Errorf("实例已移除，请返回实例列表")
 		}
-		return st.Update(update)
+		if err := st.Update(update); err != nil {
+			return err
+		}
+		child.enforceAudioResidencyBudget()
+		return nil
 	}
 	f.bots[name] = child
 	return child

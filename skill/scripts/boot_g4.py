@@ -537,6 +537,107 @@ LLAMA_BATCH_SIZE = _parse_positive_int("LLAMA_BATCH_SIZE", 4096 if LLAMA_RAG_COM
 LLAMA_UBATCH_SIZE = _parse_positive_int("LLAMA_UBATCH_SIZE", 4096 if LLAMA_RAG_COMPACT else 8192)
 LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 2 if LLAMA_RAG_COMPACT else 4)
 
+# Resident Qwen3-ASR / Qwen3-TTS workers pin ~4.3 GiB each on the GPU before basalt-server starts.
+# When that becomes physically incompatible with Basalt working VRAM / RAG / ComfyUI reserve,
+# auto-fallback to on-demand (never brick the deploy); overrides can force resident intentionally.
+AUDIO_MODEL_RESIDENT_GIB = 4.3
+AUDIO_WORKING_VRAM_MIN_GIB = 16.0
+_AUDIO_RESIDENCY_DESIRED = AUDIO_RESIDENCY
+
+
+def _probe_total_vram_gib(default_gib: float = 95.6) -> float:
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            first = (proc.stdout or "").strip().splitlines()[0].split(",")[0].strip()
+            total_mib = float(first)
+            if total_mib > 1024:
+                return total_mib / 1024.0
+    except Exception:
+        pass
+    return default_gib
+
+
+def resolve_audio_residency(
+    residency: str,
+    models: list[str],
+    *,
+    comfy_enabled: bool,
+    heavy_video: bool,
+    wan_720: bool,
+    rag_enabled: bool,
+    rag_compact: bool,
+    is_mxfp8: bool,
+    allow_mxfp8: bool = False,
+    allow_comfy: bool = False,
+    total_vram_gib: float = 95.6,
+) -> tuple[str, str]:
+    """Return (effective residency, note). Downgrades resident->ondemand when the physical
+    VRAM budget cannot also keep Basalt working VRAM and ComfyUI's calibrated reserve."""
+    if residency != "resident":
+        return residency, ""
+    audio_gib = len(models) * AUDIO_MODEL_RESIDENT_GIB
+    basalt_gib = 57.6 if is_mxfp8 else 32.0
+    rag_gib = (7.5 if rag_compact else 10.5) if rag_enabled else 0.0
+    comfy_reserve_gib = 0.0
+    if comfy_enabled:
+        if wan_720:
+            comfy_reserve_gib = 43.0 if rag_enabled else 52.0
+        elif heavy_video:
+            comfy_reserve_gib = 36.0 if rag_enabled else 42.0
+        else:
+            comfy_reserve_gib = 28.0 if rag_enabled else 32.0
+    remaining = total_vram_gib - basalt_gib - rag_gib - comfy_reserve_gib - audio_gib
+    if remaining >= AUDIO_WORKING_VRAM_MIN_GIB:
+        return residency, ""
+    detail = (
+        f"estimated VRAM {total_vram_gib:.1f} GiB - model {basalt_gib:.1f} - RAG {rag_gib:.1f} "
+        f"- ComfyUI reserve {comfy_reserve_gib:.1f} - resident audio {audio_gib:.1f} "
+        f"({len(models)}×{AUDIO_MODEL_RESIDENT_GIB:.1f} GiB) = {remaining:.1f} GiB "
+        f"< required {AUDIO_WORKING_VRAM_MIN_GIB:.1f} GiB for KV/activations"
+    )
+    overridden = True
+    if is_mxfp8 and not allow_mxfp8:
+        overridden = False
+    if comfy_enabled and not allow_comfy:
+        overridden = False
+    if overridden and (is_mxfp8 or comfy_enabled):
+        return residency, f"forced resident by override env (risky / may OOM or crowd out ComfyUI): {detail}"
+    if comfy_enabled:
+        hint = "disable ComfyUI, use ondemand, or set AUDIO_ALLOW_COMFY_CO_RESIDENT=1"
+    elif is_mxfp8:
+        hint = "switch to NVFP4, use ondemand, or set AUDIO_ALLOW_MXFP8=1"
+    else:
+        hint = "use ondemand or reduce AUDIO_PACKS"
+    return "ondemand", f"{detail}; {hint}"
+
+
+if AUDIO_ENABLED and AUDIO_RESIDENCY == "resident":
+    _eff_residency, _residency_note = resolve_audio_residency(
+        AUDIO_RESIDENCY,
+        resolve_audio_packs(AUDIO_PACKS),
+        comfy_enabled=COMFYUI_ENABLED,
+        heavy_video=COMFYUI_HEAVY_VIDEO,
+        wan_720=COMFYUI_WAN_720,
+        rag_enabled=LLAMA_RAG_ENABLED,
+        rag_compact=LLAMA_RAG_COMPACT,
+        is_mxfp8=("mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()),
+        allow_mxfp8=AUDIO_ALLOW_MXFP8,
+        allow_comfy=AUDIO_ALLOW_COMFY_CO_RESIDENT,
+        total_vram_gib=_probe_total_vram_gib(),
+    )
+    if _eff_residency != AUDIO_RESIDENCY:
+        log(f"[boot_g4] WARNING: AUTO-FALLBACK AUDIO_RESIDENCY=resident -> ondemand: {_residency_note}")
+        AUDIO_RESIDENCY = _eff_residency
+    elif _residency_note:
+        log(f"[boot_g4] WARNING: {_residency_note}")
+
 # Empirically calibrated on RTX PRO 6000 Blackwell (94.97 GiB VRAM):
 # - Plan A (Krea-2 + LTX-2.5): reserve 28672 MiB (28 GiB w/ RAG; 32768 w/o RAG) -> 10240/10240 GPU experts + 4M nvfp4 KV
 # - Plan B (Adult Max-Quality w/ full FP16 Wan 2.2 14B): Basalt yields extra VRAM floor -> 43008 MiB (42 GiB w/o RAG;
@@ -758,20 +859,12 @@ def validate_audio_config() -> None:
     if not models:
         raise SystemExit(f"[boot_g4] FATAL: AUDIO_ENABLED=1 but AUDIO_PACKS={AUDIO_PACKS!r} resolved to no models")
     is_mxfp8 = "mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()
-    if AUDIO_RESIDENCY == "resident":
-        if is_mxfp8 and not AUDIO_ALLOW_MXFP8:
-            raise SystemExit(
-                "[boot_g4] FATAL: AUDIO_RESIDENCY=resident with MXFP8 weights (~61.9G) exceeds 95 GiB VRAM "
-                "when RAG/activations are co-resident. Use AUDIO_RESIDENCY=ondemand, switch to NVFP4, "
-                "or set AUDIO_ALLOW_MXFP8=1 to override."
-            )
-        if COMFYUI_ENABLED and not AUDIO_ALLOW_COMFY_CO_RESIDENT:
-            raise SystemExit(
-                "[boot_g4] FATAL: AUDIO_RESIDENCY=resident pins ~13-17 GiB VRAM before basalt-server "
-                "and steals ComfyUI's calibrated VRAM reserve. Use AUDIO_RESIDENCY=ondemand, disable ComfyUI, "
-                "or set AUDIO_ALLOW_COMFY_CO_RESIDENT=1 to override."
-            )
-    elif is_mxfp8 and LLAMA_RAG_ENABLED:
+    if _AUDIO_RESIDENCY_DESIRED != AUDIO_RESIDENCY:
+        log(
+            f"[boot_g4] NOTE: AUDIO_RESIDENCY desired={_AUDIO_RESIDENCY_DESIRED} effective={AUDIO_RESIDENCY} "
+            "(auto-fallback applied; TG Bot will show pending-change drift until desired matches)"
+        )
+    elif AUDIO_RESIDENCY == "ondemand" and is_mxfp8 and LLAMA_RAG_ENABLED:
         log(
             "[boot_g4] NOTE: MXFP8 + RAG + on-demand audio uses ~80 GiB at full 1M KV; "
             "monitor free VRAM if TTS/ASR runs alongside long-context chat."
@@ -3699,6 +3792,7 @@ def write_instance_meta(
             "enabled": bool(AUDIO_ENABLED),
             "packs": AUDIO_PACKS if AUDIO_ENABLED else "none",
             "residency": AUDIO_RESIDENCY if AUDIO_ENABLED else "ondemand",
+            "residency_desired": _AUDIO_RESIDENCY_DESIRED if AUDIO_ENABLED else "ondemand",
             "models": resolve_audio_packs(AUDIO_PACKS) if AUDIO_ENABLED else [],
             "port": AUDIO_PORT if AUDIO_ENABLED else 0,
             "idle_unload_sec": 0 if AUDIO_RESIDENCY == "resident" else AUDIO_IDLE_UNLOAD_SEC,

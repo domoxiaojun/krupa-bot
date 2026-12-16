@@ -141,7 +141,8 @@ type Bot struct {
 
 // New creates a Bot handler instance.
 func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *colab.Manager) *Bot {
-	return &Bot{
+	rawUpdate := state.Update
+	b := &Bot{
 		cfg:            cfg,
 		state:          state,
 		tg:             tg,
@@ -157,6 +158,33 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 		updateSem:      make(chan struct{}, 32),
 		updateSettings: state.Update,
 	}
+	b.updateSettings = func(update func(*config.BotStateData)) error {
+		if err := rawUpdate(update); err != nil {
+			return err
+		}
+		b.enforceAudioResidencyBudget()
+		return nil
+	}
+	return b
+}
+
+// enforceAudioResidencyBudget auto-downgrades an impossible resident-audio setting to
+// on-demand after any settings change, mirroring boot_g4.run_dry-run VRAM budgeting.
+func (b *Bot) enforceAudioResidencyBudget() string {
+	if b == nil || b.state == nil || b.mgr == nil {
+		return ""
+	}
+	snap := b.mgr.QuickSnapshot()
+	st := b.state.Snapshot()
+	if !activeAudioEnabled(snap, st) || activeAudioResidency(snap, st) != "resident" {
+		return ""
+	}
+	reason := audioResidentBudgetConflict(snap, st, activeAudioPacks(snap, st))
+	if reason == "" {
+		return ""
+	}
+	_ = b.state.Update(func(s *config.BotStateData) { s.AudioResidency = "ondemand" })
+	return reason
 }
 
 // callbackPeers returns configured keepalive peers plus recently used login aliases
@@ -1331,6 +1359,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case strings.HasPrefix(data, "audio:set:"):
 		val := strings.TrimPrefix(data, "audio:set:")
+		prevRes := activeAudioResidency(b.mgr.QuickSnapshot(), b.state.Snapshot())
 		var toast string
 		if val == "off" || val == "0" {
 			if err := b.updateSettings(func(st *config.BotStateData) {
@@ -1356,7 +1385,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			toast = "已开启语音组件 (" + audioPackShortLabel(packs) + ")，热重启后生效"
 		}
 		snap := b.mgr.QuickSnapshot()
-		body, kb := RenderModelsAudioCard(snap, b.state.Snapshot())
+		stAfter := b.state.Snapshot()
+		if prevRes == "resident" && activeAudioResidency(snap, stAfter) == "ondemand" {
+			toast += "（显存预算不足，语音驻留已自动切回「⚡ 按需加载」）"
+		}
+		body, kb := RenderModelsAudioCard(snap, stAfter)
 		editCard(toast, body, kb)
 
 	case strings.HasPrefix(data, "audio:residency:"):
@@ -1366,6 +1399,20 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的语音显存策略: "+val, true)
 			return
 		}
+		snapPre := b.mgr.QuickSnapshot()
+		stPre := b.state.Snapshot()
+		if res == "resident" {
+			if reason := audioResidentBudgetConflict(snapPre, stPre, activeAudioPacks(snapPre, stPre)); reason != "" {
+				if err := b.updateSettings(func(st *config.BotStateData) { st.AudioResidency = "ondemand" }); err != nil {
+					_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存语音显存策略失败: "+err.Error(), true)
+					return
+				}
+				snap2 := b.mgr.QuickSnapshot()
+				body, kb := RenderModelsAudioCard(snap2, b.state.Snapshot())
+				editCard("⚠️ 已保持「⚡ 按需加载」："+reason+"（关闭 ComfyUI 或改用 asr/tts_basic 后可切常驻）", body, kb)
+				return
+			}
+		}
 		if err := b.updateSettings(func(st *config.BotStateData) {
 			st.AudioResidency = res
 		}); err != nil {
@@ -1373,16 +1420,8 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			return
 		}
 		snap := b.mgr.QuickSnapshot()
-		stNow := b.state.Snapshot()
 		toast := "已切换语音显存策略为 " + audioResidencyShortLabel(res) + "，热重启后生效"
-		if res == "resident" {
-			if _, _, _, modelFile := resolvedModelDetail(snap, stNow); config.IsMXFP8Model(modelFile, snap.Env.ModelHFRepo) {
-				toast = "已切常驻 GPU，但当前为 MXFP8 权重：热重启会因显存不足拒绝，请改用 NVFP4 或按需模式"
-			} else if activeComfyUIEnabled(snap, stNow) {
-				toast = "已切常驻 GPU，但当前已开 ComfyUI：热重启会因显存预留冲突拒绝，请改按需模式或关闭媒体包"
-			}
-		}
-		body, kb := RenderModelsAudioCard(snap, stNow)
+		body, kb := RenderModelsAudioCard(snap, b.state.Snapshot())
 		editCard(toast, body, kb)
 
 	case strings.HasPrefix(data, "comfy:set:"):

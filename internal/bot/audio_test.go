@@ -95,9 +95,23 @@ func TestRenderModelsAudioCardAndDrift(t *testing.T) {
 		AudioResidency: "resident",
 		Env:            colab.EnvStatus{ModelHFRepo: "Qwen/Qwen4-35B-A3B-NVFP4"},
 	}
-	comfySt := config.BotStateData{ModelPreset: "official-nvfp4", ComfyUIEnabled: "1", ComfyUIPacks: "adult", AudioEnabled: "1", AudioPacks: "standard", AudioResidency: "resident"}
+	comfySt := config.BotStateData{ModelPreset: "official-nvfp4", ComfyUIEnabled: "1", ComfyUIPacks: "adult", RAGEnabled: "0", AudioEnabled: "1", AudioPacks: "standard", AudioResidency: "resident"}
 	if warn := audioResidencyConflictWarning(comfySnap, comfySt); !strings.Contains(warn, "ComfyUI") {
 		t.Fatalf("expected ComfyUI conflict warning, got %q", warn)
+	}
+	// Plan B heavy video + full audio (4 models) downgrades resident; single ASR fits.
+	if reason := audioResidentBudgetConflict(comfySnap, comfySt, "full"); reason == "" || !strings.Contains(reason, "42G") {
+		t.Fatalf("expected Plan B full-pack budget conflict mentioning 42G reserve, got %q", reason)
+	}
+	if reason := audioResidentBudgetConflict(comfySnap, comfySt, "asr"); reason != "" {
+		t.Fatalf("expected single ASR resident to fit Plan B reserve, got %q", reason)
+	}
+	// MXFP8 + RAG + standard (3 models) conflicts; full pack without RAG fits on NVFP4.
+	if reason := audioResidentBudgetConflict(mxfp8Snap, varSt, "standard"); reason == "" || !strings.Contains(reason, "MXFP8") {
+		t.Fatalf("expected MXFP8+RAG budget conflict, got %q", reason)
+	}
+	if reason := audioResidentBudgetConflict(comfySnap, comfySt, "full"); reason == "" {
+		t.Fatalf("expected full pack conflict with ComfyUI adult")
 	}
 	// Other subpages must mention audio component state
 	if others := modelOtherComponentsLine(snap, st, "llm"); !strings.Contains(others, "🎙 语音开") {

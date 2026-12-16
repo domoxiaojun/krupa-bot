@@ -675,6 +675,7 @@ class AudioWorkerManager:
         self._last_error: str = ""
         self._last_vram: Optional[dict[str, int]] = None
         self._warmup_errors: list[str] = []
+        self._ready_models: set[str] = set()
         self._resident_ready: bool = self.residency != "resident"
         self._supported_formats = sorted(_probe_ffmpeg_encoders())
         self._stop_event = threading.Event()
@@ -696,6 +697,8 @@ class AudioWorkerManager:
         for _mid, (proc, reader) in list(self._workers.items()):
             self._terminate_proc(proc, reader)
         self._workers.clear()
+        with self._meta_lock:
+            self._ready_models.clear()
 
     def _warmup_resident_models(self) -> None:
         models = self.available_models()
@@ -746,7 +749,10 @@ class AudioWorkerManager:
             idle_for = None
             if self.residency != "resident" and self._active_role and self._last_used_mono > 0 and self._state == "ready":
                 idle_for = round(max(0.0, time.monotonic() - self._last_used_mono), 1)
-            loaded = [mid for mid, (p, _r) in self._workers.items() if p.poll() is None]
+            loaded = [
+                mid for mid in self.enabled_models
+                if mid in self._ready_models and mid in self._workers and self._workers[mid][0].poll() is None
+            ]
             return {
                 "ok": True,
                 "residency": self.residency,
@@ -845,6 +851,8 @@ class AudioWorkerManager:
                 pass
 
     def _stop_one_worker_locked(self, model_id: str, reason: str) -> None:
+        with self._meta_lock:
+            self._ready_models.discard(model_id)
         entry = self._workers.pop(model_id, None)
         if entry is None:
             return
@@ -994,6 +1002,7 @@ class AudioWorkerManager:
             raise WorkerError(err, status_code=503)
 
         with self._meta_lock:
+            self._ready_models.add(model_id)
             self._active_role = role
             self._active_model_id = model_id
             self._last_used_mono = time.monotonic()
@@ -1792,6 +1801,9 @@ def _run_self_test() -> int:
         )
         try:
             time.sleep(0.05)
+            slow_snap = slow_mgr.status_snapshot()
+            assert slow_snap["loaded_models"] == [], slow_snap
+            assert slow_snap["resident_ready"] is False, slow_snap
             t_close = time.monotonic()
             slow_mgr.close()
             elapsed = time.monotonic() - t_close

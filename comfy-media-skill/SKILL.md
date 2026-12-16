@@ -181,7 +181,7 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
 
 ## 5. 语音合成（TTS）与语音识别（STT）— Qwen3-TTS / Qwen3-ASR
 
-当远端实例开启 `AUDIO_ENABLED=1` 时，同域网关自动暴露 OpenAI 兼容语音接口（支持 `AUDIO_RESIDENCY=ondemand` 按需加载空闲 120s 自动卸载，或 `AUDIO_RESIDENCY=resident` 常驻 GPU 0s 冷启；常驻与 MXFP8/ComfyUI 共卡会被 `boot_g4.py` 护栏拦截）：
+当远端实例开启 `AUDIO_ENABLED=1` 时，同域网关自动暴露 OpenAI 兼容语音接口（支持 `AUDIO_RESIDENCY=ondemand` 按需加载空闲 120s 自动卸载，或 `AUDIO_RESIDENCY=resident` 常驻 GPU 0s 冷启；常驻装不下时会自动降级为 ondemand 并告警）：
 
 - **OpenAI 兼容端点**：
   - `GET  /v1/audio/voices` — 列出 9 个内置 Qwen3-TTS 音色（`Vivian`/`Serena`/`Uncle_Fu`/`Dylan`/`Eric`/`Ryan`/`Aiden`/`Ono_Anna`/`Sohee` + OpenAI 别名）、支持格式与克隆/设计能力

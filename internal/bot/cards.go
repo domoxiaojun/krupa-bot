@@ -1743,18 +1743,169 @@ func audioResidencyShortLabel(r string) string {
 	return "按需加载 · 120s卸载"
 }
 
+// audioResidentBudgetConflict mirrors boot_g4.resolve_audio_residency: returns a Chinese
+// explanation when resident audio cannot fit alongside the current model/RAG/ComfyUI reserve.
+func audioResidentBudgetConflict(snap colab.Snapshot, st config.BotStateData, packs string) string {
+	models := audioPackModelCount(packs)
+	if models <= 0 {
+		return ""
+	}
+	audioGiB := float64(models) * 4.3
+	_, _, _, modelFile := resolvedModelDetail(snap, st)
+	isMXFP8 := config.IsMXFP8Model(modelFile, snap.Env.ModelHFRepo)
+	basaltGiB := 32.0
+	if isMXFP8 {
+		basaltGiB = 57.6
+	}
+	ragOn := activeRAGEnabled(snap, st)
+	comfyOn := activeComfyUIEnabled(snap, st)
+	ragGiB := 0.0
+	reserveGiB := 0.0
+	if ragOn {
+		if comfyOn {
+			ragGiB = 7.5
+		} else {
+			ragGiB = 10.5
+		}
+	}
+	if comfyOn {
+		packList := comfyPackTokens(activeComfyUIPacks(snap, st))
+		heavy := containsAny(packList, "wan22_hq", "wan22_fp8")
+		wan720 := heavy && containsAll(packList, "wan22_hq") && containsAny(packList, "noobai", "anima", "zimage", "chroma") && !containsAny(packList, "illustrious", "krea2", "ltx25")
+		switch {
+		case wan720:
+			if ragOn {
+				reserveGiB = 43.0
+			} else {
+				reserveGiB = 52.0
+			}
+		case heavy:
+			if ragOn {
+				reserveGiB = 36.0
+			} else {
+				reserveGiB = 42.0
+			}
+		default:
+			if ragOn {
+				reserveGiB = 28.0
+			} else {
+				reserveGiB = 32.0
+			}
+		}
+	}
+	remaining := 95.6 - basaltGiB - ragGiB - reserveGiB - audioGiB
+	if remaining >= 16.0 {
+		return ""
+	}
+	tag := ""
+	if isMXFP8 {
+		tag += " MXFP8"
+	}
+	if comfyOn {
+		tag += fmt.Sprintf(" ComfyUI预留%.0fG", reserveGiB)
+	}
+	return fmt.Sprintf("%s显存预算不足：模型%.1fG + RAG%.1fG + 常驻语音%.1fG(%d模型) 仅剩%.1fG < 16G 工作区%s",
+		tag, basaltGiB, ragGiB, audioGiB, models, remaining, "")
+}
+
+var comfyPackMeta = map[string][]string{
+	"all":       {"krea2", "ltx25"},
+	"adult":     {"chroma", "illustrious", "wan22_hq"},
+	"adult_fp8": {"chroma", "illustrious", "wan22_fp8"},
+	"adult_img": {"chroma", "illustrious"},
+	"anime":     {"noobai", "wan22_hq"},
+	"photo":     {"chroma", "wan22_hq"},
+}
+
+func comfyPackTokens(packs string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(strings.ToLower(p))
+		if p == "" || seen[p] {
+			return
+		}
+		if subs, ok := comfyPackMeta[p]; ok {
+			for _, s := range subs {
+				if !seen[s] {
+					seen[s] = true
+					out = append(out, s)
+				}
+			}
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	for _, p := range strings.Split(strings.ToLower(packs), ",") {
+		add(p)
+	}
+	return out
+}
+
+func containsAny(list []string, values ...string) bool {
+	for _, v := range list {
+		for _, x := range values {
+			if v == x {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsAll(list []string, values ...string) bool {
+	for _, x := range values {
+		found := false
+		for _, v := range list {
+			if v == x {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func audioPackModelCount(packs string) int {
+	groups := map[string][]string{
+		"standard":   {"qwen3-asr", "qwen3-tts", "qwen3-tts-clone"},
+		"full":       {"qwen3-asr", "qwen3-tts", "qwen3-tts-clone", "qwen3-tts-design"},
+		"asr":        {"qwen3-asr"},
+		"tts":        {"qwen3-tts", "qwen3-tts-clone"},
+		"tts_basic":  {"qwen3-tts"},
+		"tts_design": {"qwen3-tts-design"},
+	}
+	knownModels := map[string]bool{"qwen3-asr": true, "qwen3-tts": true, "qwen3-tts-clone": true, "qwen3-tts-design": true}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(strings.TrimSpace(strings.ToLower(packs)), ",") {
+		p := strings.TrimSpace(part)
+		if p == "" || p == "none" {
+			continue
+		}
+		if g, ok := groups[p]; ok {
+			for _, m := range g {
+				seen[m] = true
+			}
+		} else if knownModels[p] {
+			seen[p] = true
+		}
+	}
+	return len(seen)
+}
+
 func audioResidencyConflictWarning(snap colab.Snapshot, st config.BotStateData) string {
 	if !activeAudioEnabled(snap, st) || activeAudioResidency(snap, st) != "resident" {
 		return ""
 	}
-	_, _, _, modelFile := resolvedModelDetail(snap, st)
-	if config.IsMXFP8Model(modelFile, snap.Env.ModelHFRepo) {
-		return "⚠️ 当前为 MXFP8 权重 (61.9G)：常驻 GPU 叠加 RAG 超出 95G 显存，热重启将拒绝；请改用 NVFP4 或「⚡ 按需加载」"
+	reason := audioResidentBudgetConflict(snap, st, activeAudioPacks(snap, st))
+	if reason == "" {
+		return ""
 	}
-	if activeComfyUIEnabled(snap, st) {
-		return "⚠️ 当前已开 ComfyUI：常驻 GPU 会抢占其校准显存预留，热重启将拒绝；请改用「⚡ 按需加载」或关闭媒体包"
-	}
-	return ""
+	return "⚠️ " + reason + "；热重启会自动降级为按需加载（或先在远端 env 设 AUDIO_ALLOW_* 强制常驻）"
 }
 
 type comboSpec struct {
