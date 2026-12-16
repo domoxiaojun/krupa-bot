@@ -4960,7 +4960,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     if chunk:
                         await stream_resp.write(chunk)
                 await stream_resp.write_eof()
-                if route in ("embed", "rerank") or upstream.status >= 400:
+                if route in ("embed", "rerank", "audio") or upstream.status >= 400:
                     log_access(method, path, route, upstream.status, t0)
                 return stream_resp
         except asyncio.CancelledError:
@@ -5826,14 +5826,41 @@ def run_self_test() -> int:
         audio_health={"state": "idle", "active_model": None, "available_models": ["qwen3-asr", "qwen3-tts", "qwen3-tts-clone"]},
     )
     assert h_st == 200 and h_pl["audio"]["enabled"] is True and h_pl["audio"]["ok"] is True
+    h_st2, h_pl2 = merge_health_payload(
+        200, {"status": "ok"}, False, "qwen3-embed", False, "qwen3-rerank",
+        audio_enabled=True, audio_ok=True, audio_packs="full",
+        audio_health={
+            "state": "ready",
+            "residency": "resident",
+            "active_model": "qwen3-tts-clone",
+            "loaded_models": ["qwen3-asr", "qwen3-tts", "qwen3-tts-clone"],
+            "available_models": ["qwen3-asr", "qwen3-tts", "qwen3-tts-clone"],
+        },
+    )
+    assert h_st2 == 200 and h_pl2["audio"]["residency"] == "resident"
+    assert "qwen3-asr" in h_pl2["audio"]["loaded_models"]
     m_audio = merge_models_payload(
         {"object": "list", "data": [{"id": "qwen4", "object": "model"}]},
         False, "qwen3-embed", False, "qwen3-rerank",
         audio_ok=True,
-        audio_health={"state": "idle", "active_model": None, "available_models": ["qwen3-asr", "qwen3-tts"]},
+        audio_health={
+            "state": "ready",
+            "residency": "resident",
+            "active_model": "qwen3-tts-clone",
+            "loaded_models": ["qwen3-asr", "qwen3-tts", "qwen3-tts-clone"],
+            "available_models": ["qwen3-asr", "qwen3-tts", "qwen3-tts-clone"],
+        },
     )
     audio_ids = [x["id"] for x in m_audio["data"]]
     assert "qwen3-asr" in audio_ids and "qwen3-tts" in audio_ids and "qwen3-tts-design" not in audio_ids
+    row_asr = find_model_entry(m_audio, "qwen3-asr")
+    assert row_asr is not None
+    assert row_asr["hf_repo"] == "Qwen/Qwen3-ASR-1.7B"
+    assert row_asr["runtime"]["residency"] == "gpu_resident"
+    assert row_asr["runtime"]["loaded"] is True
+    assert "/v1/audio/transcriptions" in row_asr["endpoints"]
+    row_tts = find_model_entry(m_audio, "qwen3-tts")
+    assert row_tts is not None and row_tts["capabilities"].get("custom_voice") is True
     print("RAG_GATEWAY_SELF_TEST_OK")
     return 0
 

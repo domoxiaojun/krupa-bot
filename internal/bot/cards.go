@@ -1743,6 +1743,20 @@ func audioResidencyShortLabel(r string) string {
 	return "按需加载 · 120s卸载"
 }
 
+func audioResidencyConflictWarning(snap colab.Snapshot, st config.BotStateData) string {
+	if !activeAudioEnabled(snap, st) || activeAudioResidency(snap, st) != "resident" {
+		return ""
+	}
+	_, _, _, modelFile := resolvedModelDetail(snap, st)
+	if config.IsMXFP8Model(modelFile, snap.Env.ModelHFRepo) {
+		return "⚠️ 当前为 MXFP8 权重 (61.9G)：常驻 GPU 叠加 RAG 超出 95G 显存，热重启将拒绝；请改用 NVFP4 或「⚡ 按需加载」"
+	}
+	if activeComfyUIEnabled(snap, st) {
+		return "⚠️ 当前已开 ComfyUI：常驻 GPU 会抢占其校准显存预留，热重启将拒绝；请改用「⚡ 按需加载」或关闭媒体包"
+	}
+	return ""
+}
+
 type comboSpec struct {
 	ID             string
 	Label          string
@@ -2201,6 +2215,9 @@ func modelOtherComponentsLine(snap colab.Snapshot, st config.BotStateData, skip 
 	ragOn := activeRAGEnabled(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 	comfyPacks := activeComfyUIPacks(snap, st)
+	audioOn := activeAudioEnabled(snap, st)
+	audioPacks := activeAudioPacks(snap, st)
+	audioRes := activeAudioResidency(snap, st)
 
 	var parts []string
 	if skip != "llm" {
@@ -2211,6 +2228,13 @@ func modelOtherComponentsLine(snap colab.Snapshot, st config.BotStateData, skip 
 			parts = append(parts, "🎨 "+comfyPackShortLabel(comfyPacks))
 		} else {
 			parts = append(parts, "🎨 媒体关")
+		}
+	}
+	if skip != "audio" {
+		if audioOn {
+			parts = append(parts, fmt.Sprintf("🎙 语音开(%s·%s)", audioPackShortLabel(audioPacks), audioResidencyShortLabel(audioRes)))
+		} else {
+			parts = append(parts, "🎙 语音关")
 		}
 	}
 	if skip != "rag" {
@@ -2573,6 +2597,9 @@ func RenderModelsAudioCard(snap colab.Snapshot, st config.BotStateData) (string,
 		"显存策略: <code>" + tgapi.Escape(resLine) + "</code>",
 		fmt.Sprintf("其他组件: <code>%s</code>", tgapi.Escape(modelOtherComponentsLine(snap, st, "audio"))),
 		"OpenAI 接口: <code>/v1/audio/speech</code> · <code>/v1/audio/transcriptions</code> · <code>/v1/audio/voices</code>",
+	}
+	if warn := audioResidencyConflictWarning(snap, st); warn != "" {
+		infoLines = append(infoLines, warn)
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
 

@@ -118,6 +118,8 @@ AUDIO_ENABLED = _parse_bool_env("AUDIO_ENABLED", False)
 AUDIO_PORT = _parse_positive_int("AUDIO_PORT", 18063, max_val=65535)
 AUDIO_PACKS = os.environ.get("AUDIO_PACKS", "standard").strip().lower() or "standard"
 AUDIO_RESIDENCY = os.environ.get("AUDIO_RESIDENCY", "ondemand").strip().lower() or "ondemand"
+AUDIO_ALLOW_MXFP8 = _parse_bool_env("AUDIO_ALLOW_MXFP8", False)
+AUDIO_ALLOW_COMFY_CO_RESIDENT = _parse_bool_env("AUDIO_ALLOW_COMFY_CO_RESIDENT", False)
 AUDIO_IDLE_UNLOAD_SEC = _parse_nonneg_int("AUDIO_IDLE_UNLOAD_SEC", 120)
 AUDIO_MIN_FREE_VRAM_MIB = _parse_nonneg_int("AUDIO_MIN_FREE_VRAM_MIB", 4608)
 AUDIO_MODELS_DIR = Path(os.environ.get("AUDIO_MODELS_DIR", str(WORK / "audio_models")))
@@ -755,6 +757,25 @@ def validate_audio_config() -> None:
     models = resolve_audio_packs(AUDIO_PACKS)
     if not models:
         raise SystemExit(f"[boot_g4] FATAL: AUDIO_ENABLED=1 but AUDIO_PACKS={AUDIO_PACKS!r} resolved to no models")
+    is_mxfp8 = "mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()
+    if AUDIO_RESIDENCY == "resident":
+        if is_mxfp8 and not AUDIO_ALLOW_MXFP8:
+            raise SystemExit(
+                "[boot_g4] FATAL: AUDIO_RESIDENCY=resident with MXFP8 weights (~61.9G) exceeds 95 GiB VRAM "
+                "when RAG/activations are co-resident. Use AUDIO_RESIDENCY=ondemand, switch to NVFP4, "
+                "or set AUDIO_ALLOW_MXFP8=1 to override."
+            )
+        if COMFYUI_ENABLED and not AUDIO_ALLOW_COMFY_CO_RESIDENT:
+            raise SystemExit(
+                "[boot_g4] FATAL: AUDIO_RESIDENCY=resident pins ~13-17 GiB VRAM before basalt-server "
+                "and steals ComfyUI's calibrated VRAM reserve. Use AUDIO_RESIDENCY=ondemand, disable ComfyUI, "
+                "or set AUDIO_ALLOW_COMFY_CO_RESIDENT=1 to override."
+            )
+    elif is_mxfp8 and LLAMA_RAG_ENABLED:
+        log(
+            "[boot_g4] NOTE: MXFP8 + RAG + on-demand audio uses ~80 GiB at full 1M KV; "
+            "monitor free VRAM if TTS/ASR runs alongside long-context chat."
+        )
 
 
 def validate_comfyui_config() -> None:
@@ -806,6 +827,7 @@ _APT_BIN_MAP = {
     "ninja-build": "ninja",
     "openssh-client": "ssh",
 }
+_APT_LIB_PACKAGES = {"libsox-fmt-all"}
 HF_DOWNLOAD_STALL_SEC = _parse_positive_int("HF_DOWNLOAD_STALL_SEC", 300)
 HF_DOWNLOAD_RETRIES = _parse_positive_int("HF_DOWNLOAD_RETRIES", 3)
 HF_DOWNLOAD_PROGRESS_SEC = _parse_positive_int("HF_DOWNLOAD_PROGRESS_SEC", 20)
@@ -1106,6 +1128,23 @@ def _apt_binary_name(pkg: str) -> str:
     return _APT_BIN_MAP.get(pkg, pkg)
 
 
+def _apt_pkg_installed(pkg: str) -> bool:
+    """Check binary packages via PATH and library-only packages via dpkg status."""
+    if pkg in _APT_LIB_PACKAGES:
+        try:
+            proc = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Status}", pkg],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return proc.returncode == 0 and "install ok installed" in (proc.stdout or "")
+        except Exception:
+            return False
+    return shutil.which(_apt_binary_name(pkg)) is not None
+
+
 def _venv_has_pip(venv_py: Path) -> bool:
     if not venv_py.is_file():
         return False
@@ -1231,11 +1270,11 @@ def _try_install_ninja_wheel() -> bool:
 def _ensure_apt_packages(packages: list[str]) -> bool:
     with _APT_LOCK:
         _prepend_path_dir(Path("/opt/envs/basalt/bin"))
-        missing = [p for p in packages if shutil.which(_apt_binary_name(p)) is None]
+        missing = [p for p in packages if not _apt_pkg_installed(p)]
         if not missing:
             return True
         if "ninja-build" in missing and _try_install_ninja_wheel():
-            missing = [p for p in packages if shutil.which(_apt_binary_name(p)) is None]
+            missing = [p for p in packages if not _apt_pkg_installed(p)]
             if not missing:
                 return True
         log(f"[boot_g4] installing apt packages: {' '.join(missing)}")
@@ -1268,10 +1307,10 @@ def _ensure_apt_packages(packages: list[str]) -> bool:
                 env=apt_env,
                 check=True,
             )
-            return all(shutil.which(_apt_binary_name(p)) is not None for p in packages)
+            return all(_apt_pkg_installed(p) for p in packages)
         except Exception as exc:  # noqa: BLE001
             log(f"[boot_g4] WARNING: apt install failed ({exc})")
-            return all(shutil.which(_apt_binary_name(p)) is not None for p in packages)
+            return all(_apt_pkg_installed(p) for p in packages)
 
 
 def _find_basalt_bin_in_pkg(pkg_dir: Path) -> Optional[Path]:
@@ -3685,10 +3724,11 @@ def write_gateway_runner(
     *,
     rag_enabled: bool = LLAMA_RAG_ENABLED,
     comfy_enabled: bool = COMFYUI_ENABLED,
+    audio_enabled: bool = AUDIO_ENABLED,
     comfy_key_path: Optional[Path] = None,
     instance_meta_path: Optional[Path] = None,
 ) -> tuple[Path, bool]:
-    basalt_port = basalt_listen_port(rag_enabled, comfy_enabled)
+    basalt_port = basalt_listen_port(rag_enabled, comfy_enabled, audio_enabled=audio_enabled)
     cmd = [
         python_bin,
         "-u",
@@ -3714,7 +3754,7 @@ def write_gateway_runner(
         ]
         if comfy_key_path is not None:
             cmd += ["--comfy-key-file", str(comfy_key_path)]
-    if AUDIO_ENABLED:
+    if audio_enabled:
         cmd += [
             "--audio-url", f"http://127.0.0.1:{AUDIO_PORT}",
             "--audio-packs", AUDIO_PACKS,
@@ -4310,9 +4350,16 @@ def _wait_local_audio_ok(use_tmux: bool, timeout_sec: int = 60, *, wait_resident
             with urllib.request.urlopen(url, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
                 if data.get("resident_ready"):
-                    log(
-                        f"[boot_g4] audio-server resident warmup ready: loaded={data.get('loaded_models')}"
-                    )
+                    loaded = list(data.get("loaded_models") or [])
+                    available = list(data.get("available_models") or [])
+                    missing = [m for m in available if m not in loaded]
+                    if missing:
+                        log(
+                            f"[boot_g4] WARN: audio-server resident warmup incomplete: "
+                            f"missing={missing} errors={data.get('resident_warmup_errors')} last_error={data.get('last_error')!r}"
+                        )
+                    else:
+                        log(f"[boot_g4] audio-server resident warmup ready: loaded={loaded}")
                     return
         except Exception:
             pass
@@ -4834,6 +4881,10 @@ def run_dry_run() -> int:
             "comfyui_enabled": COMFYUI_ENABLED,
             "comfyui_packs": COMFYUI_PACKS if COMFYUI_ENABLED else "",
             "comfyui_port": COMFYUI_PORT if COMFYUI_ENABLED else 0,
+            "audio_enabled": AUDIO_ENABLED,
+            "audio_packs": AUDIO_PACKS if AUDIO_ENABLED else "",
+            "audio_residency": AUDIO_RESIDENCY if AUDIO_ENABLED else "",
+            "audio_port": AUDIO_PORT if AUDIO_ENABLED else 0,
         }
         if ssh_cfg:
             ready_payload["ssh_target"] = f"{ssh_cfg['user']}@{ssh_cfg['host']}:{ssh_cfg['port']}"
@@ -5069,6 +5120,23 @@ def run_dry_run() -> int:
                 assert f"--comfy-packs {COMFYUI_PACKS}" in g_txt
             else:
                 assert "--comfy-url" not in g_txt
+            if AUDIO_ENABLED:
+                assert f"--audio-url http://127.0.0.1:{AUDIO_PORT}" in g_txt
+                assert f"--audio-packs {AUDIO_PACKS}" in g_txt
+                a_txt = runners_by_name["run_audio_server.sh"]
+                assert f"--port {AUDIO_PORT}" in a_txt and f"--packs {AUDIO_PACKS}" in a_txt
+                assert f"--residency {AUDIO_RESIDENCY}" in a_txt
+                assert meta_obj["audio"]["enabled"] is True
+                assert meta_obj["audio"]["packs"] == AUDIO_PACKS
+                assert meta_obj["audio"]["residency"] == AUDIO_RESIDENCY
+                assert ready_payload["audio_enabled"] is True
+                assert ready_payload["audio_packs"] == AUDIO_PACKS
+                assert ready_payload["audio_residency"] == AUDIO_RESIDENCY
+            else:
+                assert "--audio-url" not in g_txt
+                assert "run_audio_server.sh" not in runners_by_name
+                assert meta_obj["audio"]["enabled"] is False
+                assert ready_payload["audio_enabled"] is False
         else:
             assert not sidecar_runners
         for t_label, t_path in tunnel_runners:

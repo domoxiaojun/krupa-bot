@@ -1375,10 +1375,7 @@ class ComfyMediaClient:
     # --- Qwen3-ASR / Qwen3-TTS Audio APIs (/v1/audio/*) ---
 
     def list_voices(self) -> dict[str, Any]:
-        status, _, body = self._http("GET", "/v1/audio/voices", timeout=30.0)
-        if status != 200:
-            raise RuntimeError(f"GET /v1/audio/voices failed (HTTP {status}): {body.decode('utf-8', 'replace')[:400]}")
-        return json.loads(body.decode("utf-8", "replace"))
+        return _http_json("GET", f"{self.base_url}/v1/audio/voices", api_key=self.api_key, timeout=30.0)
 
     def text_to_speech(
         self,
@@ -1419,11 +1416,14 @@ class ComfyMediaClient:
                 payload["model"] = "qwen3-tts-clone"
 
         raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        status, hdrs, body = self._http(
+        status, body, ctype = _http_request(
             "POST",
-            "/v1/audio/speech",
+            f"{self.base_url}/v1/audio/speech",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
             body=raw_body,
-            headers={"Content-Type": "application/json"},
             timeout=timeout_sec,
         )
         if status != 200:
@@ -1442,8 +1442,8 @@ class ComfyMediaClient:
             "path": str(dst.resolve()),
             "bytes": len(body),
             "format": ext,
-            "model": hdrs.get("x-audio-model") or payload["model"],
-            "elapsed_ms": hdrs.get("x-audio-elapsed-ms") or "",
+            "content_type": ctype,
+            "model": payload["model"],
         }
 
     def speech_to_text(
@@ -1480,17 +1480,20 @@ class ComfyMediaClient:
             + f"\r\n--{boundary}--\r\n".encode("utf-8")
         )
         mp_body = b"".join(parts)
-        status, _, body = self._http(
+        status, body, ctype = _http_request(
             "POST",
-            endpoint,
+            f"{self.base_url}{endpoint}",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
             body=mp_body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             timeout=timeout_sec,
         )
         if status != 200:
             raise RuntimeError(f"POST {endpoint} failed (HTTP {status}): {body.decode('utf-8', 'replace')[:500]}")
         if response_format == "text":
-            return {"text": body.decode("utf-8", "replace")}
+            return {"text": body.decode("utf-8", "replace"), "content_type": ctype}
         return json.loads(body.decode("utf-8", "replace"))
 
 
@@ -2163,6 +2166,18 @@ def run_self_test() -> int:
                 recorded_calls.append(("extend_video", {"prompts": prompts, **kwargs}))
                 return {"model": "wan2.2-hq", "total_segments": len(prompts), "files": [{"path": str(Path(td) / "ext.mp4"), "bytes": 199}]}
 
+            def list_voices(self) -> dict[str, Any]:
+                recorded_calls.append(("list_voices", {}))
+                return {"object": "list", "voices": [{"id": "Vivian"}], "voice_cloning": True, "voice_design": True}
+
+            def text_to_speech(self, text: str, **kwargs: Any) -> dict[str, Any]:
+                recorded_calls.append(("text_to_speech", {"text": text, **kwargs}))
+                return {"path": str(Path(td) / "tts.mp3"), "bytes": 12, "format": "mp3", "model": kwargs.get("model") or "qwen3-tts"}
+
+            def speech_to_text(self, audio_path: str, **kwargs: Any) -> dict[str, Any]:
+                recorded_calls.append(("speech_to_text", {"audio_path": audio_path, **kwargs}))
+                return {"text": "hello", "language": "English"}
+
         init_resp = dispatch_mcp_request(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
             client_factory=_FakeClient,
@@ -2310,6 +2325,109 @@ def run_self_test() -> int:
             client_factory=_FakeClient,
         )
         assert not watch_resp["result"]["isError"] and recorded_calls[-1][0] == "watch_video"
+
+        # Audio MCP tools dispatch checks
+        voices_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "audio_list_voices", "arguments": {}}},
+            client_factory=_FakeClient,
+        )
+        assert not voices_resp["result"]["isError"] and json.loads(voices_resp["result"]["content"][0]["text"])["voice_cloning"] is True
+        tts_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "audio_tts", "arguments": {"text": "你好", "model": "qwen3-tts-clone", "reference_audio": "ref.wav", "reference_text": "参考"}}},
+            client_factory=_FakeClient,
+        )
+        assert not tts_resp["result"]["isError"]
+        assert recorded_calls[-1][1]["model"] == "qwen3-tts-clone" and recorded_calls[-1][1]["reference_audio"] == "ref.wav"
+        stt_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "audio_stt", "arguments": {"audio_path": "sample.mp3", "language": "zh", "response_format": "verbose_json"}}},
+            client_factory=_FakeClient,
+        )
+        assert not stt_resp["result"]["isError"]
+        assert recorded_calls[-1][0] == "speech_to_text" and recorded_calls[-1][1]["audio_path"] == "sample.mp3"
+        assert recorded_calls[-1][1]["language"] == "zh"
+
+        # Real HTTP audio client contract test against a local stub server
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _THS
+
+        seen_audio: dict[str, Any] = {}
+
+        class _AudioStub(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/v1/audio/voices":
+                    assert self.headers.get("Authorization") == "Bearer k1"
+                    payload = json.dumps({"object": "list", "voices": [{"id": "Vivian"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(cl)
+                assert self.headers.get("Authorization") == "Bearer k1"
+                if self.path == "/v1/audio/speech":
+                    seen_audio["speech"] = json.loads(body.decode("utf-8"))
+                    wav = b"RIFFfakewav"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(wav)))
+                    self.end_headers()
+                    self.wfile.write(wav)
+                    return
+                if self.path == "/v1/audio/transcriptions":
+                    seen_audio["transcribe_ct"] = self.headers.get("Content-Type") or ""
+                    seen_audio["transcribe_body"] = body
+                    payload = json.dumps({"text": "识别测试", "language": "Chinese"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        stub_srv = _THS(("127.0.0.1", 0), _AudioStub)
+        stub_port = stub_srv.server_address[1]
+        stub_t = threading.Thread(target=stub_srv.serve_forever, daemon=True)
+        stub_t.start()
+        try:
+            audio_client = ComfyMediaClient(f"http://127.0.0.1:{stub_port}", "k1")
+            v_res = audio_client.list_voices()
+            assert v_res["voices"][0]["id"] == "Vivian"
+            ref_wav = Path(td) / "ref.wav"
+            ref_wav.write_bytes(b"RIFFref")
+            out_wav = Path(td) / "tts_out.wav"
+            tts_out = audio_client.text_to_speech(
+                "你好",
+                model="qwen3-tts",
+                voice="alloy",
+                response_format="wav",
+                reference_audio=str(ref_wav),
+                reference_text="参考原文",
+                output_path=str(out_wav),
+            )
+            assert out_wav.read_bytes() == b"RIFFfakewav"
+            assert tts_out["model"] == "qwen3-tts-clone" and tts_out["content_type"] == "audio/wav"
+            assert seen_audio["speech"]["model"] == "qwen3-tts-clone"
+            assert "reference_audio" in seen_audio["speech"] and seen_audio["speech"]["reference_text"] == "参考原文"
+            in_wav = Path(td) / "in.wav"
+            in_wav.write_bytes(b"RIFFin")
+            stt_out = audio_client.speech_to_text(str(in_wav), language="zh", response_format="verbose_json")
+            assert stt_out["text"] == "识别测试" and stt_out["language"] == "Chinese"
+            assert seen_audio["transcribe_ct"].startswith("multipart/form-data; boundary=")
+            assert b'name="model"' in seen_audio["transcribe_body"] and b"RIFFin" in seen_audio["transcribe_body"]
+        finally:
+            stub_srv.shutdown()
+            stub_srv.server_close()
+
 
         # URL normalization behind reverse proxy / Cloudflare Tunnel
         assert _normalize_media_download_url("https://g4.example.com", "/view?filename=a.mp4") == "https://g4.example.com/view?filename=a.mp4"

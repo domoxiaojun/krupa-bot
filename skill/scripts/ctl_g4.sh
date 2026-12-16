@@ -692,7 +692,7 @@ cmd_logs() {
       fi
       ;;
     boot) rpaths=("/content/colab-g4-basalt/logs/boot_g4.log") ;;
-    *) echo "Unknown log target: $target (expected basalt|rag|comfyui|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
+    *) echo "Unknown log target: $target (expected basalt|rag|comfyui|audio|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
   esac
 
   local logs_out="" logs_rc=0

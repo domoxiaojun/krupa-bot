@@ -26,7 +26,14 @@ Design goals:
     * `GET  /v1/audio/voices`
     * `POST /v1/audio/speech`         (JSON or multipart; CustomVoice, VoiceClone, VoiceDesign)
     * `POST /v1/audio/transcriptions` (multipart or JSON; Qwen3-ASR)
-    * `POST /v1/audio/translations`   (multipart or JSON; Qwen3-ASR)
+    * `POST /v1/audio/translations`   (explicit HTTP 501; Qwen3-ASR is transcription-only)
+
+Residency modes (`--residency`):
+    * `ondemand` (default): 0 MiB VRAM while idle; spawns one GPU worker on
+      request, switches roles by stopping the previous worker, and terminates
+      it after `--idle-unload-sec` seconds.
+    * `resident`: pre-warms all configured models at startup and keeps their
+      workers loaded simultaneously in VRAM (0s cold start, no idle unload).
 """
 from __future__ import annotations
 
@@ -34,8 +41,8 @@ import argparse
 import base64
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
-import io
 import json
+import math
 import os
 import re
 import shutil
@@ -229,8 +236,19 @@ def normalize_language(raw: Optional[str], *, for_asr: bool = False) -> Optional
     return s
 
 
-def _probe_gpu_memory_mib() -> Optional[dict[str, int]]:
+_GPU_PROBE_LOCK = threading.Lock()
+_GPU_PROBE_CACHE: tuple[float, Optional[dict[str, int]]] = (0.0, None)
+
+
+def _probe_gpu_memory_mib(*, use_cache: bool = False, cache_ttl_sec: float = 2.0) -> Optional[dict[str, int]]:
     """Query GPU 0 memory via nvidia-smi (best-effort, returns None on CPU/no-GPU)."""
+    global _GPU_PROBE_CACHE
+    now = time.monotonic()
+    if use_cache:
+        with _GPU_PROBE_LOCK:
+            ts, cached = _GPU_PROBE_CACHE
+            if ts > 0 and (now - ts) <= cache_ttl_sec:
+                return dict(cached) if isinstance(cached, dict) else cached
     if not shutil.which("nvidia-smi"):
         return None
     try:
@@ -251,7 +269,10 @@ def _probe_gpu_memory_mib() -> Optional[dict[str, int]]:
         line = (proc.stdout or "").strip().splitlines()[0]
         parts = [int(float(x.strip())) for x in line.split(",")]
         if len(parts) >= 3:
-            return {"total_mib": parts[0], "used_mib": parts[1], "free_mib": parts[2]}
+            result = {"total_mib": parts[0], "used_mib": parts[1], "free_mib": parts[2]}
+            with _GPU_PROBE_LOCK:
+                _GPU_PROBE_CACHE = (now, dict(result))
+            return result
     except Exception:
         return None
     return None
@@ -289,7 +310,7 @@ def convert_wav_to_format(wav_path: Path, fmt: str, speed: float = 1.0) -> tuple
     fmt_low = (fmt or "mp3").strip().lower()
     if fmt_low not in CONTENT_TYPES:
         raise ValueError(f"Unsupported response_format: {fmt!r}. Supported: {sorted(CONTENT_TYPES)}")
-    if speed <= 0.25 or speed > 4.0:
+    if (not math.isfinite(speed)) or speed <= 0.25 or speed > 4.0:
         raise ValueError(f"speed must be in (0.25, 4.0], got {speed}")
 
     need_speed = abs(speed - 1.0) > 1e-3
@@ -378,6 +399,15 @@ def normalize_input_audio_to_wav(raw_bytes: bytes, filename: str, out_dir: Path)
 # redirected to stderr when AUDIO_CTRL_FD is set so third-party prints never
 # corrupt JSON-RPC frames.
 
+def _to_wav_array(wav: Any) -> Any:
+    """Convert torch.Tensor waveforms (if any) into numpy arrays accepted by soundfile.write."""
+    if hasattr(wav, "detach"):
+        wav = wav.detach().cpu().numpy()
+    elif hasattr(wav, "cpu"):
+        wav = wav.cpu().numpy()
+    return wav
+
+
 def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_mode: bool = False) -> int:
     ctrl_fd = int(os.environ.get("AUDIO_CTRL_FD", "1"))
     if ctrl_fd != 1:
@@ -396,7 +426,9 @@ def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_m
     try:
         if fake_mode:
             # Deterministic no-GPU worker for self-test / CI verification
-            time.sleep(0.02)
+            delay_ms = int(os.environ.get("AUDIO_FAKE_LOAD_MS", "20"))
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
             load_ms = int((time.monotonic() - load_t0) * 1000)
             send({"event": "ready", "role": role, "model_path": model_path, "load_ms": load_ms, "fake": True})
         else:
@@ -411,7 +443,7 @@ def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_m
                     dtype=torch_dtype,
                     device_map=device,
                     max_inference_batch_size=8,
-                    max_new_tokens=1024,
+                    max_new_tokens=2048,
                 )
             elif role in ("tts_custom", "tts_base", "tts_design"):
                 from qwen_tts import Qwen3TTSModel  # type: ignore
@@ -524,7 +556,7 @@ def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_m
                     gen_kwargs["instruct"] = instruct
                 wavs, sr = model.generate_custom_voice(**gen_kwargs)
                 out_wav = Path(req["output_wav"])
-                sf.write(str(out_wav), wavs[0], int(sr))
+                sf.write(str(out_wav), _to_wav_array(wavs[0]), int(sr))
                 send({
                     "id": req_id,
                     "ok": True,
@@ -551,7 +583,7 @@ def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_m
                     gen_kwargs["ref_text"] = ref_text
                 wavs, sr = model.generate_voice_clone(**gen_kwargs)
                 out_wav = Path(req["output_wav"])
-                sf.write(str(out_wav), wavs[0], int(sr))
+                sf.write(str(out_wav), _to_wav_array(wavs[0]), int(sr))
                 send({
                     "id": req_id,
                     "ok": True,
@@ -575,7 +607,7 @@ def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_m
                     instruct=instruct,
                 )
                 out_wav = Path(req["output_wav"])
-                sf.write(str(out_wav), wavs[0], int(sr))
+                sf.write(str(out_wav), _to_wav_array(wavs[0]), int(sr))
                 send({
                     "id": req_id,
                     "ok": True,
@@ -642,6 +674,7 @@ class AudioWorkerManager:
         self._last_used_mono: float = 0.0
         self._last_error: str = ""
         self._last_vram: Optional[dict[str, int]] = None
+        self._warmup_errors: list[str] = []
         self._resident_ready: bool = self.residency != "resident"
         self._supported_formats = sorted(_probe_ffmpeg_encoders())
         self._stop_event = threading.Event()
@@ -652,11 +685,21 @@ class AudioWorkerManager:
 
     def close(self) -> None:
         self._stop_event.set()
-        with self._op_lock:
-            self._stop_all_workers_locked("shutdown")
+        acquired = self._op_lock.acquire(blocking=True, timeout=2.0)
+        if acquired:
+            try:
+                self._stop_all_workers_locked("shutdown")
+            finally:
+                self._op_lock.release()
+            return
+        # A warmup/model load is still holding _op_lock: terminate workers directly so shutdown stays bounded.
+        for _mid, (proc, reader) in list(self._workers.items()):
+            self._terminate_proc(proc, reader)
+        self._workers.clear()
 
     def _warmup_resident_models(self) -> None:
         models = self.available_models()
+        failures: list[str] = []
         for mid in models:
             if self._stop_event.is_set():
                 return
@@ -664,12 +707,17 @@ class AudioWorkerManager:
                 with self._op_lock:
                     self._ensure_worker_locked(mid)
             except Exception as exc:  # noqa: BLE001
+                msg = f"{mid}: {exc}"
+                failures.append(msg)
                 print(
                     f"[audio_server] resident warmup skipped/failed for {mid}: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
         with self._meta_lock:
+            if failures:
+                self._warmup_errors = failures
+                self._last_error = "resident warmup failed: " + "; ".join(failures)[:500]
             self._resident_ready = True
 
     def available_models(self) -> list[str]:
@@ -689,12 +737,11 @@ class AudioWorkerManager:
 
     def _model_path_for(self, model_id: str) -> str:
         spec = AUDIO_PACK_SPECS[model_id]
-        local_dir = self.models_dir / spec["dir_name"]
-        if local_dir.is_dir() and any(local_dir.iterdir()):
-            return str(local_dir)
-        return str(spec["hf_repo"])
+        return str(self.models_dir / spec["dir_name"])
 
     def status_snapshot(self) -> dict[str, Any]:
+        avail = self.available_models()
+        vram_now = None if self.fake_mode else _probe_gpu_memory_mib(use_cache=True)
         with self._meta_lock:
             idle_for = None
             if self.residency != "resident" and self._active_role and self._last_used_mono > 0 and self._state == "ready":
@@ -704,18 +751,19 @@ class AudioWorkerManager:
                 "ok": True,
                 "residency": self.residency,
                 "resident_ready": bool(self._resident_ready),
+                "resident_warmup_errors": list(self._warmup_errors),
                 "state": self._state,
                 "active_role": self._active_role,
                 "active_model": self._active_model_id,
                 "loaded_models": loaded,
                 "enabled_models": list(self.enabled_models),
-                "available_models": self.available_models(),
+                "available_models": avail,
                 "idle_unload_sec": self.idle_unload_sec,
                 "idle_for_sec": idle_for,
                 "supported_formats": list(self._supported_formats),
                 "last_error": self._last_error,
                 "last_vram": self._last_vram,
-                "vram_now": None if self.fake_mode else _probe_gpu_memory_mib(),
+                "vram_now": vram_now,
             }
 
     def _set_state(self, state: str, *, error: Optional[str] = None) -> None:
@@ -870,13 +918,20 @@ class AudioWorkerManager:
 
         # Admission control: verify free VRAM before spawning GPU worker
         if not self.fake_mode and self.min_free_vram_mib > 0:
-            vram = _probe_gpu_memory_mib()
+            vram = _probe_gpu_memory_mib(use_cache=False)
             if vram is not None and vram["free_mib"] < self.min_free_vram_mib:
                 raise WorkerError(
                     f"insufficient GPU VRAM for {model_id}: free={vram['free_mib']} MiB < required={self.min_free_vram_mib} MiB "
                     f"(another GPU workload such as ComfyUI video may be active)",
                     status_code=503,
                 )
+
+        local_dir = self.models_dir / spec["dir_name"]
+        if not self.fake_mode and not (local_dir.is_dir() and any(local_dir.iterdir())):
+            raise WorkerError(
+                f"model files missing for {model_id}: {local_dir} (pre-download with boot_g4.py or check AUDIO_MODELS_DIR)",
+                status_code=503,
+            )
 
         py_bin = self.asr_python if role == "asr" else self.tts_python
         if self.fake_mode:
@@ -983,6 +1038,16 @@ class AudioWorkerManager:
 # HTTP Server (OpenAI-compatible /v1/audio/*)
 # ---------------------------------------------------------------------------
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def _openai_error(message: str, err_type: str = "invalid_request_error", code: Optional[str] = None) -> bytes:
     body: dict[str, Any] = {"error": {"message": message, "type": err_type}}
     if code:
@@ -1040,12 +1105,17 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
             self.end_headers()
             if self.command != "HEAD":
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    self.close_connection = True
 
         def _send_json(self, status: int, obj: Any) -> None:
             self._send_bytes(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
@@ -1058,17 +1128,89 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
             token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
             if token == api_key or xkey == api_key:
                 return True
+            self._drain_body()
             self._send_bytes(401, _openai_error("Unauthorized", "authentication_error"), "application/json; charset=utf-8")
             return False
 
+        def _read_chunked_body(self, max_bytes: int) -> bytes:
+            buf = bytearray()
+            while True:
+                line = self.rfile.readline(65536)
+                if not line:
+                    self.close_connection = True
+                    raise WorkerError("Truncated chunked request body", status_code=400)
+                size_part = line.split(b";", 1)[0].strip()
+                try:
+                    chunk_len = int(size_part, 16)
+                except ValueError:
+                    self.close_connection = True
+                    raise WorkerError("Invalid chunk size in request body", status_code=400)
+                if chunk_len < 0:
+                    self.close_connection = True
+                    raise WorkerError("Invalid chunk size in request body", status_code=400)
+                if chunk_len == 0:
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                if len(buf) + chunk_len > max_bytes:
+                    self.close_connection = True
+                    raise WorkerError(f"Request body exceeds {max_bytes // (1024 * 1024)} MiB limit", status_code=413)
+                chunk = self.rfile.read(chunk_len)
+                if len(chunk) != chunk_len:
+                    self.close_connection = True
+                    raise WorkerError("Truncated chunked request body", status_code=400)
+                buf.extend(chunk)
+                b1 = self.rfile.read(1)
+                if b1 == b"\r":
+                    if self.rfile.read(1) != b"\n":
+                        self.close_connection = True
+                        raise WorkerError("Malformed chunk terminator in request body", status_code=400)
+                elif b1 != b"\n":
+                    self.close_connection = True
+                    raise WorkerError("Malformed chunk terminator in request body", status_code=400)
+            return bytes(buf)
+
         def _read_body(self, max_bytes: int) -> bytes:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                return self._read_chunked_body(max_bytes)
             try:
                 cl = int(self.headers.get("Content-Length") or "0")
             except ValueError:
+                self.close_connection = True
                 raise WorkerError("Invalid Content-Length", status_code=400)
-            if cl < 0 or cl > max_bytes:
+            if cl < 0:
+                self.close_connection = True
+                raise WorkerError("Invalid Content-Length", status_code=400)
+            if cl > max_bytes:
+                self.close_connection = True
                 raise WorkerError(f"Request body exceeds {max_bytes // (1024 * 1024)} MiB limit", status_code=413)
             return self.rfile.read(cl) if cl > 0 else b""
+
+        def _drain_body(self) -> None:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                try:
+                    self._read_chunked_body(2 * 1024 * 1024)
+                except Exception:
+                    self.close_connection = True
+                return
+            try:
+                cl = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self.close_connection = True
+                return
+            if cl <= 0:
+                return
+            if cl > 2 * 1024 * 1024:
+                self.close_connection = True
+                return
+            try:
+                self.rfile.read(cl)
+            except OSError:
+                self.close_connection = True
 
         def do_HEAD(self) -> None:
             self.do_GET()
@@ -1099,6 +1241,7 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
             if path == "/free":
+                self._drain_body()
                 try:
                     qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                     wait_busy = (qs.get("wait") or ["0"])[0].lower() in ("1", "true", "yes")
@@ -1118,6 +1261,7 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                 self._handle_transcribe()
                 return
             if path == "/v1/audio/translations":
+                self._drain_body()
                 self._send_bytes(
                     501,
                     _openai_error(
@@ -1129,12 +1273,13 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                     "application/json; charset=utf-8",
                 )
                 return
+            self._drain_body()
             self._send_bytes(404, _openai_error(f"Not found: {path}", "not_found_error"), "application/json; charset=utf-8")
 
         def _handle_speech(self) -> None:
             try:
                 ctype = (self.headers.get("Content-Type") or "").lower()
-                raw = self._read_body(MAX_REF_AUDIO_BYTES + 2 * 1024 * 1024)
+                raw = self._read_body(int(MAX_REF_AUDIO_BYTES * 4 / 3) + 4 * 1024 * 1024)
                 fields: dict[str, Any] = {}
                 files: dict[str, tuple[str, bytes]] = {}
                 if "multipart/form-data" in ctype:
@@ -1154,14 +1299,22 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                     raise WorkerError(f"input text exceeds {MAX_TTS_TEXT_CHARS} chars limit", status_code=400)
 
                 req_model = str(fields.get("model") or "").strip().lower()
+                if req_model.startswith("qwen3-asr") or req_model == "asr":
+                    raise WorkerError(
+                        f"model {req_model!r} is a speech-to-text model; use /v1/audio/transcriptions",
+                        status_code=400,
+                    )
                 voice = str(fields.get("voice") or fields.get("speaker") or "Vivian").strip()
                 instruct = str(fields.get("instructions") or fields.get("instruct") or "").strip()
                 language = normalize_language(fields.get("language"), for_asr=False) or "Auto"
                 fmt = str(fields.get("response_format") or "mp3").strip().lower()
+                speed_raw = fields.get("speed", 1.0)
                 try:
-                    speed = float(fields.get("speed", 1.0))
+                    speed = 1.0 if speed_raw in (None, "") else float(speed_raw)
                 except (TypeError, ValueError):
                     raise WorkerError("speed must be a number", status_code=400)
+                if (not math.isfinite(speed)) or speed <= 0.25 or speed > 4.0:
+                    raise WorkerError(f"speed must be in (0.25, 4.0], got {speed_raw!r}", status_code=400)
 
                 ref_audio_b64 = str(fields.get("reference_audio") or fields.get("ref_audio") or "").strip()
                 ref_file = files.get("reference_audio") or files.get("ref_audio")
@@ -1170,6 +1323,8 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
 
                 # Route to the right Qwen3-TTS model
                 if has_ref or req_model in ("qwen3-tts-clone", "tts-clone", "voice-clone"):
+                    if req_model in ("qwen3-tts-design", "tts-design", "voice-design"):
+                        raise WorkerError("reference_audio is not supported with qwen3-tts-design", status_code=400)
                     if not has_ref:
                         raise WorkerError("reference_audio (file or base64) is required for voice cloning", status_code=400)
                     target_model = "qwen3-tts-clone"
@@ -1229,10 +1384,10 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
             except Exception as exc:
                 self._send_bytes(500, _openai_error(f"TTS internal error: {exc}", "server_error"), "application/json; charset=utf-8")
 
-        def _handle_transcribe(self, *, is_translation: bool = False) -> None:
+        def _handle_transcribe(self) -> None:
             try:
                 ctype = (self.headers.get("Content-Type") or "").lower()
-                raw = self._read_body(MAX_AUDIO_UPLOAD_BYTES)
+                raw = self._read_body(int(MAX_AUDIO_UPLOAD_BYTES * 4 / 3) + 4 * 1024 * 1024)
                 fields: dict[str, Any] = {}
                 files: dict[str, tuple[str, bytes]] = {}
                 if "multipart/form-data" in ctype:
@@ -1243,12 +1398,19 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                         raise WorkerError("JSON body must be an object", status_code=400)
                     fields = parsed
 
+                req_model = str(fields.get("model") or "").strip().lower()
+                if req_model.startswith("qwen3-tts"):
+                    raise WorkerError(
+                        f"model {req_model!r} is a text-to-speech model; use /v1/audio/speech",
+                        status_code=400,
+                    )
+
                 audio_file = files.get("file") or files.get("audio")
                 audio_b64 = str(fields.get("audio") or fields.get("file_b64") or "").strip()
                 if not audio_file and not audio_b64:
                     raise WorkerError("Missing required audio 'file' (multipart) or 'audio' (base64)", status_code=400)
 
-                lang = "English" if is_translation else normalize_language(fields.get("language"), for_asr=True)
+                lang = normalize_language(fields.get("language"), for_asr=True)
                 resp_fmt = str(fields.get("response_format") or "json").strip().lower()
                 if resp_fmt not in ("json", "text", "verbose_json"):
                     raise WorkerError(f"Unsupported response_format: {resp_fmt!r} (use json, text, or verbose_json)", status_code=400)
@@ -1259,10 +1421,21 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                         fname, fbytes = audio_file
                         if not fbytes:
                             raise WorkerError("Uploaded audio file is empty", status_code=400)
+                        if len(fbytes) > MAX_AUDIO_UPLOAD_BYTES:
+                            raise WorkerError(
+                                f"audio file exceeds {MAX_AUDIO_UPLOAD_BYTES // (1024 * 1024)} MiB limit",
+                                status_code=413,
+                            )
                         norm_path = normalize_input_audio_to_wav(fbytes, fname, tmp_dir)
                     else:
                         s = audio_b64.split(",", 1)[1] if audio_b64.startswith("data:") and "," in audio_b64 else audio_b64
-                        norm_path = normalize_input_audio_to_wav(base64.b64decode(s), "audio.wav", tmp_dir)
+                        raw_audio = base64.b64decode(s)
+                        if len(raw_audio) > MAX_AUDIO_UPLOAD_BYTES:
+                            raise WorkerError(
+                                f"audio exceeds {MAX_AUDIO_UPLOAD_BYTES // (1024 * 1024)} MiB limit",
+                                status_code=413,
+                            )
+                        norm_path = normalize_input_audio_to_wav(raw_audio, "audio.wav", tmp_dir)
 
                     resp = manager.invoke("qwen3-asr", {
                         "op": "transcribe",
@@ -1275,7 +1448,7 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                         self._send_bytes(200, text.encode("utf-8"), "text/plain; charset=utf-8")
                     elif resp_fmt == "verbose_json":
                         self._send_json(200, {
-                            "task": "translate" if is_translation else "transcribe",
+                            "task": "transcribe",
                             "language": det_lang,
                             "text": text,
                             "model": "qwen3-asr",
@@ -1320,7 +1493,7 @@ def _run_self_test() -> int:
             idle_unload_sec=60,
             fake_mode=True,
         )
-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler_class(mgr, api_key="test-key"))
+        server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_handler_class(mgr, api_key="test-key"))
         port = server.server_address[1]
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
@@ -1428,11 +1601,154 @@ def _run_self_test() -> int:
             except urllib.error.HTTPError as e:
                 assert e.code == 501
 
+            # 5d. Multipart TTS speech with reference_audio file (voice clone)
+            mp_speech = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="model"\r\n\r\nqwen3-tts-clone\r\n'
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="input"\r\n\r\n多部分表单测试\r\n'
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="reference_text"\r\n\r\n参考原文\r\n'
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="response_format"\r\n\r\nwav\r\n'
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="reference_audio"; filename="ref.wav"\r\n'
+                f"Content-Type: audio/wav\r\n\r\n"
+            ).encode("utf-8") + wav_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            req = urllib.request.Request(
+                f"{base}/v1/audio/speech",
+                data=mp_speech,
+                headers={**hdrs, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as r:
+                assert r.read()[:4] == b"RIFF"
+                assert r.headers.get("X-Audio-Model") == "qwen3-tts-clone"
+
+            # 5e. Chunked Transfer-Encoding request (no Content-Length)
+            import http.client
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            chunk_payload = json.dumps({
+                "model": "qwen3-tts",
+                "input": "分块传输测试",
+                "response_format": "wav",
+            }, ensure_ascii=False).encode("utf-8")
+            conn.putrequest("POST", "/v1/audio/speech")
+            conn.putheader("Authorization", "Bearer test-key")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            conn.send(f"{len(chunk_payload):x}\r\n".encode("ascii") + chunk_payload + b"\r\n0\r\n\r\n")
+            chunk_resp = conn.getresponse()
+            assert chunk_resp.status == 200 and chunk_resp.read()[:4] == b"RIFF"
+            conn.close()
+
+            # 5f. Cross-role model mismatch returns 400
+            try:
+                req = urllib.request.Request(
+                    f"{base}/v1/audio/speech",
+                    data=json.dumps({"model": "qwen3-asr", "input": "错误模型"}).encode(),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req)
+                raise AssertionError("expected 400 for qwen3-asr on /speech")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+
             # 6. Manual /free returns state to idle
             req = urllib.request.Request(f"{base}/free", data=b"{}", method="POST")
             with urllib.request.urlopen(req) as r:
                 fr = json.loads(r.read())
                 assert fr["ok"] and fr["state"] == "idle"
+
+            # 6b. HTTP/1.1 keep-alive + body-drain protocol tests on a single connection
+            import http.client
+            import socket
+
+            ka = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            # 401 with request body must drain so next keep-alive request parses cleanly
+            ka.request("POST", "/v1/audio/speech", body=b'{"input":"unauth"}', headers={"Content-Type": "application/json"})
+            r401 = ka.getresponse()
+            r401.read()
+            assert r401.status == 401
+            ka.request("GET", "/v1/audio/voices", headers=hdrs)
+            rv = ka.getresponse()
+            assert rv.status == 200 and json.loads(rv.read())["voice_cloning"] is True
+            # 501 translations with body must drain
+            ka.request("POST", "/v1/audio/translations", body=json.dumps({"audio": b64_ref}), headers={**hdrs, "Content-Type": "application/json"})
+            r501 = ka.getresponse()
+            r501.read()
+            assert r501.status == 501
+            ka.request("GET", "/health")
+            rh = ka.getresponse()
+            assert rh.status == 200 and json.loads(rh.read())["ok"] is True
+            ka.close()
+            # chunked POST followed by keep-alive GET on same connection
+            ka2 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            chunk_payload2 = json.dumps({"model": "qwen3-tts", "input": "长连接分块", "response_format": "wav"}).encode("utf-8")
+            ka2.putrequest("POST", "/v1/audio/speech")
+            ka2.putheader("Authorization", "Bearer test-key")
+            ka2.putheader("Content-Type", "application/json")
+            ka2.putheader("Transfer-Encoding", "chunked")
+            ka2.endheaders()
+            ka2.send(f"{len(chunk_payload2):x}\r\n".encode("ascii") + chunk_payload2 + b"\r\n0\r\n\r\n")
+            rkc = ka2.getresponse()
+            assert rkc.status == 200 and rkc.read()[:4] == b"RIFF"
+            ka2.request("GET", "/health")
+            rkh = ka2.getresponse()
+            assert rkh.status == 200 and json.loads(rkh.read())["ok"] is True
+            ka2.close()
+            # oversized Content-Length immediately returns 413 and closes connection
+            ka3 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            ka3.putrequest("POST", "/v1/audio/speech")
+            ka3.putheader("Authorization", "Bearer test-key")
+            ka3.putheader("Content-Type", "application/json")
+            ka3.putheader("Content-Length", "999999999")
+            ka3.endheaders()
+            r413 = ka3.getresponse()
+            r413.read()
+            assert r413.status == 413
+            ka3.close()
+            # invalid chunk size returns 400 and closes connection
+            raw_s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            raw_s.sendall(
+                (
+                    "POST /v1/audio/speech HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    "Authorization: Bearer test-key\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Transfer-Encoding: chunked\r\n\r\n"
+                    "ZZZ\r\n"
+                ).encode("ascii")
+            )
+            bad_chunk_resp = raw_s.recv(4096)
+            raw_s.close()
+            assert b"400" in bad_chunk_resp
+            # Expect: 100-continue handshake
+            exp_s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            exp_body = json.dumps({"model": "qwen3-tts", "input": "100继续", "response_format": "wav"}).encode("utf-8")
+            exp_head = (
+                "POST /v1/audio/speech HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Authorization: Bearer test-key\r\n"
+                "Content-Type: application/json\r\n"
+                "Expect: 100-continue\r\n"
+                f"Content-Length: {len(exp_body)}\r\n\r\n"
+            ).encode("ascii")
+            exp_s.sendall(exp_head)
+            cont = exp_s.recv(4096)
+            assert b"100 Continue" in cont
+            exp_s.sendall(exp_body)
+            final = b""
+            while b"200 OK" not in final:
+                part = exp_s.recv(4096)
+                if not part:
+                    break
+                final += part
+            assert b"200 OK" in final
+            exp_s.close()
         finally:
             server.shutdown()
             mgr.close()
@@ -1462,6 +1778,30 @@ def _run_self_test() -> int:
             assert fr["ok"] and fr["state"] == "idle"
         finally:
             res_mgr.close()
+
+        # 8. Bounded shutdown while a slow resident warmup holds _op_lock (must not hang)
+        old_delay = os.environ.get("AUDIO_FAKE_LOAD_MS")
+        os.environ["AUDIO_FAKE_LOAD_MS"] = "3000"
+        slow_mgr = AudioWorkerManager(
+            models_dir=Path(td),
+            enabled_models=["qwen3-asr", "qwen3-tts"],
+            asr_python=sys.executable,
+            tts_python=sys.executable,
+            residency="resident",
+            fake_mode=True,
+        )
+        try:
+            time.sleep(0.05)
+            t_close = time.monotonic()
+            slow_mgr.close()
+            elapsed = time.monotonic() - t_close
+            assert elapsed < 4.5, f"close() blocked too long during warmup: {elapsed:.2f}s"
+            assert not slow_mgr._workers
+        finally:
+            if old_delay is None:
+                os.environ.pop("AUDIO_FAKE_LOAD_MS", None)
+            else:
+                os.environ["AUDIO_FAKE_LOAD_MS"] = old_delay
 
     print("[audio_server] self-test OK")
     return 0
@@ -1514,7 +1854,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         dtype_name=args.dtype,
         residency=args.residency,
     )
-    server = ThreadingHTTPServer((args.host, args.port), make_handler_class(mgr, api_key=args.api_key))
+    server = QuietThreadingHTTPServer((args.host, args.port), make_handler_class(mgr, api_key=args.api_key))
 
     def _handle_sig(signum: int, _frame: Any) -> None:
         print(f"[audio_server] received signal {signum}, shutting down...", file=sys.stderr, flush=True)

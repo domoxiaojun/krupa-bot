@@ -75,4 +75,32 @@ func TestRenderModelsAudioCardAndDrift(t *testing.T) {
 	if kb == nil || len(kb.InlineKeyboard) < 4 {
 		t.Fatalf("expected audio pack + residency buttons in keyboard")
 	}
+
+	// Conflict warnings for resident mode + MXFP8 or ComfyUI
+	mxfp8Snap := colab.Snapshot{
+		HealthOK:       true,
+		AudioEnabled:   true,
+		AudioPacks:     "standard",
+		AudioResidency: "resident",
+		Env:            colab.EnvStatus{ModelHFRepo: "jesdga/Qwen4-35B-A3B-Basalt"},
+	}
+	varSt := config.BotStateData{ModelPreset: "official-mxfp8", AudioEnabled: "1", AudioPacks: "standard", AudioResidency: "resident"}
+	if warn := audioResidencyConflictWarning(mxfp8Snap, varSt); !strings.Contains(warn, "MXFP8") {
+		t.Fatalf("expected MXFP8 conflict warning, got %q", warn)
+	}
+	comfySnap := colab.Snapshot{
+		HealthOK:       true,
+		AudioEnabled:   true,
+		AudioPacks:     "standard",
+		AudioResidency: "resident",
+		Env:            colab.EnvStatus{ModelHFRepo: "Qwen/Qwen4-35B-A3B-NVFP4"},
+	}
+	comfySt := config.BotStateData{ModelPreset: "official-nvfp4", ComfyUIEnabled: "1", ComfyUIPacks: "adult", AudioEnabled: "1", AudioPacks: "standard", AudioResidency: "resident"}
+	if warn := audioResidencyConflictWarning(comfySnap, comfySt); !strings.Contains(warn, "ComfyUI") {
+		t.Fatalf("expected ComfyUI conflict warning, got %q", warn)
+	}
+	// Other subpages must mention audio component state
+	if others := modelOtherComponentsLine(snap, st, "llm"); !strings.Contains(others, "🎙 语音开") {
+		t.Fatalf("expected LLM subpage other-components to include audio, got %q", others)
+	}
 }

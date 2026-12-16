@@ -1373,8 +1373,17 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			return
 		}
 		snap := b.mgr.QuickSnapshot()
-		body, kb := RenderModelsAudioCard(snap, b.state.Snapshot())
-		editCard("已切换语音显存策略为 "+audioResidencyShortLabel(res)+"，热重启后生效", body, kb)
+		stNow := b.state.Snapshot()
+		toast := "已切换语音显存策略为 " + audioResidencyShortLabel(res) + "，热重启后生效"
+		if res == "resident" {
+			if _, _, _, modelFile := resolvedModelDetail(snap, stNow); config.IsMXFP8Model(modelFile, snap.Env.ModelHFRepo) {
+				toast = "已切常驻 GPU，但当前为 MXFP8 权重：热重启会因显存不足拒绝，请改用 NVFP4 或按需模式"
+			} else if activeComfyUIEnabled(snap, stNow) {
+				toast = "已切常驻 GPU，但当前已开 ComfyUI：热重启会因显存预留冲突拒绝，请改按需模式或关闭媒体包"
+			}
+		}
+		body, kb := RenderModelsAudioCard(snap, stNow)
+		editCard(toast, body, kb)
 
 	case strings.HasPrefix(data, "comfy:set:"):
 		val := strings.TrimPrefix(data, "comfy:set:")
