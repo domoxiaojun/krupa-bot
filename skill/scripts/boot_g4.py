@@ -113,6 +113,58 @@ COMFYUI_ALLOW_HIGHVRAM = _parse_bool_env("COMFYUI_ALLOW_HIGHVRAM", False)
 COMFYUI_EXTRA_ARGS = os.environ.get("COMFYUI_EXTRA_ARGS", "").strip()
 AUTO_PRUNE_INACTIVE_MODELS = _parse_bool_env("AUTO_PRUNE_INACTIVE_MODELS", True)
 
+# On-demand Qwen3-ASR + Qwen3-TTS companion microservice (0 MiB VRAM at boot/idle)
+AUDIO_ENABLED = _parse_bool_env("AUDIO_ENABLED", False)
+AUDIO_PORT = _parse_positive_int("AUDIO_PORT", 18063, max_val=65535)
+AUDIO_PACKS = os.environ.get("AUDIO_PACKS", "standard").strip().lower() or "standard"
+AUDIO_RESIDENCY = os.environ.get("AUDIO_RESIDENCY", "ondemand").strip().lower() or "ondemand"
+AUDIO_IDLE_UNLOAD_SEC = _parse_nonneg_int("AUDIO_IDLE_UNLOAD_SEC", 120)
+AUDIO_MIN_FREE_VRAM_MIB = _parse_nonneg_int("AUDIO_MIN_FREE_VRAM_MIB", 4608)
+AUDIO_MODELS_DIR = Path(os.environ.get("AUDIO_MODELS_DIR", str(WORK / "audio_models")))
+
+AUDIO_PACK_SPECS: dict[str, tuple[str, str, str, int]] = {
+    # model_id: (hf_repo, local_dir_name, venv_kind, approx_bytes)
+    "qwen3-asr": ("Qwen/Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B", "asr", 4_400_000_000),
+    "qwen3-tts": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "Qwen3-TTS-12Hz-1.7B-CustomVoice", "tts", 4_500_000_000),
+    "qwen3-tts-clone": ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "Qwen3-TTS-12Hz-1.7B-Base", "tts", 4_500_000_000),
+    "qwen3-tts-design": ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "Qwen3-TTS-12Hz-1.7B-VoiceDesign", "tts", 4_500_000_000),
+}
+AUDIO_PACK_GROUPS: dict[str, tuple[str, ...]] = {
+    "standard": ("qwen3-asr", "qwen3-tts", "qwen3-tts-clone"),
+    "full": ("qwen3-asr", "qwen3-tts", "qwen3-tts-clone", "qwen3-tts-design"),
+    "asr": ("qwen3-asr",),
+    "tts": ("qwen3-tts", "qwen3-tts-clone"),
+    "tts_basic": ("qwen3-tts",),
+    "tts_design": ("qwen3-tts-design",),
+}
+
+
+def resolve_audio_packs(raw: str = AUDIO_PACKS) -> list[str]:
+    text = (raw or "standard").strip().lower()
+    if not text or text == "none":
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in text.split(","):
+        p = part.strip()
+        if not p or p == "none":
+            continue
+        if p in AUDIO_PACK_GROUPS:
+            for item in AUDIO_PACK_GROUPS[p]:
+                if item not in seen:
+                    seen.add(item)
+                    out.append(item)
+        elif p in AUDIO_PACK_SPECS:
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+        else:
+            raise SystemExit(
+                f"[boot_g4] FATAL: invalid AUDIO_PACKS entry {p!r} "
+                f"(expected standard, full, asr, tts, tts_basic, tts_design, or model IDs)"
+            )
+    return out
+
 MAX_CONTEXT = _parse_positive_int("BASALT_MAX_CONTEXT", 1048576)
 _RAW_KV_DTYPE = os.environ.get("BASALT_KV_DTYPE", "").strip()
 if not _RAW_KV_DTYPE:
@@ -490,7 +542,9 @@ LLAMA_PARALLEL = _parse_positive_int("LLAMA_PARALLEL", 2 if LLAMA_RAG_COMPACT el
 # - Plan C/D (NoobAI or Chroma + Wan FP16 720p): 53248 MiB (52 GiB) with RAG off and max-running 1.
 #   80 GiB no-offload is the dedicated-GPU figure; the 34 GiB LLM stays loaded on this card.
 if not COMFYUI_ENABLED:
-    _DEFAULT_VRAM_RESERVE_MIB = 0
+    # Resident audio models pin VRAM before basalt-server launches, so no dynamic reserve is needed;
+    # on-demand audio spawns GPU workers after basalt-server, so reserve 6 GiB headroom.
+    _DEFAULT_VRAM_RESERVE_MIB = 6144 if (AUDIO_ENABLED and AUDIO_RESIDENCY != "resident") else 0
 elif COMFYUI_WAN_720:
     _DEFAULT_VRAM_RESERVE_MIB = 43008 if LLAMA_RAG_ENABLED else 53248
 elif COMFYUI_HEAVY_VIDEO:
@@ -523,17 +577,18 @@ def resolve_default_kv_pool(
     max_context: int,
     max_running: int,
     wan_720: bool = False,
+    audio_enabled: bool = False,
 ) -> str:
     """Resolve the pre-held Basalt `--kv-pool` floor (KvReservoir) for co-residency safety.
 
-    When ComfyUI is co-resident, ComfyUI legitimately consumes VRAM inside Basalt's
-    `vram-reserve-mib` headroom during image/video generation, driving Basalt's signed
-    `live_free - vram_reserve_mib` deeply negative. Without a pre-held KV floor
+    When ComfyUI or on-demand Audio is co-resident, it legitimately consumes VRAM inside
+    Basalt's `vram-reserve-mib` headroom during generation, driving Basalt's signed
+    `live_free - vram_reserve_mib` negative. Without a pre-held KV floor
     (`--kv-pool N`, Basalt >= 61136cc / e9273b75d), every elastic KV grow fails with HTTP 400.
     Pre-holding a floor out of the idle surplus ABOVE `vram-reserve-mib` lets `kv_fit_side`
-    satisfy grows with `add == 0` while leaving all 10,240 GPU experts and ComfyUI's reserve intact.
+    satisfy grows with `add == 0` while leaving all 10,240 GPU experts and co-tenant reserves intact.
     """
-    if not comfy_enabled:
+    if not comfy_enabled and not audio_enabled:
         return "on"
     kv = (kv_dtype or "int8").strip().lower()
     if kv in ("nvfp4", "q4_0"):
@@ -545,7 +600,9 @@ def resolve_default_kv_pool(
     else:
         tier = "fp16"
 
-    if heavy_video and wan_720:
+    if not comfy_enabled and audio_enabled:
+        table = {"q4": 1048576, "k8v": 1048576, "int8": 1048576, "fp16": 524288}
+    elif heavy_video and wan_720:
         # Half of the Plan B floor so the extra GiB can sit in the 52 GiB Comfy slice.
         table = (
             {"q4": 393216, "k8v": 262144, "int8": 196608, "fp16": 131072}
@@ -581,6 +638,7 @@ def parse_kv_pool_setting(
     heavy_video: bool = COMFYUI_HEAVY_VIDEO,
     wan_720: bool = COMFYUI_WAN_720,
     rag_enabled: bool = LLAMA_RAG_ENABLED,
+    audio_enabled: bool = (AUDIO_ENABLED and AUDIO_RESIDENCY != "resident"),
     kv_dtype: str = KV_DTYPE,
     max_context: int = MAX_CONTEXT,
     max_running: int = 2,
@@ -593,6 +651,7 @@ def parse_kv_pool_setting(
             heavy_video=heavy_video,
             wan_720=wan_720,
             rag_enabled=rag_enabled,
+            audio_enabled=audio_enabled,
             kv_dtype=kv_dtype,
             max_context=max_context,
             max_running=max_running,
@@ -643,25 +702,28 @@ def gateway_enabled(
     rag_enabled: bool = LLAMA_RAG_ENABLED,
     comfy_enabled: bool = COMFYUI_ENABLED,
     gateway_pref: bool = BASALT_GATEWAY_ENABLED,
+    audio_enabled: bool = AUDIO_ENABLED,
 ) -> bool:
     """Return True when the unified single-port gateway must front Basalt on PORT."""
-    return bool(gateway_pref or rag_enabled or comfy_enabled)
+    return bool(gateway_pref or rag_enabled or comfy_enabled or audio_enabled)
 
 
 def basalt_listen_port(
     rag_enabled: bool = LLAMA_RAG_ENABLED,
     comfy_enabled: bool = COMFYUI_ENABLED,
+    audio_enabled: bool = AUDIO_ENABLED,
 ) -> int:
     """Return the local loopback port where Basalt itself should listen."""
-    return BASALT_INTERNAL_PORT if gateway_enabled(rag_enabled, comfy_enabled) else PORT
+    return BASALT_INTERNAL_PORT if gateway_enabled(rag_enabled, comfy_enabled, audio_enabled=audio_enabled) else PORT
 
 
 def validate_rag_ports(
     rag_enabled: bool = LLAMA_RAG_ENABLED,
     comfy_enabled: bool = COMFYUI_ENABLED,
+    audio_enabled: bool = AUDIO_ENABLED,
 ) -> None:
-    """Reject duplicate loopback port bindings across gateway, Basalt, RAG, and ComfyUI."""
-    if not gateway_enabled(rag_enabled, comfy_enabled):
+    """Reject duplicate loopback port bindings across gateway, Basalt, RAG, ComfyUI, and Audio."""
+    if not gateway_enabled(rag_enabled, comfy_enabled, audio_enabled=audio_enabled):
         return
     ports: dict[str, int] = {
         "BASALT_PORT (gateway)": PORT,
@@ -672,6 +734,8 @@ def validate_rag_ports(
         ports["LLAMA_RERANK_PORT"] = LLAMA_RERANK_PORT
     if comfy_enabled:
         ports["COMFYUI_PORT"] = COMFYUI_PORT
+    if audio_enabled:
+        ports["AUDIO_PORT"] = AUDIO_PORT
     seen: dict[int, str] = {}
     for label, port_num in ports.items():
         if port_num in seen:
@@ -679,6 +743,18 @@ def validate_rag_ports(
                 f"[boot_g4] FATAL: port conflict on {port_num} between {seen[port_num]} and {label}"
             )
         seen[port_num] = label
+
+
+def validate_audio_config() -> None:
+    if not AUDIO_ENABLED:
+        return
+    if AUDIO_RESIDENCY not in ("ondemand", "resident"):
+        raise SystemExit(
+            f"[boot_g4] FATAL: invalid AUDIO_RESIDENCY={AUDIO_RESIDENCY!r} (expected 'ondemand' or 'resident')"
+        )
+    models = resolve_audio_packs(AUDIO_PACKS)
+    if not models:
+        raise SystemExit(f"[boot_g4] FATAL: AUDIO_ENABLED=1 but AUDIO_PACKS={AUDIO_PACKS!r} resolved to no models")
 
 
 def validate_comfyui_config() -> None:
@@ -2712,6 +2788,160 @@ def ensure_comfyui_install() -> tuple[Path, str]:
     return comfy_dir, str(venv_py)
 
 
+def _ensure_audio_venv(venv_dir: Path, pkg_name: str, extra_pkgs: tuple[str, ...], marker_name: str) -> str:
+    """Create an isolated --system-site-packages venv inheriting Colab CUDA PyTorch and install pkg_name."""
+    venv_py = venv_dir / "bin" / "python"
+    marker = venv_dir / marker_name
+    need_venv = not venv_py.is_file()
+    if not need_venv:
+        has_pip = (
+            subprocess.call(
+                [str(venv_py), "-m", "pip", "--version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            == 0
+        )
+        same_py = (
+            subprocess.call(
+                [
+                    str(venv_py),
+                    "-c",
+                    f"import sys; assert sys.version_info[:2] == ({sys.version_info.major}, {sys.version_info.minor})",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            == 0
+        )
+        if not has_pip or not same_py:
+            log(f"[boot_g4] recreating {venv_dir} venv to match Colab system Python + pip")
+            shutil.rmtree(venv_dir, ignore_errors=True)
+            need_venv = True
+    if need_venv:
+        _create_venv(venv_dir, system_site_packages=True, with_pip=True)
+
+    if not marker.is_file() or os.environ.get("AUDIO_REINSTALL_DEPS", "0") == "1":
+        pkgs = [pkg_name, *extra_pkgs]
+        log(f"[boot_g4] installing audio deps {pkgs} into {venv_dir} (reusing system CUDA torch)")
+        _run_timed_pg(
+            [
+                str(venv_py),
+                "-m",
+                "pip",
+                "install",
+                "--no-input",
+                "--disable-pip-version-check",
+                "--upgrade-strategy",
+                "only-if-needed",
+                *pkgs,
+            ],
+            timeout_sec=600,
+            check=True,
+        )
+        mod_check = pkg_name.replace("-", "_")
+        subprocess.check_call(
+            [str(venv_py), "-c", f"import torch, soundfile, {mod_check}; assert torch.cuda.is_available()"]
+        )
+        marker.write_text(f"{pkg_name}\n", encoding="utf-8")
+    return str(venv_py)
+
+
+def ensure_audio_install() -> tuple[str, str]:
+    """Ensure isolated venvs for Qwen3-ASR and/or Qwen3-TTS based on AUDIO_PACKS."""
+    models = resolve_audio_packs(AUDIO_PACKS)
+    need_asr = any(AUDIO_PACK_SPECS[m][2] == "asr" for m in models)
+    need_tts = any(AUDIO_PACK_SPECS[m][2] == "tts" for m in models)
+
+    # Best-effort sox binary for qwen-tts audio utilities (bounded apt fallback per rule #387)
+    if need_tts and shutil.which("sox") is None:
+        _ensure_apt_packages(["sox", "libsox-fmt-all"])
+
+    asr_py = "/opt/envs/qwen-asr/bin/python"
+    tts_py = "/opt/envs/qwen-tts/bin/python"
+    if need_asr:
+        asr_py = _ensure_audio_venv(
+            Path("/opt/envs/qwen-asr"),
+            "qwen-asr",
+            ("soundfile", "librosa"),
+            ".qwen_asr_deps_ok",
+        )
+    if need_tts:
+        tts_py = _ensure_audio_venv(
+            Path("/opt/envs/qwen-tts"),
+            "qwen-tts",
+            ("soundfile", "librosa"),
+            ".qwen_tts_deps_ok",
+        )
+    return asr_py, tts_py
+
+
+def stage_audio_models(allow_skip_if_present: bool = False) -> Path:
+    """Download required Qwen3-ASR / Qwen3-TTS HuggingFace repos into AUDIO_MODELS_DIR."""
+    models = resolve_audio_packs(AUDIO_PACKS)
+    AUDIO_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    if not models:
+        return AUDIO_MODELS_DIR
+
+    hf_token = os.environ.get("HF_TOKEN", "").strip() or None
+    for mid in models:
+        hf_repo, dir_name, _kind, _approx = AUDIO_PACK_SPECS[mid]
+        target_dir = AUDIO_MODELS_DIR / dir_name
+        ready_marker = target_dir / ".download_ok"
+        if allow_skip_if_present and ready_marker.is_file() and any(target_dir.glob("*.safetensors")):
+            log(f"[boot_g4] audio model {mid} already staged at {target_dir}")
+            continue
+        log(f"[boot_g4] downloading audio model {mid} ({hf_repo} -> {target_dir})...")
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        snapshot_download(
+            repo_id=hf_repo,
+            local_dir=str(target_dir),
+            token=hf_token,
+            ignore_patterns=["*.msgpack", "*.h5", "*.ot"],
+        )
+        ready_marker.write_text(f"{hf_repo}\n", encoding="utf-8")
+        log(f"[boot_g4] audio model {mid} staged at {target_dir}")
+    return AUDIO_MODELS_DIR
+
+
+def write_audio_runner(
+    work_dir: Path,
+    log_dir: Path,
+    audio_script: Path,
+    key_path: Path,
+    asr_python: str,
+    tts_python: str,
+) -> tuple[Path, bool]:
+    cmd = [
+        sys.executable,
+        "-u",
+        str(audio_script),
+        "--host", "127.0.0.1",
+        "--port", str(AUDIO_PORT),
+        "--models-dir", str(AUDIO_MODELS_DIR),
+        "--packs", AUDIO_PACKS,
+        "--residency", AUDIO_RESIDENCY,
+        "--asr-python", asr_python,
+        "--tts-python", tts_python,
+        "--idle-unload-sec", str(0 if AUDIO_RESIDENCY == "resident" else AUDIO_IDLE_UNLOAD_SEC),
+        "--min-free-vram-mib", str(AUDIO_MIN_FREE_VRAM_MIB),
+    ]
+    script_hash = ""
+    if audio_script.is_file():
+        import hashlib
+        script_hash = hashlib.sha256(audio_script.read_bytes()).hexdigest()[:16]
+    env_lines: tuple[str, ...] = (f"# audio_sha256={script_hash}",) if script_hash else ()
+    env_lines += (f'export BASALT_KEY="$(cat {shlex.quote(str(key_path))})"',)
+    return _write_timestamped_runner(
+        work_dir / "run_audio_server.sh",
+        work_dir,
+        cmd,
+        log_dir / "audio_server.log",
+        env_lines=env_lines,
+    )
+
+
 def stage_comfyui_models(comfy_dir: Path, *, allow_skip_if_present: bool = False) -> list[Path]:
     """Download selected ComfyUI model packs serially, clearing HF cache after every file to prevent disk spikes."""
     staged: list[Path] = []
@@ -3426,6 +3656,15 @@ def write_instance_meta(
             "idle_unload_sec": idle_unload_sec,
             "models_dir": str(comfy_dir / "models"),
         },
+        "audio": {
+            "enabled": bool(AUDIO_ENABLED),
+            "packs": AUDIO_PACKS if AUDIO_ENABLED else "none",
+            "residency": AUDIO_RESIDENCY if AUDIO_ENABLED else "ondemand",
+            "models": resolve_audio_packs(AUDIO_PACKS) if AUDIO_ENABLED else [],
+            "port": AUDIO_PORT if AUDIO_ENABLED else 0,
+            "idle_unload_sec": 0 if AUDIO_RESIDENCY == "resident" else AUDIO_IDLE_UNLOAD_SEC,
+            "min_free_vram_mib": AUDIO_MIN_FREE_VRAM_MIB,
+        },
     }
     dst = work_dir / "instance_meta.json"
     tmp = work_dir / ".instance_meta.json.tmp"
@@ -3475,6 +3714,11 @@ def write_gateway_runner(
         ]
         if comfy_key_path is not None:
             cmd += ["--comfy-key-file", str(comfy_key_path)]
+    if AUDIO_ENABLED:
+        cmd += [
+            "--audio-url", f"http://127.0.0.1:{AUDIO_PORT}",
+            "--audio-packs", AUDIO_PACKS,
+        ]
     gw_hash = ""
     if gateway_script.is_file():
         import hashlib
@@ -4035,6 +4279,49 @@ def _wait_local_comfyui_ok(use_tmux: bool, timeout_sec: int = 180) -> None:
     raise SystemExit(f"[boot_g4] timed out after {timeout_sec}s waiting for {url}")
 
 
+def _stop_old_audio() -> None:
+    """Unload any active audio GPU worker and stop audio-server before Basalt sizes VRAM."""
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{AUDIO_PORT}/free?wait=1",
+            data=b"{}",
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8):
+            pass
+    except Exception:
+        pass
+    _kill_named_service(
+        "audio-server",
+        (r"audio_server\.py", rf"audio_server\.py.*--port[[:space:]]+{AUDIO_PORT}\b"),
+        "audio_server.pid",
+        wait_port=AUDIO_PORT,
+    )
+
+
+def _wait_local_audio_ok(use_tmux: bool, timeout_sec: int = 60, *, wait_resident: bool = False) -> None:
+    _wait_local_http_ok(AUDIO_PORT, "audio-server", "audio_server.log", use_tmux, timeout_sec=timeout_sec)
+    if not wait_resident:
+        return
+    deadline = time.time() + max(timeout_sec, 180)
+    url = f"http://127.0.0.1:{AUDIO_PORT}/health"
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+                if data.get("resident_ready"):
+                    log(
+                        f"[boot_g4] audio-server resident warmup ready: loaded={data.get('loaded_models')}"
+                    )
+                    return
+        except Exception:
+            pass
+        if use_tmux and not _tmux_has_session("audio-server"):
+            raise SystemExit("[boot_g4] audio-server tmux exited early during resident warmup")
+        time.sleep(1.0)
+    log("[boot_g4] WARN: audio-server resident warmup timed out; continuing boot")
+
+
 def _launch_decoupled_services(
     basalt_runner: Path,
     runners: dict[str, tuple[Path, bool]],
@@ -4042,13 +4329,15 @@ def _launch_decoupled_services(
     *,
     rag_services: Optional[dict[str, tuple[Path, bool]]] = None,
     comfy_runner: Optional[tuple[Path, bool]] = None,
+    audio_runner: Optional[tuple[Path, bool]] = None,
     gateway_runner: Optional[tuple[Path, bool]] = None,
     instance_meta_writer: Optional[Callable[[], Path]] = None,
 ) -> bool:
     use_tmux = shutil.which("tmux") is not None or _ensure_apt_packages(["tmux"])
 
-    # Always stop ComfyUI first so PyTorch releases all CUDA context before Basalt computes VRAM budgets.
+    # Always stop ComfyUI & audio-server first so PyTorch releases all CUDA context before Basalt computes VRAM budgets.
     _stop_old_comfyui()
+    _stop_old_audio()
 
     if gateway_runner is not None:
         # Leave an already-running rag-gateway alive on PORT during Basalt hot restarts.
@@ -4101,16 +4390,29 @@ def _launch_decoupled_services(
             wait_port=LLAMA_RERANK_PORT,
         )
 
+    audio_pre_basalt = audio_runner is not None and AUDIO_RESIDENCY == "resident"
+    if audio_pre_basalt:
+        # Pin resident audio models in VRAM before Basalt computes elastic KV budgets.
+        a_runner, _ = audio_runner  # type: ignore[misc]
+        start_runner("audio-server", a_runner, "audio_server.pid", use_tmux)
+        _wait_local_audio_ok(use_tmux, timeout_sec=240, wait_resident=True)
+
     start_runner("basalt-server", basalt_runner, "basalt_server.pid", use_tmux)
 
     if comfy_runner is not None:
         # Wait for Basalt to load weights & size VRAM reserve before launching ComfyUI.
-        basalt_port = basalt_listen_port(bool(rag_services), True)
+        basalt_port = basalt_listen_port(bool(rag_services), True, audio_runner is not None)
         ready_timeout = int(os.environ.get("BASALT_READY_TIMEOUT", "300"))
         _wait_local_http_ok(basalt_port, "basalt-server", "basalt_server.log", use_tmux, timeout_sec=ready_timeout)
         c_runner, _ = comfy_runner
         start_runner("comfyui", c_runner, "comfyui.pid", use_tmux)
         _wait_local_comfyui_ok(use_tmux, timeout_sec=180)
+
+    if audio_runner is not None and not audio_pre_basalt:
+        # On-demand audio-server starts with 0 MiB VRAM (lazy worker); start after Basalt/ComfyUI.
+        a_runner, _ = audio_runner
+        start_runner("audio-server", a_runner, "audio_server.pid", use_tmux)
+        _wait_local_audio_ok(use_tmux, timeout_sec=60)
 
     if instance_meta_writer is not None:
         instance_meta_writer()
@@ -4155,12 +4457,13 @@ def wait_for_health(
     *,
     check_rag: bool = LLAMA_RAG_ENABLED,
     check_comfy: bool = COMFYUI_ENABLED,
+    check_audio: bool = AUDIO_ENABLED,
     check_gateway: Optional[bool] = None,
 ) -> None:
     deadline = time.time() + timeout_sec
     url = f"http://127.0.0.1:{PORT}/health"
     watch_sessions = [("basalt-server", "basalt_server.log")]
-    watch_gw = gateway_enabled(check_rag, check_comfy) if check_gateway is None else bool(check_gateway)
+    watch_gw = gateway_enabled(check_rag, check_comfy, audio_enabled=check_audio) if check_gateway is None else bool(check_gateway)
     if watch_gw:
         watch_sessions.append(("rag-gateway", "rag_gateway.log"))
     if check_rag:
@@ -4170,6 +4473,8 @@ def wait_for_health(
         ]
     if check_comfy:
         watch_sessions.append(("comfyui", "comfyui.log"))
+    if check_audio:
+        watch_sessions.append(("audio-server", "audio_server.log"))
     while time.time() < deadline:
         try:
             with urllib.request.urlopen(url, timeout=3) as resp:
@@ -4192,11 +4497,16 @@ def wait_for_health(
                             not check_comfy
                             or (comfy_info is not None and bool(comfy_info.get("ok")))
                         )
-                        if loaded_ok and rag_ok and comfy_ok:
+                        audio_info = data.get("audio") if isinstance(data.get("audio"), dict) else None
+                        audio_ok = (
+                            not check_audio
+                            or (audio_info is not None and bool(audio_info.get("ok")))
+                        )
+                        if loaded_ok and rag_ok and comfy_ok and audio_ok:
                             log(f"[boot_g4] local health ready: {body.strip()}")
                             return
                     except json.JSONDecodeError:
-                        if not check_rag and not check_comfy:
+                        if not check_rag and not check_comfy and not check_audio:
                             log(f"[boot_g4] local health 200: {body.strip()}")
                             return
         except (urllib.error.URLError, OSError):
@@ -4318,6 +4628,10 @@ def write_boot_ready(
         "comfyui_enabled": COMFYUI_ENABLED,
         "comfyui_packs": COMFYUI_PACKS if COMFYUI_ENABLED else "",
         "comfyui_port": COMFYUI_PORT if COMFYUI_ENABLED else 0,
+        "audio_enabled": AUDIO_ENABLED,
+        "audio_packs": AUDIO_PACKS if AUDIO_ENABLED else "",
+        "audio_residency": AUDIO_RESIDENCY if AUDIO_ENABLED else "",
+        "audio_port": AUDIO_PORT if AUDIO_ENABLED else 0,
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if ssh_cfg:
@@ -4344,6 +4658,8 @@ def print_access_block(
         parts += ["llama-embed", "llama-rerank"]
     if COMFYUI_ENABLED:
         parts.append("comfyui")
+    if AUDIO_ENABLED:
+        parts.append("audio-server")
     if gateway_enabled():
         parts.insert(0, "rag-gateway")
     svc_label = " + ".join(parts) + f" + {tunnel_sess}"
@@ -4357,6 +4673,11 @@ def print_access_block(
         log(f"  Rerank URL:         {endpoint_url}/v1/rerank ({LLAMA_RERANK_ALIAS})")
     if COMFYUI_ENABLED:
         log(f"  ComfyUI Web URL:    {endpoint_url}/ (packs={COMFYUI_PACKS}, login=COMFYUI_KEY/BASALT_KEY)")
+    if AUDIO_ENABLED:
+        log(
+            f"  Audio TTS/STT URL:  {endpoint_url}/v1/audio/{{speech,transcriptions,voices}} "
+            f"(packs={AUDIO_PACKS}, residency={AUDIO_RESIDENCY}, idle_unload={0 if AUDIO_RESIDENCY == 'resident' else AUDIO_IDLE_UNLOAD_SEC}s)"
+        )
     if ssh_cfg:
         log(
             f"  SSH Reverse Tunnel: {ssh_cfg['user']}@{ssh_cfg['host']}:{ssh_cfg['port']} "
@@ -4372,6 +4693,7 @@ def print_access_block(
 
 def run_dry_run() -> int:
     validate_comfyui_config()
+    validate_audio_config()
     validate_rag_ports()
     mode = validate_tunnel_mode(TUNNEL_MODE)
     ssh_cfg = resolve_ssh_config(dry_run=True) if "ssh" in tunnel_kinds(mode) else None
@@ -4428,6 +4750,16 @@ def run_dry_run() -> int:
                 work_dir, log_dir, work_dir / "ComfyUI", sys.executable
             )
             sidecar_runners.append(("run_comfyui.sh", comfy_runner))
+        if AUDIO_ENABLED:
+            audio_runner, _ = write_audio_runner(
+                work_dir,
+                log_dir,
+                Path(__file__).resolve().parent / "audio_server.py",
+                key_path,
+                sys.executable,
+                sys.executable,
+            )
+            sidecar_runners.append(("run_audio_server.sh", audio_runner))
         instance_meta_path = write_instance_meta(
             work_dir,
             comfy_dir=work_dir / "ComfyUI",
@@ -4797,6 +5129,7 @@ def main() -> int:
         return run_dry_run()
 
     validate_comfyui_config()
+    validate_audio_config()
     validate_rag_ports()
     mode = validate_tunnel_mode(TUNNEL_MODE)
     ssh_cfg = resolve_ssh_config(dry_run=False) if "ssh" in tunnel_kinds(mode) else None
@@ -4890,17 +5223,19 @@ def main() -> int:
                 )
                 return f_e.result(), f_r.result()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4 if (LLAMA_RAG_ENABLED or COMFYUI_ENABLED) else 2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5 if (LLAMA_RAG_ENABLED or COMFYUI_ENABLED or AUDIO_ENABLED) else 2) as pool:
             f_bin = pool.submit(ensure_basalt_binary, rebuild)
             f_assets = pool.submit(_fetch_assets, args.restart_basalt_only)
             f_llama_bin = pool.submit(ensure_llama_server_binary, rebuild_llama) if LLAMA_RAG_ENABLED else None
             f_rag_models = pool.submit(_fetch_rag_models, args.restart_basalt_only) if LLAMA_RAG_ENABLED else None
             f_comfy_install = pool.submit(ensure_comfyui_install) if COMFYUI_ENABLED else None
+            f_audio_install = pool.submit(ensure_audio_install) if AUDIO_ENABLED else None
             basalt_bin, pkg_root = f_bin.result()
             tunnel_bin = f_assets.result()
             llama_bin_pair = f_llama_bin.result() if f_llama_bin is not None else None
             rag_model_pair = f_rag_models.result() if f_rag_models is not None else None
             comfy_install_pair = f_comfy_install.result() if f_comfy_install is not None else None
+            audio_install_pair = f_audio_install.result() if f_audio_install is not None else None
 
         # Pull ComfyUI model packs serially AFTER Basalt/RAG downloads complete so peak NVMe staging stays bounded.
         comfy_runner_pair: Optional[tuple[Path, bool]] = None
@@ -4913,6 +5248,18 @@ def main() -> int:
         python_bin = ensure_basalt_python(pkg_root)
         cfg_path, key_path = write_config_and_key(WORK, dry_run=False, tunnel_mode=mode)
         comfy_key_path = write_comfy_key_file(WORK)
+
+        audio_runner_pair: Optional[tuple[Path, bool]] = None
+        if AUDIO_ENABLED:
+            assert audio_install_pair is not None
+            asr_py, tts_py = audio_install_pair
+            stage_audio_models(allow_skip_if_present=args.restart_basalt_only)
+            audio_script = DEPLOY_DIR / "audio_server.py"
+            if not audio_script.is_file():
+                audio_script = Path(__file__).resolve().parent / "audio_server.py"
+            if not audio_script.is_file():
+                raise SystemExit(f"[boot_g4] FATAL: missing audio_server.py (checked {DEPLOY_DIR})")
+            audio_runner_pair = write_audio_runner(WORK, LOG_DIR, audio_script, key_path, asr_py, tts_py)
         basalt_cmd = discover_basalt_cmd(
             basalt_bin, python_bin, cfg_path, key_path, dry_run=False
         )
@@ -4994,6 +5341,7 @@ def main() -> int:
             args.restart_basalt_only,
             rag_services=rag_services,
             comfy_runner=comfy_runner_pair,
+            audio_runner=audio_runner_pair,
             gateway_runner=gateway_runner_pair,
             instance_meta_writer=_write_meta_now,
         )
@@ -5003,6 +5351,7 @@ def main() -> int:
             timeout_sec=ready_timeout,
             check_rag=LLAMA_RAG_ENABLED,
             check_comfy=COMFYUI_ENABLED,
+            check_audio=AUDIO_ENABLED,
         )
         write_boot_ready(WORK, BOOT_NONCE, mode, endpoint_url, ssh_cfg)
         print_access_block(mode, endpoint_url, ssh_cfg)

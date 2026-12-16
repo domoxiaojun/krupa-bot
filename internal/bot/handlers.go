@@ -1194,6 +1194,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		body, kb := RenderModelsRAGCard(snap, b.state.Snapshot())
 		editCard("已加载 RAG 检索组件", body, kb)
 
+	case data == "tab:models:audio":
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsAudioCard(snap, b.state.Snapshot())
+		editCard("已加载语音组件 (TTS/STT)", body, kb)
+
 	case strings.HasPrefix(data, "tab:logs:"):
 		ackEarly("正在读取日志...")
 		parts := strings.Split(data, ":")
@@ -1323,6 +1328,53 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			label = "关闭"
 		}
 		editCard("已切换 RAG 为"+label+"，热重启后生效", body, kb)
+
+	case strings.HasPrefix(data, "audio:set:"):
+		val := strings.TrimPrefix(data, "audio:set:")
+		var toast string
+		if val == "off" || val == "0" {
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.AudioEnabled = "0"
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存语音开关失败: "+err.Error(), true)
+				return
+			}
+			toast = "已关闭语音组件 (Qwen3-ASR/TTS)，热重启后生效"
+		} else {
+			packs, ok := config.NormalizeAudioPacks(val)
+			if !ok {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的语音包配置: "+val, true)
+				return
+			}
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.AudioEnabled = "1"
+				st.AudioPacks = packs
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存语音包失败: "+err.Error(), true)
+				return
+			}
+			toast = "已开启语音组件 (" + audioPackShortLabel(packs) + ")，热重启后生效"
+		}
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsAudioCard(snap, b.state.Snapshot())
+		editCard(toast, body, kb)
+
+	case strings.HasPrefix(data, "audio:residency:"):
+		val := strings.TrimPrefix(data, "audio:residency:")
+		res, ok := config.NormalizeAudioResidency(val)
+		if !ok {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的语音显存策略: "+val, true)
+			return
+		}
+		if err := b.updateSettings(func(st *config.BotStateData) {
+			st.AudioResidency = res
+		}); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存语音显存策略失败: "+err.Error(), true)
+			return
+		}
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsAudioCard(snap, b.state.Snapshot())
+		editCard("已切换语音显存策略为 "+audioResidencyShortLabel(res)+"，热重启后生效", body, kb)
 
 	case strings.HasPrefix(data, "comfy:set:"):
 		val := strings.TrimPrefix(data, "comfy:set:")

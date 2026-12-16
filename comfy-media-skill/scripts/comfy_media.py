@@ -1372,6 +1372,127 @@ class ComfyMediaClient:
 
         return {"prompt_id": prompt_id, "uploaded": uploaded_map, "files": saved}
 
+    # --- Qwen3-ASR / Qwen3-TTS Audio APIs (/v1/audio/*) ---
+
+    def list_voices(self) -> dict[str, Any]:
+        status, _, body = self._http("GET", "/v1/audio/voices", timeout=30.0)
+        if status != 200:
+            raise RuntimeError(f"GET /v1/audio/voices failed (HTTP {status}): {body.decode('utf-8', 'replace')[:400]}")
+        return json.loads(body.decode("utf-8", "replace"))
+
+    def text_to_speech(
+        self,
+        text: str,
+        *,
+        model: str = "qwen3-tts",
+        voice: str = "Vivian",
+        language: str = "Auto",
+        instructions: str = "",
+        response_format: str = "mp3",
+        speed: float = 1.0,
+        reference_audio: Optional[str] = None,
+        reference_text: str = "",
+        x_vector_only_mode: bool = False,
+        output_path: Optional[str] = None,
+        timeout_sec: float = 300.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model or "qwen3-tts",
+            "input": text,
+            "voice": voice or "Vivian",
+            "language": language or "Auto",
+            "response_format": (response_format or "mp3").lower(),
+            "speed": float(speed),
+        }
+        if instructions:
+            payload["instructions"] = instructions
+        if reference_audio:
+            ref_p = Path(reference_audio).expanduser()
+            if not ref_p.is_file():
+                raise FileNotFoundError(f"reference_audio not found: {reference_audio}")
+            payload["reference_audio"] = base64.b64encode(ref_p.read_bytes()).decode("ascii")
+            if reference_text:
+                payload["reference_text"] = reference_text
+            if x_vector_only_mode:
+                payload["x_vector_only_mode"] = True
+            if payload["model"] == "qwen3-tts":
+                payload["model"] = "qwen3-tts-clone"
+
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        status, hdrs, body = self._http(
+            "POST",
+            "/v1/audio/speech",
+            body=raw_body,
+            headers={"Content-Type": "application/json"},
+            timeout=timeout_sec,
+        )
+        if status != 200:
+            raise RuntimeError(f"POST /v1/audio/speech failed (HTTP {status}): {body.decode('utf-8', 'replace')[:500]}")
+
+        ext = payload["response_format"]
+        if output_path:
+            dst = Path(output_path).expanduser()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            out_dir = Path(tempfile.gettempdir()) / "qwen3_audio"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            dst = out_dir / f"tts_{int(time.time())}_{secrets.token_hex(3)}.{ext}"
+        dst.write_bytes(body)
+        return {
+            "path": str(dst.resolve()),
+            "bytes": len(body),
+            "format": ext,
+            "model": hdrs.get("x-audio-model") or payload["model"],
+            "elapsed_ms": hdrs.get("x-audio-elapsed-ms") or "",
+        }
+
+    def speech_to_text(
+        self,
+        audio_path: str,
+        *,
+        model: str = "qwen3-asr",
+        language: str = "",
+        response_format: str = "verbose_json",
+        translate: bool = False,
+        timeout_sec: float = 300.0,
+    ) -> dict[str, Any]:
+        src = Path(audio_path).expanduser()
+        if not src.is_file():
+            raise FileNotFoundError(f"audio file not found: {audio_path}")
+        endpoint = "/v1/audio/translations" if translate else "/v1/audio/transcriptions"
+        boundary = f"----QwenAudioBoundary{secrets.token_hex(8)}"
+        mime = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
+        parts: list[bytes] = []
+
+        def add_field(k: str, v: str) -> None:
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+            )
+
+        add_field("model", model or "qwen3-asr")
+        add_field("response_format", response_format or "verbose_json")
+        if language:
+            add_field("language", language)
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{src.name}\"\r\n"
+            f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+            + src.read_bytes()
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+        mp_body = b"".join(parts)
+        status, _, body = self._http(
+            "POST",
+            endpoint,
+            body=mp_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            timeout=timeout_sec,
+        )
+        if status != 200:
+            raise RuntimeError(f"POST {endpoint} failed (HTTP {status}): {body.decode('utf-8', 'replace')[:500]}")
+        if response_format == "text":
+            return {"text": body.decode("utf-8", "replace")}
+        return json.loads(body.decode("utf-8", "replace"))
+
 
 # ----------------------------- MCP stdio Server -----------------------------
 
@@ -1584,6 +1705,51 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["workflow"],
         },
     },
+    {
+        "name": "audio_list_voices",
+        "description": "Call comfy_status({}) first to confirm audio models are enabled; list built-in Qwen3-TTS voices, OpenAI voice aliases, supported formats, and cloning/design availability.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "audio_tts",
+        "description": (
+            _PREFLIGHT
+            + "Synthesize speech with Qwen3-TTS (/v1/audio/speech). Supports built-in CustomVoice speakers "
+            "(Vivian, Serena, Uncle_Fu, Dylan, Eric, Ryan, Aiden, Ono_Anna, Sohee + OpenAI aliases), "
+            "zero-shot voice cloning via reference_audio (+ optional reference_text), and VoiceDesign via model='qwen3-tts-design' + instructions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Text to synthesize."},
+                "model": {"type": "string", "description": "qwen3-tts (default), qwen3-tts-clone, or qwen3-tts-design."},
+                "voice": {"type": "string", "description": "Speaker name or OpenAI alias (default Vivian)."},
+                "language": {"type": "string", "description": "Language name or ISO code (default Auto)."},
+                "instructions": {"type": "string", "description": "Optional emotion/style instruction (CustomVoice) or voice persona description (VoiceDesign)."},
+                "response_format": {"type": "string", "description": "mp3 (default), wav, opus, aac, flac, pcm."},
+                "speed": {"type": "number", "description": "Playback speed 0.25..4.0 (default 1.0)."},
+                "reference_audio": {"type": "string", "description": "Local path to reference audio clip for zero-shot voice cloning."},
+                "reference_text": {"type": "string", "description": "Transcript of reference_audio (recommended for best cloning quality; if omitted uses x_vector_only_mode)."},
+                "x_vector_only_mode": {"type": "boolean", "description": "Force speaker-embedding-only cloning without reference_text."},
+                "output_path": {"type": "string", "description": "Optional local output file path."},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "audio_stt",
+        "description": _PREFLIGHT + "Transcribe or translate an audio file using Qwen3-ASR (/v1/audio/transcriptions or /v1/audio/translations).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "audio_path": {"type": "string", "description": "Local path to input audio file (wav/mp3/m4a/ogg/flac/webm)."},
+                "language": {"type": "string", "description": "Optional language hint (e.g. zh, en, ja); auto-detected when omitted."},
+                "response_format": {"type": "string", "description": "verbose_json (default), json, or text."},
+                "translate": {"type": "boolean", "description": "If true, use /v1/audio/translations to translate speech to English."},
+            },
+            "required": ["audio_path"],
+        },
+    },
 ]
 
 
@@ -1775,6 +1941,32 @@ def dispatch_mcp_request(
                             content.append(
                                 {"type": "image", "data": f["b64_json"], "mimeType": f["mime_type"]}
                             )
+            elif name == "audio_list_voices":
+                res = client.list_voices()
+                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+            elif name == "audio_tts":
+                res = client.text_to_speech(
+                    str(args["text"]),
+                    model=str(args.get("model") or "qwen3-tts"),
+                    voice=str(args.get("voice") or "Vivian"),
+                    language=str(args.get("language") or "Auto"),
+                    instructions=str(args.get("instructions") or ""),
+                    response_format=str(args.get("response_format") or "mp3"),
+                    speed=float(args.get("speed", 1.0)),
+                    reference_audio=args.get("reference_audio"),
+                    reference_text=str(args.get("reference_text") or ""),
+                    x_vector_only_mode=bool(args.get("x_vector_only_mode", False)),
+                    output_path=args.get("output_path"),
+                )
+                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+            elif name == "audio_stt":
+                res = client.speech_to_text(
+                    str(args["audio_path"]),
+                    language=str(args.get("language") or ""),
+                    response_format=str(args.get("response_format") or "verbose_json"),
+                    translate=bool(args.get("translate", False)),
+                )
+                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
             else:
                 return err(-32601, f"Unknown tool: {name}")
             return ok({"content": content, "isError": False})
@@ -1996,6 +2188,9 @@ def run_self_test() -> int:
             "comfy_cancel_video",
             "comfy_extend_video",
             "comfy_run_workflow",
+            "audio_list_voices",
+            "audio_tts",
+            "audio_stt",
         ]
 
         st_resp = dispatch_mcp_request(
@@ -2392,6 +2587,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf.add_argument("-o", "--output-dir", default=None)
     p_wf.add_argument("--upload", action="append", default=[], help="PLACEHOLDER=/path/to/img.png (repeatable)")
     p_wf.add_argument("--timeout", type=float, default=600.0)
+
+    sub.add_parser("voices", help="List available Qwen3-TTS voices and audio capabilities")
+
+    p_tts = sub.add_parser("tts", help="Synthesize speech with Qwen3-TTS (built-in speakers, zero-shot voice clone, or voice design)")
+    p_tts.add_argument("text", help="Text to synthesize")
+    p_tts.add_argument("-m", "--model", default="qwen3-tts", help="qwen3-tts | qwen3-tts-clone | qwen3-tts-design")
+    p_tts.add_argument("-v", "--voice", default="Vivian", help="Speaker name or OpenAI alias")
+    p_tts.add_argument("-l", "--language", default="Auto", help="Language (Auto, Chinese, English, Japanese, Korean, ...)")
+    p_tts.add_argument("--instruct", default="", help="Emotion/style instruction or VoiceDesign description")
+    p_tts.add_argument("--format", dest="response_format", default="mp3", help="mp3 | wav | opus | aac | flac | pcm")
+    p_tts.add_argument("--speed", type=float, default=1.0)
+    p_tts.add_argument("--ref-audio", default=None, help="Reference audio path for zero-shot voice cloning")
+    p_tts.add_argument("--ref-text", default="", help="Transcript of --ref-audio")
+    p_tts.add_argument("--x-vector-only", action="store_true", help="Clone using speaker embedding only (no --ref-text)")
+    p_tts.add_argument("-o", "--output", default=None, help="Output audio file path")
+
+    p_stt = sub.add_parser("stt", help="Transcribe or translate audio with Qwen3-ASR")
+    p_stt.add_argument("audio", help="Input audio file path")
+    p_stt.add_argument("-l", "--language", default="", help="Optional language hint (auto-detected if omitted)")
+    p_stt.add_argument("--format", dest="response_format", default="verbose_json", choices=("verbose_json", "json", "text"))
+    p_stt.add_argument("--translate", action="store_true", help="Translate speech to English (/v1/audio/translations)")
     return ap
 
 
@@ -2419,6 +2635,29 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = client.status(model_id=args.model)
     elif args.cmd == "loras":
         res = client.list_loras()
+    elif args.cmd == "voices":
+        res = client.list_voices()
+    elif args.cmd == "tts":
+        res = client.text_to_speech(
+            args.text,
+            model=args.model,
+            voice=args.voice,
+            language=args.language,
+            instructions=args.instruct,
+            response_format=args.response_format,
+            speed=args.speed,
+            reference_audio=args.ref_audio,
+            reference_text=args.ref_text,
+            x_vector_only_mode=args.x_vector_only,
+            output_path=args.output,
+        )
+    elif args.cmd == "stt":
+        res = client.speech_to_text(
+            args.audio,
+            language=args.language,
+            response_format=args.response_format,
+            translate=args.translate,
+        )
     elif args.cmd == "t2i":
         res = _strip_b64_for_text(
             client.generate_image(

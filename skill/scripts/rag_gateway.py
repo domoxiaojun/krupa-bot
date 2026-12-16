@@ -311,6 +311,7 @@ def resolve_route(
     *,
     rag_enabled: bool = True,
     comfy_enabled: bool = False,
+    audio_enabled: bool = False,
 ) -> tuple[str, str]:
     """Map HTTP (method, path) to (route_name, upstream_path)."""
     clean = (path or "/").split("?", 1)[0] or "/"
@@ -325,6 +326,12 @@ def resolve_route(
 
     if comfy_enabled and clean in ("/_comfy_auth/login", "/_comfy_auth/logout"):
         return ("comfy_auth", clean)
+
+    if audio_enabled:
+        if m == "POST" and clean in ("/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/translations"):
+            return ("audio", clean)
+        if m in ("GET", "HEAD") and clean == "/v1/audio/voices":
+            return ("audio", clean)
 
     if rag_enabled:
         if clean == "/v1/embeddings":
@@ -2127,6 +2134,69 @@ def _serialize_video_job_summary(
     return summary
 
 
+_AUDIO_MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "qwen3-asr": {
+        "owned_by": "qwen",
+        "hf_repo": "Qwen/Qwen3-ASR-1.7B",
+        "architecture": {"input_modalities": ["audio"], "output_modalities": ["text"]},
+        "endpoints": ["/v1/audio/transcriptions", "/v1/audio/translations"],
+        "capabilities": {"stt": True, "language_detection": True, "multilingual": True, "chinese_dialects": True},
+    },
+    "qwen3-tts": {
+        "owned_by": "qwen",
+        "hf_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "architecture": {"input_modalities": ["text"], "output_modalities": ["audio"]},
+        "endpoints": ["/v1/audio/speech", "/v1/audio/voices"],
+        "capabilities": {"tts": True, "custom_voice": True, "instruct_control": True, "speakers": 9},
+    },
+    "qwen3-tts-clone": {
+        "owned_by": "qwen",
+        "hf_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "architecture": {"input_modalities": ["text", "audio"], "output_modalities": ["audio"]},
+        "endpoints": ["/v1/audio/speech"],
+        "capabilities": {"tts": True, "voice_cloning": True, "zero_shot": True},
+    },
+    "qwen3-tts-design": {
+        "owned_by": "qwen",
+        "hf_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        "architecture": {"input_modalities": ["text"], "output_modalities": ["audio"]},
+        "endpoints": ["/v1/audio/speech"],
+        "capabilities": {"tts": True, "voice_design": True, "instruct_control": True},
+    },
+}
+
+
+def build_audio_model_entry(
+    model_id: str,
+    *,
+    audio_health: Optional[dict[str, Any]] = None,
+    instance_meta: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    spec = _AUDIO_MODEL_CATALOG.get(model_id, {})
+    h = audio_health if isinstance(audio_health, dict) else {}
+    meta_audio = instance_meta.get("audio") if isinstance(instance_meta, dict) and isinstance(instance_meta.get("audio"), dict) else {}
+    active_model = h.get("active_model")
+    loaded_models = h.get("loaded_models") if isinstance(h.get("loaded_models"), list) else []
+    residency_mode = str(h.get("residency") or meta_audio.get("residency") or "ondemand")
+    return {
+        "id": model_id,
+        "object": "model",
+        "owned_by": spec.get("owned_by", "qwen"),
+        "hf_repo": spec.get("hf_repo", ""),
+        "architecture": dict(spec.get("architecture", {"input_modalities": ["text"], "output_modalities": ["audio"]})),
+        "endpoints": list(spec.get("endpoints", ["/v1/audio/speech"])),
+        "capabilities": dict(spec.get("capabilities", {})),
+        "runtime": {
+            "backend": "qwen3-audio-server",
+            "residency": "gpu_resident" if residency_mode == "resident" else "on_demand_idle_unload",
+            "loaded": bool(model_id in loaded_models or active_model == model_id),
+            "state": str(h.get("state") or "idle"),
+            "idle_unload_sec": h.get("idle_unload_sec", meta_audio.get("idle_unload_sec", 120)),
+            "supported_formats": h.get("supported_formats", ["wav", "mp3", "opus", "aac", "flac", "pcm"]),
+        },
+    }
+
+
 def merge_models_payload(
     basalt_payload: Optional[dict[str, Any]],
     embed_ok: bool,
@@ -2138,6 +2208,8 @@ def merge_models_payload(
     *,
     comfy_ok: bool = False,
     comfy_packs: str = "",
+    audio_ok: bool = False,
+    audio_health: Optional[dict[str, Any]] = None,
     basalt_props: Optional[dict[str, Any]] = None,
     basalt_status: Optional[dict[str, Any]] = None,
     basalt_metrics: Optional[dict[str, Any]] = None,
@@ -2207,6 +2279,21 @@ def merge_models_payload(
                 )
                 seen_ids.add(mid)
 
+    if audio_ok and isinstance(audio_health, dict):
+        avail = audio_health.get("available_models")
+        if isinstance(avail, list):
+            for raw_mid in avail:
+                mid = str(raw_mid or "").strip()
+                if mid and mid not in seen_ids:
+                    data.append(
+                        build_audio_model_entry(
+                            mid,
+                            audio_health=audio_health,
+                            instance_meta=instance_meta,
+                        )
+                    )
+                    seen_ids.add(mid)
+
     merged["data"] = data
     # Keep Basalt's top-level `models` array (used by newer Codex clients) strictly synced with `data`.
     if "models" in merged:
@@ -2226,6 +2313,10 @@ def merge_health_payload(
     comfy_enabled: bool = False,
     comfy_ok: bool = False,
     comfy_packs: str = "",
+    audio_enabled: bool = False,
+    audio_ok: bool = False,
+    audio_packs: str = "",
+    audio_health: Optional[dict[str, Any]] = None,
 ) -> tuple[int, dict[str, Any]]:
     """Preserve Basalt /health fields while attaching non-breaking `rag` and `comfyui` sub-status."""
     payload: dict[str, Any] = {}
@@ -2262,6 +2353,21 @@ def merge_health_payload(
         }
     else:
         payload["comfyui"] = {"enabled": False, "ok": False}
+
+    if audio_enabled:
+        ah = audio_health if isinstance(audio_health, dict) else {}
+        payload["audio"] = {
+            "enabled": True,
+            "ok": bool(audio_ok),
+            "packs": audio_packs or "standard",
+            "residency": str(ah.get("residency") or "ondemand"),
+            "state": str(ah.get("state") or ("idle" if audio_ok else "unavailable")),
+            "active_model": ah.get("active_model"),
+            "loaded_models": ah.get("loaded_models", []),
+            "available_models": ah.get("available_models", []),
+        }
+    else:
+        payload["audio"] = {"enabled": False, "ok": False}
     return status_code, payload
 
 
@@ -2329,6 +2435,9 @@ def build_web_app(args: argparse.Namespace) -> Any:
     comfy_enabled = bool(args.comfy_url and args.comfy_url.strip())
     comfy_base = (args.comfy_url or "").strip().rstrip("/")
     comfy_packs = (args.comfy_packs or "all").strip()
+    audio_enabled = bool(getattr(args, "audio_url", "") and str(getattr(args, "audio_url", "")).strip())
+    audio_base = str(getattr(args, "audio_url", "") or "").strip().rstrip("/")
+    audio_packs = str(getattr(args, "audio_packs", "standard") or "standard").strip()
     instance_meta_file = (getattr(args, "instance_meta_file", "") or "").strip()
 
     async def probe_json_any(
@@ -2470,6 +2579,18 @@ def build_web_app(args: argparse.Namespace) -> Any:
     async def check_comfy_health(session: "aiohttp.ClientSession") -> bool:
         ok, _ = await check_comfy_status(session, timeout_sec=3.0)
         return ok
+
+    async def check_audio_status(
+        session: "aiohttp.ClientSession",
+        *,
+        timeout_sec: float = 2.0,
+    ) -> tuple[bool, Optional[dict[str, Any]]]:
+        if not audio_enabled:
+            return False, None
+        status, parsed = await probe_json(session, f"{audio_base}/health", timeout_sec=timeout_sec)
+        if status == 200 and isinstance(parsed, dict) and parsed.get("ok"):
+            return True, parsed
+        return False, None
 
     def log_access(method: str, path: str, route: str, status: int, start_ns: int) -> None:
         ms = (time.monotonic_ns() - start_ns) / 1_000_000.0
@@ -4422,6 +4543,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
             path,
             rag_enabled=rag_enabled,
             comfy_enabled=comfy_enabled,
+            audio_enabled=audio_enabled,
         )
 
         if not check_allowed_host(request.headers.get("Host", ""), allowed_hosts):
@@ -4437,13 +4559,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
             basalt_headers = {}
             if host_hdr := request.headers.get("Host"):
                 basalt_headers["Host"] = host_hdr
-            (b_res, embed_ok, rerank_ok, comfy_ok) = await asyncio.gather(
+            (b_res, embed_ok, rerank_ok, comfy_ok, audio_res) = await asyncio.gather(
                 probe_json(session, f"{basalt_base}/health", headers=basalt_headers, timeout_sec=3.0),
                 check_llama_health(session, embed_base),
                 check_llama_health(session, rerank_base),
                 check_comfy_health(session),
+                check_audio_status(session, timeout_sec=2.0),
             )
             b_status, b_body = b_res
+            audio_ok, audio_health = audio_res
             status_code, payload = merge_health_payload(
                 b_status,
                 b_body,
@@ -4455,12 +4579,16 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 comfy_enabled=comfy_enabled,
                 comfy_ok=comfy_ok,
                 comfy_packs=comfy_packs,
+                audio_enabled=audio_enabled,
+                audio_ok=audio_ok,
+                audio_packs=audio_packs,
+                audio_health=audio_health,
             )
             if status_code != 200:
                 log_access(method, path, "health", status_code, t0)
             return web.json_response(payload, status=status_code)
 
-        if route in ("models", "model_retrieve", "loras_list", "embed", "rerank", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
+        if route in ("models", "model_retrieve", "loras_list", "embed", "rerank", "audio", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
             if not check_auth(request.headers, expected_key):
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
@@ -4526,16 +4654,18 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 b_hdrs["Host"] = host_hdr
             llama_hdrs = {"Authorization": f"Bearer {expected_key}"} if expected_key else None
             if rag_enabled:
-                (b_res, e_res, r_res, comfy_res) = await asyncio.gather(
+                (b_res, e_res, r_res, comfy_res, audio_res) = await asyncio.gather(
                     probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0),
                     probe_json(session, f"{embed_base}/v1/models", headers=llama_hdrs, timeout_sec=2.0),
                     probe_json(session, f"{rerank_base}/v1/models", headers=llama_hdrs, timeout_sec=2.0),
                     check_comfy_status(session, timeout_sec=1.5),
+                    check_audio_status(session, timeout_sec=1.5),
                 )
             else:
-                (b_res, comfy_res) = await asyncio.gather(
+                (b_res, comfy_res, audio_res) = await asyncio.gather(
                     probe_json(session, f"{basalt_base}/v1/models", headers=b_hdrs, timeout_sec=5.0),
                     check_comfy_status(session, timeout_sec=1.5),
+                    check_audio_status(session, timeout_sec=1.5),
                 )
                 e_res = (503, None)
                 r_res = (503, None)
@@ -4543,6 +4673,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
             e_status, e_payload = e_res
             r_status, r_payload = r_res
             comfy_ok, comfy_sys_stats = comfy_res
+            audio_ok, audio_health = audio_res
             if b_status != 200 or b_payload is None:
                 err_status = b_status if b_status != 200 else 502
                 err_body = b_payload if b_payload is not None else {"error": {"message": "basalt /v1/models unavailable"}}
@@ -4723,6 +4854,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 rerank_payload=r_payload,
                 comfy_ok=comfy_healthy,
                 comfy_packs=comfy_packs,
+                audio_ok=audio_ok,
+                audio_health=audio_health,
                 basalt_props=b_props,
                 basalt_status=b_status_obj,
                 basalt_metrics=b_metrics_obj,
@@ -4760,12 +4893,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
             log_access(method, path, "models", 200, t0)
             return web.json_response(merged, status=200)
 
-        if route in ("embed", "rerank"):
-            target_base = embed_base if route == "embed" else rerank_base
+        if route in ("embed", "rerank", "audio"):
+            target_base = embed_base if route == "embed" else (rerank_base if route == "rerank" else audio_base)
             fwd_headers = filter_hop_by_hop_headers(
                 request.headers, keep_host=False, drop_content_length=False
             )
-            # Remove client auth headers before injecting canonical llama-server bearer token.
+            # Remove client auth headers before injecting canonical upstream bearer token.
             for hkey in [k for k in fwd_headers if k.lower() in ("authorization", "x-api-key", "cookie")]:
                 del fwd_headers[hkey]
             fwd_headers["Authorization"] = f"Bearer {expected_key}"
@@ -5682,6 +5815,25 @@ def run_self_test() -> int:
     assert aimdo_reaper.observe(210.0, queue_idle=True, torch_reserved_bytes=0, idle_unload_sec=60, card_used_bytes=30 << 30) is False
     assert aimdo_reaper.observe(275.0, queue_idle=True, torch_reserved_bytes=0, idle_unload_sec=60, card_used_bytes=30 << 30) is True
 
+    assert resolve_route("POST", "/v1/audio/speech", audio_enabled=True) == ("audio", "/v1/audio/speech")
+    assert resolve_route("POST", "/v1/audio/transcriptions", audio_enabled=True) == ("audio", "/v1/audio/transcriptions")
+    assert resolve_route("POST", "/v1/audio/translations", audio_enabled=True) == ("audio", "/v1/audio/translations")
+    assert resolve_route("GET", "/v1/audio/voices", audio_enabled=True) == ("audio", "/v1/audio/voices")
+    assert resolve_route("POST", "/v1/audio/speech", audio_enabled=False) == ("basalt", "/v1/audio/speech")
+    h_st, h_pl = merge_health_payload(
+        200, {"status": "ok"}, True, "qwen3-embed", True, "qwen3-rerank",
+        audio_enabled=True, audio_ok=True, audio_packs="standard",
+        audio_health={"state": "idle", "active_model": None, "available_models": ["qwen3-asr", "qwen3-tts", "qwen3-tts-clone"]},
+    )
+    assert h_st == 200 and h_pl["audio"]["enabled"] is True and h_pl["audio"]["ok"] is True
+    m_audio = merge_models_payload(
+        {"object": "list", "data": [{"id": "qwen4", "object": "model"}]},
+        False, "qwen3-embed", False, "qwen3-rerank",
+        audio_ok=True,
+        audio_health={"state": "idle", "active_model": None, "available_models": ["qwen3-asr", "qwen3-tts"]},
+    )
+    audio_ids = [x["id"] for x in m_audio["data"]]
+    assert "qwen3-asr" in audio_ids and "qwen3-tts" in audio_ids and "qwen3-tts-design" not in audio_ids
     print("RAG_GATEWAY_SELF_TEST_OK")
     return 0
 
@@ -5699,6 +5851,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--comfy-url", default="", help="Optional local ComfyUI URL (e.g. http://127.0.0.1:8188)")
     ap.add_argument("--comfy-packs", default="all", help="Active ComfyUI model packs label for /health")
     ap.add_argument("--comfy-key-file", default="", help="Optional dedicated ComfyUI auth key file (defaults to --api-key-file)")
+    ap.add_argument("--audio-url", default="", help="Optional local audio_server.py URL (e.g. http://127.0.0.1:18063)")
+    ap.add_argument("--audio-packs", default="standard", help="Active Audio packs label for /health")
     ap.add_argument("--instance-meta-file", default="", help="Optional non-secret instance metadata JSON written by boot_g4.py")
     ap.add_argument("--api-key-file", default="")
     ap.add_argument("--allowed-hosts", default="")

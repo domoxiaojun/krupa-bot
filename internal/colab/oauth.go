@@ -225,6 +225,30 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 			envMap["COMFYUI_PACKS"] = packs
 		}
 	}
+	if audio, ok := config.NormalizeAudioEnabled(st.AudioEnabled); ok {
+		envMap["AUDIO_ENABLED"] = audio
+		envMap["COLAB_BOT_AUDIO_ENABLED"] = audio
+	} else if strings.TrimSpace(envMap["AUDIO_ENABLED"]) == "" {
+		if audio, ok := config.NormalizeAudioEnabled(eff.AudioEnabled); ok {
+			envMap["AUDIO_ENABLED"] = audio
+		}
+	}
+	if aPacks, ok := config.NormalizeAudioPacks(st.AudioPacks); ok {
+		envMap["AUDIO_PACKS"] = aPacks
+		envMap["COLAB_BOT_AUDIO_PACKS"] = aPacks
+	} else if strings.TrimSpace(envMap["AUDIO_PACKS"]) == "" {
+		if aPacks, ok := config.NormalizeAudioPacks(eff.AudioPacks); ok {
+			envMap["AUDIO_PACKS"] = aPacks
+		}
+	}
+	if aRes, ok := config.NormalizeAudioResidency(st.AudioResidency); ok {
+		envMap["AUDIO_RESIDENCY"] = aRes
+		envMap["COLAB_BOT_AUDIO_RESIDENCY"] = aRes
+	} else if strings.TrimSpace(envMap["AUDIO_RESIDENCY"]) == "" {
+		if aRes, ok := config.NormalizeAudioResidency(eff.AudioResidency); ok {
+			envMap["AUDIO_RESIDENCY"] = aRes
+		}
+	}
 	for k, v := range extra {
 		envMap[k] = v
 	}
@@ -322,4 +346,49 @@ func (m *Manager) resolveComfyUIPacks(st config.BotStateData, eff config.Effecti
 // ComfyUIPacks returns the effective ComfyUI model bundle selection ('all'|'krea2'|'ltx25'|'none').
 func (m *Manager) ComfyUIPacks() string {
 	return m.resolveComfyUIPacks(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}
+
+func (m *Manager) resolveAudioEnabled(st config.BotStateData, eff config.EffectiveEnv) bool {
+	if v, ok := config.NormalizeAudioEnabled(st.AudioEnabled); ok {
+		return v == "1"
+	}
+	if v, ok := config.NormalizeAudioEnabled(eff.AudioEnabled); ok {
+		return v == "1"
+	}
+	return false
+}
+
+// AudioEnabled reports whether the companion Qwen3-ASR/TTS audio service is enabled.
+func (m *Manager) AudioEnabled() bool {
+	return m.resolveAudioEnabled(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}
+
+func (m *Manager) resolveAudioPacks(st config.BotStateData, eff config.EffectiveEnv) string {
+	if packs, ok := config.NormalizeAudioPacks(st.AudioPacks); ok {
+		return packs
+	}
+	if packs, ok := config.NormalizeAudioPacks(eff.AudioPacks); ok {
+		return packs
+	}
+	return "standard"
+}
+
+// AudioPacks returns the effective Audio pack selection ('standard'|'full'|'asr'|'tts').
+func (m *Manager) AudioPacks() string {
+	return m.resolveAudioPacks(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}
+
+func (m *Manager) resolveAudioResidency(st config.BotStateData, eff config.EffectiveEnv) string {
+	if r, ok := config.NormalizeAudioResidency(st.AudioResidency); ok {
+		return r
+	}
+	if r, ok := config.NormalizeAudioResidency(eff.AudioResidency); ok {
+		return r
+	}
+	return "ondemand"
+}
+
+// AudioResidency returns the effective Audio VRAM residency mode ('ondemand'|'resident').
+func (m *Manager) AudioResidency() string {
+	return m.resolveAudioResidency(m.state.Snapshot(), m.cfg.EffectiveDeployment())
 }

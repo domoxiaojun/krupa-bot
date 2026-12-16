@@ -323,6 +323,18 @@ type ComfyUIHealthInfo struct {
 	Packs   string `json:"packs,omitempty"`
 }
 
+// AudioHealthInfo mirrors the `audio` object emitted by /health when unified gateway serves audio_server.
+type AudioHealthInfo struct {
+	Enabled         bool     `json:"enabled"`
+	OK              bool     `json:"ok"`
+	Packs           string   `json:"packs,omitempty"`
+	Residency       string   `json:"residency,omitempty"`
+	State           string   `json:"state,omitempty"`
+	ActiveModel     string   `json:"active_model,omitempty"`
+	LoadedModels    []string `json:"loaded_models,omitempty"`
+	AvailableModels []string `json:"available_models,omitempty"`
+}
+
 // BootReadyInfo mirrors remote /content/work/.boot_ready summary fields.
 type BootReadyInfo struct {
 	Alias          string `json:"alias"`
@@ -337,6 +349,9 @@ type BootReadyInfo struct {
 	RerankAlias    string `json:"rerank_alias,omitempty"`
 	ComfyUIEnabled bool   `json:"comfyui_enabled,omitempty"`
 	ComfyUIPacks   string `json:"comfyui_packs,omitempty"`
+	AudioEnabled   bool   `json:"audio_enabled,omitempty"`
+	AudioPacks     string `json:"audio_packs,omitempty"`
+	AudioResidency string `json:"audio_residency,omitempty"`
 	Timestamp      string `json:"ts"`
 	Nonce          string `json:"nonce"`
 }
@@ -403,6 +418,10 @@ type Snapshot struct {
 	ComfyUIEnabled   bool               `json:"comfyui_enabled,omitempty"`
 	ComfyUIPacks     string             `json:"comfyui_packs,omitempty"`
 	ComfyUI          *ComfyUIHealthInfo `json:"comfyui,omitempty"`
+	AudioEnabled     bool               `json:"audio_enabled,omitempty"`
+	AudioPacks       string             `json:"audio_packs,omitempty"`
+	AudioResidency   string             `json:"audio_residency,omitempty"`
+	Audio            *AudioHealthInfo   `json:"audio,omitempty"`
 	Env              EnvStatus
 	Bench            *BenchSummary
 	Hardware         *HardwareTelemetry

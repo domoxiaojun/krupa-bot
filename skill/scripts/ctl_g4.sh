@@ -304,7 +304,7 @@ passthrough_exact = {
     "BASALT_KEY", "HF_TOKEN", "BOOT_NONCE", "TUNNEL_MODE", "AUTO_PRUNE_INACTIVE_MODELS",
     "COMFYUI_EXTRA_LORAS", "COMFYUI_IDLE_UNLOAD_SEC",
 }
-passthrough_prefixes = ("BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_", "HF_DOWNLOAD_")
+passthrough_prefixes = ("BASALT_", "LLAMA_", "COMFYUI_", "AUDIO_", "PUBLIC_", "ALLOWED_HOSTS", "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_", "HF_DOWNLOAD_")
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
 allow_empty_override = {"COMFYUI_EXTRA_LORAS", "COMFYUI_EXTRA_ARGS", "BASALT_EXTRA_ARGS"}
 lines = []
@@ -432,7 +432,7 @@ print(subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,u
 print("--- tmux ls ---")
 print(subprocess.run(["tmux", "ls"], capture_output=True, text=True).stdout.strip() or "(no tmux sessions)")
 print("--- service procs ---")
-print(subprocess.run(r"ps -eo pid,stat,args | grep -E 'basalt|cloudflared|run_ssh_tunnel|ssh-tunnel\.key|serve\.server|boot_g4|llama-server|rag_gateway|ComfyUI/main\.py' | grep -v grep", shell=True, capture_output=True, text=True).stdout.strip() or "(none)")
+print(subprocess.run(r"ps -eo pid,stat,args | grep -E 'basalt|cloudflared|run_ssh_tunnel|ssh-tunnel\.key|serve\.server|boot_g4|llama-server|rag_gateway|ComfyUI/main\.py|audio_server\.py' | grep -v grep", shell=True, capture_output=True, text=True).stdout.strip() or "(none)")
 print("--- .boot_ready ---")
 rp = Path("/content/work/.boot_ready")
 print(rp.read_text(encoding="utf-8").strip() if rp.is_file() else "(missing)")
@@ -497,10 +497,13 @@ cmd_restart_basalt() {
   nonce="hot-${rebuild_flag}-$(date +%s)-$$"
   build_remote_env "$nonce"
 
-  echo "[ctl_g4] uploading remote.env + boot_g4.py + rag_gateway.py + comfy_workflows.py to $acc/$sess (nonce=$nonce)"
+  echo "[ctl_g4] uploading remote.env + boot_g4.py + rag_gateway.py + comfy_workflows.py + audio_server.py to $acc/$sess (nonce=$nonce)"
   noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/boot_g4.py
   noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
   noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
+  if [[ -f "$SCRIPTS_ROOT/audio_server.py" ]]; then
+    noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/audio_server.py" /content/colab-g4-basalt/audio_server.py
+  fi
   noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
 
   local -a extra_args=("--restart-basalt-only")
@@ -673,6 +676,7 @@ cmd_logs() {
     basalt) rpaths=("/content/colab-g4-basalt/logs/basalt_server.log") ;;
     rag) rpaths=("/content/colab-g4-basalt/logs/rag_gateway.log" "/content/colab-g4-basalt/logs/llama_embed.log" "/content/colab-g4-basalt/logs/llama_rerank.log") ;;
     comfyui) rpaths=("/content/colab-g4-basalt/logs/comfyui.log") ;;
+    audio) rpaths=("/content/colab-g4-basalt/logs/audio_server.log") ;;
     rag-gateway) rpaths=("/content/colab-g4-basalt/logs/rag_gateway.log") ;;
     llama-embed) rpaths=("/content/colab-g4-basalt/logs/llama_embed.log") ;;
     llama-rerank) rpaths=("/content/colab-g4-basalt/logs/llama_rerank.log") ;;
@@ -1067,6 +1071,9 @@ if br_path.is_file():
             "rerank_alias": br.get("rerank_alias", ""),
             "comfyui_enabled": bool(br.get("comfyui_enabled", False)),
             "comfyui_packs": br.get("comfyui_packs", ""),
+            "audio_enabled": bool(br.get("audio_enabled", False)),
+            "audio_packs": br.get("audio_packs", ""),
+            "audio_residency": br.get("audio_residency", ""),
             "ts": br.get("ts", ""),
             "nonce": br.get("nonce", ""),
         }
@@ -1113,6 +1120,8 @@ for line in (ps_res.stdout or "").splitlines()[1:]:
         name = "rag-gateway"
     elif "comfyui/main.py" in low or ("main.py" in low and "--reserve-vram" in low):
         name = "comfyui"
+    elif "audio_server.py" in low:
+        name = "audio-server"
     elif "cloudflared" in low:
         name = "cloudflared"
     elif "run_ssh_tunnel" in low or "ssh-tunnel.key" in low:

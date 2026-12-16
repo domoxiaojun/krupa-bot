@@ -289,6 +289,16 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 		eff.ComfyUIEnabled = "0"
 	}
 	eff.ComfyUIPacks = comfyPacks
+	audioEnabled := m.resolveAudioEnabled(st, eff)
+	audioPacks := m.resolveAudioPacks(st, eff)
+	audioResidency := m.resolveAudioResidency(st, eff)
+	if audioEnabled {
+		eff.AudioEnabled = "1"
+	} else {
+		eff.AudioEnabled = "0"
+	}
+	eff.AudioPacks = audioPacks
+	eff.AudioResidency = audioResidency
 
 	if snap.CollectedAt.IsZero() {
 		snap.CollectedAt = time.Now().In(m.loc())
@@ -306,6 +316,9 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	snap.RerankAlias = eff.LlamaRerankAlias
 	snap.ComfyUIEnabled = comfyEnabled
 	snap.ComfyUIPacks = comfyPacks
+	snap.AudioEnabled = audioEnabled
+	snap.AudioPacks = audioPacks
+	snap.AudioResidency = audioResidency
 	snap.EngineFeatures = eff.EngineFeaturesSummary()
 	snap.Task = m.TaskState()
 	snap.Keepalive = m.LastKeepalive()
@@ -669,6 +682,16 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		eff.ComfyUIEnabled = "0"
 	}
 	eff.ComfyUIPacks = comfyPacks
+	audioEnabled := m.resolveAudioEnabled(st, eff)
+	audioPacks := m.resolveAudioPacks(st, eff)
+	audioResidency := m.resolveAudioResidency(st, eff)
+	if audioEnabled {
+		eff.AudioEnabled = "1"
+	} else {
+		eff.AudioEnabled = "0"
+	}
+	eff.AudioPacks = audioPacks
+	eff.AudioResidency = audioResidency
 
 	_, dockerErr := os.Stat("/.dockerenv")
 	inDocker := dockerErr == nil
@@ -718,6 +741,9 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		RerankAlias:    eff.LlamaRerankAlias,
 		ComfyUIEnabled: comfyEnabled,
 		ComfyUIPacks:   comfyPacks,
+		AudioEnabled:   audioEnabled,
+		AudioPacks:     audioPacks,
+		AudioResidency: audioResidency,
 		EngineFeatures: eff.EngineFeaturesSummary(),
 		Env: EnvStatus{
 			InDocker:         inDocker,
@@ -759,6 +785,7 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 			MaxContext int                `json:"max_context"`
 			RAG        *RAGHealthInfo     `json:"rag"`
 			ComfyUI    *ComfyUIHealthInfo `json:"comfyui"`
+			Audio      *AudioHealthInfo   `json:"audio"`
 		}
 		if json.Unmarshal(body, &health) != nil || health.Status == "" {
 			snap.HealthErr = "HTTP 200，健康响应格式异常"
@@ -773,6 +800,9 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		}
 		if health.ComfyUI != nil {
 			snap.ComfyUI = health.ComfyUI
+		}
+		if health.Audio != nil {
+			snap.Audio = health.Audio
 		}
 		if !snap.HealthOK {
 			snap.HealthErr = "HTTP 200，健康状态异常"

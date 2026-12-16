@@ -1679,6 +1679,70 @@ func comfySummaryLine(snap colab.Snapshot, st config.BotStateData) string {
 	return ""
 }
 
+func activeAudioEnabled(snap colab.Snapshot, st config.BotStateData) bool {
+	if v, ok := config.NormalizeAudioEnabled(st.AudioEnabled); ok {
+		return v == "1"
+	}
+	if snap.Audio != nil {
+		return snap.Audio.Enabled
+	}
+	return snap.AudioEnabled
+}
+
+func activeAudioPacks(snap colab.Snapshot, st config.BotStateData) string {
+	if p, ok := config.NormalizeAudioPacks(st.AudioPacks); ok {
+		return p
+	}
+	if snap.Audio != nil && snap.Audio.Packs != "" {
+		if p, ok := config.NormalizeAudioPacks(snap.Audio.Packs); ok {
+			return p
+		}
+	}
+	if p, ok := config.NormalizeAudioPacks(snap.AudioPacks); ok {
+		return p
+	}
+	return "standard"
+}
+
+func audioPackShortLabel(packs string) string {
+	switch strings.ToLower(strings.TrimSpace(packs)) {
+	case "standard", "":
+		return "标准(ASR+TTS+克隆)"
+	case "full":
+		return "全套(+音色设计)"
+	case "asr":
+		return "仅STT(Qwen3-ASR)"
+	case "tts":
+		return "仅TTS(合成+克隆)"
+	case "tts_basic":
+		return "仅TTS(基础9音色)"
+	default:
+		return packs
+	}
+}
+
+func activeAudioResidency(snap colab.Snapshot, st config.BotStateData) string {
+	if r, ok := config.NormalizeAudioResidency(st.AudioResidency); ok {
+		return r
+	}
+	if snap.Audio != nil && snap.Audio.Residency != "" {
+		if r, ok := config.NormalizeAudioResidency(snap.Audio.Residency); ok {
+			return r
+		}
+	}
+	if r, ok := config.NormalizeAudioResidency(snap.AudioResidency); ok {
+		return r
+	}
+	return "ondemand"
+}
+
+func audioResidencyShortLabel(r string) string {
+	if strings.EqualFold(strings.TrimSpace(r), "resident") {
+		return "常驻GPU · 不卸载"
+	}
+	return "按需加载 · 120s卸载"
+}
+
 type comboSpec struct {
 	ID             string
 	Label          string
@@ -1975,6 +2039,9 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 	wantRAG := activeRAGEnabled(snap, st)
 	wantComfy := activeComfyUIEnabled(snap, st)
 	wantPacks := activeComfyUIPacks(snap, st)
+	wantAudio := activeAudioEnabled(snap, st)
+	wantAudioPacks := activeAudioPacks(snap, st)
+	wantAudioRes := activeAudioResidency(snap, st)
 	_, _, _, wantModel := resolvedModelDetail(snap, st)
 
 	if snap.Hardware != nil && snap.Hardware.Services != nil && snap.Hardware.Services.BootReady != nil {
@@ -1997,6 +2064,26 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 			}
 			if livePacks != "" && wantPacks != livePacks {
 				diffs = append(diffs, "生图视频包")
+			}
+		}
+		if wantAudio != br.AudioEnabled {
+			diffs = append(diffs, "语音")
+		} else if wantAudio && br.AudioEnabled {
+			liveAP := strings.TrimSpace(br.AudioPacks)
+			if norm, ok := config.NormalizeAudioPacks(liveAP); ok {
+				liveAP = norm
+			}
+			if liveAP != "" && wantAudioPacks != liveAP {
+				diffs = append(diffs, "语音包")
+			}
+			liveAR := strings.TrimSpace(br.AudioResidency)
+			if norm, ok := config.NormalizeAudioResidency(liveAR); ok {
+				liveAR = norm
+			} else if liveAR == "" {
+				liveAR = "ondemand"
+			}
+			if wantAudioRes != liveAR {
+				diffs = append(diffs, "语音驻留")
 			}
 		}
 		if br.HFRepo != "" && strings.EqualFold(snap.Env.ModelSource, "hf") && snap.Env.ModelHFRepo != "" &&
@@ -2049,6 +2136,28 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 			}
 			if livePacks != "" && wantPacks != livePacks {
 				diffs = append(diffs, "生图视频包")
+			}
+		}
+	}
+	if snap.Audio != nil {
+		if wantAudio != snap.Audio.Enabled {
+			diffs = append(diffs, "语音")
+		} else if wantAudio && snap.Audio.Enabled {
+			liveAP := strings.TrimSpace(snap.Audio.Packs)
+			if norm, ok := config.NormalizeAudioPacks(liveAP); ok {
+				liveAP = norm
+			}
+			if liveAP != "" && wantAudioPacks != liveAP {
+				diffs = append(diffs, "语音包")
+			}
+			liveAR := strings.TrimSpace(snap.Audio.Residency)
+			if norm, ok := config.NormalizeAudioResidency(liveAR); ok {
+				liveAR = norm
+			} else if liveAR == "" {
+				liveAR = "ondemand"
+			}
+			if wantAudioRes != liveAR {
+				diffs = append(diffs, "语音驻留")
 			}
 		}
 	}
@@ -2130,6 +2239,9 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	ragOn := activeRAGEnabled(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 	comfyPacks := activeComfyUIPacks(snap, st)
+	audioOn := activeAudioEnabled(snap, st)
+	audioPacks := activeAudioPacks(snap, st)
+	audioRes := activeAudioResidency(snap, st)
 	embedAlias, rerankAlias := displayRAGAliases(snap)
 
 	ragText := "⚪ 关闭"
@@ -2143,6 +2255,10 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	comfyText := "⚪ 关闭（纯文字推理）"
 	if comfyOn {
 		comfyText = "🟢 开启 · " + comfyPackShortLabel(comfyPacks)
+	}
+	audioText := "⚪ 关闭"
+	if audioOn {
+		audioText = fmt.Sprintf("🟢 开启 · %s（%s）", audioPackShortLabel(audioPacks), audioResidencyShortLabel(audioRes))
 	}
 	hfStatusText := "⚪ 未登录（仅 LTX-2.5 需授权）"
 	if snap.Env.HasHFToken {
@@ -2160,6 +2276,7 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		fmt.Sprintf("🧠 对话: <code>%s</code> · <code>%s KV</code> · 别名 <code>%s</code>",
 			tgapi.Escape(modelDesc), tgapi.Escape(activeKV), tgapi.Escape(displayModelAlias(snap))),
 		fmt.Sprintf("🎨 媒体: <code>%s</code>", tgapi.Escape(comfyText)),
+		fmt.Sprintf("🎙 语音: <code>%s</code>", tgapi.Escape(audioText)),
 		fmt.Sprintf("🔎 RAG: <code>%s</code>", tgapi.Escape(ragText)),
 		fmt.Sprintf("🤗 HF: <code>%s</code>", tgapi.Escape(hfStatusText)),
 	}
@@ -2206,6 +2323,7 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		{
 			{Text: "🧠 模型/KV", CallbackData: "tab:models:llm"},
 			{Text: "🎨 生图视频", CallbackData: "tab:models:comfy"},
+			{Text: "🎙 语音TTS/STT", CallbackData: "tab:models:audio"},
 			{Text: "🔎 RAG检索", CallbackData: "tab:models:rag"},
 		},
 		{
@@ -2428,9 +2546,77 @@ func RenderModelsRAGCard(snap colab.Snapshot, st config.BotStateData) (string, *
 	return b.String(), appendModelSubNav(rows)
 }
 
+// RenderModelsAudioCard builds Layer-4 sub-page for toggling Qwen3-ASR + Qwen3-TTS audio sidecar.
+func RenderModelsAudioCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	_, comboLabel := detectActiveCombo(snap, st)
+	applyStatus, _ := configApplyStatus(snap, st)
+	audioOn := activeAudioEnabled(snap, st)
+	audioPacks := activeAudioPacks(snap, st)
+	audioRes := activeAudioResidency(snap, st)
+
+	var b strings.Builder
+	b.WriteString("<b>🗂 控制台 › 🎛 模型方案 › 🎙 语音组件 (Qwen3-ASR / TTS)</b>\n\n")
+
+	status := "⚪ 关闭（不下载音频权重）"
+	if audioOn {
+		status = "🟢 开启 · " + audioPackShortLabel(audioPacks)
+	}
+	resLine := "⚡ 按需加载 · 空闲 120s 退出子进程（平时 0 VRAM，冷启约 4–10s）"
+	if audioRes == "resident" {
+		resLine = "🚀 常驻 GPU · 不卸载（0s 冷启，每 1.7B 模型约占 4–4.5G 显存）"
+	}
+	infoLines := []string{
+		"<b>📋 当前配置</b>",
+		fmt.Sprintf("总方案: <b>%s</b>", tgapi.Escape(comboLabel)),
+		fmt.Sprintf("状态: <code>%s</code>", tgapi.Escape(applyStatus)),
+		"语音服务: <code>" + tgapi.Escape(status) + "</code>",
+		"显存策略: <code>" + tgapi.Escape(resLine) + "</code>",
+		fmt.Sprintf("其他组件: <code>%s</code>", tgapi.Escape(modelOtherComponentsLine(snap, st, "audio"))),
+		"OpenAI 接口: <code>/v1/audio/speech</code> · <code>/v1/audio/transcriptions</code> · <code>/v1/audio/voices</code>",
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
+
+	guideLines := []string{
+		"<b>📖 模型包与显存策略说明（全公开免 HF · 独立隔离环境）</b>",
+		"• <b>标准 (ASR+TTS+克隆)</b>：Qwen3-ASR-1.7B + CustomVoice(9音色) + Base(零样本克隆)",
+		"• <b>全套 (+音色设计)</b>：标准包 + VoiceDesign（自然语言捏声）",
+		"• <b>按需加载（推荐共卡）</b>：空闲 120s 退出 worker 释放 100% 显存，兼容方案 B/C/D 重视频",
+		"• <b>常驻 GPU（0s 冷启）</b>：启动时预热并常驻全部已选模型，推荐关闭 ComfyUI 或选单包使用",
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
+
+	mkBtn := func(label, cb string, selected bool) tgapi.InlineKeyboardButton {
+		btn := tgapi.InlineKeyboardButton{Text: label, CallbackData: cb}
+		if selected {
+			btn.Text = "✅ " + label
+			btn.Style = "success"
+		}
+		return btn
+	}
+
+	rows := [][]tgapi.InlineKeyboardButton{
+		{
+			mkBtn("🎙 标准 (ASR+TTS+克隆)", "audio:set:standard", audioOn && audioPacks == "standard"),
+			mkBtn("✨ 全套 (+音色设计)", "audio:set:full", audioOn && audioPacks == "full"),
+		},
+		{
+			mkBtn("🎧 仅 STT (ASR)", "audio:set:asr", audioOn && audioPacks == "asr"),
+			mkBtn("🗣 仅 TTS (+克隆)", "audio:set:tts", audioOn && audioPacks == "tts"),
+		},
+		{
+			mkBtn("⚡ 按需加载 (120s卸载)", "audio:residency:ondemand", audioRes == "ondemand"),
+			mkBtn("🚀 常驻 GPU (不卸载)", "audio:residency:resident", audioRes == "resident"),
+		},
+		{
+			mkBtn("⚪ 关闭语音组件", "audio:set:off", !audioOn),
+		},
+	}
+	return b.String(), appendModelSubNav(rows)
+}
+
 var logSources = []struct{ id, label string }{
 	{"task", "任务"}, {"basalt", "推理"}, {"rag", "RAG"}, {"comfyui", "生图"},
-	{"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"},
+	{"audio", "语音"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"},
 }
 
 func RenderLogsCard(target string, lines int, logBody string) (string, *tgapi.InlineKeyboardMarkup) {

@@ -159,6 +159,59 @@ func NormalizeComfyUIEnabled(raw string) (string, bool) {
 	return NormalizeRAGEnabled(raw)
 }
 
+// NormalizeAudioEnabled validates and canonicalizes companion Audio (Qwen3-ASR/TTS) toggle options ('1' or '0').
+func NormalizeAudioEnabled(raw string) (string, bool) {
+	return NormalizeRAGEnabled(raw)
+}
+
+// NormalizeAudioResidency validates and canonicalizes Audio GPU residency modes ('ondemand' or 'resident').
+func NormalizeAudioResidency(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ondemand", "on_demand", "lazy", "auto":
+		return "ondemand", true
+	case "resident", "gpu_resident", "pin", "always":
+		return "resident", true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeAudioPacks validates supported Qwen3 Audio pack selectors.
+func NormalizeAudioPacks(raw string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
+	case "standard", "full", "asr", "tts", "tts_basic", "tts_design":
+		return norm, true
+	}
+	if !strings.Contains(norm, ",") {
+		return "", false
+	}
+	allowed := map[string]bool{
+		"standard": true, "full": true, "asr": true, "tts": true,
+		"tts_basic": true, "tts_design": true,
+		"qwen3-asr": true, "qwen3-tts": true, "qwen3-tts-clone": true, "qwen3-tts-design": true,
+	}
+	var parts []string
+	seen := map[string]bool{}
+	for _, p := range strings.Split(norm, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if !allowed[p] {
+			return "", false
+		}
+		if !seen[p] {
+			seen[p] = true
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, ","), true
+}
+
 // NormalizeComfyUIPacks validates supported ComfyUI model pack selectors (Plan A + Plan B Adult).
 func NormalizeComfyUIPacks(raw string) (string, bool) {
 	norm := strings.ToLower(strings.TrimSpace(raw))
@@ -363,6 +416,9 @@ type BotStateData struct {
 	RAGEnabled           string  `json:"rag_enabled,omitempty"`
 	ComfyUIEnabled       string  `json:"comfyui_enabled,omitempty"`
 	ComfyUIPacks         string  `json:"comfyui_packs,omitempty"`
+	AudioEnabled         string  `json:"audio_enabled,omitempty"`
+	AudioPacks           string  `json:"audio_packs,omitempty"`
+	AudioResidency       string  `json:"audio_residency,omitempty"`
 	KeepaliveEnabled     bool    `json:"keepalive_enabled"`
 	KeepaliveIntervalSec int     `json:"keepalive_interval_sec"`
 	AutoRegrab           bool    `json:"auto_regrab"`
@@ -532,6 +588,9 @@ type EffectiveEnv struct {
 	LlamaRerankAlias        string
 	ComfyUIEnabled          string
 	ComfyUIPacks            string
+	AudioEnabled            string
+	AudioPacks              string
+	AudioResidency          string
 }
 
 func formatPoolMiB(raw, defRaw, suffix string) string {
@@ -1041,6 +1100,9 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		LlamaRerankAlias:        get("LLAMA_RERANK_ALIAS", "qwen3-rerank"),
 		ComfyUIEnabled:          get("COMFYUI_ENABLED", "0"),
 		ComfyUIPacks:            get("COMFYUI_PACKS", "all"),
+		AudioEnabled:            get("AUDIO_ENABLED", "0"),
+		AudioPacks:              get("AUDIO_PACKS", "standard"),
+		AudioResidency:          get("AUDIO_RESIDENCY", "ondemand"),
 	}
 }
 

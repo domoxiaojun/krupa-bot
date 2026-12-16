@@ -176,3 +176,22 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
    - `wai-illustrious` / `noobai-xl`：采用精准 Danbooru 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。NoobAI 只用 `euler`，不要改成 `euler_ancestral`。
 4. **先图后视频永远画质最高**：先用 `chroma1-hd` 或 `wai-illustrious` 画出满意且经视觉自检通过的 ~1MP 首帧图，再调用 `i2v` / `extend` 用 `wan2.2-hq` 生成 5s–20s 流畅动作视频（不加 `--fast` 为满血 20 步最高画质，加 `--fast` 可 25 秒快速验构图与动作）。
 5. **自定义 LoRA**：可在部署 `.env` 中设置 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"`，热重启自动拉取到 `ComfyUI/models/loras/`，再通过 `loras` 查询并传给 `--lora`。
+
+---
+
+## 5. 语音合成（TTS）与语音识别（STT）— Qwen3-TTS / Qwen3-ASR
+
+当远端实例开启 `AUDIO_ENABLED=1` 时，同域网关自动暴露 OpenAI 兼容语音接口（按需加载、空闲 120s 自动卸载释放显存）：
+
+- **OpenAI 兼容端点**：
+  - `GET  /v1/audio/voices` — 列出 9 个内置 Qwen3-TTS 音色（`Vivian`/`Serena`/`Uncle_Fu`/`Dylan`/`Eric`/`Ryan`/`Aiden`/`Ono_Anna`/`Sohee` + OpenAI 别名）、支持格式与克隆/设计能力
+  - `POST /v1/audio/speech` — 语音合成（支持 `qwen3-tts` 内置音色+情感指令、`qwen3-tts-clone` 零样本音色克隆、`qwen3-tts-design` 自然语言捏声；支持 `mp3`/`wav`/`opus`/`aac`/`flac`/`pcm`）
+  - `POST /v1/audio/transcriptions` — 语音转文字（`qwen3-asr`，52 语种与 22 中文方言自动识别；注：Qwen3-ASR 专注转写，`/v1/audio/translations` 明确返回 501，如需翻译请转写后交由 `/v1/chat/completions`）
+- **MCP 工具**：`audio_list_voices`、`audio_tts`、`audio_stt`
+- **CLI 示例**：
+```bash
+python3 "$SCRIPT" voices
+python3 "$SCRIPT" tts "你好，欢迎使用 Qwen3 语音服务！" --voice Vivian --format mp3 -o ./hello.mp3
+python3 "$SCRIPT" tts "这段声音来自零样本克隆。" --ref-audio ./ref.wav --ref-text "参考音频原文" -o ./clone.mp3
+python3 "$SCRIPT" stt ./hello.mp3 --format verbose_json
+```

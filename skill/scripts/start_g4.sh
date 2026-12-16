@@ -1049,7 +1049,7 @@ passthrough_exact = {
     "COMFYUI_EXTRA_LORAS", "COMFYUI_IDLE_UNLOAD_SEC",
 }
 passthrough_prefixes = (
-    "BASALT_", "LLAMA_", "COMFYUI_", "PUBLIC_", "ALLOWED_HOSTS",
+    "BASALT_", "LLAMA_", "COMFYUI_", "AUDIO_", "PUBLIC_", "ALLOWED_HOSTS",
     "MODEL_", "COLAB_REMOTE_", "SSH_TUNNEL_", "HF_DOWNLOAD_",
 )
 passthrough_exclude = {"SSH_TUNNEL_KEY_FILE", "SSH_TUNNEL_KNOWN_HOSTS_FILE"}
@@ -1101,6 +1101,9 @@ PY
 noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$BOOT_PY" /content/colab-g4-basalt/boot_g4.py
 noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
 noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
+if [[ -f "$SCRIPTS_ROOT/audio_server.py" ]]; then
+  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/audio_server.py" /content/colab-g4-basalt/audio_server.py
+fi
 if [[ "$TUNNEL_MODE" != "ssh" ]]; then
   noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/work/cf-tunnel.token
   noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/colab-g4-basalt/cf-tunnel.token
@@ -1150,7 +1153,7 @@ source /content/colab-g4-basalt/.env
 set +a
 mkdir -p /content/work /content/colab-g4-basalt/logs
 chmod 600 /content/colab-g4-basalt/.env /content/work/cf-tunnel.token /content/work/ssh-tunnel.key /content/work/ssh-tunnel.known_hosts 2>/dev/null || true
-chmod 755 /content/colab-g4-basalt/rag_gateway.py /content/colab-g4-basalt/comfy_workflows.py 2>/dev/null || true
+chmod 755 /content/colab-g4-basalt/rag_gateway.py /content/colab-g4-basalt/comfy_workflows.py /content/colab-g4-basalt/audio_server.py 2>/dev/null || true
 exec python3 -u /content/colab-g4-basalt/boot_g4.py \
   >>/content/colab-g4-basalt/logs/boot_g4.log 2>&1
 '''), encoding='utf-8')
@@ -1331,7 +1334,7 @@ PY
   if grep -Eq '^\[boot_g4\] HARDWARE FUSE' "$LOG_DIR/boot_tail.txt"; then
     HARDWARE_FUSE_FAILED=1
   fi
-  if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank|comfyui) tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
+  if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank|comfyui|audio-server) tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
     log "ERROR: boot reported fatal — aborting"
     exit 4
   fi
