@@ -713,16 +713,20 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		}
 		fallthrough
 	case "panel", "status", "instances":
-		snap := b.mgr.CollectSnapshot(ctx)
+		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
 		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
+		if bgCtx := b.bgContext(ctx); bgCtx.Err() == nil {
+			go func() { _ = b.mgr.CollectSnapshot(bgCtx) }()
+		}
 
 	case "hw":
-		snap := b.mgr.CollectHardwareSnapshot(ctx, true)
+		snap := b.mgr.CollectHardwareSnapshot(ctx, false)
 		body, kb := RenderHardwareCard(snap, b.state.Snapshot())
 		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
+		b.mgr.PrefetchHardwareAsync(b.bgContext(ctx))
 
 	case "choosegrab", "accounts":
 		body, kb := RenderAccountsCard(b.mgr.CollectSnapshotCached(ctx, false), b.state.Snapshot())
@@ -869,6 +873,11 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 }
 
 func (b *Bot) logsCard(ctx context.Context, target string, lines int, expanded bool) (string, *tgapi.InlineKeyboardMarkup) {
+	body, kb, _, _ := b.logsCardInfo(ctx, target, lines, expanded, false)
+	return body, kb
+}
+
+func (b *Bot) logsCardInfo(ctx context.Context, target string, lines int, expanded bool, force bool) (string, *tgapi.InlineKeyboardMarkup, bool, bool) {
 	loc := b.cfg.Location
 	if loc == nil {
 		loc = time.UTC
@@ -915,21 +924,65 @@ func (b *Bot) logsCard(ctx context.Context, target string, lines int, expanded b
 			}}
 			kb.InlineKeyboard = append([][]tgapi.InlineKeyboardButton{cancelRow}, kb.InlineKeyboard...)
 		}
-		return body, kb
+		return body, kb, false, false
 	}
 	for _, src := range logSources {
 		if src.id == target {
-			logText, err := b.mgr.FetchLogs(ctx, target, lines)
+			var (
+				logText string
+				err     error
+				stale   bool
+			)
+			if force {
+				logText, err = b.mgr.FetchLogsForce(ctx, target, lines)
+			} else {
+				logText, _, stale, err = b.mgr.FetchLogsSWR(ctx, target, lines)
+			}
 			if errors.Is(err, colab.ErrNoActiveSession) {
-				return renderNoSessionLogsView(target, lines, expanded, b.state.Snapshot(), time.Now().In(loc))
+				body, kb := renderNoSessionLogsView(target, lines, expanded, b.state.Snapshot(), time.Now().In(loc))
+				return body, kb, false, true
 			}
 			if b.cfg.WorkDir != "" {
 				logText = strings.ReplaceAll(logText, b.cfg.WorkDir, "$WORKDIR")
 			}
-			return renderLogsView(target, lines, logText, expanded, err, time.Now().In(loc))
+			body, kb := renderLogsView(target, lines, logText, expanded, err, time.Now().In(loc))
+			return body, kb, stale, true
 		}
 	}
-	return "请选择日志来源。", appendNav([][]tgapi.InlineKeyboardButton{{{Text: "查看日志", CallbackData: "tab:logs:basalt:50"}}})
+	return "请选择日志来源。", appendNav([][]tgapi.InlineKeyboardButton{{{Text: "查看日志", CallbackData: "tab:logs:basalt:50"}}}), false, false
+}
+
+func isKnownLogTarget(target string) bool {
+	if target == "task" {
+		return true
+	}
+	for _, src := range logSources {
+		if src.id == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bot) logsLoadingCard(target string, lines int, expanded bool) (string, *tgapi.InlineKeyboardMarkup) {
+	loc := b.cfg.Location
+	if loc == nil {
+		loc = time.UTC
+	}
+	return renderLogsView(target, lines, "正在读取远端日志，请稍候…", expanded, nil, time.Now().In(loc))
+}
+
+func parseLogsRefreshCallback(data string) (string, int, bool, bool) {
+	parts := strings.Split(strings.TrimPrefix(data, "logs:refresh:"), ":")
+	if len(parts) < 2 || parts[0] == "" {
+		return "", 0, false, false
+	}
+	n, err := strconv.Atoi(parts[1])
+	if err != nil || n <= 0 {
+		return "", 0, false, false
+	}
+	expanded := len(parts) > 2 && parts[2] == "raw"
+	return parts[0], min(n, 100), expanded, true
 }
 
 func (b *Bot) buildQuickBenchArgs() ([]string, error) {
@@ -1057,7 +1110,7 @@ func (b *Bot) scheduleSWRUpdate(
 	}
 	oldFP := cardFingerprint(oldBody, oldKB)
 	go func() {
-		bgCtx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
+		bgCtx, cancel := context.WithTimeout(baseCtx, 40*time.Second)
 		defer cancel()
 		newBody, newKB := fetchFn(bgCtx)
 		if bgCtx.Err() != nil || newBody == "" || !b.isCardSeqCurrent(chatID, msgID, seq) {
@@ -1133,12 +1186,19 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "refresh:home":
 		ackEarly("正在刷新实例概览...")
-		snap := b.mgr.CollectSnapshotCached(ctx, true)
+		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
 		editCard("", body, kb)
 		if snap.Hardware == nil {
 			b.mgr.PrefetchHardwareAsync(b.bgContext(ctx))
 		}
+		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+			fresh := b.mgr.CollectSnapshot(bgCtx)
+			if fresh.Hardware == nil {
+				b.mgr.PrefetchHardwareAsync(bgCtx)
+			}
+			return RenderHomeCard(fresh, b.state.Snapshot())
+		})
 
 	case data == "tab:settings":
 		body, kb := renderSettingsCard(b.state.Snapshot())
@@ -1171,9 +1231,13 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "refresh:hw":
 		ackEarly("正在采集远端硬件...")
-		snap := b.mgr.CollectHardwareSnapshot(ctx, true)
+		snap := b.mgr.CollectHardwareSnapshot(ctx, false)
 		body, kb := RenderHardwareCard(snap, b.state.Snapshot())
 		editCard("", body, kb)
+		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+			fresh := b.mgr.CollectHardwareSnapshot(bgCtx, true)
+			return RenderHardwareCard(fresh, b.state.Snapshot())
+		})
 
 	case strings.HasPrefix(data, "page:accounts:"):
 		page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:accounts:"))
@@ -1198,9 +1262,12 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "refresh:accounts":
 		ackEarly("正在刷新账号配额...")
-		snap := b.mgr.CollectSnapshotCached(ctx, true)
+		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
 		body, kb := RenderAccountsCard(snap, b.state.Snapshot())
 		editCard("", body, kb)
+		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+			return RenderAccountsCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot())
+		})
 
 	case data == "tab:models":
 		snap := b.mgr.QuickSnapshot()
@@ -1240,8 +1307,47 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				lines = n
 			}
 		}
-		body, kb := b.logsCard(ctx, target, min(lines, 100), len(parts) > 4 && parts[4] == "raw")
+		expanded := len(parts) > 4 && parts[4] == "raw"
+		lines = min(lines, 100)
+		if isKnownLogTarget(target) && target != "task" && !b.mgr.HasCachedLogs(target, lines) {
+			pbody, pkb := b.logsLoadingCard(target, lines, expanded)
+			editCard("", pbody, pkb)
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, pbody, pkb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, lines, expanded, true)
+				return nb, nkb
+			})
+			break
+		}
+		body, kb, stale, remote := b.logsCardInfo(ctx, target, lines, expanded, false)
 		editCard("", body, kb)
+		if stale && remote {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, lines, expanded, true)
+				return nb, nkb
+			})
+		}
+
+	case strings.HasPrefix(data, "logs:refresh:"):
+		target, lines, expanded, ok := parseLogsRefreshCallback(data)
+		if !ok {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "日志参数无效", true)
+			return
+		}
+		ackEarly("正在刷新日志...")
+		var body string
+		var kb *tgapi.InlineKeyboardMarkup
+		if isKnownLogTarget(target) && target != "task" && !b.mgr.HasCachedLogs(target, lines) {
+			body, kb = b.logsLoadingCard(target, lines, expanded)
+		} else {
+			body, kb, _, _ = b.logsCardInfo(ctx, target, lines, expanded, false)
+		}
+		editCard("", body, kb)
+		if isKnownLogTarget(target) && target != "task" {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, lines, expanded, true)
+				return nb, nkb
+			})
+		}
 
 	case data == "tab:schedule":
 		snap := b.mgr.QuickSnapshot()
@@ -1250,9 +1356,12 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "refresh:schedule":
 		ackEarly("正在刷新值班与保活...")
-		snap := b.mgr.CollectSnapshotCached(ctx, true)
+		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
 		body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
 		editCard("", body, kb)
+		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+			return RenderScheduleCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot(), b.cfg.TZ)
+		})
 
 	case data == "tab:bench":
 		snap := b.mgr.QuickSnapshot()
@@ -1261,9 +1370,12 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "refresh:bench":
 		ackEarly("正在刷新基准状态...")
-		snap := b.mgr.CollectSnapshotCached(ctx, true)
+		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
 		body, kb := RenderBenchCard(snap)
 		editCard("", body, kb)
+		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+			return RenderBenchCard(b.mgr.CollectSnapshot(bgCtx))
+		})
 
 	case data == "confirm:stop":
 		body, kb := RenderStopConfirmCard(b.state.Snapshot())

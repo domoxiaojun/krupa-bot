@@ -1263,7 +1263,14 @@ func IsNoActiveSessionLog(text string) bool {
 }
 
 // FetchLogs retrieves remote/local logs via ctl_g4.sh.
+// fetchLogsCacheTTL briefly serves repeated log-card clicks from memory instead of spawning another remote colab exec.
+const fetchLogsCacheTTL = 8 * time.Second
+
 func (m *Manager) FetchLogs(ctx context.Context, target string, lines int) (string, error) {
+	return m.fetchLogsUncached(ctx, target, lines)
+}
+
+func (m *Manager) fetchLogsUncached(ctx context.Context, target string, lines int) (string, error) {
 	st := m.state.Snapshot()
 	ctlPath := filepath.Join(m.cfg.SkillDir, "scripts", "ctl_g4.sh")
 	runCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
@@ -1277,6 +1284,73 @@ func (m *Manager) FetchLogs(ctx context.Context, target string, lines int) (stri
 	if err != nil && IsNoActiveSessionLog(text) {
 		return text, fmt.Errorf("%w: %v", ErrNoActiveSession, err)
 	}
+	return text, err
+}
+
+// HasCachedLogs reports whether a target/lines entry is already available locally for instant rendering.
+func (m *Manager) HasCachedLogs(target string, lines int) bool {
+	key := target + "|" + strconv.Itoa(lines)
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
+	_, ok := m.logCache[key]
+	return ok
+}
+
+// FetchLogsSWR returns cached logs immediately when present (with stale=true past TTL)
+// and only performs a blocking remote fetch on a cold cache.
+func (m *Manager) FetchLogsSWR(ctx context.Context, target string, lines int) (string, time.Time, bool, error) {
+	key := target + "|" + strconv.Itoa(lines)
+	m.logMu.Lock()
+	if e, ok := m.logCache[key]; ok {
+		at := e.at
+		m.logMu.Unlock()
+		if at.IsZero() {
+			at = time.Now()
+		}
+		stale := time.Since(at) >= fetchLogsCacheTTL || e.err != nil
+		return e.text, at, stale, e.err
+	}
+	m.logMu.Unlock()
+	text, err := m.FetchLogsForce(ctx, target, lines)
+	return text, time.Now(), err != nil, err
+}
+
+// FetchLogsForce coalesces concurrent remote log fetches for the same target/line count.
+func (m *Manager) FetchLogsForce(ctx context.Context, target string, lines int) (string, error) {
+	key := target + "|" + strconv.Itoa(lines)
+	m.logMu.Lock()
+	if fl := m.logFlights[key]; fl != nil {
+		m.logMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.text, fl.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if m.logFlights == nil {
+		m.logFlights = make(map[string]*logFlight)
+	}
+	fl := &logFlight{done: make(chan struct{})}
+	m.logFlights[key] = fl
+	m.logMu.Unlock()
+
+	// Independent timeout so one canceled Telegram callback does not abort a shared fetch.
+	bgCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	text, err := m.fetchLogsUncached(bgCtx, target, lines)
+	cancel()
+
+	m.logMu.Lock()
+	fl.text, fl.err = text, err
+	if err == nil || errors.Is(err, ErrNoActiveSession) {
+		if m.logCache == nil {
+			m.logCache = make(map[string]logCacheEntry)
+		}
+		m.logCache[key] = logCacheEntry{text: text, at: time.Now(), err: err}
+	}
+	close(fl.done)
+	delete(m.logFlights, key)
+	m.logMu.Unlock()
 	return text, err
 }
 

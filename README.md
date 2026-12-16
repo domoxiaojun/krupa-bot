@@ -124,7 +124,7 @@ docker compose logs -f g4bot
 - `/bench` 完成后直接展示功能检查结果、冷/热首字延迟和并发吞吐。完整 JSON 位于该实例的 `logs/bench_quick.json`。`/smoke` 展示逐项 HTTP 检查，`/logs` 展示近期诊断事件。
 - `/restart`：不断隧道热重启 Basalt（切换模型预设后使用）
 - `/stop`：打开停机释放二次确认卡
-- `/logs [task|basalt|comfyui|rag|tunnel|boot|keepalive]`：打开可折叠日志卡片（`task` 查看当前/最近抢卡与部署任务流）
+- `/logs [task|basalt|rag|video|comfyui|audio|tunnel|boot|keepalive|all]`：打开可折叠日志卡片（`task` 查看当前/最近抢卡与部署任务流；`video` 查看异步视频任务生命周期/进度/心跳/错误；`all` 一次汇总关键日志）。日志结果短时缓存 8s，切页秒开；「🔄 刷新」后台强制刷新。
 - 实例总览和模型页显示 `/health` 返回的实时上下文窗口。API 单次最高输出受该窗口扣除输入与引擎预留后的余额约束；客户端可在请求中指定更小的输出预算。
 - 账号卡片展示 CCU 余额、已知消耗速率及预计可用时长。只有硬件用量展示百分比。
 - `/login <acc>`：无头 OAuth2 账号授权 / 续签

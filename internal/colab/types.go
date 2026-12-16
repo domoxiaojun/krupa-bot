@@ -451,6 +451,18 @@ type hwCall struct {
 	hw   *HardwareTelemetry
 }
 
+type logCacheEntry struct {
+	text string
+	at   time.Time
+	err  error
+}
+
+type logFlight struct {
+	done chan struct{}
+	text string
+	err  error
+}
+
 // Manager coordinates colab CLI operations, background tasks, and 3-layer keepalive.
 type Manager struct {
 	oauthMu    sync.Mutex
@@ -486,16 +498,22 @@ type Manager struct {
 	hwCachedAt time.Time
 	hwTTL      time.Duration
 	hwFlight   *hwCall
+
+	logMu      sync.Mutex
+	logCache   map[string]logCacheEntry
+	logFlights map[string]*logFlight
 }
 
 // NewManager creates a colab Manager.
 func NewManager(cfg *config.Config, state *config.BotState) *Manager {
 	return &Manager{
-		cfg:       cfg,
-		state:     state,
-		startedAt: time.Now(),
-		snapTTL:   45 * time.Second,
-		hwTTL:     60 * time.Second,
+		cfg:        cfg,
+		state:      state,
+		startedAt:  time.Now(),
+		snapTTL:    45 * time.Second,
+		hwTTL:      60 * time.Second,
+		logCache:   make(map[string]logCacheEntry),
+		logFlights: make(map[string]*logFlight),
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{

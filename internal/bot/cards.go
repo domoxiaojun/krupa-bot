@@ -2793,8 +2793,8 @@ func RenderModelsAudioCard(snap colab.Snapshot, st config.BotStateData) (string,
 }
 
 var logSources = []struct{ id, label string }{
-	{"task", "任务"}, {"basalt", "推理"}, {"rag", "RAG"}, {"comfyui", "生图"},
-	{"audio", "语音"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"},
+	{"task", "任务"}, {"basalt", "推理"}, {"rag", "RAG"}, {"video", "视频"}, {"comfyui", "生图"},
+	{"audio", "语音"}, {"tunnel", "隧道"}, {"boot", "启动"}, {"keepalive", "保活"}, {"all", "汇总"},
 }
 
 func RenderLogsCard(target string, lines int, logBody string) (string, *tgapi.InlineKeyboardMarkup) {
@@ -2822,7 +2822,7 @@ func logsSourceLayoutFor(target string, lines int) logSourceLayout {
 			layout.label = src.label
 			btn.Style = "primary"
 		}
-		if idx < 4 {
+		if idx < 5 {
 			layout.row1 = append(layout.row1, btn)
 		} else {
 			layout.row2 = append(layout.row2, btn)
@@ -2832,7 +2832,11 @@ func logsSourceLayoutFor(target string, lines int) logSourceLayout {
 }
 
 func logsHeader(layout logSourceLayout, lines int) string {
-	return fmt.Sprintf("<b>🗂 控制台 › 🖥 总览 › 📜 %s日志</b> · 最近 %d 行\n<i>任务=抢占部署 · 推理=Basalt · RAG=向量重排 · 生图/视频=ComfyUI · 隧道=CF/SSH · 启动=boot · 保活=心跳</i>", tgapi.Escape(layout.label), lines)
+	scope := fmt.Sprintf("最近 %d 行", lines)
+	if layout.label == "汇总" {
+		scope = fmt.Sprintf("每个来源最近 %d 行", lines)
+	}
+	return fmt.Sprintf("<b>🗂 控制台 › 🖥 总览 › 📜 %s日志</b> · %s\n<i>任务=抢占部署 · 推理=Basalt · RAG=向量重排(含网关) · 视频=异步任务/进度/心跳 · 生图=ComfyUI · 语音=ASR/TTS · 隧道=CF/SSH · 启动=boot · 保活=心跳 · 汇总=视频+网关+ComfyUI+语音+启动</i>", tgapi.Escape(layout.label), scope)
 }
 
 // renderNoSessionLogsView explains that remote logs cannot be fetched because
@@ -2909,10 +2913,14 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 	if lines == 100 {
 		window = 50
 	}
+	refreshCB := fmt.Sprintf("logs:refresh:%s:%d", target, lines)
+	if expanded {
+		refreshCB += ":raw"
+	}
 	return body, appendNav([][]tgapi.InlineKeyboardButton{srcRow1, srcRow2, {
 		{Text: toggle, CallbackData: callback(target, lines, !expanded)},
 		{Text: fmt.Sprintf("最近 %d 行", window), CallbackData: callback(target, window, expanded)},
-		{Text: "🔄 刷新", CallbackData: callback(target, lines, expanded)},
+		{Text: "🔄 刷新", CallbackData: refreshCB},
 	}})
 }
 

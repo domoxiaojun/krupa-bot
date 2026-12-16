@@ -101,9 +101,11 @@ COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh status
 # 2) 修改 .env 后不断隧道热重启 Basalt（保留 cf-tunnel 或 ssh-tunnel 在线）
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh restart-basalt
 
-# 3) 拉取远端或本地日志（支持 basalt | rag | comfyui | rag-gateway | llama-embed | llama-rerank | tunnel | cf-tunnel | ssh-tunnel | boot | keepalive；tunnel 自动匹配当前 TUNNEL_MODE）
+# 3) 拉取远端或本地日志（支持 basalt | rag | video | comfyui | audio | rag-gateway | llama-embed | llama-rerank | tunnel | cf-tunnel | ssh-tunnel | boot | keepalive | all；tunnel 自动匹配当前 TUNNEL_MODE；video 读 logs/video_jobs.log；all 汇总视频/网关/ComfyUI/语音/启动）
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs basalt 60
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs comfyui 60
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs video 80
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs all 40
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs rag 60
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs tunnel 60
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs keepalive 30

@@ -193,8 +193,8 @@ Commands:
   restart-basalt [account] [session]          Upload updated .env + boot_g4.py and hot-restart basalt-server (keeps active tunnel up)
   rebuild-basalt [account] [session]          Rebuild Basalt main from source and hot-restart basalt-server
   prune-models [--dry-run] [account] [sess]   Remove unused *.basalt model weights on Colab while keeping active/running weights
-  logs <basalt|rag|comfyui|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive> [N] [account] [session]
-                                              Print last N lines (default 50, >= 1) from remote/local logs
+  logs <basalt|rag|video|comfyui|audio|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive|all> [N] [account] [session]
+                                              Print last N lines (default 50, >= 1) from remote/local logs (all = key logs of video/gateway/comfyui/audio/boot)
   attach-ssh [account] [session]              Attach the container SSH route to an existing Cloudflare deployment
   verify-ssh                                  Check the reverse tunnel and model authentication
   smoke                                       Run auth (401/200) + OpenAI + Anthropic + /health smoke checks against ENDPOINT_URL
@@ -675,6 +675,8 @@ cmd_logs() {
   case "$target" in
     basalt) rpaths=("/content/colab-g4-basalt/logs/basalt_server.log") ;;
     rag) rpaths=("/content/colab-g4-basalt/logs/rag_gateway.log" "/content/colab-g4-basalt/logs/llama_embed.log" "/content/colab-g4-basalt/logs/llama_rerank.log") ;;
+    video) rpaths=("/content/colab-g4-basalt/logs/video_jobs.log") ;;
+    all) rpaths=("/content/colab-g4-basalt/logs/boot_g4.log" "/content/colab-g4-basalt/logs/audio_server.log" "/content/colab-g4-basalt/logs/comfyui.log" "/content/colab-g4-basalt/logs/rag_gateway.log" "/content/colab-g4-basalt/logs/video_jobs.log") ;;
     comfyui) rpaths=("/content/colab-g4-basalt/logs/comfyui.log") ;;
     audio) rpaths=("/content/colab-g4-basalt/logs/audio_server.log") ;;
     rag-gateway) rpaths=("/content/colab-g4-basalt/logs/rag_gateway.log") ;;
@@ -692,7 +694,7 @@ cmd_logs() {
       fi
       ;;
     boot) rpaths=("/content/colab-g4-basalt/logs/boot_g4.log") ;;
-    *) echo "Unknown log target: $target (expected basalt|rag|comfyui|audio|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive)" >&2; exit 2 ;;
+    *) echo "Unknown log target: $target (expected basalt|rag|video|comfyui|audio|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive|all)" >&2; exit 2 ;;
   esac
 
   local logs_out="" logs_rc=0
