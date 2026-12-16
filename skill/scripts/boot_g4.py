@@ -4316,7 +4316,7 @@ def _wait_local_audio_ok(use_tmux: bool, timeout_sec: int = 60, *, wait_resident
                     return
         except Exception:
             pass
-        if use_tmux and not _tmux_has_session("audio-server"):
+        if use_tmux and not _tmux_has("audio-server"):
             raise SystemExit("[boot_g4] audio-server tmux exited early during resident warmup")
         time.sleep(1.0)
     log("[boot_g4] WARN: audio-server resident warmup timed out; continuing boot")
