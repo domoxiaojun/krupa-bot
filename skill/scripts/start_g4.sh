@@ -670,7 +670,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   ALLOC_UNCERTAIN=0
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
-    retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-15}}"
+    retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-0}}"
     attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-600}"
     if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ ]]; then
       log "ERROR: allocation time limits and retry delay must be valid integer seconds"; exit 2
@@ -790,10 +790,10 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
           call_timeout="$remaining"
         fi
         log "G4 allocate attempt $attempt (timeout=${call_timeout}s)"
-        run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+        COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}" run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
       else
         log "G4 allocate attempt $attempt (timeout=120s)"
-        run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+        COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}" run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
       fi
       NEW_RC=$?
       set -e
@@ -861,11 +861,14 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         if (( remaining <= 0 )); then break; fi
         if (( delay > remaining )); then delay=$remaining; fi
       fi
-      log "G4 allocate failed (rc=$NEW_RC); sleeping ${delay}s then retry"
-      sleep "$delay"
+      if (( delay > 0 )); then
+        log "G4 allocate failed (rc=$NEW_RC); sleeping ${delay}s then retry"
+        sleep "$delay"
+      else
+        log "G4 allocate failed (rc=$NEW_RC); retrying immediately"
+      fi
     elif [[ $attempt -lt 5 ]]; then
-      log "G4 allocate failed (rc=$NEW_RC); sleeping $((attempt * 8))s then retry"
-      sleep $((attempt * 8))
+      log "G4 allocate failed (rc=$NEW_RC); retrying immediately"
     fi
   done
   if [[ $NEW_RC -ne 0 ]]; then
