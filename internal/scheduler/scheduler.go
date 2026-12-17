@@ -46,6 +46,8 @@ type Scheduler struct {
 	lastScheduleTick time.Time
 	stopping         atomic.Bool
 	stopRetryAfter   time.Time
+	startInFlight    bool
+	startRetryAfter  time.Time
 	lastCCUCheck     time.Time
 	lastCCUAlerted   map[string]time.Time
 	kaRunning        atomic.Bool
@@ -340,49 +342,81 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 	if !due.After(previous) && due.Unix() != st.PendingScheduleUnix {
 		return
 	}
-	dayKey, hhmm := due.Format("2006-01-02"), due.Format("15:04")
-	log.Printf("[scheduler] triggering daily instance deployment at %s (%s)", hhmm, s.cfg.TZ)
+	s.mu.Lock()
+	inFlight, retryAfter := s.startInFlight, s.startRetryAfter
+	s.mu.Unlock()
+	if inFlight {
+		return
+	}
+	if !retryAfter.IsZero() && now.Before(retryAfter) {
+		return
+	}
+	dayKey, dayHHMM := due.Format("2006-01-02"), due.Format("15:04")
+	log.Printf("[scheduler] triggering daily instance deployment at %s (%s)", dayHHMM, s.cfg.TZ)
+	// Persist the pending start and mark in-flight BEFORE launching so an
+	// immediately finishing task callback cannot be overwritten or lost.
+	if err := s.state.Update(func(d *config.BotStateData) { d.PendingScheduleUnix = due.Unix() }); err != nil {
+		log.Printf("[scheduler] save pending start: %v", err)
+	}
+	s.mu.Lock()
+	s.startInFlight = true
+	s.mu.Unlock()
 	err := s.mgr.StartTask(ctx, "scheduled_grab", "start_g4.sh", nil, nil, nil, func(taskErr error, lines []string) {
+		s.mu.Lock()
+		s.startInFlight = false
+		if taskErr != nil {
+			s.startRetryAfter = time.Now().Add(2 * time.Minute)
+		} else {
+			s.startRetryAfter = time.Time{}
+		}
+		s.mu.Unlock()
+		if taskErr == nil {
+			if saveErr := s.state.Update(func(d *config.BotStateData) {
+				if d.PendingScheduleUnix == due.Unix() {
+					d.PendingScheduleUnix = 0
+				}
+				d.LastStartDate = dayKey
+			}); saveErr != nil {
+				log.Printf("[scheduler] save completed start: %v", saveErr)
+			}
+			if s.notify != nil {
+				s.notifyDetached(s.formatTaskLogAlert("🌅 <b>定时值班抢卡部署成功</b>", lines, nil), nil)
+			}
+			return
+		}
+		if !errors.Is(taskErr, context.Canceled) {
+			// Release the overnight stop lock so keepalive/auto-regrab can recover
+			// if the scheduled start failed before handoff.
+			_ = os.Remove(filepath.Join(s.cfg.WorkDir, "logs", "manual_stop"))
+		}
 		if s.notify == nil {
 			return
 		}
-		if taskErr == nil {
-			s.notifyDetached(s.formatTaskLogAlert("🌅 <b>定时值班抢卡部署成功</b>", lines, nil), nil)
-		} else {
-			kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
-			header := fmt.Sprintf("🔴 <b>定时值班抢卡失败</b>: <code>%s</code>", tgapi.Escape(taskErr.Error()))
-			kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-				{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
+		kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
+		header := fmt.Sprintf("🔴 <b>定时值班抢卡失败</b>: <code>%s</code>\n<i>将在 2 分钟后自动重试</i>", tgapi.Escape(taskErr.Error()))
+		kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+			{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
+		}}}
+		if kept {
+			header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
+			kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+				{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
+				{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
 			}}}
-			if kept {
-				header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
-				kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-					{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
-					{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
-				}}}
-			}
-			s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
 		}
+		s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
 	})
-	if err == nil && s.notify != nil {
-		s.notify(ctx, fmt.Sprintf("🌅 <b>已按定时计划 (%s) 启动本实例部署</b>", tgapi.Escape(hhmm)), nil)
-	}
-	if err != nil {
-		if st.PendingScheduleUnix != due.Unix() {
-			if saveErr := s.state.Update(func(d *config.BotStateData) { d.PendingScheduleUnix = due.Unix() }); saveErr != nil {
-				log.Printf("[scheduler] save pending start: %v", saveErr)
-			}
-			if s.notify != nil {
-				s.notify(ctx, fmt.Sprintf("⏳ 定时任务 %s 未能启动，将重试：%s", hhmm, tgapi.Escape(err.Error())), nil)
-			}
+	if err == nil {
+		if s.notify != nil {
+			s.notify(ctx, fmt.Sprintf("🌅 <b>已按定时计划 (%s) 启动本实例部署</b>", tgapi.Escape(dayHHMM)), nil)
 		}
 		return
 	}
-	if err := s.state.Update(func(d *config.BotStateData) {
-		d.PendingScheduleUnix = 0
-		d.LastStartDate = dayKey
-	}); err != nil {
-		log.Printf("[scheduler] save accepted start: %v", err)
+	s.mu.Lock()
+	s.startInFlight = false
+	s.mu.Unlock()
+	if s.notify != nil {
+		s.notify(ctx, fmt.Sprintf("⏳ 定时任务 %s 未能启动，将重试：%s", dayHHMM, tgapi.Escape(err.Error())), nil)
 	}
 }
 

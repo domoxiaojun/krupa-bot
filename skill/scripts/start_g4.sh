@@ -253,7 +253,9 @@ release_orphan_assignments() {
         endpoint="$(printf '%s' "$line" | awk '{print $2}')"
         [[ -n "$endpoint" ]] || continue
         log "释放孤儿分配 (无本地会话记录): $endpoint"
-        run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$endpoint" >/dev/null 2>&1 || true
+        if ! run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$endpoint" >/dev/null 2>&1; then
+          log "WARNING: 释放孤儿分配失败（将在下次对账重试）: $endpoint"
+        fi
         released=$((released + 1))
         ;;
     esac
@@ -672,6 +674,11 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-120}"
     if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ ]]; then
       log "ERROR: allocation time limits and retry delay must be valid integer seconds"; exit 2
+    fi
+    if (( wall_limit == 0 )); then
+      log "WARNING: G4 allocation wall limit is unlimited (0); retries continue until allocation succeeds or task is cancelled (set COLAB_ALLOC_MAX_WALL_SEC to bound it)"
+    else
+      log "G4 allocation limits: wall=${wall_limit}s attempt_timeout=${attempt_timeout}s retry_sleep=${retry_delay}s"
     fi
   fi
   while true; do

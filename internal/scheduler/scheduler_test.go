@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -142,8 +144,12 @@ func TestSchedulePersistenceAndStopFailureAlertAndCCULimit(t *testing.T) {
 	startAt := time.Date(2026, 12, 9, 8, 50, 10, 0, time.UTC)
 	sched.tickSchedule(context.Background(), startAt)
 	sched.tickSchedule(context.Background(), startAt.Add(20*time.Second))
-	if st.Snapshot().LastStartDate != "2026-12-09" {
-		t.Fatalf("expected persisted LastStartDate=2026-12-09, got %q", st.Snapshot().LastStartDate)
+	if got := st.Snapshot(); got.LastStartDate != "" || got.PendingScheduleUnix != time.Date(2026, 12, 9, 8, 50, 0, 0, time.UTC).Unix() {
+		t.Fatalf("start should stay pending until task completion: %+v", got)
+	}
+	fb.onDoneMap["scheduled_grab"](nil, nil)
+	if st.Snapshot().LastStartDate != "2026-12-09" || st.Snapshot().PendingScheduleUnix != 0 {
+		t.Fatalf("expected persisted LastStartDate after done, got %+v", st.Snapshot())
 	}
 
 	stopAt := time.Date(2026, 12, 9, 2, 0, 5, 0, time.UTC)
@@ -214,10 +220,82 @@ func TestBusyScheduleSurvivesRestart(t *testing.T) {
 				backend.onDoneMap["scheduled_stop"](nil, nil)
 			}
 			sched.tickSchedule(context.Background(), now.Add(3*time.Minute))
-			if backend.attempts != 2 || state.Snapshot().PendingScheduleUnix != 0 {
+			if backend.attempts != 2 {
 				t.Fatal("expected exactly one accepted retry")
 			}
+			if hhmm == "02:00" {
+				if state.Snapshot().PendingScheduleUnix != 0 {
+					t.Fatal("completed stop should clear pending")
+				}
+			} else {
+				if state.Snapshot().PendingScheduleUnix != now.Unix() || state.Snapshot().LastStartDate != "" {
+					t.Fatal("scheduled start should remain pending while task runs")
+				}
+				backend.onDoneMap["scheduled_grab"](nil, nil)
+				if state.Snapshot().PendingScheduleUnix != 0 || state.Snapshot().LastStartDate != "2026-12-09" {
+					t.Fatal("scheduled start completion was not persisted")
+				}
+			}
 		})
+	}
+}
+
+func TestFailedScheduledStartClearsManualStopAndRetries(t *testing.T) {
+	dir := t.TempDir()
+	state, _ := config.LoadState(dir)
+	if err := state.Update(func(d *config.BotStateData) {
+		d.ScheduleEnabled = true
+		d.ScheduleStartHHMM = "08:50"
+		d.ScheduleStopHHMM = "02:00"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manualStop := filepath.Join(dir, "logs", "manual_stop")
+	if err := os.MkdirAll(filepath.Dir(manualStop), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manualStop, []byte("stop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := &fakeBackend{}
+	var alerts []string
+	sched := New(&config.Config{WorkDir: dir, Location: time.UTC, TZ: "UTC"}, state, backend, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+	startAt := time.Date(2026, 12, 9, 8, 50, 5, 0, time.UTC)
+	sched.tickSchedule(context.Background(), startAt)
+	if len(backend.startedTasks) != 1 || backend.startedTasks[0] != "scheduled_grab" {
+		t.Fatalf("expected scheduled start launch, got %v", backend.startedTasks)
+	}
+	backend.onDoneMap["scheduled_grab"](errors.New("exit status 6"), []string{"[start_g4] ERROR: could not allocate G4"})
+	got := state.Snapshot()
+	if got.LastStartDate != "" || got.PendingScheduleUnix != startAt.Add(-5*time.Second).Unix() {
+		t.Fatalf("failed start must stay pending, state=%+v", got)
+	}
+	if _, err := os.Stat(manualStop); !os.IsNotExist(err) {
+		t.Fatalf("failed scheduled start must clear manual_stop for recovery: %v", err)
+	}
+	foundRetryNote := false
+	for _, a := range alerts {
+		if strings.Contains(a, "定时值班抢卡失败") && strings.Contains(a, "2 分钟后自动重试") {
+			foundRetryNote = true
+		}
+	}
+	if !foundRetryNote {
+		t.Fatalf("missing failed-start retry alert: %#v", alerts)
+	}
+	// Within retry cooldown: no new task.
+	sched.tickSchedule(context.Background(), startAt.Add(30*time.Second))
+	if len(backend.startedTasks) != 1 {
+		t.Fatalf("retried during cooldown: %v", backend.startedTasks)
+	}
+	// Move retry deadline into the past and tick again: retry launches.
+	sched.mu.Lock()
+	sched.startRetryAfter = startAt.Add(-time.Second)
+	sched.mu.Unlock()
+	sched.tickSchedule(context.Background(), startAt.Add(3*time.Minute))
+	if len(backend.startedTasks) != 2 {
+		t.Fatalf("expected retry after cooldown, got %v", backend.startedTasks)
 	}
 }
 

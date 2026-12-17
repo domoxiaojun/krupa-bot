@@ -820,6 +820,53 @@ func TestStartTaskMergesKeepG4EnvWhilePinningManagedVars(t *testing.T) {
 	}
 }
 
+func TestStartTaskInjectsDefaultAllocWallUnlessConfigured(t *testing.T) {
+	tmp := t.TempDir()
+	scripts := filepath.Join(tmp, "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf 'WALL=%s\\n' \"${COLAB_ALLOC_MAX_WALL_SEC:-unset}\"\n"
+	if err := os.WriteFile(filepath.Join(scripts, "start_g4.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state, err := config.LoadState(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(mgr *Manager, extra map[string]string) string {
+		t.Helper()
+		done := make(chan []string, 1)
+		if err := mgr.StartTask(context.Background(), "deploy", "start_g4.sh", nil, extra, nil, func(_ error, lines []string) { done <- lines }); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(<-done, "\n")
+	}
+	mgr := NewManager(&config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC}, state)
+	if out := run(mgr, nil); !strings.Contains(out, "WALL=1800") {
+		t.Fatalf("expected default 30m allocation wall limit for Bot tasks, got %q", out)
+	}
+	if out := run(mgr, map[string]string{"COLAB_ALLOC_MAX_WALL_SEC": "90"}); !strings.Contains(out, "WALL=90") {
+		t.Fatalf("explicit extra env should win, got %q", out)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".env"), []byte("COLAB_ALLOC_MAX_WALL_SEC=0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := run(mgr, nil); !strings.Contains(out, "WALL=0") {
+		t.Fatalf("explicit .env value (0=unlimited) should win, got %q", out)
+	}
+	if err := os.Remove(filepath.Join(tmp, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".env"), []byte("DUAL_MAX_WALL_SEC=600\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := run(mgr, nil); !strings.Contains(out, "WALL=unset") {
+		// Bot must not inject when DUAL_MAX_WALL_SEC is configured; start_g4.sh reads it.
+		t.Fatalf("configured DUAL_MAX_WALL_SEC should suppress injected default, got %q", out)
+	}
+}
+
 func TestObserveDeployLineStickyG4AllocationAcrossLogScroll(t *testing.T) {
 	tmp := t.TempDir()
 	scripts := filepath.Join(tmp, "scripts")

@@ -82,7 +82,7 @@ COLAB_WORKDIR="$PWD" COLAB_ACCOUNT=acc1 COLAB_SESSION=g4_unbound \
   .agents/skills/colab-g4-basalt/scripts/start_g4.sh
 ```
 
-`start_g4.sh` 会依次完成：核验配额并申请/复用 G4 → 上传 [scripts/boot_g4.py](./scripts/boot_g4.py) / 隧道凭据（`cf-tunnel.token` 或 `ssh-tunnel.key` + 可选 `ssh-tunnel.known_hosts`） / `.env` 并单次 `colab exec` 加锁启动 → 远端并行编译 `Basalt main` 与 `hf_xet` 拉取模型 → 等待 `.boot_ready`（匹配 `BOOT_NONCE`）→ 验证对应端点（`PUBLIC_URL` 或 `http://127.0.0.1:18060`）`401/200` + OpenAI + Anthropic + `/health` → 清除 `logs/manual_stop` 并拉起三层保活。若已抢到 G4 但后续远端启动失败，默认 `COLAB_KEEP_G4_ON_BOOT_FAIL=1` 会保留该 G4 会话避免浪费抢卡，可用 `COLAB_REUSE_SESSION=1` 原机直接重试。受管抢卡（`COLAB_MANAGED_INSTANCE=1`）对 Google 侧分配的 HTTP 503/504 重试、以及瞬时 `colab sessions` 查询失败（转入待对账重试）均不会中止部署；对账发现无本地记录的 `[?]` 孤儿分配会自动释放，避免堆叠计费。
+`start_g4.sh` 会依次完成：核验配额并申请/复用 G4 → 上传 [scripts/boot_g4.py](./scripts/boot_g4.py) / 隧道凭据（`cf-tunnel.token` 或 `ssh-tunnel.key` + 可选 `ssh-tunnel.known_hosts`） / `.env` 并单次 `colab exec` 加锁启动 → 远端并行编译 `Basalt main` 与 `hf_xet` 拉取模型 → 等待 `.boot_ready`（匹配 `BOOT_NONCE`）→ 验证对应端点（`PUBLIC_URL` 或 `http://127.0.0.1:18060`）`401/200` + OpenAI + Anthropic + `/health` → 清除 `logs/manual_stop` 并拉起三层保活。若已抢到 G4 但后续远端启动失败，默认 `COLAB_KEEP_G4_ON_BOOT_FAIL=1` 会保留该 G4 会话避免浪费抢卡，可用 `COLAB_REUSE_SESSION=1` 原机直接重试。受管抢卡（`COLAB_MANAGED_INSTANCE=1`）对 Google 侧分配的 HTTP 503/504 重试、以及瞬时 `colab sessions` 查询失败（转入待对账重试）均不会中止部署；对账发现无本地记录的 `[?]` 孤儿分配会自动释放，避免堆叠计费。Bot 触发时若未设置 `COLAB_ALLOC_MAX_WALL_SEC` 默认 1800 秒（不再无限卡在抢占中）；定时值班抢卡失败会清除 `manual_stop` 锁、在 2 分钟后自动重试并发送失败告警，任务完成前保持 `PendingScheduleUnix` 直到确认成功后写入 `LastStartDate`。
 
 ### 管理多个实例
 
