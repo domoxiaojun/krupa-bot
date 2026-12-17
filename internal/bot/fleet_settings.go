@@ -62,7 +62,7 @@ func (f *Fleet) startInstanceSetup(ctx context.Context, cq *tgapi.CallbackQuery,
 			draft := instanceSetup{id: hex.EncodeToString(id[:]), account: entry.Usage.Account, expires: time.Now().Add(settingsTTL)}
 			for n := 1; ; n++ {
 				draft.name = fmt.Sprintf("model-%d", n)
-				if f.get(draft.name) == nil {
+				if !f.hasInstanceName(draft.name) {
 					break
 				}
 			}
@@ -228,7 +228,7 @@ func (f *Fleet) handleInstanceSetup(ctx context.Context, cq *tgapi.CallbackQuery
 
 func (f *Fleet) askSetupValue(ctx context.Context, cq *tgapi.CallbackQuery, actor cardActor, original instanceSetup, field string) {
 	prompt := map[string]string{
-		"name": "输入实例名，1–12 个小写字母、数字、下划线或连字符，以字母开头。",
+		"name": "输入实例名，1–12 位字母、数字、下划线或连字符，以字母开头（main 保留）。",
 		"host": "输入独立 Cloudflare 域名，例如 <code>model-b.example.com</code>。",
 		"port": "输入 SSH 模型回源端口，范围 1–65535。",
 	}[field]
@@ -245,7 +245,7 @@ func (f *Fleet) askSetupValue(ctx context.Context, cq *tgapi.CallbackQuery, acto
 		switch field {
 		case "name":
 			current.name = input
-			if !config.ValidInstanceName(input) || f.get(input) != nil {
+			if !config.ValidInstanceName(input) || f.hasInstanceName(input) {
 				validation = fmt.Errorf("实例名无效或已被使用")
 			}
 		case "host":

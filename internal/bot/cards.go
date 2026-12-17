@@ -633,6 +633,12 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 			)
 		}
 		rows = append(rows, instRow)
+		if !strings.EqualFold(it.Name, "main") {
+			rows = append(rows, []tgapi.InlineKeyboardButton{
+				{Text: "✏️ 重命名", CallbackData: "fleet:rename:" + it.Name},
+				{Text: "🗑 删除", CallbackData: "fleet:delete:" + it.Name},
+			})
+		}
 	}
 
 	b.WriteString(fmt.Sprintf("\n<i>🕒 更新于 %s</i>", now.Format("15:04:05 MST")))

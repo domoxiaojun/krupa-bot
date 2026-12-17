@@ -146,8 +146,15 @@ func (f *Fleet) scheduleLocked(name string, child *Bot) {
 }
 
 func (f *Fleet) checkAvailable(i config.Instance, cfg *config.Config) error {
+	return f.checkAvailableExcept(i, cfg, "")
+}
+
+func (f *Fleet) checkAvailableExcept(i config.Instance, cfg *config.Config, skip string) error {
 	for name, target := range f.bots {
-		if name == i.Name || strings.EqualFold(target.cfg.BoundAccount, i.Account) {
+		if skip != "" && strings.EqualFold(name, skip) {
+			continue
+		}
+		if strings.EqualFold(name, i.Name) || strings.EqualFold(target.cfg.BoundAccount, i.Account) {
 			return fmt.Errorf("名称或账号已绑定实例 %s", name)
 		}
 		a, b := target.cfg.EffectiveDeployment(), cfg.EffectiveDeployment()
@@ -156,6 +163,18 @@ func (f *Fleet) checkAvailable(i config.Instance, cfg *config.Config) error {
 		}
 	}
 	return nil
+}
+
+func instanceInUse(snap colab.Snapshot, account string) bool {
+	if snap.Task.Running || snap.HealthOK || snap.ModelsOK || (snap.SSHRoute != nil && snap.SSHRoute.OK) || (snap.Hardware != nil && snap.Hardware.OK) {
+		return true
+	}
+	for _, a := range snap.Accounts {
+		if strings.EqualFold(a.Account, account) && (a.ActiveG4 || a.AnyActiveG4) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *Fleet) add(args []string) error {
@@ -190,7 +209,7 @@ func (f *Fleet) add(args []string) error {
 
 func (f *Fleet) remove(name string) error {
 	name = strings.TrimSpace(name)
-	if name == "" || name == "main" {
+	if name == "" || strings.EqualFold(name, "main") {
 		return fmt.Errorf("主实例 main 不可移除")
 	}
 	f.mu.Lock()
@@ -201,6 +220,9 @@ func (f *Fleet) remove(name string) error {
 	}
 	if child.mgr != nil && child.mgr.TaskState().Running {
 		return fmt.Errorf("实例 %s 有任务正在运行，请先取消或等待完成", name)
+	}
+	if child.mgr != nil && instanceInUse(child.mgr.QuickSnapshot(), child.state.Snapshot().ActiveAccount) {
+		return fmt.Errorf("实例 %s 仍在线或持有 G4 会话，请先停机释放后再删除", name)
 	}
 	if cancel := f.cancels[name]; cancel != nil {
 		cancel()
@@ -220,6 +242,129 @@ func (f *Fleet) remove(name string) error {
 	return nil
 }
 
+// rename changes an idle managed instance's name (directory, instance.json,
+// state session name and in-memory routing). Active G4 sessions are refused so
+// billing/session records never get detached from a renamed directory.
+func (f *Fleet) rename(oldName, newName string) error {
+	oldName, newName = strings.TrimSpace(oldName), strings.TrimSpace(newName)
+	if oldName == "" || strings.EqualFold(oldName, "main") {
+		return fmt.Errorf("主实例 main 不可重命名")
+	}
+	if !config.ValidInstanceName(newName) {
+		return fmt.Errorf("实例名须为 1–12 位字母、数字、下划线或连字符，以字母开头；main（不区分大小写）已保留")
+	}
+	if oldName == newName {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	child, ok := f.bots[oldName]
+	if !ok || child == nil {
+		return fmt.Errorf("未找到实例 %s", oldName)
+	}
+	if child.mgr != nil && child.mgr.TaskState().Running {
+		return fmt.Errorf("实例 %s 有任务正在运行，请先取消或等待完成", oldName)
+	}
+	if child.mgr != nil && instanceInUse(child.mgr.QuickSnapshot(), child.state.Snapshot().ActiveAccount) {
+		return fmt.Errorf("实例 %s 仍在线或持有 G4 会话，请先停机释放后再重命名", oldName)
+	}
+	for name := range f.bots {
+		if !strings.EqualFold(name, oldName) && strings.EqualFold(name, newName) {
+			return fmt.Errorf("实例名 %s 已被使用", newName)
+		}
+	}
+	base := f.root.cfg.WorkDir
+	oldDir := filepath.Join(base, "instances", oldName)
+	newDir := filepath.Join(base, "instances", newName)
+	if _, err := os.Stat(newDir); err == nil {
+		return fmt.Errorf("实例目录 %s 已存在", newName)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	raw, err := os.ReadFile(filepath.Join(oldDir, "instance.json"))
+	if err != nil {
+		return fmt.Errorf("读取实例配置失败: %w", err)
+	}
+	var inst config.Instance
+	if err := json.Unmarshal(raw, &inst); err != nil {
+		return fmt.Errorf("解析实例配置失败: %w", err)
+	}
+	if inst.Name != oldName {
+		return fmt.Errorf("实例目录与配置名称不一致: %s", oldName)
+	}
+	inst.Name = newName
+	newCfg, err := f.root.cfg.Bind(inst)
+	if err != nil {
+		return err
+	}
+	if err := f.checkAvailableExcept(inst, newCfg, oldName); err != nil {
+		return err
+	}
+	updatedJSON, err := json.Marshal(inst)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(oldDir, newDir); err != nil {
+		return fmt.Errorf("重命名实例目录失败: %w", err)
+	}
+	rollback := func(cause error) error {
+		_ = os.WriteFile(filepath.Join(newDir, "instance.json"), raw, 0o600)
+		_ = os.Rename(newDir, oldDir)
+		return cause
+	}
+	if err := os.WriteFile(filepath.Join(newDir, "instance.json"), updatedJSON, 0o600); err != nil {
+		return rollback(fmt.Errorf("保存实例配置失败: %w", err))
+	}
+	st, err := config.LoadState(newDir)
+	if err != nil {
+		return rollback(err)
+	}
+	if err := st.Update(func(s *config.BotStateData) { s.SessionName = "g4_" + newName }); err != nil {
+		return rollback(err)
+	}
+	if cancel := f.cancels[oldName]; cancel != nil {
+		cancel()
+		delete(f.cancels, oldName)
+	}
+	delete(f.bots, oldName)
+	for uid, sel := range f.selections {
+		if sel == oldName {
+			f.selections[uid] = newName
+		}
+	}
+	newBot := f.attach(newName, newCfg, st)
+	f.scheduleLocked(newName, newBot)
+	return nil
+}
+
+func (f *Fleet) askInstanceRename(ctx context.Context, cq *tgapi.CallbackQuery, oldName string) {
+	oldName = strings.TrimSpace(oldName)
+	if oldName == "" || strings.EqualFold(oldName, "main") || f.get(oldName) == nil {
+		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "主实例不可重命名，或该实例不存在", true)
+		return
+	}
+	inst := f.get(oldName)
+	if inst.mgr != nil && inst.mgr.TaskState().Running {
+		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "实例有任务运行中，请先取消或等待完成", true)
+		return
+	}
+	actor := actorOf(cq.Message, cq.From.ID)
+	_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "请回复输入卡片", false)
+	prompt := fmt.Sprintf("输入实例 <code>%s</code> 的新名称：1–12 位字母、数字、下划线或连字符，以字母开头；main（不区分大小写）保留。", tgapi.Escape(oldName))
+	err := f.root.askCardInput(ctx, actor, prompt, func(ctx context.Context, input string) {
+		if err := f.rename(oldName, input); err != nil {
+			body, kb, _ := f.cardSWR(ctx, 0)
+			f.root.sendSettingsCard(ctx, actor, "⚠️ 重命名失败："+tgapi.Escape(err.Error())+"\n\n"+body, kb)
+			return
+		}
+		body, kb, _ := f.cardSWR(ctx, 0)
+		f.root.sendSettingsCard(ctx, actor, fmt.Sprintf("✅ 已将实例 <code>%s</code> 重命名为 <code>%s</code>。\n\n", tgapi.Escape(oldName), tgapi.Escape(input))+body, kb)
+	})
+	if err != nil {
+		f.root.sendSettingsCard(ctx, actor, "输入提示发送失败，请从实例管理重试。", nil)
+	}
+}
+
 func (f *Fleet) list() []string {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -229,6 +374,17 @@ func (f *Fleet) list() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func (f *Fleet) hasInstanceName(name string) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for existing := range f.bots {
+		if strings.EqualFold(existing, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *Fleet) get(name string) *Bot {
@@ -690,6 +846,36 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		var swrFetch func(context.Context) (string, *tgapi.InlineKeyboardMarkup)
 		toast := ""
 		switch {
+		case strings.HasPrefix(data, "fleet:rename:"):
+			f.askInstanceRename(ctx, cq, strings.TrimPrefix(data, "fleet:rename:"))
+			return true
+		case strings.HasPrefix(data, "fleet:delete_confirm:"):
+			name := strings.TrimPrefix(data, "fleet:delete_confirm:")
+			ackEarly("正在删除实例...")
+			if err := f.remove(name); err != nil {
+				body = "❌ " + tgapi.Escape(err.Error())
+				kb = settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("返回实例管理", "fleet:list")})
+				break
+			}
+			body, kb, stale = f.cardSWR(ctx, 0)
+			body = fmt.Sprintf("🗑 已删除实例 <code>%s</code>。\n\n", tgapi.Escape(name)) + body
+			if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					b, k := f.card(bgCtx, 0, true)
+					return fmt.Sprintf("🗑 已删除实例 <code>%s</code>。\n\n", tgapi.Escape(name)) + b, k
+				}
+			}
+		case strings.HasPrefix(data, "fleet:delete:"):
+			name := strings.TrimPrefix(data, "fleet:delete:")
+			if strings.EqualFold(name, "main") || f.get(name) == nil {
+				body = "❌ 主实例不可删除，或该实例不存在。"
+				kb = settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("返回实例管理", "fleet:list")})
+				break
+			}
+			body = fmt.Sprintf("确认删除实例 <code>%s</code> ？\n\n<blockquote>仅删除本地实例目录、配置与绑定，不可恢复。\n若实例仍在线或持有 G4 会话，请先到该实例执行停机释放，否则会继续计费。</blockquote>", tgapi.Escape(name))
+			kb = settingsMarkup(
+				[]tgapi.InlineKeyboardButton{settingsButton("❌ 取消", "fleet:list"), {Text: "🗑 确认删除", CallbackData: "fleet:delete_confirm:" + name, Style: "danger"}},
+			)
 		case strings.HasPrefix(data, "fleet:use:"):
 			name := strings.TrimPrefix(data, "fleet:use:")
 			if f.selectInstance(cq.From.ID, name) {
@@ -894,6 +1080,18 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 	case cmd == "instance" && arg == "add":
 		body, kb = f.addGuideCard(ctx, 0)
 		isSingletonPanel = true
+	case cmd == "instance" && strings.HasPrefix(arg, "rename "):
+		fields := strings.Fields(strings.TrimPrefix(arg, "rename "))
+		if len(fields) != 2 {
+			body, kb = "用法：<code>/instance rename 旧实例名 新实例名</code>", settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("🗂 实例管理", "fleet:list")})
+		} else if err := f.rename(fields[0], fields[1]); err != nil {
+			body, kb = "❌ "+tgapi.Escape(err.Error()), settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("🗂 实例管理", "fleet:list")})
+		} else {
+			f.selectInstance(uid, fields[1])
+			body, kb = fmt.Sprintf("✅ 已将实例 <code>%s</code> 重命名为 <code>%s</code>。", tgapi.Escape(fields[0]), tgapi.Escape(fields[1])), settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("🗂 实例管理", "fleet:list")})
+		}
+	case cmd == "instance" && arg == "rename":
+		body, kb = "用法：<code>/instance rename 旧实例名 新实例名</code>", settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("🗂 实例管理", "fleet:list")})
 	case cmd == "instance" && strings.HasPrefix(arg, "rm "):
 		targetName := strings.TrimSpace(strings.TrimPrefix(arg, "rm "))
 		if err := f.remove(targetName); err != nil {

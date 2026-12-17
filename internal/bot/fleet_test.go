@@ -301,6 +301,82 @@ func TestFleetShortcutDuringPendingLoginAndInstanceRemove(t *testing.T) {
 	}
 }
 
+func TestFleetUppercaseRenameAndDeleteButtons(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TUNNEL_MODE", "cf")
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2 acc3")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+	f, cards := settingsFixture(t, dir)
+	if !config.ValidInstanceName("Model-1") || config.ValidInstanceName("Main") || config.ValidInstanceName("1bad") {
+		t.Fatal("instance name validation should allow uppercase letters and reserve main case-insensitively")
+	}
+	if err := f.add([]string{"Model-1", "acc2", "official-mxfp8", "cf:m.example.invalid"}); err != nil {
+		t.Fatalf("uppercase instance name rejected: %v", err)
+	}
+	if err := f.add([]string{"model-1", "acc3", "official-mxfp8", "cf:m2.example.invalid"}); err == nil {
+		t.Fatal("case-insensitive duplicate instance name accepted")
+	}
+	cards.click(10, 7, "fleet:list")
+	if got := cards.button("✏️ 重命名"); got != "fleet:rename:Model-1" {
+		t.Fatalf("rename button missing: %q", got)
+	}
+	if got := cards.button("🗑 删除"); got != "fleet:delete:Model-1" {
+		t.Fatalf("delete button missing: %q", got)
+	}
+	if f.selected(10) == nil {
+		cards.click(10, 7, "fleet:use:Model-1")
+	}
+	cards.click(10, 7, "fleet:rename:Model-1")
+	cards.reply(10, 7, cards.replyPrompt(), "Atlas-2")
+	if f.get("Model-1") != nil || f.get("Atlas-2") == nil {
+		t.Fatalf("rename failed, names=%v", f.list())
+	}
+	renamed := f.get("Atlas-2")
+	if renamed.state.Snapshot().SessionName != "g4_Atlas-2" {
+		t.Fatalf("session name not updated: %q", renamed.state.Snapshot().SessionName)
+	}
+	if f.selected(10) != renamed {
+		t.Fatal("selection did not follow renamed instance")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "instances", "Atlas-2", "instance.json")); err != nil {
+		t.Fatalf("renamed directory missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "instances", "Model-1")); !os.IsNotExist(err) {
+		t.Fatalf("old directory still exists: %v", err)
+	}
+	cards.click(10, 7, "fleet:delete:Atlas-2")
+	if !strings.Contains(cards.lastText(), "确认删除实例") {
+		t.Fatalf("missing delete confirmation: %q", cards.lastText())
+	}
+	cards.click(10, 7, "fleet:delete_confirm:Atlas-2")
+	if f.get("Atlas-2") != nil {
+		t.Fatal("instance still present after delete confirmation")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "instances", "Atlas-2")); !os.IsNotExist(err) {
+		t.Fatalf("instance directory not removed: %v", err)
+	}
+	if !strings.Contains(cards.lastText(), "已删除实例") {
+		t.Fatalf("missing delete success notice: %q", cards.lastText())
+	}
+	// Main must not expose rename/delete actions; only managed instances do.
+	cards.click(10, 7, "fleet:list")
+	cards.mu.Lock()
+	mainDelete := false
+	for _, row := range cards.markup.InlineKeyboard {
+		for _, btn := range row {
+			if strings.Contains(btn.CallbackData, "fleet:delete:main") || strings.Contains(btn.CallbackData, "fleet:rename:main") {
+				mainDelete = true
+			}
+		}
+	}
+	cards.mu.Unlock()
+	if mainDelete {
+		t.Fatal("main exposed destructive instance controls")
+	}
+}
+
 func TestAccountPoolProbePreservesMainBinding(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)

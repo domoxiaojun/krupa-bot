@@ -86,7 +86,7 @@ COLAB_WORKDIR="$PWD" COLAB_ACCOUNT=acc1 COLAB_SESSION=g4_unbound \
 
 ### 管理多个实例
 
-在 Telegram 中用 `/instance add beta acc2 official-mxfp8 ssh:18095` 创建实例（容器 SSH 接收端预留端口池为 `18095–18099`，主实例占用 `18090`），再发送 `/deploy`。每个实例单独绑定账号、会话、模型、工作目录与隧道入口。用 `/instances` 选择其他实例。直接运行脚本时请传入对应的 `COLAB_ACCOUNT`、`COLAB_SESSION`、`COLAB_WORKDIR` 和 `COLAB_MANAGED_INSTANCE=1`。
+在 Telegram 中用 `/instance add Beta-1 acc2 official-mxfp8 ssh:18095` 创建实例（实例名支持 1–12 位字母/数字/下划线/连字符，以字母开头，不区分大小写唯一，`main` 保留；容器 SSH 接收端预留端口池为 `18095–18099`，主实例占用 `18090`），再发送 `/deploy`。每个实例单独绑定账号、会话、模型、工作目录与隧道入口。用 `/instances` 选择其他实例；实例卡片上的「✏️ 重命名」「🗑 删除」仅对非 `main` 实例显示，且要求实例空闲且未持有 G4 会话（删除需二次确认），也可用 `/instance rename 旧名 新名`、`/instance rm 名称`。直接运行脚本时请传入对应的 `COLAB_ACCOUNT`、`COLAB_SESSION`、`COLAB_WORKDIR` 和 `COLAB_MANAGED_INSTANCE=1`。
 
 ---
 

@@ -111,13 +111,14 @@ docker compose logs -f g4bot
 
 ```text
 /instance add alpha acc1 unbound-mxfp8 ssh:18095
-/instance add beta acc2 official-mxfp8 ssh:18096
-/use beta
+/instance add Beta-1 acc2 official-mxfp8 ssh:18096
+/use Beta-1
 /deploy
+/instance rename Beta-1 beta
 /instance rm beta
 ```
 
-`add` 保存配置并选中实例，`/deploy` 才开始申请 GPU。账号须先登记，输入 `/instance add` 可查看可选模型 ID。已迁移的账号直接用 `/use main` 管理。SSH 实例复用部署主机配置的 SSH 目标与密钥，每个实例使用独立反向端口；VPS 的转发权限需允许对应端口，Bot 须能访问该端口。使用 Cloudflare 时入口写成 `cf:beta.example.com`，为该域名配置独立的 Named Tunnel，将它的 token 存为 `data/workdir/instances/beta/cf-tunnel.token`。新实例的服务 API 密钥保存在权限为 0600 的 `instance.json` 中。
+`add` 保存配置并选中实例，`/deploy` 才开始申请 GPU。实例名支持 1–12 位大小写字母、数字、下划线和连字符（以字母开头，`main` 不区分大小写保留），实例间按不区分大小写唯一。实例卡片上的「✏️ 重命名」「🗑 删除」仅对非 `main` 实例显示；重命名/删除要求实例空闲且未持有 G4 会话，删除前会二次确认。账号须先登记，输入 `/instance add` 可查看可选模型 ID。已迁移的账号直接用 `/use main` 管理。SSH 实例复用部署主机配置的 SSH 目标与密钥，每个实例使用独立反向端口；VPS 的转发权限需允许对应端口，Bot 须能访问该端口。使用 Cloudflare 时入口写成 `cf:beta.example.com`，为该域名配置独立的 Named Tunnel，将它的 token 存为 `data/workdir/instances/beta/cf-tunnel.token`。新实例的服务 API 密钥保存在权限为 0600 的 `instance.json` 中。
 
 - `/use <实例名>` 选择当前实例。新增实例初始处于待部署状态，每个实例可单独启动、热重启、压测、定时或停机。
 - `/panel` 或 `/status` 查看当前实例；`/hw` 查看硬件，`/accounts` 查看全局账号池，筛选已绑定、未绑定或待登录账号；`/accounts 关键词` 按别名、邮箱或备注搜索，`/login <别名>` 管理共享登录。

@@ -24,10 +24,13 @@ type Instance struct {
 	Key     string `json:"key"`
 }
 
-var instanceName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,11}$`)
+var instanceName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,11}$`)
 
-// ValidInstanceName validates a name for a new managed instance.
-func ValidInstanceName(name string) bool { return name != "main" && instanceName.MatchString(name) }
+// ValidInstanceName validates a name for a managed instance. Names are
+// case-insensitively unique at the fleet layer, and main is reserved in any case.
+func ValidInstanceName(name string) bool {
+	return !strings.EqualFold(name, "main") && instanceName.MatchString(name)
+}
 
 var dnsName = regexp.MustCompile(`^[a-z0-9]+([.-][a-z0-9]+)*$`)
 
@@ -98,7 +101,7 @@ func (c *Config) Bind(i Instance) (*Config, error) {
 	if i.Name == "main" {
 		return &child, nil
 	}
-	if !instanceName.MatchString(i.Name) || !ValidAccountName(i.Account) || i.Key == "" {
+	if !ValidInstanceName(i.Name) || !ValidAccountName(i.Account) || i.Key == "" {
 		return nil, fmt.Errorf("实例配置无效")
 	}
 	child.BaseDir = c.WorkDir
@@ -161,7 +164,7 @@ func (c *Config) Bind(i Instance) (*Config, error) {
 
 func (c *Config) SaveInstance(i Instance, preset string) (*Config, *BotState, error) {
 	if !ValidInstanceName(i.Name) {
-		return nil, nil, fmt.Errorf("实例名须为 1–12 位小写字母、数字、下划线或连字符，以字母开头；main 已保留")
+		return nil, nil, fmt.Errorf("实例名须为 1–12 位字母、数字、下划线或连字符，以字母开头；main（不区分大小写）已保留")
 	}
 	if _, ok := LookupPreset(preset); !ok {
 		return nil, nil, fmt.Errorf("未知模型预设 %s", preset)
