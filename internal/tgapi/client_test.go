@@ -3,11 +3,13 @@ package tgapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -183,4 +185,131 @@ func TestStreamUpdaterMarkCancellingAndFinalizeAtBottom(t *testing.T) {
 	if edits[len(edits)-1] != "fallback-inplace" {
 		t.Fatalf("expected fallback-inplace edit, got %v", edits)
 	}
+}
+
+func TestStreamUpdaterDedupAndSharedChat429Cooldown(t *testing.T) {
+	var editCalls atomic.Int32
+	var return429 atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":55}}`))
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			editCalls.Add(1)
+			if return429.Load() {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 2","parameters":{"retry_after":2}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":55}}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	root := NewClient(srv.URL, "token")
+	c1 := root.Scoped("main")
+	c2 := root.Scoped("domomidoo")
+
+	up1 := NewStreamUpdater(c1, 888, 0, false)
+	up1.minGapEdit = 5 * time.Millisecond
+	up2 := NewStreamUpdater(c2, 888, 0, false)
+	up2.minGapEdit = 5 * time.Millisecond
+
+	ctx := context.Background()
+	if err := up1.Start(ctx, "same-text", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := up2.Start(ctx, "same-text-2", nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	// Identical text + markup must be deduplicated (0 edit calls).
+	up1.Push(ctx, "same-text", nil)
+	if got := editCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 edits for identical content, got %d", got)
+	}
+
+	// Trigger 429 on up1; shared cooldown must immediately block up2 from hammering the same chat.
+	return429.Store(true)
+	up1.Push(ctx, "trigger-429", nil)
+	if got := editCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 edit call for 429 trigger, got %d", got)
+	}
+	if rem := c2.ChatCooldownRemaining(888); rem <= 0 {
+		t.Fatalf("expected scoped sibling client to see shared chat cooldown, got %v", rem)
+	}
+
+	// up2 pushes immediately during cooldown -> must defer rather than firing synchronously.
+	up2.Push(ctx, "should-defer", nil)
+	if got := editCalls.Load(); got != 1 {
+		t.Fatalf("expected sibling push to defer during shared 429 cooldown, got %d edits", got)
+	}
+
+	// Deadline shorter than retry_after must surface *APIError{Code: 429} instead of context.DeadlineExceeded.
+	shortCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	err := c1.EditMessageText(shortCtx, EditMessageTextReq{ChatID: 888, MessageID: 55, Text: "probe-429"})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != 429 || apiErr.RetryAfter != 2 {
+		t.Fatalf("expected 429 APIError(retry_after=2), got %v", err)
+	}
+}
+
+func TestStreamUpdaterFinalizeCancelsStuckPush(t *testing.T) {
+	pushStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	defer close(releaseSlow)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":77}}`))
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			txt, _ := payload["text"].(string)
+			if txt == "slow-push" {
+				close(pushStarted)
+				select {
+				case <-r.Context().Done():
+					return
+				case <-releaseSlow:
+				}
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":77}}`))
+		}
+	}))
+	defer srv.Close()
+
+	cl := NewClient(srv.URL, "token")
+	up := NewStreamUpdater(cl, 999, 0, false)
+	up.minGapEdit = 5 * time.Millisecond
+
+	ctx := context.Background()
+	if err := up.Start(ctx, "init", nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	pushDone := make(chan struct{})
+	go func() {
+		up.Push(ctx, "slow-push", nil)
+		close(pushDone)
+	}()
+
+	<-pushStarted
+
+	finCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := up.FinalizeAtBottom(finCtx, "final-ok", nil, false); err != nil {
+		t.Fatalf("FinalizeAtBottom failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("FinalizeAtBottom took too long (%v); stuck Push was not cancelled promptly", elapsed)
+	}
+	<-pushDone
 }

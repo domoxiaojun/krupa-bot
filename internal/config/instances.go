@@ -169,11 +169,17 @@ func (c *Config) SaveInstance(i Instance, preset string) (*Config, *BotState, er
 	if _, ok := LookupPreset(preset); !ok {
 		return nil, nil, fmt.Errorf("未知模型预设 %s", preset)
 	}
-	var buf [32]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return nil, nil, err
+	if strings.TrimSpace(i.Key) == "" {
+		if rootKey := strings.TrimSpace(c.RootValue("BASALT_KEY", "")); rootKey != "" {
+			i.Key = rootKey
+		} else {
+			var buf [32]byte
+			if _, err := rand.Read(buf[:]); err != nil {
+				return nil, nil, err
+			}
+			i.Key = hex.EncodeToString(buf[:])
+		}
 	}
-	i.Key = hex.EncodeToString(buf[:])
 	child, err := c.Bind(i)
 	if err != nil {
 		return nil, nil, err

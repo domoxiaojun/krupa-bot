@@ -2319,12 +2319,40 @@ func (b *Bot) launchStreamTaskWithEnv(
 				InlineKeyboard: actionRows,
 			}
 			relocate := b.panels.isBuried(chatID, threadID, updater.MessageID())
+			if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
+				wait := cd + 500*time.Millisecond
+				if wait > 65*time.Second {
+					wait = 65 * time.Second
+				}
+				time.Sleep(wait)
+			}
 			finalCtx, finalCancel := context.WithTimeout(context.Background(), 25*time.Second)
 			finErr := updater.FinalizeAtBottom(finalCtx, txt, finalKB, relocate)
 			finalCancel()
 			if finErr != nil {
+				var apiErr *tgapi.APIError
+				if errors.As(finErr, &apiErr) && apiErr.Code == 429 && apiErr.RetryAfter > 0 {
+					wait := time.Duration(apiErr.RetryAfter)*time.Second + 500*time.Millisecond
+					if wait > 65*time.Second {
+						wait = 65 * time.Second
+					}
+					log.Printf("[task] finalize rate-limited task=%q chat=%d retry_after=%ds; waiting %s before retry", title, chatID, apiErr.RetryAfter, wait)
+					time.Sleep(wait)
+					retryCtx, retryCancel := context.WithTimeout(context.Background(), 25*time.Second)
+					finErr = updater.FinalizeAtBottom(retryCtx, txt, finalKB, relocate)
+					retryCancel()
+				}
+			}
+			if finErr != nil {
 				log.Printf("[task] finalize failed task=%q chat=%d thread=%d relocate=%v: %v; sending fallback alert", title, chatID, threadID, relocate, finErr)
-				fbCtx, fbCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
+					wait := cd + 500*time.Millisecond
+					if wait > 65*time.Second {
+						wait = 65 * time.Second
+					}
+					time.Sleep(wait)
+				}
+				fbCtx, fbCancel := context.WithTimeout(context.Background(), 25*time.Second)
 				msg, fbErr := b.tg.SendMessage(fbCtx, tgapi.SendMessageReq{
 					ChatID:          chatID,
 					MessageThreadID: threadID,

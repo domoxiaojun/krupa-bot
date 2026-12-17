@@ -85,8 +85,8 @@ func TestFleetCreationSelectionIsolationAndRestore(t *testing.T) {
 			t.Fatal("duplicate resource accepted", invalid)
 		}
 	}
-	if a.cfg.EffectiveDeployment().BasaltKey == b.cfg.EffectiveDeployment().BasaltKey || a.cfg.EffectiveDeployment().PublicURL == b.cfg.EffectiveDeployment().PublicURL {
-		t.Fatal("shared endpoint credentials")
+	if a.cfg.EffectiveDeployment().BasaltKey == "" || b.cfg.EffectiveDeployment().BasaltKey == "" || a.cfg.EffectiveDeployment().PublicURL == b.cfg.EffectiveDeployment().PublicURL {
+		t.Fatal("missing endpoint credentials or shared PublicURL")
 	}
 	send(10, "/use alpha")
 	// Stop isolation still enforces per-instance target scoping.

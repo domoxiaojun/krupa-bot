@@ -476,3 +476,38 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 		t.Fatalf("expected legacy unbound-nvfp4 migrated to unbound-nvfp4-q8ple, got %q", got)
 	}
 }
+
+func TestSaveInstanceReusesMainBasaltKey(t *testing.T) {
+	t.Setenv("G4BOT_SSH_RECEIVER", "1")
+	t.Setenv("SSH_TUNNEL_LISTEN_PORTS", "18090,18095,18096")
+
+	// When main has BASALT_KEY, new instances inherit it by default.
+	t.Setenv("BASALT_KEY", "shared-main-key-123456")
+	root := &Config{WorkDir: t.TempDir()}
+	child, _, err := root.SaveInstance(Instance{
+		Name:    "acc2node",
+		Account: "acc2",
+		Route:   "ssh:18095",
+	}, "official-mxfp8")
+	if err != nil {
+		t.Fatalf("SaveInstance with main BASALT_KEY: %v", err)
+	}
+	if got := child.Overrides["BASALT_KEY"]; got != "shared-main-key-123456" {
+		t.Fatalf("expected child BASALT_KEY to reuse main key, got %q", got)
+	}
+
+	// When main has no BASALT_KEY, SaveInstance falls back to a random 64-char hex key.
+	t.Setenv("BASALT_KEY", "")
+	rootEmpty := &Config{WorkDir: t.TempDir()}
+	childRand, _, err := rootEmpty.SaveInstance(Instance{
+		Name:    "randnode",
+		Account: "acc2",
+		Route:   "ssh:18096",
+	}, "official-mxfp8")
+	if err != nil {
+		t.Fatalf("SaveInstance without main BASALT_KEY: %v", err)
+	}
+	if got := childRand.Overrides["BASALT_KEY"]; len(got) != 64 {
+		t.Fatalf("expected 64-char random hex fallback key, got len=%d (%q)", len(got), got)
+	}
+}
