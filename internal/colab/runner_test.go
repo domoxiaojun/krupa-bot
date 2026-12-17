@@ -820,7 +820,7 @@ func TestStartTaskMergesKeepG4EnvWhilePinningManagedVars(t *testing.T) {
 	}
 }
 
-func TestStartTaskInjectsDefaultAllocWallUnlessConfigured(t *testing.T) {
+func TestStartTaskDoesNotImposeAllocWallByDefault(t *testing.T) {
 	tmp := t.TempDir()
 	scripts := filepath.Join(tmp, "scripts")
 	if err := os.MkdirAll(scripts, 0o755); err != nil {
@@ -843,8 +843,8 @@ func TestStartTaskInjectsDefaultAllocWallUnlessConfigured(t *testing.T) {
 		return strings.Join(<-done, "\n")
 	}
 	mgr := NewManager(&config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC}, state)
-	if out := run(mgr, nil); !strings.Contains(out, "WALL=1800") {
-		t.Fatalf("expected default 30m allocation wall limit for Bot tasks, got %q", out)
+	if out := run(mgr, nil); !strings.Contains(out, "WALL=unset") {
+		t.Fatalf("expected no default allocation wall limit for Bot tasks, got %q", out)
 	}
 	if out := run(mgr, map[string]string{"COLAB_ALLOC_MAX_WALL_SEC": "90"}); !strings.Contains(out, "WALL=90") {
 		t.Fatalf("explicit extra env should win, got %q", out)

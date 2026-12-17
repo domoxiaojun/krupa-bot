@@ -2141,7 +2141,25 @@ func (b *Bot) launchStreamTaskWithEnv(
 				InlineKeyboard: actionRows,
 			}
 			relocate := b.panels.isBuried(chatID, threadID, updater.MessageID())
-			_ = updater.FinalizeAtBottom(context.Background(), txt, finalKB, relocate)
+			finalCtx, finalCancel := context.WithTimeout(context.Background(), 25*time.Second)
+			finErr := updater.FinalizeAtBottom(finalCtx, txt, finalKB, relocate)
+			finalCancel()
+			if finErr != nil {
+				log.Printf("[task] finalize failed task=%q chat=%d thread=%d relocate=%v: %v; sending fallback alert", title, chatID, threadID, relocate, finErr)
+				fbCtx, fbCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				msg, fbErr := b.tg.SendMessage(fbCtx, tgapi.SendMessageReq{
+					ChatID:          chatID,
+					MessageThreadID: threadID,
+					Text:            hdr,
+					ReplyMarkup:     finalKB,
+				})
+				fbCancel()
+				if fbErr != nil {
+					log.Printf("[task] fallback alert failed task=%q: %v", title, fbErr)
+				} else if msg != nil {
+					b.panels.noteLatest(chatID, threadID, msg.MessageID)
+				}
+			}
 			b.panels.noteLatest(chatID, threadID, updater.MessageID())
 		},
 	)

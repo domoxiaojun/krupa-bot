@@ -158,15 +158,9 @@ func (m *Manager) StartTask(
 		merged["COLAB_MANAGED_INSTANCE"] = "1"
 		merged["COLAB_HANDOVER_FROM"] = ""
 		merged["COLAB_REUSE_SESSION"] = "0"
-		// Bound the managed allocation retry loop by default so a persistent
-		// 503/412 or timeout ends the task with an actionable alert instead of
-		// leaving the bot stuck on "抢占排队中" forever. Explicit env (including 0=unlimited)
-		// still wins.
-		if _, set := merged["COLAB_ALLOC_MAX_WALL_SEC"]; !set &&
-			strings.TrimSpace(m.cfg.RootValue("COLAB_ALLOC_MAX_WALL_SEC", "")) == "" &&
-			strings.TrimSpace(m.cfg.RootValue("DUAL_MAX_WALL_SEC", "")) == "" {
-			merged["COLAB_ALLOC_MAX_WALL_SEC"] = "1800"
-		}
+		// Allocation retries are unlimited by default: the user can cancel from
+		// the task card, and COLAB_ALLOC_MAX_WALL_SEC can still impose a bound
+		// explicitly if desired.
 		extraEnv = merged
 	}
 	m.taskMu.Lock()

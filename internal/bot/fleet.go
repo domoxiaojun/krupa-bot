@@ -567,6 +567,11 @@ func (f *Fleet) card(ctx context.Context, page int, forceRefresh bool) (string, 
 		}()
 	}
 
+	type pendingInstanceProbe struct {
+		idx int
+		mgr *colab.Manager
+	}
+	var probes []pendingInstanceProbe
 	for _, name := range names {
 		inst := f.get(name)
 		if inst == nil {
@@ -579,13 +584,16 @@ func (f *Fleet) card(ctx context.Context, page int, forceRefresh bool) (string, 
 			State:  inst.state.Snapshot(),
 		})
 		if inst.mgr != nil {
-			wg.Add(1)
-			go func(pos int, mgr *colab.Manager) {
-				defer wg.Done()
-				items[pos].Snap = mgr.CollectSnapshotCached(probeCtx, forceRefresh)
-				items[pos].HasSnap = true
-			}(idx, inst.mgr)
+			probes = append(probes, pendingInstanceProbe{idx: idx, mgr: inst.mgr})
 		}
+	}
+	for _, p := range probes {
+		wg.Add(1)
+		go func(pos int, mgr *colab.Manager) {
+			defer wg.Done()
+			items[pos].Snap = mgr.CollectSnapshotCached(probeCtx, forceRefresh)
+			items[pos].HasSnap = true
+		}(p.idx, p.mgr)
 	}
 	wg.Wait()
 
@@ -604,7 +612,7 @@ func (f *Fleet) cardSWR(ctx context.Context, page int) (string, *tgapi.InlineKey
 	items := make([]FleetInstanceSummary, 0, len(names))
 	var poolAccounts []colab.AccountUsage
 	var poolStale bool
-	instStale := make([]bool, len(names))
+	instStale := make([]bool, 0, len(names))
 	var wg sync.WaitGroup
 
 	if f.root != nil && f.root.mgr != nil {
@@ -615,6 +623,11 @@ func (f *Fleet) cardSWR(ctx context.Context, page int) (string, *tgapi.InlineKey
 		}()
 	}
 
+	type pendingInstanceProbe struct {
+		idx int
+		mgr *colab.Manager
+	}
+	var probes []pendingInstanceProbe
 	for _, name := range names {
 		inst := f.get(name)
 		if inst == nil {
@@ -626,16 +639,20 @@ func (f *Fleet) cardSWR(ctx context.Context, page int) (string, *tgapi.InlineKey
 			Config: inst.cfg,
 			State:  inst.state.Snapshot(),
 		})
+		instStale = append(instStale, false)
 		if inst.mgr != nil {
-			wg.Add(1)
-			go func(pos int, mgr *colab.Manager) {
-				defer wg.Done()
-				snap, st := mgr.CollectSnapshotSWR(probeCtx)
-				items[pos].Snap = snap
-				items[pos].HasSnap = true
-				instStale[pos] = st
-			}(idx, inst.mgr)
+			probes = append(probes, pendingInstanceProbe{idx: idx, mgr: inst.mgr})
 		}
+	}
+	for _, p := range probes {
+		wg.Add(1)
+		go func(pos int, mgr *colab.Manager) {
+			defer wg.Done()
+			snap, st := mgr.CollectSnapshotSWR(probeCtx)
+			items[pos].Snap = snap
+			items[pos].HasSnap = true
+			instStale[pos] = st
+		}(p.idx, p.mgr)
 	}
 	wg.Wait()
 
