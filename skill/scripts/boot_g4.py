@@ -1121,6 +1121,17 @@ def parse_allowed_hosts(raw: str, tunnel_mode: str = "cf") -> list[str]:
 
 
 def hardware_fuse() -> str:
+    fuse_marker = WORK / ".hardware_fuse_failed"
+    fuse_marker.unlink(missing_ok=True)
+
+    def _fail_fuse(msg: str) -> None:
+        try:
+            WORK.mkdir(parents=True, exist_ok=True)
+            fuse_marker.write_text(msg + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        raise SystemExit(msg)
+
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"],
@@ -1128,10 +1139,10 @@ def hardware_fuse() -> str:
             stderr=subprocess.STDOUT,
         ).strip()
     except Exception as exc:  # noqa: BLE001
-        raise SystemExit(f"[boot_g4] HARDWARE FUSE: nvidia-smi failed: {exc}") from exc
+        _fail_fuse(f"[boot_g4] HARDWARE FUSE: nvidia-smi failed: {exc}")
 
     if not out:
-        raise SystemExit("[boot_g4] HARDWARE FUSE: empty nvidia-smi output")
+        _fail_fuse("[boot_g4] HARDWARE FUSE: empty nvidia-smi output")
 
     line = out.splitlines()[0].strip()
     parts = [p.strip() for p in line.split(",")]
@@ -1140,7 +1151,7 @@ def hardware_fuse() -> str:
     ok = ("6000" in name) or ("Blackwell" in name) or cap.startswith("12")
     log(f"[boot_g4] GPU: name={name!r} compute_cap={cap!r}")
     if not ok:
-        raise SystemExit(
+        _fail_fuse(
             f"[boot_g4] HARDWARE FUSE: expected G4/Blackwell/12.x, got name={name!r} cap={cap!r}"
         )
     return line
@@ -5385,19 +5396,47 @@ def main() -> int:
                 )
                 return f_e.result(), f_r.result()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5 if (LLAMA_RAG_ENABLED or COMFYUI_ENABLED or AUDIO_ENABLED) else 2) as pool:
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=5 if (LLAMA_RAG_ENABLED or COMFYUI_ENABLED or AUDIO_ENABLED) else 2
+        )
+        pool_failed = False
+        try:
             f_bin = pool.submit(ensure_basalt_binary, rebuild)
             f_assets = pool.submit(_fetch_assets, args.restart_basalt_only)
             f_llama_bin = pool.submit(ensure_llama_server_binary, rebuild_llama) if LLAMA_RAG_ENABLED else None
             f_rag_models = pool.submit(_fetch_rag_models, args.restart_basalt_only) if LLAMA_RAG_ENABLED else None
             f_comfy_install = pool.submit(ensure_comfyui_install) if COMFYUI_ENABLED else None
             f_audio_install = pool.submit(ensure_audio_install) if AUDIO_ENABLED else None
+
+            active_futs = [
+                f for f in (f_bin, f_assets, f_llama_bin, f_rag_models, f_comfy_install, f_audio_install)
+                if f is not None
+            ]
+            done, not_done = concurrent.futures.wait(
+                active_futs, return_when=concurrent.futures.FIRST_EXCEPTION
+            )
+            first_exc: Optional[BaseException] = None
+            for f in done:
+                exc = f.exception()
+                if exc is not None:
+                    first_exc = exc
+                    break
+            if first_exc is not None:
+                pool_failed = True
+                log(f"[boot_g4] parallel stage failed fast ({type(first_exc).__name__}: {first_exc}); terminating sibling tasks")
+                for pending in not_done:
+                    pending.cancel()
+                _cleanup_active_children()
+                raise first_exc
+
             basalt_bin, pkg_root = f_bin.result()
             tunnel_bin = f_assets.result()
             llama_bin_pair = f_llama_bin.result() if f_llama_bin is not None else None
             rag_model_pair = f_rag_models.result() if f_rag_models is not None else None
             comfy_install_pair = f_comfy_install.result() if f_comfy_install is not None else None
             audio_install_pair = f_audio_install.result() if f_audio_install is not None else None
+        finally:
+            pool.shutdown(wait=not pool_failed, cancel_futures=pool_failed)
 
         # Pull ComfyUI model packs serially AFTER Basalt/RAG downloads complete so peak NVMe staging stays bounded.
         comfy_runner_pair: Optional[tuple[Path, bool]] = None

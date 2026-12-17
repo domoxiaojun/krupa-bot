@@ -235,7 +235,7 @@ while (( ROUND < MAX_ROUNDS )); do
 
   set +e
   COLAB_WORKDIR="$WORKDIR" COLAB_ACCOUNT="$ACCOUNT" COLAB_SESSION="$SESSION" \
-    COLAB_REUSE_SESSION="$REUSE_FLAG" \
+    COLAB_MANAGED_INSTANCE=1 COLAB_REUSE_SESSION="$REUSE_FLAG" \
     "$SCRIPTS_ROOT/start_g4.sh" >>"$LOG" 2>&1
   RC=$?
   set +e
@@ -255,6 +255,14 @@ while (( ROUND < MAX_ROUNDS )); do
     fi
     exit 0
   fi
+
+  case "$RC" in
+    2|3|8)
+      log "FATAL: start_g4 exited with non-retryable rc=$RC (auth/config/drive/quota); stopping grab loop"
+      printf 'fatal rc=%s round=%s at=%s\n' "$RC" "$ROUND" "$(now_utc)" >"$STATE"
+      exit "$RC"
+      ;;
+  esac
 
   log "start_g4 failed rc=$RC; sleeping ${SLEEP_SEC}s before retry"
   sleep "$SLEEP_SEC"

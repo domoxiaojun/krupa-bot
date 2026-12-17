@@ -29,7 +29,20 @@ case "$op" in
     if [[ ! -f attempted ]]; then touch attempted; echo '[colab] Backend returned HTTP 503' >&2; exit 1; fi
     echo "$2" >"$gpu" ;;
  stop) [[ "$2" == "$(cat "$gpu")" ]] || exit 2; rm "$gpu" ;;
- upload) echo "$4" >>uploads; if [[ "${4##*/}" == .env ]]; then sed -n 's/^BOOT_NONCE=//p' "$3" > nonce; fi ;;
+ upload)
+   echo "$4" >>uploads
+   if [[ "${4##*/}" == .env ]]; then
+     sed -n 's/^BOOT_NONCE=//p' "$3" > nonce
+   elif [[ "${4##*/}" == .deploy_bundle.tar.gz ]]; then
+     tar -xzOf "$3" .env | sed -n 's/^BOOT_NONCE=//p' > nonce
+     for member in $(tar -tzf "$3"); do
+       echo "/content/colab-g4-basalt/$member" >>uploads
+       case "$member" in
+         cf-tunnel.token|ssh-tunnel.key|ssh-tunnel.known_hosts)
+           echo "/content/work/$member" >>uploads ;;
+       esac
+     done
+   fi ;;
  exec) code=$(cat); if [[ -n "${FIXTURE_EXEC_LOG:-}" ]]; then echo "exec" >>"$FIXTURE_EXEC_LOG"; fi; if [[ "$code" == *"print('STAGED_NONCE'"* ]]; then echo "BOOT_READY_NONCE $(cat nonce)"; elif [[ "$code" == *'"status": "online"'* ]]; then echo '{"ok":true,"status":"online","host":{"model_files":[{"name":"a.basalt","bytes":100},{"name":"b.basalt","bytes":50}]}}'; elif [[ "$code" == *"受保护保留权重"* ]]; then echo '受保护保留权重: ["a.basalt"]'; fi ;;
  usage) : ;;
  *) exit 3 ;;

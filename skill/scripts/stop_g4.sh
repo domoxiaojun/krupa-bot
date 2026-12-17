@@ -155,7 +155,32 @@ mkdir -p "$WORKDIR/logs" "$KA_RUN_DIR"
 
 if [[ "${STOP_NO_MANUAL_MARK:-0}" != "1" ]]; then
   date -u '+%Y-%m-%dT%H:%M:%SZ' > "$WORKDIR/logs/manual_stop"
+  rm -f "$WORKDIR/logs/online_state.json" 2>/dev/null || true
 fi
+
+# Serialize session inspection/stop against concurrent start_g4.sh allocations on the same account.
+STOP_LOCK_ACTIVE=0
+# shellcheck disable=SC2329
+release_stop_lock() {
+  if (( STOP_LOCK_ACTIVE == 1 )); then
+    flock -u 8 2>/dev/null || true
+    STOP_LOCK_ACTIVE=0
+  fi
+}
+if command -v flock >/dev/null 2>&1; then
+  _stop_lock_dir="${XDG_CONFIG_HOME:-$HOME/.config}/colab-cli"
+  if ! mkdir -p "$_stop_lock_dir" 2>/dev/null; then
+    _stop_lock_dir="$WORKDIR/logs"
+  fi
+  exec 8>"$_stop_lock_dir/alloc_${ACCOUNT}.lock"
+  if flock -w 30 8; then
+    STOP_LOCK_ACTIVE=1
+  else
+    echo "[stop_g4] ERROR: timed out waiting 30s for alloc_${ACCOUNT}.lock (concurrent allocation in progress)" >&2
+    exit 75
+  fi
+fi
+trap release_stop_lock EXIT
 
 PID_FILE="$KA_RUN_DIR/keepalive-${ACCOUNT}-${SESSION}.pid"
 if [[ -f "$PID_FILE" ]]; then

@@ -9,7 +9,11 @@ SRC="$ROOT/skill/scripts"
 tmp1=""
 tmp2=""
 tmp3=""
-trap 'rm -rf "${tmp1:-}" "${tmp2:-}" "${tmp3:-}"' EXIT
+tmp4=""
+tmp5=""
+tmp6=""
+tmp7=""
+trap 'rm -rf "${tmp1:-}" "${tmp2:-}" "${tmp3:-}" "${tmp4:-}" "${tmp5:-}" "${tmp6:-}" "${tmp7:-}"' EXIT
 
 setup_case() {
   local tmp="$1"
@@ -191,5 +195,146 @@ grep -q -- "-a acc1 stop -s m-s-orphan" "$tmp3/calls.log" || {
 grep -q "verified release of acc1/g4_unbound" "$tmp3/stop.out" || {
   echo "FAIL scenario4b missing verified release"; cat "$tmp3/stop.out"; exit 1
 }
+
+# Scenario 5: fatal auth error during `colab new` fails fast (rc=2) with zero retries.
+tmp4="$(mktemp -d)"
+setup_case "$tmp4"
+cat > "$tmp4/bin/colab" <<'COLAB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_CALLS"
+case "$*" in
+  *" usage"*) echo "Current balance: 1300 compute units"; exit 0;;
+  *" sessions"*) echo "[colab] No active sessions found on server."; exit 0;;
+  *" new"*) echo "EOF when reading a line (not authenticated)"; exit 1;;
+  *) echo "unexpected colab call: $*" >&2; exit 2;;
+esac
+COLAB
+chmod +x "$tmp4/bin/colab"
+set +e
+base_env "$tmp4" COLAB_ALLOC_MAX_WALL_SEC=60 COLAB_ALLOC_RETRY_SLEEP=0 \
+  bash "$tmp4/skill/scripts/start_g4.sh" > "$tmp4/out.log" 2>&1
+rc5=$?
+set -e
+if [[ $rc5 -ne 2 ]]; then echo "FAIL scenario5 expected rc=2 got rc=$rc5"; cat "$tmp4/out.log"; exit 1; fi
+new5=$(grep -c " new " "$tmp4/calls.log" || true)
+if [[ "$new5" -ne 1 ]]; then echo "FAIL scenario5 expected 1 new call got $new5"; cat "$tmp4/calls.log"; exit 1; fi
+grep -q "认证/配置异常" "$tmp4/out.log" || { echo "FAIL scenario5 missing fatal auth log"; cat "$tmp4/out.log"; exit 1; }
+
+# Scenario 6: HTTP 429 rate-limit triggers backoff logging even when COLAB_ALLOC_RETRY_SLEEP=0.
+tmp5="$(mktemp -d)"
+setup_case "$tmp5"
+cat > "$tmp5/bin/colab" <<'COLAB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_CALLS"
+case "$*" in
+  *" usage"*) echo "Current balance: 1300 compute units"; exit 0;;
+  *" sessions"*) echo "[colab] No active sessions found on server."; exit 0;;
+  *" new"*) echo "HTTP 429 Too Many Requests (Retry-After: 45)"; exit 1;;
+  *) echo "unexpected colab call: $*" >&2; exit 2;;
+esac
+COLAB
+chmod +x "$tmp5/bin/colab"
+set +e
+base_env "$tmp5" COLAB_ALLOC_MAX_WALL_SEC=1 COLAB_ALLOC_RETRY_SLEEP=0 \
+  bash "$tmp5/skill/scripts/start_g4.sh" > "$tmp5/out.log" 2>&1
+rc6=$?
+set -e
+if [[ $rc6 -ne 6 ]]; then echo "FAIL scenario6 expected rc=6 got rc=$rc6"; cat "$tmp5/out.log"; exit 1; fi
+grep -q "G4 allocate rate-limited" "$tmp5/out.log" || { echo "FAIL scenario6 missing rate-limit backoff log"; cat "$tmp5/out.log"; exit 1; }
+
+# Scenario 7: SIGTERM without cancel_release marker keeps newly allocated G4 (container restart/keep);
+# SIGTERM with matching cancel_release_${DEPLOY_ID} marker releases newly allocated G4.
+tmp6="$(mktemp -d)"
+setup_case "$tmp6"
+rm -f "$tmp6/bin/sleep"
+cat > "$tmp6/bin/colab" <<COLAB
+#!/bin/sh
+printf '%s\n' "\$*" >> "\$STUB_CALLS"
+case "\$*" in
+  *" usage"*) echo "Current balance: 1300 compute units"; exit 0;;
+  *" sessions"*)
+    if [ -f "$tmp6/allocated" ] && [ ! -f "$tmp6/stopped" ]; then
+      echo "[g4_unbound] m-s-new | Hardware: G4 | Shape: Standard | Variant: GPU"
+    else
+      echo "[colab] No active sessions found on server."
+    fi
+    exit 0;;
+  *" new"*)
+    touch "$tmp6/allocated"
+    echo "[colab] Created session g4_unbound"
+    exit 0;;
+  *" stop"*)
+    touch "$tmp6/stopped"
+    echo "[colab] Session terminated."
+    exit 0;;
+  *" upload"*) exit 0;;
+  *" exec"*)
+    if [ ! -f "$tmp6/exec_started" ]; then
+      touch "$tmp6/exec_started"
+      echo "dirs ok"
+      exit 0
+    fi
+    touch "$tmp6/in_boot"
+    sleep 2
+    exit 0;;
+  *) exit 0;;
+esac
+COLAB
+chmod +x "$tmp6/bin/colab"
+base_env "$tmp6" COLAB_DEPLOY_ID=test-keep-1 COLAB_KEEP_G4_ON_BOOT_FAIL=1 \
+  bash "$tmp6/skill/scripts/start_g4.sh" > "$tmp6/keep.log" 2>&1 &
+pid_keep=$!
+for _ in $(seq 1 50); do [[ -f "$tmp6/in_boot" ]] && break; sleep 0.1; done
+kill -TERM "$pid_keep" 2>/dev/null || true
+wait "$pid_keep" || true
+grep -q "KEEPING G4 session acc1/g4_unbound" "$tmp6/keep.log" || { echo "FAIL scenario7a expected G4 kept on unmarked SIGTERM"; cat "$tmp6/keep.log"; exit 1; }
+if [[ -f "$tmp6/stopped" ]]; then echo "FAIL scenario7a unexpectedly stopped G4"; cat "$tmp6/calls.log"; exit 1; fi
+
+rm -f "$tmp6/allocated" "$tmp6/stopped" "$tmp6/exec_started" "$tmp6/in_boot" "$tmp6/calls.log"
+base_env "$tmp6" COLAB_DEPLOY_ID=test-rel-1 COLAB_KEEP_G4_ON_BOOT_FAIL=1 \
+  bash "$tmp6/skill/scripts/start_g4.sh" > "$tmp6/rel.log" 2>&1 &
+pid_rel=$!
+for _ in $(seq 1 50); do [[ -f "$tmp6/in_boot" ]] && break; sleep 0.1; done
+echo "release" > "$tmp6/work/logs/cancel_release_test-rel-1"
+kill -TERM "$pid_rel" 2>/dev/null || true
+wait "$pid_rel" || true
+if [[ ! -f "$tmp6/stopped" ]]; then echo "FAIL scenario7b expected G4 released on marked SIGTERM"; cat "$tmp6/rel.log"; cat "$tmp6/calls.log"; exit 1; fi
+
+# Scenario 8: Phase 1 session-lost fast fail when exec returns 404/lost and sessions confirms absent.
+tmp7="$(mktemp -d)"
+setup_case "$tmp7"
+cat > "$tmp7/bin/colab" <<COLAB
+#!/bin/sh
+printf '%s\n' "\$*" >> "\$STUB_CALLS"
+case "\$*" in
+  *" usage"*) echo "Current balance: 1300 compute units"; exit 0;;
+  *" sessions"*)
+    if [ -f "$tmp7/lost" ]; then
+      echo "[colab] No active sessions found on server."
+    else
+      echo "[g4_unbound] m-s-live | Hardware: G4 | Shape: Standard | Variant: GPU"
+    fi
+    exit 0;;
+  *" upload"*) exit 0;;
+  *" exec"*)
+    n=\$(cat "$tmp7/exec.n" 2>/dev/null || echo 0)
+    n=\$((n+1)); echo "\$n" > "$tmp7/exec.n"
+    if [ "\$n" -le 2 ]; then
+      echo "dirs ok"
+      exit 0
+    fi
+    touch "$tmp7/lost"
+    echo "[colab] Session 'g4_unbound' appears to be lost (404/401). Cleaning up."
+    exit 1;;
+  *) exit 0;;
+esac
+COLAB
+chmod +x "$tmp7/bin/colab"
+set +e
+base_env "$tmp7" COLAB_REUSE_SESSION=1 bash "$tmp7/skill/scripts/start_g4.sh" > "$tmp7/out.log" 2>&1
+rc8=$?
+set -e
+if [[ $rc8 -ne 4 ]]; then echo "FAIL scenario8 expected rc=4 got rc=$rc8"; cat "$tmp7/out.log"; exit 1; fi
+grep -q "disappeared during boot" "$tmp7/out.log" || { echo "FAIL scenario8 missing fast-fail log"; cat "$tmp7/out.log"; exit 1; }
 
 echo "[start_g4_retry] OK"

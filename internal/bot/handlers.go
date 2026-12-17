@@ -1703,7 +1703,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			}},
 		})
 
-	case strings.HasPrefix(data, "cancel:draft:"), strings.HasPrefix(data, "cancel:task:"), data == "act:cancel":
+	case strings.HasPrefix(data, "cancel:draft:"),
+		strings.HasPrefix(data, "cancel:task:"),
+		strings.HasPrefix(data, "cancel:keep:"),
+		strings.HasPrefix(data, "cancel:release:"),
+		data == "act:cancel":
 		var (
 			stopped bool
 			kind    string
@@ -1714,8 +1718,13 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				switch kind {
 				case "draft":
 					stopped = b.tg.StopDraft(chatID, n)
-				case "task":
-					stopped = b.mgr.CancelTaskStartedAt(n)
+				case "task", "release":
+					stopped = b.mgr.CancelTaskStartedAtWithMode(n, true)
+					if stopped {
+						b.triggerCancelUI(n)
+					}
+				case "keep":
+					stopped = b.mgr.CancelTaskStartedAtWithMode(n, false)
 					if stopped {
 						b.triggerCancelUI(n)
 					}
@@ -1801,7 +1810,14 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		}
 		toast := "此按钮已失效，请刷新面板"
 		if stopped {
-			toast = "正在停止本次任务，请稍候"
+			switch kind {
+			case "keep":
+				toast = "正在取消部署（保留已分配的 G4），请稍候"
+			case "release":
+				toast = "正在取消部署并释放新分配的 G4，请稍候"
+			default:
+				toast = "正在停止本次任务，请稍候"
+			}
 		}
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
 
@@ -1971,7 +1987,7 @@ func (b *Bot) launchStreamTaskWithEnv(
 	updater := tgapi.NewStreamUpdater(b.tg, chatID, threadID, isPrivate)
 	cancelLabel := "⏹ 取消任务"
 	if scriptRel == "start_g4.sh" {
-		cancelLabel = "⏹ 取消部署 (释放新机)"
+		cancelLabel = "⏹ 取消排队"
 	}
 	cancelMarkup := &tgapi.InlineKeyboardMarkup{
 		InlineKeyboard: [][]tgapi.InlineKeyboardButton{
@@ -1979,15 +1995,25 @@ func (b *Bot) launchStreamTaskWithEnv(
 		},
 	}
 
+	var (
+		taskStartedMu   sync.Mutex
+		taskStartedNano int64
+	)
 	taskCtx, cancelTask := context.WithCancel(parentCtx)
 	markCancelling := func() {
 		note := "正在终止任务，请稍候"
 		if scriptRel == "start_g4.sh" {
-			note = "正在终止部署并安全清理新分配的 G4 会话，请稍候"
+			note = "正在终止部署并执行安全清理，请稍候"
 		}
 		updater.MarkCancelling(context.Background(), fmt.Sprintf("⏳ <b>正在取消：%s...</b>\n<i>%s</i>", tgapi.Escape(title), note))
 	}
 	b.tg.RegisterDraftCancel(chatID, updater.DraftID(), func() {
+		taskStartedMu.Lock()
+		tsNano := taskStartedNano
+		taskStartedMu.Unlock()
+		if scriptRel == "start_g4.sh" && tsNano > 0 {
+			_ = b.mgr.CancelTaskStartedAtWithMode(tsNano, true)
+		}
 		cancelTask()
 		markCancelling()
 	})
@@ -1995,10 +2021,6 @@ func (b *Bot) launchStreamTaskWithEnv(
 	_ = updater.Start(parentCtx, fmt.Sprintf("⏳ <b>正在启动：%s...</b>", tgapi.Escape(title)), cancelMarkup)
 	b.panels.noteLatest(chatID, threadID, updater.MessageID())
 
-	var (
-		taskStartedMu   sync.Mutex
-		taskStartedNano int64
-	)
 	err := b.mgr.StartTask(
 		taskCtx,
 		title,
@@ -2013,6 +2035,7 @@ func (b *Bot) launchStreamTaskWithEnv(
 				}
 			}
 			var txt string
+			curMarkup := cancelMarkup
 			if scriptRel == "start_g4.sh" {
 				ts := b.mgr.TaskState()
 				elapsed := formatElapsed(time.Since(startedAt))
@@ -2026,10 +2049,31 @@ func (b *Bot) launchStreamTaskWithEnv(
 					if verifying {
 						step2Icon, step3Icon = "✅", "🔄"
 					}
+					resLabel := "已抢占"
+					if ts.G4Reused {
+						resLabel = "复用已有"
+					}
 					txt = fmt.Sprintf(
-						"🔄 <b>%s</b> · %s\n🟢 <b>G4 资源：已抢占</b> (<code>%s</code> · 失败也保留)\n✅ 1. 抢占 G4 机器资源\n%s 2. 引擎与权重 · %s\n%s 3. 服务就绪与公网验收",
-						tgapi.Escape(title), elapsed, tgapi.Escape(gpuTag), step2Icon, tgapi.Escape(stage), step3Icon,
+						"🔄 <b>%s</b> · %s\n🟢 <b>G4 资源：%s</b> (<code>%s</code> · 失败也保留)\n✅ 1. 抢占 G4 机器资源\n%s 2. 引擎与权重 · %s\n%s 3. 服务就绪与公网验收",
+						tgapi.Escape(title), elapsed, resLabel, tgapi.Escape(gpuTag), step2Icon, tgapi.Escape(stage), step3Icon,
 					)
+					if !ts.StartedAt.IsZero() {
+						nano := ts.StartedAt.UnixNano()
+						if ts.G4Reused {
+							curMarkup = &tgapi.InlineKeyboardMarkup{
+								InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+									{Text: "⏹ 取消部署 (保留原机)", CallbackData: fmt.Sprintf("cancel:keep:%d", nano), Style: "danger"},
+								}},
+							}
+						} else {
+							curMarkup = &tgapi.InlineKeyboardMarkup{
+								InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+									{Text: "⏹ 取消部署 (保卡)", CallbackData: fmt.Sprintf("cancel:keep:%d", nano)},
+									{Text: "🛑 取消并释放 G4", CallbackData: fmt.Sprintf("cancel:release:%d", nano), Style: "danger"},
+								}},
+							}
+						}
+					}
 				} else {
 					roundInfo := ""
 					if ts.AllocAttempts > 0 {
@@ -2043,7 +2087,7 @@ func (b *Bot) launchStreamTaskWithEnv(
 			} else {
 				txt = fmt.Sprintf("🔄 <b>%s</b> · %s\n%s", tgapi.Escape(title), formatElapsed(time.Since(startedAt)), tgapi.Escape(stage))
 			}
-			updater.Push(context.Background(), txt, cancelMarkup)
+			updater.Push(context.Background(), txt, curMarkup)
 		},
 		func(taskErr error, lines []string) {
 			cancelTask()
@@ -2060,13 +2104,15 @@ func (b *Bot) launchStreamTaskWithEnv(
 			}
 			elapsed := formatElapsed(time.Since(startedAt))
 
+			keptG4 := scriptRel == "start_g4.sh" && taskErr != nil &&
+				(strings.Contains(rawAll, "KEEPING G4 session") || strings.Contains(rawAll, "KEEPING verified G4 session"))
 			var hdr string
 			switch {
 			case taskErr == nil:
 				hdr = fmt.Sprintf("✅ <b>%s 已完成</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
 			case errors.Is(taskErr, context.Canceled):
 				hdr = fmt.Sprintf("⏹ <b>%s 已取消</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
-				if scriptRel == "start_g4.sh" {
+				if scriptRel == "start_g4.sh" && !keptG4 {
 					hdr += "\n<i>已执行安全清理：本次新建的 G4 会话会随之释放以避免持续扣费；复用的已有会话不受影响。</i>"
 				}
 			default:
@@ -2102,8 +2148,6 @@ func (b *Bot) launchStreamTaskWithEnv(
 			if scriptRel == "start_g4.sh" && taskErr == nil {
 				txt += "\n入口 <code>" + tgapi.Escape(b.cfg.EffectiveDeployment().PublicURL) + "</code>"
 			}
-			keptG4 := scriptRel == "start_g4.sh" && taskErr != nil && !errors.Is(taskErr, context.Canceled) &&
-				(strings.Contains(rawAll, "KEEPING G4 session") || strings.Contains(rawAll, "KEEPING verified G4 session"))
 			if keptG4 {
 				txt += "\n" + tgapi.QuoteBlock(
 					"⚠️ <b>已保留刚抢到的 G4 会话（正在计费）</b>\n"+

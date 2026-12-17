@@ -150,6 +150,7 @@ TOKEN_FILE="${CF_TUNNEL_TOKEN_FILE:-$WORKDIR/cf-tunnel.token}"
 SIBLING_KEY="${SIBLING_KEY:-}"
 CLEANED=0
 OWNS_NEW_SESSION=0
+ALLOC_IN_FLIGHT=0
 ALLOC_UNCERTAIN=0
 HANDOFF_OK=0
 G4_ALLOCATED=0
@@ -160,10 +161,48 @@ ALLOC_LOCK_FD_OPEN=0
 ALLOC_LOCK_ACTIVE=0
 LOG_DIR="$WORKDIR/logs"
 mkdir -p "$LOG_DIR"
+DEPLOY_ID="${COLAB_DEPLOY_ID:-deploy-$(date +%s)-$$}"
+CANCEL_RELEASE_MARKER="$LOG_DIR/cancel_release_${DEPLOY_ID}"
+DEPLOY_BUNDLE_LOCAL=""
 START_LOCK_FILE="$LOG_DIR/start_g4.lock"
 START_LOCK_DIR="$LOG_DIR/start_g4.lockdir"
 
 log() { printf '[start_g4] %s\n' "$*"; }
+
+# Classify colab new failures so unrecoverable auth/billing errors fail fast
+# and 429 rate-limits back off cleanly, while ambiguous/capacity errors reconcile & retry.
+classify_alloc_error() {
+  local f="$1" low=""
+  [[ -s "$f" ]] || { printf 'retryable'; return 0; }
+  low="$(tr '\r' '\n' <"$f" | tr '[:upper:]' '[:lower:]')"
+  if grep -qE '(to authorize colab-cli|enter the authorization code|not authenticated|eof when reading a line|refresherror|invalid_grant|expired or revoked|account not found|not found \(configured:|colab account add|no credentials|login required|401 client error|http 401|status_code=401|no such option: -a)' <<<"$low"; then
+    printf 'fatal_auth'
+  elif grep -qE '(insufficient compute units|balance is 0|0 compute units|out of compute units|not eligible|requires colab pro|subscription required)' <<<"$low"; then
+    printf 'fatal_billing'
+  elif grep -qE '(http 429|429 client error|too many requests|rate.?limit|resource.?exhausted)' <<<"$low"; then
+    printf 'rate_limit'
+  else
+    printf 'retryable'
+  fi
+}
+
+extract_retry_after_sec() {
+  local f="$1" sec=""
+  [[ -s "$f" ]] || return 0
+  sec="$(grep -iEo 'retry-after[[:space:]:=]+[0-9]+' "$f" | head -n 1 | grep -Eo '[0-9]+' || true)"
+  if [[ -n "$sec" && "$sec" =~ ^[0-9]+$ ]] && (( sec >= 1 && sec <= 300 )); then
+    printf '%s' "$sec"
+  fi
+}
+
+cleanup_stale_cancel_markers() {
+  local f
+  for f in "$LOG_DIR"/cancel_release_*; do
+    [[ -e "$f" ]] || continue
+    [[ "$f" == "$CANCEL_RELEASE_MARKER" ]] && continue
+    rm -f "$f" 2>/dev/null || true
+  done
+}
 
 clean_log_reason() {
   local s="$1"
@@ -505,6 +544,10 @@ cleanup() {
   fi
   CLEANED=1
   unlock_account_alloc
+  rm -f "$CANCEL_RELEASE_MARKER" 2>/dev/null || true
+  if [[ -n "${DEPLOY_BUNDLE_LOCAL:-}" && -f "$DEPLOY_BUNDLE_LOCAL" ]]; then
+    rm -f "$DEPLOY_BUNDLE_LOCAL" 2>/dev/null || true
+  fi
   if (( START_LOCK_OWNED == 1 )) && [[ -d "${START_LOCK_DIR:-}" ]]; then
     rm -rf "$START_LOCK_DIR" 2>/dev/null || true
   fi
@@ -557,6 +600,24 @@ cleanup() {
     unlock_account_alloc
     log "checking release of $ACCOUNT/$SESSION"
     STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || { log "ERROR: GPU 释放未确认"; exit 24; }
+    if (( ALLOC_IN_FLIGHT == 1 )); then
+      # Guard against delayed server-side assignment landing right after client disconnect.
+      local recheck_i
+      for recheck_i in 1 2; do
+        sleep 4
+        lock_account_alloc
+        cleanup_listing="$(sessions_query 2 5 || true)"
+        if grep -q '^\[?\] ' <<<"$cleanup_listing"; then
+          log "cleanup: delayed orphan assignment detected after cancel-in-flight (pass $recheck_i/2); releasing"
+          release_orphan_assignments "$cleanup_listing"
+        fi
+        unlock_account_alloc
+        if awk -v name="[$SESSION]" '$1 == name {found=1} END {exit !found}' <<<"$cleanup_listing"; then
+          log "cleanup: delayed session $ACCOUNT/$SESSION detected after cancel-in-flight (pass $recheck_i/2); stopping"
+          STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || { log "ERROR: GPU 释放未确认"; exit 24; }
+        fi
+      done
+    fi
     return
   fi
   if [[ -n "${ACCOUNT:-}" && -n "${SESSION:-}" ]]; then
@@ -569,19 +630,36 @@ cleanup() {
   fi
 }
 
-# Called via the INT/TERM trap.
+# Called via the INT trap (interactive Ctrl+C always releases newly allocated G4).
 # shellcheck disable=SC2329
-on_signal() {
+on_sigint() {
   HANDOFF_OK=0
   USER_CANCELED=1
   exit 130
 }
 
+# Called via the TERM trap: distinguish user cancel-with-release (explicit marker for this DEPLOY_ID)
+# from graceful container shutdown / user cancel-keep (preserves already-allocated G4).
+# shellcheck disable=SC2329
+on_sigterm() {
+  HANDOFF_OK=0
+  if [[ -f "$CANCEL_RELEASE_MARKER" ]]; then
+    USER_CANCELED=1
+    log "received SIGTERM with cancel-release marker ($DEPLOY_ID); releasing newly owned G4"
+  else
+    USER_CANCELED=0
+    log "received SIGTERM without release marker ($DEPLOY_ID); preserving allocated G4 if keep-on-fail enabled"
+  fi
+  exit 143
+}
+
 trap cleanup EXIT
-trap on_signal INT TERM
+trap on_sigint INT
+trap on_sigterm TERM
 
 ensure_env
 acquire_start_lock
+cleanup_stale_cancel_markers
 init_account_alloc_lock
 
 if [[ ! -f "$BOOT_PY" ]]; then
@@ -799,6 +877,9 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
             OWNS_NEW_SESSION=0
           fi
           delay=$retry_delay
+          if (( delay < 5 )); then
+            delay=5
+          fi
           if (( wall_limit > 0 )); then
             remaining=$((wall_limit - (SECONDS - retry_start)))
             if (( remaining <= 0 )); then break; fi
@@ -815,6 +896,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       lock_account_alloc
       set +e
       OWNS_NEW_SESSION=1
+      ALLOC_IN_FLIGHT=1
       if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
         call_timeout="$attempt_timeout"
         if (( wall_limit > 0 && remaining < call_timeout )); then
@@ -831,6 +913,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}" run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4 >"$ALLOC_OUT_FILE" 2>&1
       fi
       NEW_RC=$?
+      ALLOC_IN_FLIGHT=0
       set -e
       if [[ -s "$ALLOC_OUT_FILE" ]]; then
         cat "$ALLOC_OUT_FILE" || true
@@ -840,11 +923,24 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         ALLOC_REASON="timed out after ${ATTEMPT_TIMEOUT_USED}s"
       fi
       [[ -n "$ALLOC_REASON" ]] || ALLOC_REASON="rc=${NEW_RC}, no output"
+      ALLOC_ERR_CLASS="retryable"
       if (( NEW_RC != 0 )); then
         LAST_ALLOC_REASON="$ALLOC_REASON"
+        ALLOC_ERR_CLASS="$(classify_alloc_error "$ALLOC_OUT_FILE")"
       fi
       if (( NEW_RC == 0 )); then
         ALLOC_UNCERTAIN=0
+        RATE_LIMIT_STREAK=0
+      elif [[ "$ALLOC_ERR_CLASS" == "fatal_auth" || "$ALLOC_ERR_CLASS" == "fatal_billing" ]]; then
+        OWNS_NEW_SESSION=0
+        ALLOC_UNCERTAIN=0
+        unlock_account_alloc
+        if [[ "$ALLOC_ERR_CLASS" == "fatal_auth" ]]; then
+          log "ERROR: Colab 账号认证/配置异常（不可重试），立即停止抢占：${ALLOC_REASON}"
+        else
+          log "ERROR: Colab 账号配额/资格不足（不可重试），立即停止抢占：${ALLOC_REASON}"
+        fi
+        exit 2
       elif (( NEW_RC == 124 || NEW_RC >= 128 )); then
         ALLOC_UNCERTAIN=1
       fi
@@ -902,19 +998,44 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     fi
     if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
       delay=$retry_delay
+      if [[ "$ALLOC_ERR_CLASS" == "rate_limit" ]]; then
+        RATE_LIMIT_STREAK=$(( ${RATE_LIMIT_STREAK:-0} + 1 ))
+        rl_delay="$(extract_retry_after_sec "$ALLOC_OUT_FILE")"
+        if [[ -z "$rl_delay" ]]; then
+          case "$RATE_LIMIT_STREAK" in
+            1) rl_delay=30 ;;
+            2) rl_delay=60 ;;
+            *) rl_delay=120 ;;
+          esac
+        fi
+        if (( rl_delay > delay )); then
+          delay=$rl_delay
+        fi
+      else
+        RATE_LIMIT_STREAK=0
+      fi
       if (( wall_limit > 0 )); then
         remaining=$((wall_limit - (SECONDS - retry_start)))
         if (( remaining <= 0 )); then break; fi
         if (( delay > remaining )); then delay=$remaining; fi
       fi
       if (( delay > 0 )); then
-        log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); sleeping ${delay}s then retry"
+        if [[ "$ALLOC_ERR_CLASS" == "rate_limit" ]]; then
+          log "G4 allocate rate-limited (rc=$NEW_RC, reason=${ALLOC_REASON}); backing off ${delay}s then retry"
+        else
+          log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); sleeping ${delay}s then retry"
+        fi
         sleep "$delay"
       else
         log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); retrying immediately"
       fi
     elif [[ $attempt -lt 5 ]]; then
-      log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); retrying immediately"
+      if [[ "$ALLOC_ERR_CLASS" == "rate_limit" ]]; then
+        log "G4 allocate rate-limited (rc=$NEW_RC, reason=${ALLOC_REASON}); backing off 30s then retry"
+        sleep 30
+      else
+        log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); retrying immediately"
+      fi
     fi
   done
   if [[ $NEW_RC -ne 0 ]]; then
@@ -1155,38 +1276,137 @@ except Exception:
 print("remote.env ready (keys:", len(lines), ")")
 PY
 
-noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$BOOT_PY" /content/colab-g4-basalt/boot_g4.py
-noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
-noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
-if [[ -f "$SCRIPTS_ROOT/audio_server.py" ]]; then
-  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SCRIPTS_ROOT/audio_server.py" /content/colab-g4-basalt/audio_server.py
-fi
-if [[ "$TUNNEL_MODE" != "ssh" ]]; then
-  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/work/cf-tunnel.token
-  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$TOKEN_FILE" /content/colab-g4-basalt/cf-tunnel.token
-fi
-if [[ "$TUNNEL_MODE" != "cf" ]]; then
-  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KEY_FILE" /content/work/ssh-tunnel.key
-  noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KEY_FILE" /content/colab-g4-basalt/ssh-tunnel.key
-  if [[ -s "$SSH_TUNNEL_KNOWN_HOSTS_FILE" ]]; then
-    noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KNOWN_HOSTS_FILE" /content/work/ssh-tunnel.known_hosts
-    noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$SSH_TUNNEL_KNOWN_HOSTS_FILE" /content/colab-g4-basalt/ssh-tunnel.known_hosts
-  fi
-fi
-noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
+DEPLOY_BUNDLE_LOCAL="$LOG_DIR/.deploy_bundle_${DEPLOY_ID}.tar.gz"
+BUNDLE_OUT="$DEPLOY_BUNDLE_LOCAL" \
+  BUNDLE_BOOT_PY="$BOOT_PY" \
+  BUNDLE_SCRIPTS_ROOT="$SCRIPTS_ROOT" \
+  BUNDLE_REMOTE_ENV="$LOG_DIR/remote.env" \
+  BUNDLE_TUNNEL_MODE="$TUNNEL_MODE" \
+  BUNDLE_TOKEN_FILE="$TOKEN_FILE" \
+  BUNDLE_SSH_KEY_FILE="$SSH_TUNNEL_KEY_FILE" \
+  BUNDLE_SSH_KNOWN_HOSTS="$SSH_TUNNEL_KNOWN_HOSTS_FILE" \
+  python3 -B - <<'PY'
+import os
+import tarfile
+import tempfile
+from pathlib import Path
 
-log "configuring remote permissions, launcher, and starting boot_g4.py"
+out_path = Path(os.environ["BUNDLE_OUT"])
+scripts_root = Path(os.environ["BUNDLE_SCRIPTS_ROOT"])
+mode = os.environ["BUNDLE_TUNNEL_MODE"]
+
+items: list[tuple[Path, str, int]] = [
+    (Path(os.environ["BUNDLE_BOOT_PY"]), "boot_g4.py", 0o755),
+    (scripts_root / "rag_gateway.py", "rag_gateway.py", 0o755),
+    (scripts_root / "comfy_workflows.py", "comfy_workflows.py", 0o755),
+    (Path(os.environ["BUNDLE_REMOTE_ENV"]), ".env", 0o600),
+]
+audio_py = scripts_root / "audio_server.py"
+if audio_py.is_file():
+    items.append((audio_py, "audio_server.py", 0o755))
+if mode != "ssh":
+    items.append((Path(os.environ["BUNDLE_TOKEN_FILE"]), "cf-tunnel.token", 0o600))
+if mode != "cf":
+    items.append((Path(os.environ["BUNDLE_SSH_KEY_FILE"]), "ssh-tunnel.key", 0o600))
+    kh = Path(os.environ["BUNDLE_SSH_KNOWN_HOSTS"])
+    if kh.is_file() and kh.stat().st_size > 0:
+        items.append((kh, "ssh-tunnel.known_hosts", 0o600))
+
+fd, tmp_name = tempfile.mkstemp(prefix=".bundle.", suffix=".tar.gz", dir=str(out_path.parent))
+os.close(fd)
+try:
+    os.chmod(tmp_name, 0o600)
+    with tarfile.open(tmp_name, "w:gz") as tf:
+        for src, arcname, perm in items:
+            ti = tf.gettarinfo(str(src), arcname=arcname)
+            ti.mode = perm
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = ""
+            ti.gname = ""
+            with open(src, "rb") as fh:
+                tf.addfile(ti, fh)
+    os.replace(tmp_name, out_path)
+    os.chmod(out_path, 0o600)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+print(f"deploy bundle ready ({len(items)} files, {out_path.stat().st_size} bytes)")
+PY
+
+upload_ok=0
+for u_try in 1 2; do
+  if noproxy_colab_timeout 90 -a "$ACCOUNT" upload -s "$SESSION" "$DEPLOY_BUNDLE_LOCAL" /content/work/.deploy_bundle.tar.gz; then
+    upload_ok=1
+    break
+  fi
+  if (( u_try < 2 )); then
+    log "WARNING: deploy bundle upload failed (try $u_try/2); retrying in 2s..."
+    sleep 2
+  fi
+done
+rm -f "$DEPLOY_BUNDLE_LOCAL" 2>/dev/null || true
+DEPLOY_BUNDLE_LOCAL=""
+if (( upload_ok != 1 )); then
+  log "ERROR: failed to upload deploy bundle to $ACCOUNT/$SESSION"
+  exit 1
+fi
+
+log "extracting deploy bundle, configuring remote permissions, launcher, and starting boot_g4.py"
 BOOT_SUPERSEDE_VAL="${BOOT_SUPERSEDE:-${COLAB_MANAGED_INSTANCE:-0}}"
 {
   printf 'SUPERSEDE = %s\n' "$([[ "$BOOT_SUPERSEDE_VAL" == "1" ]] && echo True || echo False)"
   cat <<'PY'
 import fcntl
 import os
+import shutil
 import signal
 import subprocess
+import tarfile
+import tempfile
 import textwrap
 import time
 from pathlib import Path
+
+bundle_path = Path('/content/work/.deploy_bundle.tar.gz')
+deploy_dir = Path('/content/colab-g4-basalt')
+work_dir = Path('/content/work')
+deploy_dir.mkdir(parents=True, exist_ok=True)
+work_dir.mkdir(parents=True, exist_ok=True)
+if not bundle_path.is_file():
+    raise RuntimeError(f'deploy bundle missing on remote: {bundle_path}')
+
+stage_dir = Path(tempfile.mkdtemp(prefix='.deploy_stage_', dir=str(work_dir)))
+try:
+    with tarfile.open(bundle_path, 'r:gz') as tf:
+        members = tf.getmembers()
+        for m in members:
+            if not m.isfile():
+                raise RuntimeError(f'unexpected non-file tar member: {m.name}')
+            if '/' in m.name or '\\' in m.name or m.name in ('', '.', '..'):
+                raise RuntimeError(f'unsafe tar member path: {m.name}')
+        tf.extractall(path=stage_dir)
+    secret_files = {'cf-tunnel.token', 'ssh-tunnel.key', 'ssh-tunnel.known_hosts'}
+    for f in stage_dir.iterdir():
+        if not f.is_file():
+            continue
+        dst = deploy_dir / f.name
+        tmp_dst = deploy_dir / f'.{f.name}.tmp.{os.getpid()}'
+        shutil.copy2(f, tmp_dst)
+        os.chmod(tmp_dst, 0o600 if (f.name == '.env' or f.name in secret_files) else 0o755)
+        os.replace(tmp_dst, dst)
+        if f.name in secret_files:
+            wdst = work_dir / f.name
+            wtmp = work_dir / f'.{f.name}.tmp.{os.getpid()}'
+            shutil.copy2(f, wtmp)
+            os.chmod(wtmp, 0o600)
+            os.replace(wtmp, wdst)
+finally:
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    bundle_path.unlink(missing_ok=True)
 
 for p in (
     Path('/content/work/cf-tunnel.token'),
@@ -1349,6 +1569,7 @@ BOOT_OK=0
 DEADLINE=$((SECONDS + 2700))
 BOOT_SEEN_FILE="$LOG_DIR/boot_seen.txt"
 BOOT_SNAPSHOT_FILE="$LOG_DIR/boot_tail_snapshot.txt"
+SESSION_GONE_STREAK=0
 rm -f "$BOOT_SEEN_FILE" "$BOOT_SNAPSHOT_FILE"
 while (( SECONDS < DEADLINE )); do
   set +e
@@ -1363,6 +1584,10 @@ if p.exists():
     print('\n'.join(lines[-40:]))
 else:
     print('log missing')
+
+fuse = Path('/content/work/.hardware_fuse_failed')
+if fuse.is_file():
+    print('HARDWARE_FUSE_MARKER', fuse.read_text(errors='replace').strip()[:200])
 
 pidp = Path('/content/colab-g4-basalt/logs/boot_g4.pid')
 if pidp.exists():
@@ -1387,7 +1612,29 @@ PY
   tail_rc=$?
   set -e
   if (( tail_rc != 0 )); then
-    log "boot_tail probe returned rc=${tail_rc}; continuing retry loop"
+    log "boot_tail probe returned rc=${tail_rc}; checking session liveness"
+    if grep -qiE '(appears to be lost|not found|404|401)' "$LOG_DIR/boot_tail.txt"; then
+      probe_sess=""
+      if probe_sess="$(sessions_query 2 3)"; then
+        case "$(classify_sessions_listing "$probe_sess")" in
+          none|other)
+            SESSION_GONE_STREAK=$((SESSION_GONE_STREAK + 1))
+            log "WARNING: remote session $ACCOUNT/$SESSION absent in sessions listing (streak=${SESSION_GONE_STREAK}/2)"
+            if (( SESSION_GONE_STREAK >= 2 )); then
+              G4_ALLOCATED=0
+              OWNS_NEW_SESSION=0
+              log "ERROR: Colab session $ACCOUNT/$SESSION disappeared during boot — aborting instead of waiting 45m"
+              exit 4
+            fi
+            ;;
+          ours)
+            SESSION_GONE_STREAK=0
+            ;;
+        esac
+      fi
+    fi
+  else
+    SESSION_GONE_STREAK=0
   fi
   tail -n 45 "$LOG_DIR/boot_tail.txt" >"$BOOT_SNAPSHOT_FILE" || true
   if [[ -f "$BOOT_SEEN_FILE" ]]; then
@@ -1397,10 +1644,10 @@ PY
   fi
   cp "$BOOT_SNAPSHOT_FILE" "$BOOT_SEEN_FILE" 2>/dev/null || true
 
-  if grep -Eq '^\[boot_g4\] HARDWARE FUSE' "$LOG_DIR/boot_tail.txt"; then
+  if grep -Eq '(^\[boot_g4\] HARDWARE FUSE|^HARDWARE_FUSE_MARKER )' "$LOG_DIR/boot_tail.txt"; then
     HARDWARE_FUSE_FAILED=1
   fi
-  if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank|comfyui|audio-server) tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
+  if grep -Eq '(^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank|comfyui|audio-server) tmux exited early)|^HARDWARE_FUSE_MARKER )' "$LOG_DIR/boot_tail.txt"; then
     tail -n 45 "$LOG_DIR/boot_tail.txt" || true
     log "ERROR: boot reported fatal — aborting"
     exit 4
@@ -1481,9 +1728,27 @@ if [[ "$TUNNEL_MODE" == both ]]; then
 fi
 
 if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
+  smoke_http_code() {
+    local expected="$1" out_file="$2"
+    shift 2
+    local code="" try
+    for try in 1 2; do
+      code="$(curl_endpoint -s -o "$out_file" -w '%{http_code}' "$@" || true)"
+      if [[ "$code" == "$expected" ]]; then
+        printf '%s' "$code"
+        return 0
+      fi
+      if (( try < 2 )); then
+        sleep 3
+      fi
+    done
+    printf '%s' "$code"
+    return 0
+  }
+
   log "running end-to-end auth & protocol smoke checks (mode=${TUNNEL_MODE} endpoint=${ENDPOINT_URL})"
-  c_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/v1/models" || true)"
-  c_bad="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -H 'Authorization: Bearer invalid-probe-key' "${ENDPOINT_URL}/v1/models" || true)"
+  c_unauth="$(smoke_http_code 401 /dev/null --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/v1/models")"
+  c_bad="$(smoke_http_code 401 /dev/null --connect-timeout 10 --max-time 20 -H 'Authorization: Bearer invalid-probe-key' "${ENDPOINT_URL}/v1/models")"
   log "auth gate check: unauth=$c_unauth wrong_key=$c_bad (expected 401/401)"
   if [[ "$c_unauth" != "401" || "$c_bad" != "401" ]]; then
     log "ERROR: auth gate check failed (unauth=$c_unauth wrong_key=$c_bad)"
@@ -1492,10 +1757,10 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
 
   oai_req="$(MODEL_ALIAS="$MODEL_ALIAS" python3 -c 'import json,os; print(json.dumps({"model":os.environ["MODEL_ALIAS"],"messages":[{"role":"user","content":"Reply with OK only."}],"temperature":1.0,"top_p":0.95,"top_k":20,"max_tokens":256}))')"
   oai_tmp="$LOG_DIR/smoke_openai.json"
-  c_oai="$(curl_endpoint -s -o "$oai_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+  c_oai="$(smoke_http_code 200 "$oai_tmp" --connect-timeout 15 --max-time 60 \
     "${ENDPOINT_URL}/v1/chat/completions" \
     -H "$AUTH_HEADER" -H "Content-Type: application/json" \
-    -d "$oai_req" || true)"
+    -d "$oai_req")"
   log "OpenAI /v1/chat/completions status=$c_oai"
   if [[ "$c_oai" != "200" ]]; then
     log "ERROR: OpenAI smoke failed: $(head -c 300 "$oai_tmp" 2>/dev/null || true)"
@@ -1505,10 +1770,10 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
 
   ant_req="$(MODEL_ALIAS="$MODEL_ALIAS" python3 -c 'import json,os; print(json.dumps({"model":os.environ["MODEL_ALIAS"],"max_tokens":256,"messages":[{"role":"user","content":"Reply with OK only."}]}))')"
   ant_tmp="$LOG_DIR/smoke_anthropic.json"
-  c_ant="$(curl_endpoint -s -o "$ant_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+  c_ant="$(smoke_http_code 200 "$ant_tmp" --connect-timeout 15 --max-time 60 \
     "${ENDPOINT_URL}/v1/messages" \
     -H "x-api-key: ${BASALT_KEY}" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" \
-    -d "$ant_req" || true)"
+    -d "$ant_req")"
   log "Anthropic /v1/messages status=$c_ant"
   if [[ "$c_ant" != "200" ]]; then
     log "ERROR: Anthropic smoke failed: $(head -c 300 "$ant_tmp" 2>/dev/null || true)"
@@ -1516,7 +1781,7 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
   fi
   python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" anthropic "$LOG_DIR/smoke_anthropic.json" || exit 9
 
-  c_health="$(curl_endpoint -s -o "$LOG_DIR/smoke_health.json" -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health" || true)"
+  c_health="$(smoke_http_code 200 "$LOG_DIR/smoke_health.json" --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/health")"
   log "Health /health status=$c_health"
   [[ "$c_health" == 200 ]] || { log "ERROR: health check returned HTTP $c_health"; exit 9; }
 
@@ -1526,16 +1791,16 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
     *) rag_smoke=1 ;;
   esac
   if [[ "$rag_smoke" == "1" ]]; then
-    c_emb_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/embeddings" -H "Content-Type: application/json" -d '{}' || true)"
+    c_emb_unauth="$(smoke_http_code 401 /dev/null --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/embeddings" -H "Content-Type: application/json" -d '{}')"
     log "RAG auth gate /v1/embeddings unauth=$c_emb_unauth (expected 401)"
     [[ "$c_emb_unauth" == "401" ]] || { log "ERROR: /v1/embeddings expected HTTP 401 without key, got $c_emb_unauth"; exit 9; }
 
     emb_req="$(EMBED_ALIAS="${LLAMA_EMBED_ALIAS:-qwen3-embed}" python3 -c 'import json,os; print(json.dumps({"model":os.environ["EMBED_ALIAS"],"input":"employment termination notice period"}))')"
     emb_tmp="$LOG_DIR/smoke_embeddings.json"
-    c_emb="$(curl_endpoint -s -o "$emb_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+    c_emb="$(smoke_http_code 200 "$emb_tmp" --connect-timeout 15 --max-time 60 \
       "${ENDPOINT_URL}/v1/embeddings" \
       -H "$AUTH_HEADER" -H "Content-Type: application/json" \
-      -d "$emb_req" || true)"
+      -d "$emb_req")"
     log "RAG /v1/embeddings status=$c_emb"
     if [[ "$c_emb" != "200" ]]; then
       log "ERROR: /v1/embeddings smoke failed: $(head -c 300 "$emb_tmp" 2>/dev/null || true)"
@@ -1543,16 +1808,16 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
     fi
     python3 -B "$SCRIPTS_ROOT/check_smoke_reply.py" embeddings "$emb_tmp" || exit 9
 
-    c_rr_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/rerank" -H "Content-Type: application/json" -d '{}' || true)"
+    c_rr_unauth="$(smoke_http_code 401 /dev/null --connect-timeout 10 --max-time 20 -X POST "${ENDPOINT_URL}/v1/rerank" -H "Content-Type: application/json" -d '{}')"
     log "RAG auth gate /v1/rerank unauth=$c_rr_unauth (expected 401)"
     [[ "$c_rr_unauth" == "401" ]] || { log "ERROR: /v1/rerank expected HTTP 401 without key, got $c_rr_unauth"; exit 9; }
 
     rr_req="$(RERANK_ALIAS="${LLAMA_RERANK_ALIAS:-qwen3-rerank}" python3 -c 'import json,os; print(json.dumps({"model":os.environ["RERANK_ALIAS"],"query":"employment termination notice period","documents":["The Labour Code requires 30 calendar days written notice.","Banana smoothie recipes for hot summer afternoons."]}))')"
     rr_tmp="$LOG_DIR/smoke_rerank.json"
-    c_rr="$(curl_endpoint -s -o "$rr_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 60 \
+    c_rr="$(smoke_http_code 200 "$rr_tmp" --connect-timeout 15 --max-time 60 \
       "${ENDPOINT_URL}/v1/rerank" \
       -H "$AUTH_HEADER" -H "Content-Type: application/json" \
-      -d "$rr_req" || true)"
+      -d "$rr_req")"
     log "RAG /v1/rerank status=$c_rr"
     if [[ "$c_rr" != "200" ]]; then
       log "ERROR: /v1/rerank smoke failed: $(head -c 300 "$rr_tmp" 2>/dev/null || true)"
@@ -1567,14 +1832,14 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
   esac
   if [[ "$comfy_smoke" == "1" ]]; then
     comfy_auth_key="${COMFYUI_KEY:-$BASALT_KEY}"
-    c_comfy_unauth="$(curl_endpoint -s -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/system_stats" || true)"
+    c_comfy_unauth="$(smoke_http_code 401 /dev/null --connect-timeout 10 --max-time 20 "${ENDPOINT_URL}/system_stats")"
     log "ComfyUI auth gate /system_stats unauth=$c_comfy_unauth (expected 401)"
     [[ "$c_comfy_unauth" == "401" ]] || { log "ERROR: /system_stats expected HTTP 401 without key, got $c_comfy_unauth"; exit 9; }
 
     comfy_tmp="$LOG_DIR/smoke_comfyui.json"
-    c_comfy="$(curl_endpoint -s -o "$comfy_tmp" -w '%{http_code}' --connect-timeout 15 --max-time 30 \
+    c_comfy="$(smoke_http_code 200 "$comfy_tmp" --connect-timeout 15 --max-time 30 \
       "${ENDPOINT_URL}/system_stats" \
-      -H "Authorization: Bearer ${comfy_auth_key}" || true)"
+      -H "Authorization: Bearer ${comfy_auth_key}")"
     log "ComfyUI /system_stats status=$c_comfy"
     if [[ "$c_comfy" != "200" ]]; then
       log "ERROR: ComfyUI /system_stats smoke failed: $(head -c 300 "$comfy_tmp" 2>/dev/null || true)"
@@ -1591,6 +1856,39 @@ PY
 fi
 
 rm -f "$LOG_DIR/manual_stop"
+ONLINE_STATE_OUT="$LOG_DIR/online_state.json" \
+  ONLINE_ACCOUNT="$ACCOUNT" \
+  ONLINE_SESSION="$SESSION" \
+  ONLINE_DEPLOY_ID="$DEPLOY_ID" \
+  ONLINE_BOOT_NONCE="$BOOT_NONCE" \
+  python3 -B - <<'PY' || true
+import json, os, tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+out = Path(os.environ["ONLINE_STATE_OUT"])
+payload = {
+    "version": 1,
+    "account": os.environ["ONLINE_ACCOUNT"],
+    "session": os.environ["ONLINE_SESSION"],
+    "deploy_id": os.environ["ONLINE_DEPLOY_ID"],
+    "boot_nonce": os.environ["ONLINE_BOOT_NONCE"],
+    "handoff_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+fd, tmp = tempfile.mkstemp(prefix=".online_state.", dir=str(out.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
 log "deploy success — decoupled tmux services active on $ACCOUNT/$SESSION"
 HANDOFF_OK=1
 trap '' INT TERM

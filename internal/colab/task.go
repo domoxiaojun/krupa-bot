@@ -201,11 +201,19 @@ func (m *Manager) TaskState() TaskStatus {
 			RecentLines:   m.current.logs.Tail(40),
 			LogPath:       m.current.logPath,
 			G4Allocated:   m.current.g4Allocated,
+			G4Reused:      m.current.g4Reused,
 			G4GPUName:     m.current.g4GPUName,
 			AllocAttempts: m.current.allocAttempts,
 		}
 	}
 	return m.lastTask
+}
+
+// HasActiveTask reports whether any heavy task (deploy, restart, stop, etc.) is running.
+func (m *Manager) HasActiveTask() bool {
+	m.taskMu.Lock()
+	defer m.taskMu.Unlock()
+	return m.current != nil
 }
 
 func defaultTaskTimeout(scriptRel string, args []string) time.Duration {
@@ -233,30 +241,66 @@ func defaultTaskTimeout(scriptRel string, args []string) time.Duration {
 	}
 }
 
-// CancelTask terminates any active heavy task process group.
-func (m *Manager) CancelTask() (string, bool) {
+func (m *Manager) writeCancelReleaseMarker(cur *activeTask) {
+	if cur == nil || cur.script != "start_g4.sh" || cur.deployID == "" || strings.TrimSpace(m.cfg.WorkDir) == "" {
+		return
+	}
+	dir := filepath.Join(m.cfg.WorkDir, "logs")
+	_ = os.MkdirAll(dir, 0o755)
+	marker := filepath.Join(dir, "cancel_release_"+cur.deployID)
+	tmp := marker + ".tmp"
+	content := fmt.Sprintf("deploy_id=%s\ntime=%s\n", cur.deployID, time.Now().UTC().Format(time.RFC3339))
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err == nil {
+		_ = os.Rename(tmp, marker)
+	}
+}
+
+// CancelTaskWithMode terminates any active heavy task. When releaseNewG4 is true and
+// the task is start_g4.sh, it writes the deploy-scoped release marker before SIGTERM so
+// newly allocated G4 runtimes are released; when false, already-allocated G4s are kept.
+func (m *Manager) CancelTaskWithMode(releaseNewG4 bool) (string, bool) {
 	m.taskMu.Lock()
 	cur := m.current
 	m.taskMu.Unlock()
 	if cur == nil {
 		return "", false
 	}
+	if releaseNewG4 {
+		m.writeCancelReleaseMarker(cur)
+	}
 	cur.cancel()
 	return cur.name, true
 }
 
-// CancelTaskStartedAt ignores buttons from an earlier task.
-func (m *Manager) CancelTaskStartedAt(started int64) bool {
+// CancelTask terminates any active heavy task process group (releasing any newly owned G4).
+func (m *Manager) CancelTask() (string, bool) {
+	return m.CancelTaskWithMode(true)
+}
+
+// CancelTaskStartedAtWithMode cancels the matching task with explicit G4 release/keep semantics.
+func (m *Manager) CancelTaskStartedAtWithMode(started int64, releaseNewG4 bool) bool {
 	m.taskMu.Lock()
-	defer m.taskMu.Unlock()
-	if m.current == nil || m.current.startedAt.UnixNano() != started {
+	cur := m.current
+	if cur == nil || cur.startedAt.UnixNano() != started {
+		m.taskMu.Unlock()
 		return false
 	}
-	m.current.cancel()
+	m.taskMu.Unlock()
+	if releaseNewG4 {
+		m.writeCancelReleaseMarker(cur)
+	}
+	cur.cancel()
 	return true
 }
 
+// CancelTaskStartedAt ignores buttons from an earlier task (releases newly owned G4 by default).
+func (m *Manager) CancelTaskStartedAt(started int64) bool {
+	return m.CancelTaskStartedAtWithMode(started, true)
+}
+
 // DrainTask waits for the active script to finish its shutdown handlers.
+// Intentionally does NOT write a cancel_release marker so container restarts/upgrades
+// preserve an already-allocated G4 runtime instead of destroying it.
 func (m *Manager) DrainTask(ctx context.Context) error {
 	m.taskMu.Lock()
 	cur := m.current
@@ -273,13 +317,18 @@ func (m *Manager) DrainTask(ctx context.Context) error {
 	}
 }
 
-// CancelGrab lets scheduled shutdown drain a potentially unbounded capacity race.
+// CancelGrab lets scheduled shutdown drain a potentially unbounded capacity race
+// (writes release marker because nightly stop intends to release any newly allocated GPU).
 func (m *Manager) CancelGrab() {
 	m.taskMu.Lock()
-	defer m.taskMu.Unlock()
-	if m.current != nil && m.current.script == "start_g4.sh" {
-		m.current.cancel()
+	cur := m.current
+	if cur == nil || cur.script != "start_g4.sh" {
+		m.taskMu.Unlock()
+		return
 	}
+	m.taskMu.Unlock()
+	m.writeCancelReleaseMarker(cur)
+	cur.cancel()
 }
 
 func taskInvalidatesHardware(scriptRel string, args []string) bool {
@@ -349,10 +398,20 @@ func (m *Manager) StartTask(
 	}
 	ring := NewRingLog(2000)
 	startedAt := time.Now()
+	deployID := ""
+	if scriptRel == "start_g4.sh" {
+		deployID = fmt.Sprintf("deploy-%d-%d", startedAt.UnixNano(), os.Getpid())
+		if extraEnv == nil {
+			extraEnv = map[string]string{"COLAB_DEPLOY_ID": deployID}
+		} else {
+			extraEnv["COLAB_DEPLOY_ID"] = deployID
+		}
+	}
 	logFile, logPath := m.openTaskLog(name, startedAt)
 	cur := &activeTask{
 		done:      make(chan struct{}),
 		script:    scriptRel,
+		deployID:  deployID,
 		name:      name,
 		startedAt: startedAt,
 		cancel:    cancel,
@@ -504,6 +563,7 @@ func (m *Manager) finishTask(cur *activeTask, err error) {
 		RecentLines:   cur.logs.Tail(40),
 		LogPath:       cur.logPath,
 		G4Allocated:   cur.g4Allocated,
+		G4Reused:      cur.g4Reused,
 		G4GPUName:     cur.g4GPUName,
 		AllocAttempts: cur.allocAttempts,
 	}
@@ -521,6 +581,7 @@ func (m *Manager) observeDeployLine(cur *activeTask, line string) bool {
 	}
 	var (
 		gotAlloc  bool
+		reusedG4  bool
 		gpuName   string
 		attemptNo int
 	)
@@ -529,8 +590,10 @@ func (m *Manager) observeDeployLine(cur *activeTask, line string) bool {
 			attemptNo = n
 		}
 	}
-	if strings.Contains(line, "G4 allocated on attempt") ||
-		strings.Contains(line, "reusing already-allocated G4") ||
+	if strings.Contains(line, "reusing already-allocated G4") {
+		gotAlloc = true
+		reusedG4 = true
+	} else if strings.Contains(line, "G4 allocated on attempt") ||
 		(strings.Contains(line, "G4 session ") && strings.Contains(line, "detected live")) {
 		gotAlloc = true
 	}
@@ -553,6 +616,9 @@ func (m *Manager) observeDeployLine(cur *activeTask, line string) bool {
 			newlyAllocated = true
 		}
 		cur.g4Allocated = true
+		if reusedG4 {
+			cur.g4Reused = true
+		}
 	}
 	if gpuName != "" {
 		cur.g4GPUName = gpuName

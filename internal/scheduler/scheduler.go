@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -37,21 +38,69 @@ type Scheduler struct {
 	mgr    Backend
 	notify NotifyFunc
 
-	mu               sync.Mutex
-	alertedFail      bool
-	alertedUnauth    bool
-	alertedMissing   bool
-	lastKARun        time.Time
-	keepaliveWake    chan struct{}
-	lastScheduleTick time.Time
-	stopping         atomic.Bool
-	stopRetryAfter   time.Time
-	startInFlight    bool
-	startRetryAfter  time.Time
-	lastCCUCheck     time.Time
-	lastCCUAlerted   map[string]time.Time
-	kaRunning        atomic.Bool
-	ccuRunning       atomic.Bool
+	mu                   sync.Mutex
+	alertedFail          bool
+	alertedUnauth        bool
+	alertedMissing       bool
+	alertedHealthDown    bool
+	healthDegradedStreak int
+	prunedMissStreak     int
+	regrabFailStreak     int
+	regrabRetryAfter     time.Time
+	lastKARun            time.Time
+	keepaliveWake        chan struct{}
+	lastScheduleTick     time.Time
+	stopping             atomic.Bool
+	stopRetryAfter       time.Time
+	startInFlight        bool
+	startFailStreak      int
+	startRetryAfter      time.Time
+	lastCCUCheck         time.Time
+	lastCCUAlerted       map[string]time.Time
+	kaRunning            atomic.Bool
+	ccuRunning           atomic.Bool
+}
+
+type onlineStateRecord struct {
+	Version    int    `json:"version"`
+	Account    string `json:"account"`
+	Session    string `json:"session"`
+	DeployID   string `json:"deploy_id"`
+	BootNonce  string `json:"boot_nonce"`
+	HandoffUTC string `json:"handoff_utc"`
+}
+
+func retryBackoffDuration(failCount int) time.Duration {
+	switch {
+	case failCount <= 1:
+		return 2 * time.Minute
+	case failCount == 2:
+		return 5 * time.Minute
+	case failCount == 3:
+		return 15 * time.Minute
+	default:
+		return 30 * time.Minute
+	}
+}
+
+func isFatalAuthFailure(lines []string) bool {
+	joined := strings.ToLower(strings.Join(lines, "\n"))
+	for _, pat := range []string{
+		"认证/配置异常",
+		"配额/资格不足",
+		"not authenticated",
+		"refresherror",
+		"invalid_grant",
+		"eof when reading a line",
+		"account not found",
+		"colab account add",
+		"no such option: -a",
+	} {
+		if strings.Contains(joined, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 // New creates a Scheduler.
@@ -130,6 +179,106 @@ func (s *Scheduler) manualStopExists() bool {
 	return err == nil
 }
 
+func (s *Scheduler) expectedOnline(account, session string, now time.Time) bool {
+	raw, err := os.ReadFile(filepath.Join(s.cfg.WorkDir, "logs", "online_state.json"))
+	if err != nil {
+		return false
+	}
+	var rec onlineStateRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return false
+	}
+	if rec.Account == "" || rec.Session == "" || rec.DeployID == "" || rec.HandoffUTC == "" {
+		return false
+	}
+	if !strings.EqualFold(rec.Account, account) || rec.Session != session {
+		return false
+	}
+	handoffAt, err := time.Parse(time.RFC3339, rec.HandoffUTC)
+	if err != nil {
+		return false
+	}
+	// Reject stale records older than 36h (beyond Colab's ~20h recycle window)
+	// so migrated or abandoned workdirs never trigger surprise regrabs.
+	if now.Sub(handoffAt) > 36*time.Hour {
+		return false
+	}
+	return true
+}
+
+func (s *Scheduler) hasActiveTask() bool {
+	if checker, ok := s.mgr.(interface{ HasActiveTask() bool }); ok {
+		return checker.HasActiveTask()
+	}
+	return false
+}
+
+func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account, session, reasonLabel string) bool {
+	s.mu.Lock()
+	if !s.regrabRetryAfter.IsZero() && now.Before(s.regrabRetryAfter) {
+		s.mu.Unlock()
+		return false
+	}
+	s.mu.Unlock()
+	if err := s.mgr.StartTask(ctx, "auto_regrab", "start_g4.sh", nil, nil, nil, func(taskErr error, lines []string) {
+		s.mu.Lock()
+		if taskErr == nil {
+			s.regrabFailStreak = 0
+			s.regrabRetryAfter = time.Time{}
+			s.prunedMissStreak = 0
+		} else if isFatalAuthFailure(lines) {
+			s.regrabFailStreak++
+			s.regrabRetryAfter = time.Now().Add(60 * time.Minute)
+		} else {
+			s.regrabFailStreak++
+			s.regrabRetryAfter = time.Now().Add(retryBackoffDuration(s.regrabFailStreak))
+		}
+		nextWait := time.Until(s.regrabRetryAfter).Round(time.Minute)
+		s.mu.Unlock()
+		if s.notify == nil {
+			return
+		}
+		if taskErr == nil {
+			s.notifyDetached(s.formatTaskLogAlert("🟢 <b>20h 回收自动重建完成，服务已恢复上线</b>", lines, nil), nil)
+			return
+		}
+		if isFatalAuthFailure(lines) {
+			kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+				{Text: "🔑 立即登录 " + account, CallbackData: config.AccountCallback("acc:login:", account), Style: "primary"},
+				{Text: "🏠 主控面板", CallbackData: "tab:home"},
+			}}}
+			header := fmt.Sprintf("🔴 <b>20h 自动重抢因认证/配额异常暂停</b>: <code>%s</code>", tgapi.Escape(taskErr.Error()))
+			s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
+			return
+		}
+		kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
+		header := fmt.Sprintf("🔴 <b>20h 自动重抢失败</b>: <code>%s</code>", tgapi.Escape(taskErr.Error()))
+		if nextWait > 0 {
+			header += fmt.Sprintf("\n<i>将在 %d 分钟后自动重试</i>", int(nextWait.Minutes()))
+		}
+		kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+			{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
+		}}}
+		if kept {
+			header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
+			kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+				{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
+				{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+			}}}
+		}
+		s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
+	}); err == nil {
+		if s.notify != nil {
+			s.notify(ctx, fmt.Sprintf(
+				"♻️ <b>%s，已自动启动本实例重建</b>\n原账号: <code>%s</code> · 会话: <code>%s</code>",
+				reasonLabel, tgapi.Escape(account), tgapi.Escape(session),
+			), nil)
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Scheduler) formatTaskLogAlert(headerHTML string, lines []string, taskErr error) string {
 
 	if taskErr != nil {
@@ -166,27 +315,80 @@ func (s *Scheduler) tickKeepalive(ctx context.Context, now time.Time) {
 	}
 
 	if res.ExitCode == 0 {
+		healthDown := res.Partial && res.Health != "" && res.Health != "200" && res.Health != "skipped"
+		var (
+			wasAlerted        bool
+			wasHealthDown     bool
+			triggerHealthDown bool
+			degradedCount     int
+		)
 		s.mu.Lock()
-		wasAlerted := s.alertedFail || s.alertedUnauth || s.alertedMissing
+		wasAlerted = s.alertedFail || s.alertedUnauth || s.alertedMissing
 		s.alertedFail = false
 		s.alertedUnauth = false
 		s.alertedMissing = false
+		s.prunedMissStreak = 0
+		s.regrabFailStreak = 0
+		s.regrabRetryAfter = time.Time{}
+		if healthDown && !s.hasActiveTask() {
+			s.healthDegradedStreak++
+			degradedCount = s.healthDegradedStreak
+			if s.healthDegradedStreak >= 3 && !s.alertedHealthDown {
+				s.alertedHealthDown = true
+				triggerHealthDown = true
+			}
+		} else if !healthDown {
+			wasHealthDown = s.alertedHealthDown
+			s.healthDegradedStreak = 0
+			s.alertedHealthDown = false
+		}
 		s.mu.Unlock()
-		if wasAlerted && s.notify != nil {
+		if (wasAlerted || wasHealthDown) && s.notify != nil {
 			s.notify(ctx, fmt.Sprintf(
 				"🟢 <b>三层保活已恢复</b>\n\n<blockquote>账号: <code>%s</code> · 会话: <code>%s</code>\nTFE: <code>%s</code> · Kernel: <code>%s</code></blockquote>",
 				tgapi.Escape(res.Account), tgapi.Escape(res.Session), tgapi.Escape(res.TFE), tgapi.Escape(res.Kernel),
 			), nil)
+		} else if triggerHealthDown && s.notify != nil {
+			kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+				{Text: "🔄 热重启服务", CallbackData: "act:restart_basalt", Style: "primary"},
+				{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+			}}}
+			s.notify(ctx, fmt.Sprintf(
+				"⚠️ <b>G4 正在计费，但服务健康检查连续 %d 次异常</b>\n\n<blockquote>账号: <code>%s</code> · 会话: <code>%s</code>\nTFE: <code>%s</code> · Kernel: <code>%s</code> · Health: <code>%s</code>\n机器仍在线扣费，建议热重启服务或手动释放。</blockquote>",
+				degradedCount, tgapi.Escape(res.Account), tgapi.Escape(res.Session), tgapi.Escape(res.TFE), tgapi.Escape(res.Kernel), tgapi.Escape(res.Health),
+			), kb)
 		}
 		return
 	}
 
 	if res.ExitCode == 3 {
-		// Idle standby (no local session): normal state, clear failure flags quietly.
+		// Idle standby (no local session): check whether instance was expected online
+		// (e.g. local session pruned by `colab exec` after 20h recycle, or prior auto_regrab failed).
+		if st.AutoRegrab && !s.manualStopExists() && s.expectedOnline(st.ActiveAccount, st.SessionName, now) {
+			s.mu.Lock()
+			s.prunedMissStreak++
+			pStreak := s.prunedMissStreak
+			s.mu.Unlock()
+			if pStreak >= 2 {
+				acct := res.Account
+				if acct == "" {
+					acct = st.ActiveAccount
+				}
+				sess := res.Session
+				if sess == "" {
+					sess = st.SessionName
+				}
+				s.launchAutoRegrab(ctx, now, acct, sess, "检测到在线实例会话已消失（本地记录已清理）")
+			}
+			return
+		}
 		s.mu.Lock()
 		s.alertedFail = false
 		s.alertedUnauth = false
 		s.alertedMissing = false
+		s.alertedHealthDown = false
+		s.healthDegradedStreak = 0
+		s.prunedMissStreak = 0
 		s.mu.Unlock()
 		return
 	}
@@ -218,34 +420,7 @@ func (s *Scheduler) tickKeepalive(ctx context.Context, now time.Time) {
 			return
 		}
 		if st.AutoRegrab {
-			if err := s.mgr.StartTask(ctx, "auto_regrab", "start_g4.sh", nil, nil, nil, func(taskErr error, lines []string) {
-				if s.notify == nil {
-					return
-				}
-				if taskErr == nil {
-					s.notifyDetached(s.formatTaskLogAlert("🟢 <b>20h 回收自动重建完成，服务已恢复上线</b>", lines, nil), nil)
-				} else {
-					kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
-					header := fmt.Sprintf("🔴 <b>20h 自动重抢失败</b>: <code>%s</code>", tgapi.Escape(taskErr.Error()))
-					kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-						{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
-					}}}
-					if kept {
-						header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
-						kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-							{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
-							{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
-						}}}
-					}
-					s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
-				}
-			}); err == nil {
-				if s.notify != nil {
-					s.notify(ctx, fmt.Sprintf(
-						"♻️ <b>检测到会话已被回收，已自动启动本实例重建</b>\n原账号: <code>%s</code> · 会话: <code>%s</code>",
-						tgapi.Escape(res.Account), tgapi.Escape(res.Session),
-					), nil)
-				}
+			if s.launchAutoRegrab(ctx, now, res.Account, res.Session, "检测到会话已被回收") {
 				return
 			}
 		}
@@ -362,12 +537,20 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 	s.startInFlight = true
 	s.mu.Unlock()
 	err := s.mgr.StartTask(ctx, "scheduled_grab", "start_g4.sh", nil, nil, nil, func(taskErr error, lines []string) {
+		fatalAuth := taskErr != nil && isFatalAuthFailure(lines)
+		var backoff time.Duration
 		s.mu.Lock()
 		s.startInFlight = false
-		if taskErr != nil {
-			s.startRetryAfter = time.Now().Add(2 * time.Minute)
-		} else {
+		if taskErr == nil {
+			s.startFailStreak = 0
 			s.startRetryAfter = time.Time{}
+		} else if fatalAuth {
+			s.startFailStreak++
+			s.startRetryAfter = time.Time{}
+		} else {
+			s.startFailStreak++
+			backoff = retryBackoffDuration(s.startFailStreak)
+			s.startRetryAfter = time.Now().Add(backoff)
 		}
 		s.mu.Unlock()
 		if taskErr == nil {
@@ -384,6 +567,25 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 			}
 			return
 		}
+		if fatalAuth {
+			// Circuit-break today's scheduled retries on unrecoverable auth/quota errors.
+			_ = s.state.Update(func(d *config.BotStateData) {
+				if d.PendingScheduleUnix == due.Unix() {
+					d.PendingScheduleUnix = 0
+				}
+				d.LastStartDate = dayKey
+			})
+			if s.notify != nil {
+				acct := s.state.Snapshot().ActiveAccount
+				kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+					{Text: "🔑 立即登录 " + acct, CallbackData: config.AccountCallback("acc:login:", acct), Style: "primary"},
+					{Text: "🏠 主控面板", CallbackData: "tab:home"},
+				}}}
+				header := fmt.Sprintf("🔴 <b>定时值班抢卡因认证/配额异常已暂停今日重试</b>: <code>%s</code>", tgapi.Escape(taskErr.Error()))
+				s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
+			}
+			return
+		}
 		if !errors.Is(taskErr, context.Canceled) {
 			// Release the overnight stop lock so keepalive/auto-regrab can recover
 			// if the scheduled start failed before handoff.
@@ -393,7 +595,7 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 			return
 		}
 		kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
-		header := fmt.Sprintf("🔴 <b>定时值班抢卡失败</b>: <code>%s</code>\n<i>将在 2 分钟后自动重试</i>", tgapi.Escape(taskErr.Error()))
+		header := fmt.Sprintf("🔴 <b>定时值班抢卡失败</b>: <code>%s</code>\n<i>将在 %d 分钟后自动重试</i>", tgapi.Escape(taskErr.Error()), int(backoff.Minutes()))
 		kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
 			{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
 		}}}

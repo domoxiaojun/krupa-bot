@@ -148,6 +148,7 @@ type TaskStatus struct {
 	RecentLines   []string
 	LogPath       string
 	G4Allocated   bool   // sticky: true as soon as start_g4.sh allocates or reuses a G4 runtime
+	G4Reused      bool   // true when reusing a pre-existing G4 session (not newly allocated)
 	G4GPUName     string // e.g. "NVIDIA RTX PRO 6000 Blackwell Server Edition" once verified
 	AllocAttempts int    // highest G4 allocation round seen so far
 }
@@ -430,6 +431,7 @@ type Snapshot struct {
 
 type activeTask struct {
 	script           string
+	deployID         string
 	done             chan struct{}
 	name             string
 	startedAt        time.Time
@@ -438,6 +440,7 @@ type activeTask struct {
 	logs             *RingLog
 	logPath          string
 	g4Allocated      bool
+	g4Reused         bool
 	g4GPUName        string
 	allocAttempts    int
 }

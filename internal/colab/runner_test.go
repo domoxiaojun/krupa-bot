@@ -1033,3 +1033,62 @@ func TestFetchLogsKillsOrphanedPipelineOnTimeout(t *testing.T) {
 		t.Fatalf("FetchLogs blocked too long after timeout (%v); pipeline pipe likely leaked", elapsed)
 	}
 }
+
+func TestCancelTaskWithModeReleaseVsKeepAndReusedFlag(t *testing.T) {
+	work := t.TempDir()
+	scripts := filepath.Join(work, "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	startScript := "#!/bin/sh\necho \"reusing already-allocated G4 session acc1/g4_unbound\"\nsleep 10\n"
+	if err := os.WriteFile(filepath.Join(scripts, "start_g4.sh"), []byte(startScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: work, SkillDir: work, Location: time.UTC}
+	mgr := NewManager(cfg, config.DefaultState(work))
+
+	doneCh := make(chan struct{})
+	if err := mgr.StartTask(context.Background(), "deploy", "start_g4.sh", nil, nil, nil, func(error, []string) {
+		close(doneCh)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ts := mgr.TaskState(); ts.G4Allocated && ts.G4Reused {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ts := mgr.TaskState()
+	if !ts.G4Allocated || !ts.G4Reused {
+		t.Fatalf("expected G4Allocated=true and G4Reused=true, got %+v", ts)
+	}
+	// Cancel with release=false (keep mode): must NOT write cancel_release_* marker.
+	if !mgr.CancelTaskStartedAtWithMode(ts.StartedAt.UnixNano(), false) {
+		t.Fatal("expected CancelTaskStartedAtWithMode(false) to return true")
+	}
+	<-doneCh
+	matches, _ := filepath.Glob(filepath.Join(work, "logs", "cancel_release_*"))
+	if len(matches) != 0 {
+		t.Fatalf("expected no cancel_release marker in keep mode, got %v", matches)
+	}
+
+	// Second run: cancel with release=true must write cancel_release_<deployID>.
+	doneCh2 := make(chan struct{})
+	if err := mgr.StartTask(context.Background(), "deploy", "start_g4.sh", nil, nil, nil, func(error, []string) {
+		close(doneCh2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	ts2 := mgr.TaskState()
+	if !mgr.CancelTaskStartedAtWithMode(ts2.StartedAt.UnixNano(), true) {
+		t.Fatal("expected CancelTaskStartedAtWithMode(true) to return true")
+	}
+	<-doneCh2
+	matches2, _ := filepath.Glob(filepath.Join(work, "logs", "cancel_release_*"))
+	if len(matches2) != 1 {
+		t.Fatalf("expected 1 cancel_release marker in release mode, got %v", matches2)
+	}
+}

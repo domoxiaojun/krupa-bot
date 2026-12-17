@@ -383,3 +383,121 @@ func TestFractionalCCUAlertThresholdFormatting(t *testing.T) {
 		t.Fatalf("fractional threshold truncated/misformatted: %q", alerts[0])
 	}
 }
+
+func TestAutoRegrabRecoversPrunedSessionViaOnlineState(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmp, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := config.LoadState(tmp)
+	_ = st.Update(func(d *config.BotStateData) {
+		d.AutoRegrab = true
+		d.KeepaliveEnabled = true
+		d.KeepaliveIntervalSec = 60
+		d.ActiveAccount = "acc1"
+		d.SessionName = "g4_unbound"
+	})
+	onlineJSON := `{"version":1,"account":"acc1","session":"g4_unbound","deploy_id":"d1","boot_nonce":"n1","handoff_utc":"2026-12-17T08:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(tmp, "logs", "online_state.json"), []byte(onlineJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+	fb := &fakeBackend{
+		kaResults: []*colab.KeepaliveResult{
+			{ExitCode: 3, Status: "idle_no_session", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 3, Status: "idle_no_session", Account: "acc1", Session: "g4_unbound"},
+		},
+	}
+	sched := New(cfg, st, fb, nil)
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	sched.tickKeepalive(context.Background(), base)
+	if len(fb.startedTasks) != 0 {
+		t.Fatalf("expected no regrab on first pruned miss, got %v", fb.startedTasks)
+	}
+	sched.tickKeepalive(context.Background(), base.Add(65*time.Second))
+	if len(fb.startedTasks) != 1 || fb.startedTasks[0] != "auto_regrab" {
+		t.Fatalf("expected auto_regrab on 2nd pruned miss with online_state.json, got %v", fb.startedTasks)
+	}
+
+	// Stale online_state.json (>36h old) must NOT trigger auto_regrab.
+	staleJSON := `{"version":1,"account":"acc1","session":"g4_unbound","deploy_id":"d0","boot_nonce":"n0","handoff_utc":"2026-12-10T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(tmp, "logs", "online_state.json"), []byte(staleJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fb2 := &fakeBackend{
+		kaResults: []*colab.KeepaliveResult{
+			{ExitCode: 3, Status: "idle_no_session", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 3, Status: "idle_no_session", Account: "acc1", Session: "g4_unbound"},
+		},
+	}
+	sched2 := New(cfg, st, fb2, nil)
+	sched2.tickKeepalive(context.Background(), base)
+	sched2.tickKeepalive(context.Background(), base.Add(65*time.Second))
+	if len(fb2.startedTasks) != 0 {
+		t.Fatalf("expected stale online_state.json to be rejected, got %v", fb2.startedTasks)
+	}
+}
+
+func TestScheduledGrabBackoffAndAuthCircuitBreaker(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	_ = st.Update(func(d *config.BotStateData) {
+		d.ScheduleEnabled = true
+		d.ScheduleStartHHMM = "08:50"
+		d.ScheduleStopHHMM = "02:00"
+	})
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+	fb := &fakeBackend{}
+	var alerts []string
+	sched := New(cfg, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+
+	startAt := time.Date(2026, 12, 17, 8, 50, 10, 0, time.UTC)
+	sched.tickSchedule(context.Background(), startAt)
+	if len(fb.startedTasks) != 1 {
+		t.Fatalf("expected initial scheduled_grab, got %v", fb.startedTasks)
+	}
+	// Fatal auth failure should circuit-break today's retries by marking LastStartDate.
+	fb.onDoneMap["scheduled_grab"](errors.New("exit status 2"), []string{"ERROR: Colab 账号认证/配置异常（不可重试），立即停止抢占：EOF when reading a line"})
+	if got := st.Snapshot(); got.LastStartDate != "2026-12-17" || got.PendingScheduleUnix != 0 {
+		t.Fatalf("expected fatal auth error to circuit-break today's schedule, got %+v", got)
+	}
+	sched.tickSchedule(context.Background(), startAt.Add(10*time.Minute))
+	if len(fb.startedTasks) != 1 {
+		t.Fatalf("expected no further retries after auth circuit-breaker, got %v", fb.startedTasks)
+	}
+}
+
+func TestKeepaliveHealthDegradedAlertAndRecovery(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	_ = st.Update(func(d *config.BotStateData) {
+		d.KeepaliveEnabled = true
+		d.KeepaliveIntervalSec = 60
+	})
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+	fb := &fakeBackend{
+		kaResults: []*colab.KeepaliveResult{
+			{ExitCode: 0, OK: true, Partial: true, TFE: "200", Kernel: "ok", Health: "502", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 0, OK: true, Partial: true, TFE: "200", Kernel: "ok", Health: "502", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 0, OK: true, Partial: true, TFE: "200", Kernel: "ok", Health: "502", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 0, OK: true, Partial: true, TFE: "200", Kernel: "ok", Health: "502", Account: "acc1", Session: "g4_unbound"},
+			{ExitCode: 0, OK: true, Partial: false, TFE: "200", Kernel: "ok", Health: "200", Account: "acc1", Session: "g4_unbound"},
+		},
+	}
+	var alerts []string
+	sched := New(cfg, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 5; i++ {
+		sched.tickKeepalive(context.Background(), base.Add(time.Duration(i*65)*time.Second))
+	}
+	if len(alerts) != 2 {
+		t.Fatalf("expected 1 degraded alert + 1 recovery alert, got %d: %#v", len(alerts), alerts)
+	}
+	if !strings.Contains(alerts[0], "正在计费") || !strings.Contains(alerts[1], "已恢复") {
+		t.Fatalf("unexpected alert texts: %#v", alerts)
+	}
+}
