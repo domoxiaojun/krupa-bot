@@ -174,7 +174,7 @@ func unpackDuty(raw string) (dutyHours, bool) {
 // Both times travel together so one save can also swap the start and stop times.
 func renderDutyEditor(original, draft dutyHours, view, tz string) (string, *tgapi.InlineKeyboardMarkup) {
 	callback := func(action string) string { return "duty:" + original.packed() + ":" + draft.packed() + ":" + action }
-	body := "<b>🗂 控制台 › ⏰ 保活重抢 › 编辑每日值班时段</b> · " + tgapi.Escape(tz) + "\n\n" + tgapi.Code(dutyTimeLabel(draft)) + "\n分别设置启动/停机的时分，完成后点「保存时段」。"
+	body := "<b>🕒 修改每日开关机时间</b>（" + tgapi.Escape(tz) + "）\n\n当前设定: <code>" + tgapi.Escape(dutyTimeLabel(draft)) + "</code>\n<i>分别选择启动和停机的时/分，最后点「保存时段」。</i>"
 	var rows [][]tgapi.InlineKeyboardButton
 	if view == "edit" {
 		rows = append(rows,
@@ -298,11 +298,11 @@ func (b *Bot) handleSchedulerSetting(ctx context.Context, cq *tgapi.CallbackQuer
 }
 
 func renderNumericSetting(field string, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
-	title, unit := "保活周期", " 秒"
+	title, unit := "心跳间隔", " 秒"
 	selected := strconv.Itoa(st.KeepaliveIntervalSec)
 	values := []string{"120", "240", "300", "600"}
 	if field == "ccu" {
-		title, unit = "CCU 预警", " CCU"
+		title, unit = "算力余额预警", " CCU"
 		selected = strconv.FormatFloat(st.CCUAlertThreshold, 'f', -1, 64)
 		values = []string{"0", "50", "150", "300"}
 	}
@@ -312,11 +312,11 @@ func renderNumericSetting(field string, st config.BotStateData) (string, *tgapi.
 		}
 		return value + unit
 	}
-	desc := "定时心跳间隔，防止 Colab 闲置断连（推荐 240 秒）。"
+	desc := "定时发送心跳防止 Colab 闲置断连（推荐 240 秒）。"
 	if field == "ccu" {
-		desc = "账号算力余额低于该值时自动发 Telegram 提醒（0 为关闭）。"
+		desc = "账号剩余算力低于该值时自动发消息提醒（选 0 关闭）。"
 	}
-	body := "<b>🗂 控制台 › ⏰ 保活重抢 › " + title + "</b>\n\n当前 " + tgapi.Code(label(selected)) + "\n<i>" + desc + "</i>"
+	body := "<b>⚙️ " + title + "</b>\n\n当前: <code>" + tgapi.Escape(label(selected)) + "</code>\n<i>" + desc + "</i>"
 	var choices []tgapi.InlineKeyboardButton
 	prefix := "setting:" + field + ":"
 	for _, value := range values {
@@ -353,13 +353,13 @@ func (b *Bot) saveNumericSetting(field, raw string) error {
 func renderSettingsCard(st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
 	lines := []string{
 		"绑定账号: " + tgapi.Code(st.ActiveAccount) + " · 会话 " + tgapi.Code(st.SessionName),
-		"• <b>🎛 模型方案</b>：一键切方案B/C/D（成人/二次元/写实）或方案A官方/纯推理，或分级微调模型/KV/生图/RAG",
-		"• <b>⏰ 保活重抢</b>：配置三层保活、20h 自动重抢、每日定时启停与 CCU 预警",
-		"• <b>🔗 连接接入</b>：复制 API 入口地址，执行部署/热重启/重编/停机",
+		"• <b>🎛 模型与方案</b>：一键切换成人/二次元/写实/官方/纯对话，或微调模型、生图、语音与 RAG",
+		"• <b>🛡 保活与定时</b>：开关防断连保活、掉线自动重连、每日定时开关机与余额预警",
+		"• <b>🔗 API 与维护</b>：一键复制 API 地址，执行部署、应用配置、接口体检与停机释放",
 	}
-	body := "<b>🗂 控制台 › 🖥 总览 › ⚙️ 实例设置导航</b>\n\n" + tgapi.QuoteBlock(strings.Join(lines, "\n"))
+	body := "<b>⚙️ 实例设置</b>\n\n" + tgapi.QuoteBlock(strings.Join(lines, "\n"))
 	return body, appendNav([][]tgapi.InlineKeyboardButton{
-		{settingsButton("🎛 模型方案", "tab:models"), settingsButton("⏰ 保活重抢", "tab:schedule")},
-		{settingsButton("🔗 连接接入", "tab:manage"), settingsButton("💳 绑定账号", config.AccountCallback("fleet:acc:", st.ActiveAccount))},
+		{settingsButton("🎛 模型与方案", "tab:models"), settingsButton("🛡 保活与定时", "tab:schedule")},
+		{settingsButton("🔗 API 与维护", "tab:manage"), settingsButton("💳 绑定账号", config.AccountCallback("fleet:acc:", st.ActiveAccount))},
 	})
 }

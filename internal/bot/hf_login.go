@@ -158,13 +158,13 @@ func RenderHFStatusCard(cfg *config.Config, live *colab.HFVerifyResult) (string,
 	meta := config.ReadHFMeta(cfg.RootDir())
 
 	var b strings.Builder
-	b.WriteString("<b>🗂 控制台 › 🤗 HuggingFace 授权管理</b>\n\n")
+	b.WriteString("<b>🤗 HuggingFace 授权管理</b>\n\n")
 
 	if tok == "" {
 		info := strings.Join([]string{
-			"当前状态: <code>⚪ 未登录 / 未配置 HF_TOKEN</code>",
-			"适用场景: 拉取 gated 模型（如 <code>Lightricks/LTX-2.5</code> 视频模型）或提升 HF 下载限额",
-			"安全说明: Token 仅以 <code>0600</code> 权限保存在本机数据目录，全实例共享且不重启容器即可热生效",
+			"当前状态: ⚪ 未配置",
+			"什么时候需要: 仅下载受限模型（如官方 LTX-2.5 视频）时才需要；方案 B/C/D 成人/二次元/写实免授权",
+			"安全说明: Token 仅保存在本机私密文件 (<code>0600</code>)，全实例共享且无需重启容器",
 		}, "\n")
 		b.WriteString(tgapi.QuoteBlock(info))
 		kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{
@@ -205,10 +205,10 @@ func RenderHFStatusCard(cfg *config.Config, live *colab.HFVerifyResult) (string,
 		userDisplay = "<code>@" + tgapi.Escape(user) + "</code>"
 	}
 	lines := []string{
-		"当前状态: <code>🟢 已配置</code>",
+		"当前状态: 🟢 已配置",
 		"HF 账号: " + userDisplay,
-		"Token 预览: <code>" + tgapi.Escape(preview) + "</code>",
-		"凭据来源: <code>" + tgapi.Escape(formatHFSource(src)) + "</code>",
+		"Token: <code>" + tgapi.Escape(preview) + "</code>",
+		"来源: " + tgapi.Escape(formatHFSource(src)),
 		"LTX-2.5 权限: " + formatLTX25Access(ltxAccess),
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(lines, "\n")))

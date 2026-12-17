@@ -146,15 +146,15 @@ func TestParseUsageOutputAndCardRendering(t *testing.T) {
 	}
 
 	homeTxt, homeKB := RenderHomeCard(snap, snapData)
-	if len(homeKB.InlineKeyboard) != 4 || !strings.Contains(homeTxt, "<blockquote") {
-		t.Fatalf("expected 4 categorized rows and structured quote blocks in RenderHomeCard:\n%s", homeTxt)
+	if len(homeKB.InlineKeyboard) != 5 || !strings.Contains(homeTxt, "<blockquote") {
+		t.Fatalf("expected 5 mobile-friendly 2-col rows and structured quote blocks in RenderHomeCard:\n%s", homeTxt)
 	}
-	for _, want := range []string{"接口在线", "服务与当前方案", "绑定账号与资源", "保活与调度", "qwen4", "acc1", "alice@gmail.com", "主力卡", "2480.0 CCU", "~198h"} {
+	for _, want := range []string{"接口在线", "当前方案与接口", "显卡、账号与保活", "qwen4", "acc1", "alice@gmail.com", "主力卡", "2480.0 CCU", "~198h"} {
 		if !strings.Contains(homeTxt, want) {
 			t.Fatalf("missing %q in RenderHomeCard:\n%s", want, homeTxt)
 		}
 	}
-	if homeKB.InlineKeyboard[0][0].CallbackData != "act:restart_basalt" || homeKB.InlineKeyboard[1][0].CallbackData != "tab:models" || homeKB.InlineKeyboard[3][0].CallbackData != "tab:accounts" || homeKB.InlineKeyboard[3][1].CallbackData != "fleet:list" {
+	if homeKB.InlineKeyboard[0][0].CallbackData != "act:restart_basalt" || homeKB.InlineKeyboard[1][0].CallbackData != "tab:models" || homeKB.InlineKeyboard[4][0].CallbackData != "tab:accounts" || homeKB.InlineKeyboard[4][1].CallbackData != "fleet:list" {
 		t.Fatalf("unexpected RenderHomeCard button layout: %+v", homeKB.InlineKeyboard)
 	}
 	manageTxt, manageKB := renderManageCard(snap, "qwen4", snapData)
@@ -207,7 +207,7 @@ func TestParseUsageOutputAndCardRendering(t *testing.T) {
 	snapIdle := snap
 	snapIdle.Keepalive = &colab.KeepaliveResult{ExitCode: 3, Status: "idle_no_session", Timestamp: time.Now()}
 	idleTxt, _ := RenderHomeCard(snapIdle, snapData)
-	if !strings.Contains(idleTxt, "待机（无活跃会话）") || strings.Contains(idleTxt, "TFE=") {
+	if !strings.Contains(idleTxt, "待机（当前无运行中的机器）") || strings.Contains(idleTxt, "TFE=") {
 		t.Fatalf("unexpected idle home keepalive rendering: %q", idleTxt)
 	}
 
@@ -243,7 +243,7 @@ func TestParseUsageOutputAndCardRendering(t *testing.T) {
 	}
 
 	advHomeTxt, _ := RenderHomeCard(snapAdv, snapData2)
-	if !strings.Contains(advHomeTxt, "绑定账号与资源") || !strings.Contains(advHomeTxt, "acc2") {
+	if !strings.Contains(advHomeTxt, "显卡、账号与保活") || !strings.Contains(advHomeTxt, "acc2") {
 		t.Fatalf("expected bound account and task block in home card:\n%s", advHomeTxt)
 	}
 	accTxt, accKB := RenderAccountsCard(snapAdv, snapData2)
@@ -251,7 +251,7 @@ func TestParseUsageOutputAndCardRendering(t *testing.T) {
 		t.Fatalf("expected enriched accounts card with email & buttons:\n%s", accTxt)
 	}
 	schedTxt, schedKB := RenderScheduleCard(snapAdv, snapData2, "Asia/Singapore")
-	if !strings.Contains(schedTxt, "manual_stop") || len(schedKB.InlineKeyboard[2]) != 2 {
+	if !strings.Contains(schedTxt, "停机保护") || len(schedKB.InlineKeyboard[4]) != 2 {
 		t.Fatalf("expected manual_stop unlock button in schedule card:\n%s", schedTxt)
 	}
 	benchTxt, _ := RenderBenchCard(snapAdv)
@@ -309,7 +309,7 @@ func TestParseUsageOutputAndCardRendering(t *testing.T) {
 	if tgapi.UTF16Len(homeHWTxt) > tgapi.MaxMessageUTF16 {
 		t.Fatalf("home card with hardware block exceeds 4096 UTF-16 units: %d", tgapi.UTF16Len(homeHWTxt))
 	}
-	if !strings.Contains(homeHWTxt, "23.2 / 95.6 GiB") || !strings.Contains(homeHWTxt, "84W") {
+	if !strings.Contains(homeHWTxt, "23.2/95.6G") || !strings.Contains(homeHWTxt, "84W") {
 		t.Fatalf("expected compact hardware block in HomeCard:\n%s", homeHWTxt)
 	}
 
@@ -454,8 +454,14 @@ func TestPrivateGrabMenu(t *testing.T) {
 	}
 	msg := &tgapi.Message{MessageID: 1, Chat: tgapi.Chat{ID: 1, Type: "private"}, From: &tgapi.User{ID: 1}, Text: "/menu"}
 	b.handleMessage(context.Background(), msg)
-	<-sent
-	keyboard := <-sent
+	var keyboard request
+	for i := 0; i < 2; i++ {
+		req := <-sent
+		if req.Method == "sendMessage" {
+			keyboard = req
+			break
+		}
+	}
 	if !keyboard.Markup.Persistent || len(keyboard.Markup.Keys) != 2 ||
 		keyboard.Markup.Keys[0][0].Text != menuHome ||
 		keyboard.Markup.Keys[0][1].Text != menuGrab ||
@@ -801,7 +807,7 @@ func TestScheduleShowAndSetBoundAccount(t *testing.T) {
 		t.Fatalf("expected rejection hint, got %+v", sent)
 	}
 	b.handleMessage(context.Background(), &tgapi.Message{From: &tgapi.User{ID: 10}, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: "/schedule"})
-	if got := sent[len(sent)-1]; !strings.Contains(got, "抢卡账号: <code>acc2</code>") || st.Snapshot().ScheduleEnabled {
+	if got := sent[len(sent)-1]; !strings.Contains(got, "绑定账号: <code>acc2</code>") || st.Snapshot().ScheduleEnabled {
 		t.Fatalf("view changed settings or missed account: %s", got)
 	}
 	b.handleMessage(context.Background(), &tgapi.Message{From: &tgapi.User{ID: 10}, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: "/schedule 09:00 02:00"})
@@ -831,7 +837,7 @@ func TestAccountFiltersAndInstanceOutputCapacity(t *testing.T) {
 	}
 	for _, window := range []int{0, 65536} {
 		homeText, _ := RenderHomeCard(colab.Snapshot{MaxContextTokens: window}, config.BotStateData{})
-		if !strings.Contains(homeText, "实例最高输出") || strings.Contains(homeText, "65536") != (window > 0) || strings.Contains(homeText, "2048") {
+		if strings.Contains(homeText, "65536") != (window > 0) || strings.Contains(homeText, "2048") {
 			t.Fatal("incorrect engine capacity on home card", homeText)
 		}
 		text, kb := RenderModelsCard(colab.Snapshot{MaxContextTokens: window}, config.BotStateData{})
@@ -952,7 +958,7 @@ func TestModelsCardDynamicEngineFeaturesAndPruneButton(t *testing.T) {
 	if !strings.Contains(body, "fp8 KV · mtp · max-running 4 · 16G 会话缓存 · --vision off") {
 		t.Fatalf("expected dynamic EngineFeatures in RenderModelsCard, got %s", body)
 	}
-	if !strings.Contains(body, "2 个 .basalt 文件") {
+	if !strings.Contains(body, "2 个文件") {
 		t.Fatalf("expected multi-model disk warning, got %s", body)
 	}
 	foundPrune := false
@@ -1133,7 +1139,7 @@ func TestModelsCardRAGButtonsHomeAndLogs(t *testing.T) {
 	if tgapi.UTF16Len(body) > tgapi.MaxMessageUTF16 {
 		t.Fatalf("RenderModelsCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(body))
 	}
-	if !strings.Contains(body, "🟢 开启 · Q8_0 (qwen3-embed + qwen3-rerank)") {
+	if !strings.Contains(body, "🟢 开启 · 标准 Q8 (qwen3-embed + qwen3-rerank)") {
 		t.Fatalf("expected active RAG status in RenderModelsCard, got %s", body)
 	}
 	var gotRAGSub bool
@@ -1191,7 +1197,7 @@ func TestModelsCardRAGButtonsHomeAndLogs(t *testing.T) {
 	}
 
 	ragLogBody, ragLogKB := RenderLogsCard("rag", 50, "2026-12-11T08:05:12Z [rag-gateway] POST /v1/rerank -> rerank status=200 18.2ms")
-	if !strings.Contains(ragLogBody, "RAG日志") || !strings.Contains(ragLogBody, "[网关] POST /v1/rerank → rerank · 200 (18.2ms)") {
+	if !strings.Contains(ragLogBody, "运行日志 · RAG") || !strings.Contains(ragLogBody, "[网关] POST /v1/rerank → rerank · 200 (18.2ms)") {
 		t.Fatalf("unexpected RAG logs card body: %s", ragLogBody)
 	}
 	var gotRAGTab bool
@@ -1311,7 +1317,7 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 		t.Fatalf("expected ComfyUI online status in RenderHomeCard, got %s", homeBody)
 	}
 	manageBody, _ := renderManageCard(snap, "qwen4", st)
-	if !strings.Contains(manageBody, "ComfyUI 工作台") {
+	if !strings.Contains(manageBody, "生图工作台 (ComfyUI)") {
 		t.Fatalf("expected ComfyUI web endpoint in renderManageCard, got %s", manageBody)
 	}
 	_, logKB := RenderLogsCard("comfyui", 50, "2026-12-11T08:05:12Z Starting server")

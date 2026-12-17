@@ -21,11 +21,11 @@ func TestLogLayoutVideoAllAndRefreshCallback(t *testing.T) {
 	if !row1Video || !row2All {
 		t.Fatalf("expected video in row1 and all in row2, layout=%+v", layout)
 	}
-	if hdr := logsHeader(layout, 50); !strings.Contains(hdr, "视频=异步任务") {
+	if hdr := logsHeader(layout, 50); !strings.Contains(hdr, "视频=视频任务") {
 		t.Fatalf("logs header missing video description: %q", hdr)
 	}
 	allLayout := logsSourceLayoutFor("all", 50)
-	if hdr := logsHeader(allLayout, 50); !strings.Contains(hdr, "每个来源最近 50 行") {
+	if hdr := logsHeader(allLayout, 50); !strings.Contains(hdr, "每项最近 50 行") {
 		t.Fatalf("all logs header missing per-source scope: %q", hdr)
 	}
 

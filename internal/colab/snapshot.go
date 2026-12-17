@@ -365,6 +365,24 @@ func (m *Manager) QuickSnapshot() Snapshot {
 	return m.withLocalOverlay(base)
 }
 
+// CachedSnapshotStatus returns the cached snapshot without blocking (<1ms),
+// reporting whether a remote snapshot has been collected and whether it is stale.
+func (m *Manager) CachedSnapshotStatus() (snap Snapshot, hasCache bool, stale bool) {
+	ttl := m.snapTTL
+	if ttl <= 0 {
+		ttl = 45 * time.Second
+	}
+	m.snapMu.Lock()
+	if !m.snapCachedAt.IsZero() {
+		cached := m.snapCache
+		isStale := time.Since(m.snapCachedAt) >= ttl
+		m.snapMu.Unlock()
+		return m.withLocalOverlay(cached), true, isStale
+	}
+	m.snapMu.Unlock()
+	return m.QuickSnapshot(), false, true
+}
+
 // CollectSnapshotSWR returns cached data immediately when available, indicating whether a background refresh is needed.
 // On a cold start (empty cache), it performs a synchronous probe.
 func (m *Manager) CollectSnapshotSWR(ctx context.Context) (Snapshot, bool) {
@@ -527,6 +545,35 @@ func (m *Manager) StartAccountPoolProbe(ctx context.Context, forceRefresh bool) 
 func (m *Manager) ProbeAccounts(ctx context.Context, forceRefresh bool) ([]AccountUsage, bool) {
 	wait := m.StartAccountPoolProbe(ctx, forceRefresh)
 	return wait(ctx)
+}
+
+// LocalAccountsSnapshot builds an instant (<1ms) local-only account list with
+// saved emails and notes, without invoking external colab CLI commands.
+func (m *Manager) LocalAccountsSnapshot() []AccountUsage {
+	if m == nil || m.cfg == nil {
+		return nil
+	}
+	eff := m.cfg.EffectiveDeployment()
+	accounts := make([]AccountUsage, len(eff.KeepalivePeers))
+	for i, acc := range eff.KeepalivePeers {
+		accounts[i] = AccountUsage{Account: acc}
+	}
+	enrichAccountsMetadata(accounts, m.cfg.RootDir())
+	return accounts
+}
+
+// CachedAccountsStatus returns cached account pool entries without blocking (<1ms),
+// reporting whether a live probe cache exists and whether it is stale.
+func (m *Manager) CachedAccountsStatus() (accounts []AccountUsage, hasCache bool, stale bool) {
+	st := m.state.Snapshot()
+	eff := m.cfg.EffectiveDeployment()
+	if m.acctCache != nil {
+		if cached, _, hit, isStale := m.acctCache.snapshotIfCached(eff.KeepalivePeers, st.SessionName); hit {
+			enrichAccountsMetadata(cached, m.cfg.RootDir())
+			return cached, true, isStale
+		}
+	}
+	return nil, false, true
 }
 
 // ProbeAccountsSWR returns cached pool accounts immediately if present (marking stale if expired),

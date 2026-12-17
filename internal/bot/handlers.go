@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"colab-g4-tgbot/internal/colab"
@@ -137,6 +138,8 @@ type Bot struct {
 
 	broadcastMu        sync.Mutex
 	unreachedBroadcast map[int64]string
+
+	keepaliveInFlight atomic.Bool
 }
 
 // New creates a Bot handler instance.
@@ -262,6 +265,21 @@ func (b *Bot) ensureValidComfyModelCombo() (string, error) {
 	return "已自动切换至" + targetLabel + "以配合 ComfyUI(" + packs + ")", nil
 }
 
+func (b *Bot) reactAsync(ctx context.Context, chatID int64, msgID int, emoji string) {
+	if b == nil || b.tg == nil || msgID <= 0 || emoji == "" {
+		return
+	}
+	baseCtx := b.bgContext(ctx)
+	if baseCtx.Err() != nil {
+		return
+	}
+	go func() {
+		rCtx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+		defer cancel()
+		b.tg.SetReaction(rCtx, chatID, msgID, emoji)
+	}()
+}
+
 func (b *Bot) sendSingletonPanel(ctx context.Context, chatID, threadID int64, body string, kb *tgapi.InlineKeyboardMarkup) (*tgapi.Message, error) {
 	msg, err := b.tg.SendMessage(ctx, tgapi.SendMessageReq{
 		ChatID:          chatID,
@@ -274,7 +292,14 @@ func (b *Bot) sendSingletonPanel(ctx context.Context, chatID, threadID int64, bo
 	}
 	if delID := b.panels.replaceActive(chatID, threadID, msg.MessageID); delID != 0 {
 		b.nextCardSeq(chatID, delID)
-		_ = b.tg.DeleteMessage(ctx, chatID, delID)
+		baseCtx := b.bgContext(ctx)
+		if baseCtx.Err() == nil {
+			go func(cid int64, mid int) {
+				dCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+				defer cancel()
+				_ = b.tg.DeleteMessage(dCtx, cid, mid)
+			}(chatID, delID)
+		}
 	}
 	return msg, nil
 }
@@ -315,27 +340,27 @@ func (b *Bot) triggerCancelUI(startedAtNano int64) {
 // RegisterCommands sets Telegram's slash command menu (best-effort).
 func (b *Bot) RegisterCommands(ctx context.Context) {
 	cmds := []tgapi.BotCommand{
-		{Command: "start", Description: "打开 Colab 实例管理控制台"},
-		{Command: "menu", Description: "恢复底部快捷菜单面板"},
-		{Command: "panel", Description: "打开当前实例总览"},
-		{Command: "hw", Description: "查看远端 GPU/内存/磁盘硬件占用"},
-		{Command: "status", Description: "查看当前实例账号与服务状态"},
-		{Command: "instances", Description: "打开实例管理面板"},
-		{Command: "instance", Description: "新增独立实例"},
+		{Command: "start", Description: "打开实例控制台"},
+		{Command: "menu", Description: "恢复底部快捷按钮"},
+		{Command: "panel", Description: "查看当前实例总览"},
+		{Command: "hw", Description: "查看 GPU 显存与主机负载"},
+		{Command: "status", Description: "查看服务与账号状态"},
+		{Command: "instances", Description: "管理所有实例"},
+		{Command: "instance", Description: "新建或管理独立实例"},
 		{Command: "use", Description: "切换当前控制的实例"},
-		{Command: "deploy", Description: "部署当前实例绑定的账号与模型"},
-		{Command: "restart", Description: "不断隧道热重启 Basalt"},
-		{Command: "stop", Description: "停机确认并释放 G4"},
-		{Command: "logs", Description: "查看近期诊断日志"},
-		{Command: "smoke", Description: "运行 401/200 与协议冒烟验证"},
-		{Command: "bench", Description: "运行 Agent 快速基准测试"},
-		{Command: "accounts", Description: "查看账号池或按别名、邮箱、备注搜索"},
-		{Command: "login", Description: "无头 OAuth2 登录/续签 (/login acc1)"},
-		{Command: "hf", Description: "登录/管理 HuggingFace Token (LTX-2.5 授权)"},
-		{Command: "note", Description: "设置账号备注 (/note acc1 主力卡)"},
+		{Command: "deploy", Description: "一键抢卡并部署启动"},
+		{Command: "restart", Description: "应用新配置（不断显卡热重启）"},
+		{Command: "stop", Description: "停机并释放 G4 停止计费"},
+		{Command: "logs", Description: "查看运行与部署日志"},
+		{Command: "smoke", Description: "一键接口体检（鉴权与连通）"},
+		{Command: "bench", Description: "运行响应速度与工具调用测试"},
+		{Command: "accounts", Description: "查看或搜索账号与算力余额"},
+		{Command: "login", Description: "登录或续签 Google 账号 (/login acc1)"},
+		{Command: "hf", Description: "配置 HuggingFace 授权 (LTX-2.5)"},
+		{Command: "note", Description: "给账号加备注 (/note acc1 主力)"},
 		{Command: "settings", Description: "打开当前实例设置"},
-		{Command: "schedule", Description: "查看值班与抢卡账号，或设置启停时间"},
-		{Command: "cancel", Description: "取消当前运行中的任务或登录"},
+		{Command: "schedule", Description: "配置防断连保活与定时开关机"},
+		{Command: "cancel", Description: "取消进行中的部署或登录"},
 	}
 	if err := b.tg.SetMyCommands(ctx, cmds); err != nil {
 		log.Printf("[bot] setMyCommands note: %v", err)
@@ -662,7 +687,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 	}
 
 	cmd, arg := parseCommand(text)
-	b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "⚡")
+	b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "⚡")
 
 	switch cmd {
 	case "cancel":
@@ -713,24 +738,60 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		}
 		fallthrough
 	case "panel", "status", "instances":
-		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
+		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
-		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
-		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
-		if bgCtx := b.bgContext(ctx); bgCtx.Err() == nil {
-			go func() { _ = b.mgr.CollectSnapshot(bgCtx) }()
+		if !hasCache {
+			body += "\n<i>⏳ 正在同步在线状态…</i>"
+		}
+		sent, _ := b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
+		b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
+		if sent != nil && (!hasCache || stale) {
+			seq := b.nextCardSeq(msg.Chat.ID, sent.MessageID)
+			b.scheduleSWRUpdate(ctx, msg.Chat.ID, sent.MessageID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				fresh := b.mgr.CollectSnapshot(bgCtx)
+				if fresh.Hardware == nil {
+					b.mgr.PrefetchHardwareAsync(bgCtx)
+				}
+				return RenderHomeCard(fresh, b.state.Snapshot())
+			})
 		}
 
 	case "hw":
-		snap := b.mgr.CollectHardwareSnapshot(ctx, false)
-		body, kb := RenderHardwareCard(snap, b.state.Snapshot())
-		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
-		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
-		b.mgr.PrefetchHardwareAsync(b.bgContext(ctx))
+		_, missing, hwStale := b.mgr.HardwareCacheStatus()
+		var body string
+		var kb *tgapi.InlineKeyboardMarkup
+		if !missing {
+			snap := b.mgr.QuickSnapshot()
+			body, kb = RenderHardwareCard(snap, b.state.Snapshot())
+		} else {
+			body, kb = RenderHardwareLoadingCard(b.state.Snapshot())
+		}
+		sent, _ := b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
+		b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
+		if sent != nil && (missing || hwStale) {
+			seq := b.nextCardSeq(msg.Chat.ID, sent.MessageID)
+			b.scheduleSWRUpdate(ctx, msg.Chat.ID, sent.MessageID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				fresh := b.mgr.CollectHardwareSnapshot(bgCtx, true)
+				return RenderHardwareCard(fresh, b.state.Snapshot())
+			})
+		}
 
 	case "choosegrab", "accounts":
-		body, kb := RenderAccountsCard(b.mgr.CollectSnapshotCached(ctx, false), b.state.Snapshot())
-		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
+		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
+		if !hasCache && len(snap.Accounts) == 0 {
+			snap.Accounts = b.mgr.LocalAccountsSnapshot()
+		}
+		body, kb := RenderAccountsCard(snap, b.state.Snapshot())
+		if !hasCache {
+			body += "\n<i>⏳ 正在同步算力余额与登录状态…</i>"
+		}
+		sent, _ := b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
+		if sent != nil && (!hasCache || stale) {
+			seq := b.nextCardSeq(msg.Chat.ID, sent.MessageID)
+			b.scheduleSWRUpdate(ctx, msg.Chat.ID, sent.MessageID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return RenderAccountsCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot())
+			})
+		}
 	case "grab", "deploy":
 		if arg != "" && !strings.EqualFold(arg, b.state.Snapshot().ActiveAccount) {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "请用 /use 实例名 选择目标，再发送 /deploy。"})
@@ -1186,13 +1247,16 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		b.handleHFCallback(ctx, cq, data)
 
 	case data == "tab:home":
-		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
+		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
-		editCard("已加载总览", body, kb)
-		if snap.Hardware == nil {
+		if !hasCache {
+			body += "\n<i>⏳ 正在同步在线状态…</i>"
+		}
+		editCard("", body, kb)
+		if hasCache && snap.Hardware == nil {
 			b.mgr.PrefetchHardwareAsync(b.bgContext(ctx))
 		}
-		if stale {
+		if !hasCache || stale {
 			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 				fresh := b.mgr.CollectSnapshot(bgCtx)
 				if fresh.Hardware == nil {
@@ -1203,12 +1267,16 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		}
 
 	case data == "refresh:home":
-		ackEarly("正在刷新实例概览...")
-		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
-		body, kb := RenderHomeCard(snap, b.state.Snapshot())
-		editCard("", body, kb)
-		if snap.Hardware == nil {
-			b.mgr.PrefetchHardwareAsync(b.bgContext(ctx))
+		ackEarly("正在刷新状态...")
+		snap, hasCache, _ := b.mgr.CachedSnapshotStatus()
+		var body string
+		var kb *tgapi.InlineKeyboardMarkup
+		if hasCache {
+			body, kb = RenderHomeCard(snap, b.state.Snapshot())
+			editCard("", body+"\n<i>🔄 正在同步最新状态…</i>", kb)
+		} else {
+			body, kb = RenderLoadingCard("🖥 实例总览", "正在同步实例与账号状态…", "refresh:home", "fleet:list", "‹ 实例控制台")
+			editCard("", body, kb)
 		}
 		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 			fresh := b.mgr.CollectSnapshot(bgCtx)
@@ -1231,9 +1299,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	case data == "tab:hw":
 		_, missing, hwStale := b.mgr.HardwareCacheStatus()
 		if !missing {
-			snap, _ := b.mgr.CollectSnapshotSWR(ctx)
+			snap := b.mgr.QuickSnapshot()
 			body, kb := RenderHardwareCard(snap, b.state.Snapshot())
-			editCard("已加载硬件占用", body, kb)
+			editCard("", body, kb)
 			if hwStale {
 				b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 					fresh := b.mgr.CollectHardwareSnapshot(bgCtx, true)
@@ -1241,17 +1309,27 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				})
 			}
 		} else {
-			ackEarly("正在采集远端硬件...")
-			snap := b.mgr.CollectHardwareSnapshot(ctx, false)
-			body, kb := RenderHardwareCard(snap, b.state.Snapshot())
-			editCard("", body, kb)
+			body, kb := RenderHardwareLoadingCard(b.state.Snapshot())
+			editCard("正在采集硬件数据...", body, kb)
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				fresh := b.mgr.CollectHardwareSnapshot(bgCtx, true)
+				return RenderHardwareCard(fresh, b.state.Snapshot())
+			})
 		}
 
 	case data == "refresh:hw":
-		ackEarly("正在采集远端硬件...")
-		snap := b.mgr.CollectHardwareSnapshot(ctx, false)
-		body, kb := RenderHardwareCard(snap, b.state.Snapshot())
-		editCard("", body, kb)
+		ackEarly("正在采集最新硬件数据...")
+		_, missing, _ := b.mgr.HardwareCacheStatus()
+		var body string
+		var kb *tgapi.InlineKeyboardMarkup
+		if !missing {
+			snap := b.mgr.QuickSnapshot()
+			body, kb = RenderHardwareCard(snap, b.state.Snapshot())
+			editCard("", body+"\n<i>🔄 正在采集最新数据…</i>", kb)
+		} else {
+			body, kb = RenderHardwareLoadingCard(b.state.Snapshot())
+			editCard("", body, kb)
+		}
 		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 			fresh := b.mgr.CollectHardwareSnapshot(bgCtx, true)
 			return RenderHardwareCard(fresh, b.state.Snapshot())
@@ -1259,30 +1337,49 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case strings.HasPrefix(data, "page:accounts:"):
 		page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:accounts:"))
-		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
-		body, kb := renderAccountsPage(snap, b.state.Snapshot(), page)
+		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
+		var body string
+		var kb *tgapi.InlineKeyboardMarkup
+		if hasCache {
+			body, kb = renderAccountsPage(snap, b.state.Snapshot(), page)
+		} else {
+			body, kb = RenderLoadingCard("💳 本实例账号", "正在读取账号状态与算力余额…", "refresh:accounts", "tab:home", "‹ 实例总览")
+		}
 		editCard("", body, kb)
-		if stale {
+		if !hasCache || stale {
 			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 				return renderAccountsPage(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot(), page)
 			})
 		}
 
 	case data == "tab:accounts":
-		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
+		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
+		if !hasCache && len(snap.Accounts) == 0 {
+			snap.Accounts = b.mgr.LocalAccountsSnapshot()
+		}
 		body, kb := RenderAccountsCard(snap, b.state.Snapshot())
-		editCard("已加载账号", body, kb)
-		if stale {
+		if !hasCache {
+			body += "\n<i>⏳ 正在同步算力余额与登录状态…</i>"
+		}
+		editCard("", body, kb)
+		if !hasCache || stale {
 			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 				return RenderAccountsCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot())
 			})
 		}
 
 	case data == "refresh:accounts":
-		ackEarly("正在刷新账号配额...")
-		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
-		body, kb := RenderAccountsCard(snap, b.state.Snapshot())
-		editCard("", body, kb)
+		ackEarly("正在刷新账号余额...")
+		snap, hasCache, _ := b.mgr.CachedSnapshotStatus()
+		var body string
+		var kb *tgapi.InlineKeyboardMarkup
+		if hasCache {
+			body, kb = RenderAccountsCard(snap, b.state.Snapshot())
+			editCard("", body+"\n<i>🔄 正在刷新配额…</i>", kb)
+		} else {
+			body, kb = RenderLoadingCard("💳 本实例账号", "正在读取账号状态与算力余额…", "refresh:accounts", "tab:home", "‹ 实例总览")
+			editCard("", body, kb)
+		}
 		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 			return RenderAccountsCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot())
 		})
@@ -1651,34 +1748,53 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		editCard("已解除 manual_stop 锁", body, kb)
 
 	case data == "act:keepalive_now":
-		ackEarly("正在执行三层心跳...")
-		res, _, _ := b.mgr.RunKeepaliveOnce(ctx)
-		snap := b.mgr.QuickSnapshot()
-		body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
-		_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
-			ChatID:      chatID,
-			MessageID:   msgID,
-			Text:        body,
-			ReplyMarkup: kb,
-		})
-		if res.ExitCode == 4 {
-			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
-				ChatID: chatID,
-				Text:   fmt.Sprintf("🔑 <b>账号尚未登录</b> (<code>%s</code>)\n请先完成登录授权，再执行保活心跳。", tgapi.Escape(res.Account)),
-				ReplyMarkup: &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-					{Text: "🔑 立即登录 " + res.Account, CallbackData: config.AccountCallback("acc:login:", res.Account), Style: "primary"},
-				}}},
-			})
-		} else if !res.OK && res.ExitCode != 3 {
-			diag := tgapi.DiagnoseLogError(res.Error, nil)
-			if diag == "" {
-				diag = fmt.Sprintf("rc=%d status=%s %s", res.ExitCode, res.Status, res.Error)
-			}
-			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
-				ChatID: chatID,
-				Text:   fmt.Sprintf("⚠️ <b>心跳检测未通过</b>\n<blockquote>%s</blockquote>", tgapi.Escape(diag)),
-			})
+		if !b.keepaliveInFlight.CompareAndSwap(false, true) {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保活心跳正在检测中，请稍候", false)
+			return
 		}
+		ackEarly("正在检测防断连保活...")
+		baseCtx := b.bgContext(ctx)
+		if baseCtx.Err() != nil {
+			b.keepaliveInFlight.Store(false)
+			return
+		}
+		snapPre := b.mgr.QuickSnapshot()
+		bodyPre, kbPre := RenderScheduleCard(snapPre, b.state.Snapshot(), b.cfg.TZ)
+		editCard("", bodyPre+"\n<i>⏳ 正在发送心跳检测…</i>", kbPre)
+		go func() {
+			defer b.keepaliveInFlight.Store(false)
+			kaCtx, cancel := context.WithTimeout(baseCtx, 35*time.Second)
+			defer cancel()
+			res, _, _ := b.mgr.RunKeepaliveOnce(kaCtx)
+			if b.isCardSeqCurrent(chatID, msgID, seq) {
+				snap := b.mgr.QuickSnapshot()
+				body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
+				_ = b.tg.EditMessageText(kaCtx, tgapi.EditMessageTextReq{
+					ChatID:      chatID,
+					MessageID:   msgID,
+					Text:        body,
+					ReplyMarkup: kb,
+				})
+			}
+			if res.ExitCode == 4 {
+				_, _ = b.tg.SendMessage(kaCtx, tgapi.SendMessageReq{
+					ChatID: chatID,
+					Text:   fmt.Sprintf("🔑 <b>账号尚未登录</b> (<code>%s</code>)\n请先完成登录授权，再执行保活心跳。", tgapi.Escape(res.Account)),
+					ReplyMarkup: &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+						{Text: "🔑 立即登录 " + res.Account, CallbackData: config.AccountCallback("acc:login:", res.Account), Style: "primary"},
+					}}},
+				})
+			} else if !res.OK && res.ExitCode != 3 {
+				diag := tgapi.DiagnoseLogError(res.Error, nil)
+				if diag == "" {
+					diag = fmt.Sprintf("rc=%d status=%s %s", res.ExitCode, res.Status, res.Error)
+				}
+				_, _ = b.tg.SendMessage(kaCtx, tgapi.SendMessageReq{
+					ChatID: chatID,
+					Text:   fmt.Sprintf("⚠️ <b>心跳检测未通过</b>\n<blockquote>%s</blockquote>", tgapi.Escape(diag)),
+				})
+			}
+		}()
 
 	case data == "act:cancel_login" || strings.HasPrefix(data, "cancel:login:"):
 		b.loginMu.Lock()

@@ -69,7 +69,7 @@ func TestRenderModelsAudioCardAndDrift(t *testing.T) {
 	}
 
 	body, kb := RenderModelsAudioCard(snap, st)
-	if !strings.Contains(body, "Qwen3-ASR / TTS") || !strings.Contains(body, "常驻 GPU") {
+	if !strings.Contains(body, "ASR / TTS") || !strings.Contains(body, "常驻显存") {
 		t.Fatalf("unexpected audio card body:\n%s", body)
 	}
 	if kb == nil || len(kb.InlineKeyboard) < 4 {

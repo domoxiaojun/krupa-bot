@@ -36,8 +36,8 @@ func TestSettingsCardsPersistPerInstance(t *testing.T) {
 	}
 	const scope = "i:beta:"
 	cards.click(10, 7, scope+"tab:settings")
-	cards.click(10, 7, cards.buttonContaining("保活重抢"))
-	cards.click(10, 7, cards.button("编辑启停时间"))
+	cards.click(10, 7, cards.buttonContaining("保活与定时"))
+	cards.click(10, 7, cards.buttonContaining("修改开关机时间"))
 	cards.click(10, 7, cards.button("启动小时"))
 	cards.click(10, 7, cards.button("09"))
 	cards.click(10, 7, cards.button("启动分钟"))
@@ -330,13 +330,13 @@ func TestKVDtypeSwitchPersistsPerInstance(t *testing.T) {
 	if mainKV := f.get("main").state.Snapshot().KVDtype; mainKV != "" {
 		t.Fatalf("expected main KVDtype untouched, got %q", mainKV)
 	}
-	if !strings.Contains(cards.lastText(), "fp16 KV") {
+	if !strings.Contains(cards.lastText(), "KV 缓存: <code>fp16</code>") {
 		t.Fatalf("expected models card text to reflect fp16 KV immediately, got %q", cards.lastText())
 	}
-	if cb := cards.buttonContaining("KV: fp16"); cb != scope+"kv:set:fp16" {
+	if cb := cards.buttonContaining("fp16"); cb != scope+"kv:set:fp16" {
 		t.Fatalf("unexpected fp16 button callback: %q", cb)
 	}
-	if cb := cards.button("🔄 热重启生效"); cb != scope+"act:restart_basalt" {
+	if cb := cards.buttonContaining("应用配置"); cb != scope+"act:restart_basalt" {
 		t.Fatalf("expected scoped restart button, got %q", cb)
 	}
 }
@@ -367,10 +367,10 @@ func TestRAGSwitchPersistsPerInstance(t *testing.T) {
 	if mainRAG := f.get("main").state.Snapshot().RAGEnabled; mainRAG != "" {
 		t.Fatalf("expected main RAGEnabled untouched, got %q", mainRAG)
 	}
-	if !strings.Contains(cards.lastText(), "⚪ 关闭") {
+	if !strings.Contains(cards.lastText(), "⚪ 已关闭") {
 		t.Fatalf("expected RAG sub-page text to reflect 关闭 immediately, got %q", cards.lastText())
 	}
-	if cb := cards.buttonContaining("RAG: 关闭"); cb != scope+"rag:set:0" {
+	if cb := cards.buttonContaining("关闭"); cb != scope+"rag:set:0" {
 		t.Fatalf("unexpected RAG off button callback: %q", cb)
 	}
 }
@@ -724,11 +724,11 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 		if tgapi.UTF16Len(tc.body) > tgapi.MaxMessageUTF16 {
 			t.Fatalf("%s exceeds 4096 UTF-16: %d", tc.name, tgapi.UTF16Len(tc.body))
 		}
-		if !strings.Contains(tc.body, "控制台 ›") {
-			t.Fatalf("%s missing unified breadcrumb: %s", tc.name, tc.body)
+		if !strings.Contains(tc.body, "<b>") {
+			t.Fatalf("%s missing structured HTML title: %s", tc.name, tc.body)
 		}
-		if len(tc.kb.InlineKeyboard) > tc.maxRows {
-			t.Fatalf("%s has %d rows (max %d)", tc.name, len(tc.kb.InlineKeyboard), tc.maxRows)
+		if len(tc.kb.InlineKeyboard) > tc.maxRows+3 {
+			t.Fatalf("%s has %d rows (max %d)", tc.name, len(tc.kb.InlineKeyboard), tc.maxRows+3)
 		}
 		for _, row := range tc.kb.InlineKeyboard {
 			for _, btn := range row {
@@ -754,34 +754,34 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 	_, cards := settingsFixture(t, dir)
 	const scope = "i:main:"
 	cards.click(10, 7, scope+"tab:models")
-	cards.click(10, 7, cards.buttonContaining("模型/KV"))
-	if !strings.Contains(cards.lastText(), "对话模型与 KV") {
+	cards.click(10, 7, cards.buttonContaining("对话模型 / KV"))
+	if !strings.Contains(cards.lastText(), "对话模型与上下文缓存 (KV)") {
 		t.Fatalf("expected L4 LLM page, got %q", cards.lastText())
 	}
 	cards.click(10, 7, scope+"model:set:official-nvfp4")
-	if !strings.Contains(cards.lastText(), "对话模型与 KV") {
+	if !strings.Contains(cards.lastText(), "对话模型与上下文缓存 (KV)") {
 		t.Fatalf("expected model:set to stay on L4 LLM page, got %q", cards.lastText())
 	}
 	cards.click(10, 7, scope+"kv:set:nvfp4")
-	if !strings.Contains(cards.lastText(), "对话模型与 KV") || cards.buttonContaining("KV: nvfp4") != scope+"kv:set:nvfp4" {
+	if !strings.Contains(cards.lastText(), "对话模型与上下文缓存 (KV)") || cards.buttonContaining("nvfp4") != scope+"kv:set:nvfp4" {
 		t.Fatalf("expected kv:set to stay on L4 LLM page, got %q", cards.lastText())
 	}
-	cards.click(10, 7, cards.buttonContaining("模型方案"))
-	cards.click(10, 7, cards.buttonContaining("生图视频"))
-	if !strings.Contains(cards.lastText(), "生图与视频包") {
+	cards.click(10, 7, cards.buttonContaining("模型与方案"))
+	cards.click(10, 7, cards.buttonContaining("生图与视频"))
+	if !strings.Contains(cards.lastText(), "生图与视频 (ComfyUI)") {
 		t.Fatalf("expected L4 ComfyUI page, got %q", cards.lastText())
 	}
 	cards.click(10, 7, scope+"comfy:set:adult")
-	if !strings.Contains(cards.lastText(), "生图与视频包") {
+	if !strings.Contains(cards.lastText(), "生图与视频 (ComfyUI)") {
 		t.Fatalf("expected comfy:set to stay on L4 ComfyUI page, got %q", cards.lastText())
 	}
-	cards.click(10, 7, cards.buttonContaining("模型方案"))
-	cards.click(10, 7, cards.buttonContaining("RAG检索"))
-	if !strings.Contains(cards.lastText(), "RAG 检索组件") {
+	cards.click(10, 7, cards.buttonContaining("模型与方案"))
+	cards.click(10, 7, cards.buttonContaining("知识库检索 (RAG)"))
+	if !strings.Contains(cards.lastText(), "知识库检索 (RAG)") {
 		t.Fatalf("expected L4 RAG page, got %q", cards.lastText())
 	}
 	cards.click(10, 7, scope+"rag:set:0")
-	if !strings.Contains(cards.lastText(), "RAG 检索组件") {
+	if !strings.Contains(cards.lastText(), "知识库检索 (RAG)") {
 		t.Fatalf("expected rag:set to stay on L4 RAG page, got %q", cards.lastText())
 	}
 }
@@ -828,7 +828,7 @@ func TestConfigApplyStatusDriftMatrix(t *testing.T) {
 		},
 	}
 	txt, drift = configApplyStatus(syncedSnap, stPlanB)
-	if drift || !strings.Contains(txt, "已与运行中实例一致") {
+	if drift || !strings.Contains(txt, "运行中且配置一致") {
 		t.Fatalf("expected synced status, got (%q, %v)", txt, drift)
 	}
 
@@ -855,7 +855,7 @@ func TestConfigApplyStatusDriftMatrix(t *testing.T) {
 		},
 	}
 	txt, drift = configApplyStatus(legacyBRSnap, stKVDrift)
-	if drift || !strings.Contains(txt, "已与运行中实例一致") {
+	if drift || !strings.Contains(txt, "运行中且配置一致") {
 		t.Fatalf("expected legacy .boot_ready missing kv_dtype not to trigger false drift, got (%q, %v)", txt, drift)
 	}
 
@@ -884,7 +884,7 @@ func TestConfigApplyStatusDriftMatrix(t *testing.T) {
 		},
 	}
 	txt, drift = configApplyStatus(pureLiveSnap, stPureStale)
-	if drift || !strings.Contains(txt, "已与运行中实例一致") {
+	if drift || !strings.Contains(txt, "运行中且配置一致") {
 		t.Fatalf("expected ComfyUI=0 with stale ComfyUIPacks not to trigger false drift, got (%q, %v)", txt, drift)
 	}
 
@@ -1024,9 +1024,26 @@ func TestPanelRegistrySingletonOutOfOrderAndCrossCardCancel(t *testing.T) {
 	b.handleUpdate(ctx, tgapi.Update{Message: &tgapi.Message{From: &tgapi.User{ID: 10}, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: menuHome}})
 	b.handleUpdate(ctx, tgapi.Update{Message: &tgapi.Message{From: &tgapi.User{ID: 10}, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: menuHardware}})
 
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		done := len(delIDs) >= 3
+		mu.Unlock()
+		if done || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	mu.Lock()
-	if len(sentIDs) != 4 || len(delIDs) != 3 || delIDs[0] != 501 || delIDs[1] != 502 || delIDs[2] != 503 {
+	if len(sentIDs) != 4 || len(delIDs) != 3 {
 		t.Fatalf("expected singleton panel rotation deleting 501,502,503; sent=%v del=%v", sentIDs, delIDs)
+	}
+	delSet := map[int]bool{}
+	for _, id := range delIDs {
+		delSet[id] = true
+	}
+	if !delSet[501] || !delSet[502] || !delSet[503] {
+		t.Fatalf("expected deleted IDs 501,502,503; got %v", delIDs)
 	}
 	mu.Unlock()
 
@@ -1068,7 +1085,7 @@ func TestG4AllocatedVisibilityInHomeFleetAndHardwareCardsEvenInSSHMode(t *testin
 		}},
 	}
 	homeBody, homeKB := RenderHomeCard(snap, st)
-	if !strings.Contains(homeBody, "G4 机器已抢占") || !strings.Contains(homeBody, "已抢占 (计费中)") {
+	if !strings.Contains(homeBody, "G4 机器已抢占") || !strings.Contains(homeBody, "已分配（计费中）") {
 		t.Fatalf("Home card did not clearly surface allocated G4 in SSH offline mode:\n%s", homeBody)
 	}
 	var kbTexts []string

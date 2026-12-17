@@ -622,6 +622,103 @@ func (f *Fleet) card(ctx context.Context, page int, forceRefresh bool) (string, 
 	return RenderFleetCard(items, poolAccounts, page, botMode, f.now())
 }
 
+func (f *Fleet) cardInstant(page int) (string, *tgapi.InlineKeyboardMarkup, bool) {
+	names := f.list()
+	if len(names) == 0 {
+		botMode := "polling"
+		if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
+			botMode = f.root.cfg.TGMode
+		}
+		body, kb := RenderFleetCard(nil, nil, page, botMode, f.now())
+		return body, kb, false
+	}
+
+	var poolAccounts []colab.AccountUsage
+	poolHasCache, poolStale := false, true
+	if f.root != nil && f.root.mgr != nil {
+		poolAccounts, poolHasCache, poolStale = f.root.mgr.CachedAccountsStatus()
+	}
+
+	items := make([]FleetInstanceSummary, 0, len(names))
+	anyInstCache := false
+	anyStale := poolStale || !poolHasCache
+	for _, name := range names {
+		inst := f.get(name)
+		if inst == nil {
+			continue
+		}
+		item := FleetInstanceSummary{
+			Name:   name,
+			Config: inst.cfg,
+			State:  inst.state.Snapshot(),
+		}
+		if inst.mgr != nil {
+			snap, hasCache, st := inst.mgr.CachedSnapshotStatus()
+			item.Snap = snap
+			item.HasSnap = hasCache
+			if hasCache {
+				anyInstCache = true
+			}
+			if !hasCache || st {
+				anyStale = true
+			}
+		}
+		items = append(items, item)
+	}
+
+	if !anyInstCache && !poolHasCache {
+		if f.root != nil && f.root.mgr != nil {
+			poolAccounts = f.root.mgr.LocalAccountsSnapshot()
+		}
+		botMode := "polling"
+		if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
+			botMode = f.root.cfg.TGMode
+		}
+		body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
+		return body + "\n<i>⏳ 正在同步在线状态与算力余额…</i>", kb, true
+	}
+
+	botMode := "polling"
+	if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
+		botMode = f.root.cfg.TGMode
+	}
+	body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
+	return body, kb, anyStale
+}
+
+func (f *Fleet) accountsCardInstant(page int, filter string) (string, *tgapi.InlineKeyboardMarkup, bool) {
+	if f.root != nil && f.root.mgr != nil {
+		probed, hasCache, stale := f.root.mgr.CachedAccountsStatus()
+		if hasCache {
+			entries := f.buildAccountEntries(probed)
+			body, kb := renderAccountPool(entries, page, filter, f.now())
+			return body, kb, stale
+		}
+		local := f.root.mgr.LocalAccountsSnapshot()
+		entries := f.buildAccountEntries(local)
+		body, kb := renderAccountPool(entries, page, filter, f.now())
+		return body + "\n<i>⏳ 正在同步算力余额与登录状态…</i>", kb, true
+	}
+	body, kb := RenderLoadingCard("💳 全局账号池", "正在查询账号登录状态与算力余额…", "fleet:accounts:refresh", "fleet:list", "‹ 实例控制台")
+	return body, kb, true
+}
+
+func (f *Fleet) panelInstant(name string) (string, *tgapi.InlineKeyboardMarkup, bool) {
+	b := f.get(name)
+	if b == nil {
+		return f.cardInstant(0)
+	}
+	snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
+	if hasCache && snap.Hardware == nil {
+		b.mgr.PrefetchHardwareAsync(f.ctx)
+	}
+	body, kb := RenderHomeCard(snap, b.state.Snapshot())
+	if !hasCache {
+		body += "\n<i>⏳ 正在同步在线状态…</i>"
+	}
+	return b.tg.ScopeText(body), b.tg.ScopeMarkup(kb), !hasCache || stale
+}
+
 func (f *Fleet) cardSWR(ctx context.Context, page int) (string, *tgapi.InlineKeyboardMarkup, bool) {
 	names := f.list()
 	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -914,15 +1011,15 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		case strings.HasPrefix(data, "fleet:use:"):
 			name := strings.TrimPrefix(data, "fleet:use:")
 			if f.selectInstance(cq.From.ID, name) {
-				body, kb, stale = f.panelSWR(ctx, name)
-				toast = "已切换至实例 " + name
+				body, kb, stale = f.panelInstant(name)
+				toast = "已切换至 " + name
 				if stale {
 					swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 						return f.panel(bgCtx, name)
 					}
 				}
 			} else {
-				body, kb, stale = f.cardSWR(ctx, 0)
+				body, kb, stale = f.cardInstant(0)
 				if stale {
 					swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 						return f.card(bgCtx, 0, true)
@@ -931,32 +1028,48 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			}
 		case data == "fleet:refresh":
 			ackEarly("正在刷新实例状态...")
-			body, kb = f.card(ctx, 0, true)
+			body, kb, _ = f.cardInstant(0)
+			if !strings.Contains(body, "正在同步") {
+				body += "\n<i>🔄 正在刷新最新状态…</i>"
+			}
+			swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.card(bgCtx, 0, true)
+			}
 		case data == "fleet:accounts":
-			body, kb, stale = f.accountsCardSWR(ctx, 0)
+			body, kb, stale = f.accountsCardInstant(0, "all")
 			if stale {
 				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 					return f.accountsCard(bgCtx, 0, true)
 				}
 			}
 		case data == "fleet:accounts:refresh":
-			ackEarly("正在刷新账号配额...")
-			body, kb = f.accountsCard(ctx, 0, true)
+			ackEarly("正在刷新账号余额...")
+			body, kb, _ = f.accountsCardInstant(0, "all")
+			if !strings.Contains(body, "正在查询") {
+				body += "\n<i>🔄 正在刷新账号配额…</i>"
+			}
+			swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.accountsCard(bgCtx, 0, true)
+			}
 		case strings.HasPrefix(data, "page:pool:") || strings.HasPrefix(data, "refresh:pool:"):
 			parts := strings.Split(data, ":")
 			if len(parts) != 4 {
 				return true
 			}
 			page, _ := strconv.Atoi(parts[3])
+			filter := parts[2]
 			if parts[0] == "refresh" {
 				ackEarly("正在刷新账号池...")
-				body, kb = renderAccountPool(f.gatherAccountEntries(ctx, true), page, parts[2], f.now())
+				body, kb, _ = f.accountsCardInstant(page, filter)
+				if !strings.Contains(body, "正在查询") {
+					body += "\n<i>🔄 正在刷新账号配额…</i>"
+				}
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return renderAccountPool(f.gatherAccountEntries(bgCtx, true), page, filter, f.now())
+				}
 			} else {
-				entries, st := f.gatherAccountEntriesSWR(ctx)
-				body, kb = renderAccountPool(entries, page, parts[2], f.now())
-				stale = st
+				body, kb, stale = f.accountsCardInstant(page, filter)
 				if stale {
-					filter := parts[2]
 					swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 						return renderAccountPool(f.gatherAccountEntries(bgCtx, true), page, filter, f.now())
 					}
@@ -965,7 +1078,23 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		case strings.HasPrefix(data, "fleet:check:"):
 			acc := strings.TrimPrefix(data, "fleet:check:")
 			ackEarly("正在刷新账号状态...")
-			body, kb = f.accountDetailCard(ctx, acc, true)
+			if f.root != nil && f.root.mgr != nil {
+				if probed, hasCache, _ := f.root.mgr.CachedAccountsStatus(); hasCache {
+					for _, e := range f.buildAccountEntries(probed) {
+						if strings.EqualFold(e.Usage.Account, acc) {
+							body, kb = RenderAccountDetailCard(e, f.now())
+							body += "\n<i>🔄 正在刷新此账号…</i>"
+							break
+						}
+					}
+				}
+			}
+			if body == "" {
+				body, kb = RenderLoadingCard("💳 账号详情 · "+acc, "正在查询账号最新状态与算力余额…", config.AccountCallback("fleet:check:", acc), "fleet:accounts", "‹ 返回账号池")
+			}
+			swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.accountDetailCard(bgCtx, acc, true)
+			}
 		case strings.HasPrefix(data, "fleet:bind:"):
 			f.startInstanceSetup(ctx, cq, strings.TrimPrefix(data, "fleet:bind:"))
 			return true
@@ -985,7 +1114,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			body, kb = f.saveAccountNote(strings.TrimPrefix(data, "fleet:clear_note:"), "-")
 		case strings.HasPrefix(data, "page:fleet_accounts:"):
 			page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:fleet_accounts:"))
-			body, kb, stale = f.accountsCardSWR(ctx, page)
+			body, kb, stale = f.accountsCardInstant(page, "all")
 			if stale {
 				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 					return f.accountsCard(bgCtx, page, true)
@@ -993,7 +1122,21 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			}
 		case strings.HasPrefix(data, "fleet:acc:"):
 			acc := strings.TrimPrefix(data, "fleet:acc:")
-			body, kb, stale = f.accountDetailCardSWR(ctx, acc)
+			if f.root != nil && f.root.mgr != nil {
+				if probed, hasCache, st := f.root.mgr.CachedAccountsStatus(); hasCache {
+					stale = st
+					for _, e := range f.buildAccountEntries(probed) {
+						if strings.EqualFold(e.Usage.Account, acc) {
+							body, kb = RenderAccountDetailCard(e, f.now())
+							break
+						}
+					}
+				}
+			}
+			if body == "" {
+				body, kb = RenderLoadingCard("💳 账号详情 · "+acc, "正在查询账号最新状态与算力余额…", config.AccountCallback("fleet:check:", acc), "fleet:accounts", "‹ 返回账号池")
+				stale = true
+			}
 			if stale {
 				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 					return f.accountDetailCard(bgCtx, acc, true)
@@ -1006,7 +1149,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			body, kb = f.addGuideCard(ctx, page)
 		case strings.HasPrefix(data, "page:instances:"):
 			page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:instances:"))
-			body, kb, stale = f.cardSWR(ctx, page)
+			body, kb, stale = f.cardInstant(page)
 			if stale {
 				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 					return f.card(bgCtx, page, true)
@@ -1021,7 +1164,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 				target.handleCallback(ctx, cq)
 				return true
 			}
-			body, kb, stale = f.cardSWR(ctx, 0)
+			body, kb, stale = f.cardInstant(0)
 			toast = "请先选择要管理的实例"
 			if stale {
 				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
@@ -1029,7 +1172,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 				}
 			}
 		case data == "tab:accounts":
-			body, kb, stale = f.accountsCardSWR(ctx, 0)
+			body, kb, stale = f.accountsCardInstant(0, "all")
 			if stale {
 				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 					return f.accountsCard(bgCtx, 0, true)
@@ -1038,7 +1181,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		case data == "act:cancel_login" || strings.HasPrefix(data, "cancel:login:") || strings.HasPrefix(data, "acc:login:") || strings.HasPrefix(data, "hf:"):
 			return false
 		default:
-			body, kb, stale = f.cardSWR(ctx, 0)
+			body, kb, stale = f.cardInstant(0)
 			if stale {
 				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 					return f.card(bgCtx, 0, true)
@@ -1092,6 +1235,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 
 	var body string
 	var kb *tgapi.InlineKeyboardMarkup
+	var msgSWR func(context.Context) (string, *tgapi.InlineKeyboardMarkup)
 	isSingletonPanel := false
 	switch {
 	case cmd == "note":
@@ -1146,51 +1290,104 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		body = "用法：<code>/instance rm 实例名</code>"
 	case cmd == "use":
 		if f.selectInstance(uid, arg) {
-			body, kb = f.panel(ctx, arg)
+			var stale bool
+			body, kb, stale = f.panelInstant(arg)
+			if stale {
+				targetName := arg
+				msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.panel(bgCtx, targetName)
+				}
+			}
 		} else {
-			body, kb = f.card(ctx, 0, false)
+			var stale bool
+			body, kb, stale = f.cardInstant(0)
+			if stale {
+				msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.card(bgCtx, 0, true)
+				}
+			}
 		}
 		isSingletonPanel = true
 	case (cmd == "start" || cmd == "menu") && m.Chat.IsPrivate():
 		_ = f.root.tg.SendPersistentKeyboard(ctx, m.Chat.ID, m.MessageThreadID,
 			"已载入快捷菜单：下方可直达实例总览、实例管理、全局账号与硬件监控。",
 			[][]string{{menuHome, menuGrab}, {menuAccounts, menuHardware}})
-		body, kb = f.card(ctx, 0, false)
+		var stale bool
+		body, kb, stale = f.cardInstant(0)
+		if stale {
+			msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.card(bgCtx, 0, true)
+			}
+		}
 		isSingletonPanel = true
 	case cmd == "accounts" && strings.TrimSpace(arg) != "":
 		body, kb = f.searchAccounts(ctx, arg)
 		isSingletonPanel = true
 	case cmd == "accounts" || text == menuAccounts || text == "💳 账号配额":
-		body, kb = f.accountsCard(ctx, 0, false)
+		var stale bool
+		body, kb, stale = f.accountsCardInstant(0, "all")
+		if stale {
+			msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.accountsCard(bgCtx, 0, true)
+			}
+		}
 		isSingletonPanel = true
 	case text == menuHome || text == "🏠 主控面板":
 		if target := f.selected(uid); target != nil {
 			target.handleMessage(ctx, m)
 			return true
 		}
-		body, kb = f.card(ctx, 0, false)
+		var stale bool
+		body, kb, stale = f.cardInstant(0)
+		if stale {
+			msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.card(bgCtx, 0, true)
+			}
+		}
 		isSingletonPanel = true
 	case text == menuHardware || text == "📊 硬件状态":
 		if target := f.selected(uid); target != nil {
 			target.handleMessage(ctx, m)
 			return true
 		}
-		body, kb = f.card(ctx, 0, false)
+		var stale bool
+		body, kb, stale = f.cardInstant(0)
+		if stale {
+			msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.card(bgCtx, 0, true)
+			}
+		}
 		isSingletonPanel = true
 	case cmd == "instances" || cmd == "instance" || cmd == "start" || cmd == "menu" ||
 		text == menuGrab || text == "🗂 实例列表" || text == "🚀 双号抢卡" || text == "🚀 多账号抢卡":
-		body, kb = f.card(ctx, 0, false)
+		var stale bool
+		body, kb, stale = f.cardInstant(0)
+		if stale {
+			msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.card(bgCtx, 0, true)
+			}
+		}
 		isSingletonPanel = true
 	default:
 		if target := f.selected(uid); target != nil {
 			target.handleMessage(ctx, m)
 			return true
 		}
-		body, kb = f.card(ctx, 0, false)
+		var stale bool
+		body, kb, stale = f.cardInstant(0)
+		if stale {
+			msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				return f.card(bgCtx, 0, true)
+			}
+		}
 		isSingletonPanel = true
 	}
 	if isSingletonPanel {
-		_, _ = f.root.sendSingletonPanel(ctx, m.Chat.ID, m.MessageThreadID, body, kb)
+		sent, _ := f.root.sendSingletonPanel(ctx, m.Chat.ID, m.MessageThreadID, body, kb)
+		if sent != nil && msgSWR != nil {
+			seq := f.root.nextCardSeq(m.Chat.ID, sent.MessageID)
+			f.root.scheduleSWRUpdate(ctx, m.Chat.ID, sent.MessageID, seq, body, kb, msgSWR)
+		}
 	} else {
 		if msg, err := f.root.tg.SendMessage(ctx, tgapi.SendMessageReq{
 			ChatID:          m.Chat.ID,
