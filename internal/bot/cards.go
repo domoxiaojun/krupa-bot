@@ -445,7 +445,7 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 	if measuredCount > 0 {
 		summaryLine += fmt.Sprintf("\n总余量 <code>%.1f CCU</code>（%d/%d 账号）", totalCCU, measuredCount, len(acctMap))
 	}
-	summaryLine += "\n<i>点「管理」进入该实例控制面板；各实例独立配置。</i>"
+	summaryLine += "\n<i>点「管理」进入该实例控制面板；各实例独立配置；main 为保留主实例，不可改名或删除。</i>"
 	b.WriteString(tgapi.QuoteBlock(summaryLine) + "\n\n")
 
 	if len(items) == 0 {
@@ -634,9 +634,13 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 		}
 		rows = append(rows, instRow)
 		if !strings.EqualFold(it.Name, "main") {
+			busyTag := ""
+			if isRunning || hasG4 || snap.Task.Running {
+				busyTag = " (需空闲)"
+			}
 			rows = append(rows, []tgapi.InlineKeyboardButton{
-				{Text: "✏️ 重命名", CallbackData: "fleet:rename:" + it.Name},
-				{Text: "🗑 删除", CallbackData: "fleet:delete:" + it.Name},
+				{Text: "✏️ 重命名 " + it.Name + busyTag, CallbackData: "fleet:rename:" + it.Name},
+				{Text: "🗑 删除 " + it.Name + busyTag, CallbackData: "fleet:delete:" + it.Name},
 			})
 		}
 	}

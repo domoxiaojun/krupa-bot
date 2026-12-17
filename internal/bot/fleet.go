@@ -345,7 +345,11 @@ func (f *Fleet) askInstanceRename(ctx context.Context, cq *tgapi.CallbackQuery, 
 	}
 	inst := f.get(oldName)
 	if inst.mgr != nil && inst.mgr.TaskState().Running {
-		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "实例有任务运行中，请先取消或等待完成", true)
+		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "实例有任务运行中，请先取消部署或等待任务完成后再重命名", true)
+		return
+	}
+	if inst.mgr != nil && instanceInUse(inst.mgr.QuickSnapshot(), inst.state.Snapshot().ActiveAccount) {
+		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "实例仍在线或持有 G4 会话，请先停机释放后再重命名", true)
 		return
 	}
 	actor := actorOf(cq.Message, cq.From.ID)

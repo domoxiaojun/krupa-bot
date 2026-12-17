@@ -319,10 +319,10 @@ func TestFleetUppercaseRenameAndDeleteButtons(t *testing.T) {
 		t.Fatal("case-insensitive duplicate instance name accepted")
 	}
 	cards.click(10, 7, "fleet:list")
-	if got := cards.button("✏️ 重命名"); got != "fleet:rename:Model-1" {
+	if got := cards.buttonContaining("✏️ 重命名"); got != "fleet:rename:Model-1" {
 		t.Fatalf("rename button missing: %q", got)
 	}
-	if got := cards.button("🗑 删除"); got != "fleet:delete:Model-1" {
+	if got := cards.buttonContaining("🗑 删除"); got != "fleet:delete:Model-1" {
 		t.Fatalf("delete button missing: %q", got)
 	}
 	if f.selected(10) == nil {
