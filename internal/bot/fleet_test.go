@@ -318,20 +318,36 @@ func TestFleetUppercaseRenameAndDeleteButtons(t *testing.T) {
 	if err := f.add([]string{"model-1", "acc3", "official-mxfp8", "cf:m2.example.invalid"}); err == nil {
 		t.Fatal("case-insensitive duplicate instance name accepted")
 	}
+	// Rename & delete controls live inside the target instance's panel, not cluttering the fleet list.
 	cards.click(10, 7, "fleet:list")
+	cards.mu.Lock()
+	for _, row := range cards.markup.InlineKeyboard {
+		for _, btn := range row {
+			if strings.HasPrefix(btn.CallbackData, "fleet:rename:") || strings.HasPrefix(btn.CallbackData, "fleet:delete:") {
+				cards.mu.Unlock()
+				t.Fatalf("fleet list should not expose per-instance rename/delete button: %+v", btn)
+			}
+		}
+	}
+	cards.mu.Unlock()
+
+	cards.click(10, 7, "fleet:use:Model-1")
 	if got := cards.buttonContaining("✏️ 重命名"); got != "fleet:rename:Model-1" {
-		t.Fatalf("rename button missing: %q", got)
+		t.Fatalf("rename button missing on instance panel: %q", got)
 	}
 	if got := cards.buttonContaining("🗑 删除"); got != "fleet:delete:Model-1" {
-		t.Fatalf("delete button missing: %q", got)
-	}
-	if f.selected(10) == nil {
-		cards.click(10, 7, "fleet:use:Model-1")
+		t.Fatalf("delete button missing on instance panel: %q", got)
 	}
 	cards.click(10, 7, "fleet:rename:Model-1")
 	cards.reply(10, 7, cards.replyPrompt(), "Atlas-2")
 	if f.get("Model-1") != nil || f.get("Atlas-2") == nil {
 		t.Fatalf("rename failed, names=%v", f.list())
+	}
+	if got := cards.buttonContaining("✏️ 重命名"); got != "fleet:rename:Atlas-2" {
+		t.Fatalf("post-rename instance panel button not updated: %q", got)
+	}
+	if !strings.Contains(cards.lastText(), "实例 · Atlas-2") {
+		t.Fatalf("post-rename card should open renamed instance panel, got: %q", cards.lastText())
 	}
 	renamed := f.get("Atlas-2")
 	if renamed.state.Snapshot().SessionName != "g4_Atlas-2" {
@@ -360,8 +376,8 @@ func TestFleetUppercaseRenameAndDeleteButtons(t *testing.T) {
 	if !strings.Contains(cards.lastText(), "已删除实例") {
 		t.Fatalf("missing delete success notice: %q", cards.lastText())
 	}
-	// Main must not expose rename/delete actions; only managed instances do.
-	cards.click(10, 7, "fleet:list")
+	// Main must not expose rename/delete actions even inside its own panel.
+	cards.click(10, 7, "fleet:use:main")
 	cards.mu.Lock()
 	mainDelete := false
 	for _, row := range cards.markup.InlineKeyboard {

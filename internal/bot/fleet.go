@@ -353,16 +353,30 @@ func (f *Fleet) askInstanceRename(ctx context.Context, cq *tgapi.CallbackQuery, 
 		return
 	}
 	actor := actorOf(cq.Message, cq.From.ID)
+	originMsgID := 0
+	if cq.Message != nil {
+		originMsgID = cq.Message.MessageID
+	}
 	_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "请回复输入卡片", false)
 	prompt := fmt.Sprintf("输入实例 <code>%s</code> 的新名称：1–12 位字母、数字、下划线或连字符，以字母开头；main（不区分大小写）保留。", tgapi.Escape(oldName))
 	err := f.root.askCardInput(ctx, actor, prompt, func(ctx context.Context, input string) {
 		if err := f.rename(oldName, input); err != nil {
-			body, kb, _ := f.cardSWR(ctx, 0)
+			body, kb, _ := f.panelSWR(ctx, oldName)
 			f.root.sendSettingsCard(ctx, actor, "⚠️ 重命名失败："+tgapi.Escape(err.Error())+"\n\n"+body, kb)
 			return
 		}
-		body, kb, _ := f.cardSWR(ctx, 0)
-		f.root.sendSettingsCard(ctx, actor, fmt.Sprintf("✅ 已将实例 <code>%s</code> 重命名为 <code>%s</code>。\n\n", tgapi.Escape(oldName), tgapi.Escape(input))+body, kb)
+		f.selectInstance(actor.user, input)
+		body, kb, _ := f.panelSWR(ctx, input)
+		notice := fmt.Sprintf("✅ 已将实例 <code>%s</code> 重命名为 <code>%s</code>。\n\n", tgapi.Escape(oldName), tgapi.Escape(input)) + body
+		if originMsgID > 0 {
+			_ = f.root.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
+				ChatID:      actor.chat,
+				MessageID:   originMsgID,
+				Text:        body,
+				ReplyMarkup: kb,
+			})
+		}
+		f.root.sendSettingsCard(ctx, actor, notice, kb)
 	})
 	if err != nil {
 		f.root.sendSettingsCard(ctx, actor, "输入提示发送失败，请从实例管理重试。", nil)
@@ -895,7 +909,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			}
 			body = fmt.Sprintf("确认删除实例 <code>%s</code> ？\n\n<blockquote>仅删除本地实例目录、配置与绑定，不可恢复。\n若实例仍在线或持有 G4 会话，请先到该实例执行停机释放，否则会继续计费。</blockquote>", tgapi.Escape(name))
 			kb = settingsMarkup(
-				[]tgapi.InlineKeyboardButton{settingsButton("❌ 取消", "fleet:list"), {Text: "🗑 确认删除", CallbackData: "fleet:delete_confirm:" + name, Style: "danger"}},
+				[]tgapi.InlineKeyboardButton{settingsButton("❌ 取消", "fleet:use:"+name), {Text: "🗑 确认删除", CallbackData: "fleet:delete_confirm:" + name, Style: "danger"}},
 			)
 		case strings.HasPrefix(data, "fleet:use:"):
 			name := strings.TrimPrefix(data, "fleet:use:")

@@ -633,16 +633,6 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 			)
 		}
 		rows = append(rows, instRow)
-		if !strings.EqualFold(it.Name, "main") {
-			busyTag := ""
-			if isRunning || hasG4 || snap.Task.Running {
-				busyTag = " (需空闲)"
-			}
-			rows = append(rows, []tgapi.InlineKeyboardButton{
-				{Text: "✏️ 重命名 " + it.Name + busyTag, CallbackData: "fleet:rename:" + it.Name},
-				{Text: "🗑 删除 " + it.Name + busyTag, CallbackData: "fleet:delete:" + it.Name},
-			})
-		}
 	}
 
 	b.WriteString(fmt.Sprintf("\n<i>🕒 更新于 %s</i>", now.Format("15:04:05 MST")))
@@ -1191,6 +1181,21 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 			{Text: "💳 账号", CallbackData: "tab:accounts"},
 			{Text: "‹ 返回控制台", CallbackData: "fleet:list"},
 		},
+	}
+	if instName := strings.TrimPrefix(st.SessionName, "g4_"); st.SessionName != "" &&
+		strings.HasPrefix(st.SessionName, "g4_") &&
+		instName != "" &&
+		!strings.EqualFold(instName, "main") &&
+		instName != "unbound" &&
+		config.ValidInstanceName(instName) {
+		busyTag := ""
+		if snap.Task.Running || hasG4 || snap.HealthOK || snap.ModelsOK || (snap.SSHRoute != nil && snap.SSHRoute.OK) {
+			busyTag = " (需空闲)"
+		}
+		rows = append(rows, []tgapi.InlineKeyboardButton{
+			{Text: "✏️ 重命名" + busyTag, CallbackData: "fleet:rename:" + instName},
+			{Text: "🗑 删除实例" + busyTag, CallbackData: "fleet:delete:" + instName},
+		})
 	}
 	return b.String(), &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
