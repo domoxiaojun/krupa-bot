@@ -2,13 +2,16 @@ package colab
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +21,170 @@ var (
 	reAllocAttempt = regexp.MustCompile(`G4 allocate attempt (\d+)`)
 	reBootGPUName  = regexp.MustCompile(`\[boot_g4\] GPU: name='([^']+)'`)
 )
+
+const maxTaskLogFiles = 10
+
+func taskLogSafeName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	s := strings.Trim(b.String(), "_")
+	if s == "" {
+		s = "task"
+	}
+	if len(s) > 40 {
+		s = s[:40]
+	}
+	return s
+}
+
+func (m *Manager) openTaskLog(name string, started time.Time) (*os.File, string) {
+	if strings.TrimSpace(m.cfg.WorkDir) == "" {
+		return nil, ""
+	}
+	dir := filepath.Join(m.cfg.WorkDir, "logs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, ""
+	}
+	path := filepath.Join(dir, fmt.Sprintf("task_%s_%s.log", taskLogSafeName(name), started.Format("20060102-150405")))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, ""
+	}
+	pruneTaskLogs(dir, path, maxTaskLogFiles)
+	return f, path
+}
+
+func pruneTaskLogs(dir, keepPath string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type logItem struct {
+		path string
+		mod  time.Time
+	}
+	var items []logItem
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if !strings.HasPrefix(n, "task_") || !strings.HasSuffix(n, ".log") {
+			continue
+		}
+		if fi, err := e.Info(); err == nil {
+			items = append(items, logItem{path: filepath.Join(dir, n), mod: fi.ModTime()})
+		}
+	}
+	if len(items) <= keep {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].mod.After(items[j].mod) })
+	for i := keep; i < len(items); i++ {
+		if items[i].path == keepPath {
+			continue
+		}
+		_ = os.Remove(items[i].path)
+	}
+}
+
+// LatestTaskLogPath returns the newest persisted task log in WORKDIR/logs.
+func (m *Manager) LatestTaskLogPath() string {
+	if strings.TrimSpace(m.cfg.WorkDir) == "" {
+		return ""
+	}
+	dir := filepath.Join(m.cfg.WorkDir, "logs")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var best string
+	var bestMod time.Time
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if !strings.HasPrefix(n, "task_") || !strings.HasSuffix(n, ".log") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if best == "" || fi.ModTime().After(bestMod) {
+			best = filepath.Join(dir, n)
+			bestMod = fi.ModTime()
+		}
+	}
+	return best
+}
+
+// TaskLogLines returns the latest requested lines from the persisted task log,
+// falling back to the in-memory recent tail when no log file is available.
+func (m *Manager) TaskLogLines(lines int) ([]string, string) {
+	if lines <= 0 {
+		lines = 100
+	}
+	task := m.TaskState()
+	path := task.LogPath
+	if path == "" {
+		path = m.LatestTaskLogPath()
+	}
+	if path != "" {
+		if out, err := tailFileLines(path, lines); err == nil && len(out) > 0 {
+			return out, path
+		}
+	}
+	return task.RecentLines, path
+}
+
+func tailFileLines(path string, n int) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	const chunkSize = 64 * 1024
+	const maxRead = 4 * 1024 * 1024
+	var data []byte
+	pos := st.Size()
+	for pos > 0 && bytes.Count(data, []byte{'\n'}) <= n {
+		readSize := int64(chunkSize)
+		if readSize > pos {
+			readSize = pos
+		}
+		pos -= readSize
+		buf := make([]byte, readSize)
+		if _, err := f.ReadAt(buf, pos); err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		data = append(buf, data...)
+		if len(data) >= maxRead {
+			break
+		}
+	}
+	text := strings.TrimRight(string(data), "\n")
+	if text == "" {
+		return nil, nil
+	}
+	all := strings.Split(text, "\n")
+	if len(all) > n {
+		all = all[len(all)-n:]
+	}
+	return all, nil
+}
 
 // ErrTaskRunning is returned when starting a second mutually-exclusive heavy task.
 var ErrTaskRunning = errors.New("another heavy task is already running")
@@ -32,6 +199,7 @@ func (m *Manager) TaskState() TaskStatus {
 			Name:          m.current.name,
 			StartedAt:     m.current.startedAt,
 			RecentLines:   m.current.logs.Tail(40),
+			LogPath:       m.current.logPath,
 			G4Allocated:   m.current.g4Allocated,
 			G4GPUName:     m.current.g4GPUName,
 			AllocAttempts: m.current.allocAttempts,
@@ -179,14 +347,17 @@ func (m *Manager) StartTask(
 	} else {
 		taskCtx, cancel = context.WithCancel(parentCtx)
 	}
-	ring := NewRingLog(250)
+	ring := NewRingLog(2000)
+	startedAt := time.Now()
+	logFile, logPath := m.openTaskLog(name, startedAt)
 	cur := &activeTask{
 		done:      make(chan struct{}),
 		script:    scriptRel,
 		name:      name,
-		startedAt: time.Now(),
+		startedAt: startedAt,
 		cancel:    cancel,
 		logs:      ring,
+		logPath:   logPath,
 	}
 	m.current = cur
 	m.taskMu.Unlock()
@@ -221,6 +392,9 @@ func (m *Manager) StartTask(
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		markProcessDone()
 		m.finishTask(cur, err)
 		cancel()
@@ -229,6 +403,9 @@ func (m *Manager) StartTask(
 	cmd.Stderr = cmd.Stdout
 
 	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		markProcessDone()
 		m.finishTask(cur, err)
 		cancel()
@@ -238,6 +415,9 @@ func (m *Manager) StartTask(
 	go func() {
 		defer cancel()
 		defer markProcessDone()
+		if logFile != nil {
+			defer logFile.Close()
+		}
 		stopWatch := make(chan struct{})
 		if onProgress != nil {
 			go func() {
@@ -259,6 +439,9 @@ func (m *Manager) StartTask(
 		for scanner.Scan() {
 			line := m.redact(scanner.Text())
 			ring.Append(line)
+			if logFile != nil {
+				_, _ = logFile.WriteString(line + "\n")
+			}
 			if scriptRel == "start_g4.sh" {
 				if m.observeDeployLine(cur, line) {
 					m.InvalidateAllCaches()
@@ -298,7 +481,7 @@ func (m *Manager) StartTask(
 			m.InvalidateSnapshotCache()
 		}
 		if onDone != nil {
-			onDone(waitErr, ring.Tail(40))
+			onDone(waitErr, ring.Tail(300))
 		}
 	}()
 
@@ -319,6 +502,7 @@ func (m *Manager) finishTask(cur *activeTask, err error) {
 		FinishedAt:    time.Now(),
 		LastErr:       errText,
 		RecentLines:   cur.logs.Tail(40),
+		LogPath:       cur.logPath,
 		G4Allocated:   cur.g4Allocated,
 		G4GPUName:     cur.g4GPUName,
 		AllocAttempts: cur.allocAttempts,

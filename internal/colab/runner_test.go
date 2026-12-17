@@ -820,6 +820,59 @@ func TestStartTaskMergesKeepG4EnvWhilePinningManagedVars(t *testing.T) {
 	}
 }
 
+func TestTaskLogPersistedAndTailReadable(t *testing.T) {
+	tmp := t.TempDir()
+	scripts := filepath.Join(tmp, "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+echo "FIRST-LINE-MARKER"
+i=1
+while [ "$i" -le 120 ]; do
+  echo "grab filler line $i"
+  i=$((i + 1))
+done
+`
+	if err := os.WriteFile(filepath.Join(scripts, "start_g4.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC, TZ: "UTC"}
+	mgr := NewManager(cfg, config.DefaultState(tmp))
+	done := make(chan error, 1)
+	if err := mgr.StartTask(context.Background(), "部署模型", "start_g4.sh", nil, nil, nil, func(err error, _ []string) {
+		done <- err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("task failed: %v", err)
+	}
+	ts := mgr.TaskState()
+	if ts.LogPath == "" {
+		t.Fatal("expected persisted task log path")
+	}
+	data, err := os.ReadFile(ts.LogPath)
+	if err != nil {
+		t.Fatalf("read task log: %v", err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "FIRST-LINE-MARKER") || !strings.Contains(text, "grab filler line 120") {
+		t.Fatalf("persisted task log missing lines: %q", text)
+	}
+	lines, path := mgr.TaskLogLines(100)
+	if path != ts.LogPath || len(lines) != 100 || !strings.Contains(lines[len(lines)-1], "grab filler line 120") {
+		t.Fatalf("TaskLogLines(100) unexpected: path=%q len=%d", path, len(lines))
+	}
+	lines200, _ := mgr.TaskLogLines(200)
+	if joined := strings.Join(lines200, "\n"); !strings.Contains(joined, "FIRST-LINE-MARKER") {
+		t.Fatalf("TaskLogLines(200) should retain earliest lines, got %q", joined)
+	}
+	if mgr.LatestTaskLogPath() != ts.LogPath {
+		t.Fatalf("LatestTaskLogPath=%q want %q", mgr.LatestTaskLogPath(), ts.LogPath)
+	}
+}
+
 func TestStartTaskDoesNotImposeAllocWallByDefault(t *testing.T) {
 	tmp := t.TempDir()
 	scripts := filepath.Join(tmp, "scripts")

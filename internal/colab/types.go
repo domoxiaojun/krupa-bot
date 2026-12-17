@@ -146,6 +146,7 @@ type TaskStatus struct {
 	FinishedAt    time.Time
 	LastErr       string
 	RecentLines   []string
+	LogPath       string
 	G4Allocated   bool   // sticky: true as soon as start_g4.sh allocates or reuses a G4 runtime
 	G4GPUName     string // e.g. "NVIDIA RTX PRO 6000 Blackwell Server Edition" once verified
 	AllocAttempts int    // highest G4 allocation round seen so far
@@ -435,6 +436,7 @@ type activeTask struct {
 	cancel           context.CancelFunc
 	keepaliveAccount string
 	logs             *RingLog
+	logPath          string
 	g4Allocated      bool
 	g4GPUName        string
 	allocAttempts    int

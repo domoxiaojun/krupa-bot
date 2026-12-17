@@ -275,6 +275,31 @@ func TestTransportErrorsHideBotToken(t *testing.T) {
 
 }
 
+func TestTaskFailurePrefersConcreteReasonOverGenericHarnessLine(t *testing.T) {
+	alloc := []string{
+		"[colab] Backend returned HTTP 503 while allocating G4.",
+		"[start_g4] G4 allocate failed (rc=1, reason=[colab] Backend returned HTTP 503 while allocating G4.); retrying immediately",
+		"[start_g4] ERROR: could not allocate G4 after retries ([colab] Backend returned HTTP 503 while allocating G4.). No other-GPU fallback.",
+	}
+	got := TaskFailure(alloc, errors.New("exit status 6"))
+	if strings.Contains(got, "could not allocate G4") || !strings.Contains(got, "G4 分配暂时不可用") {
+		t.Fatalf("allocation failure masked by generic line: %q", got)
+	}
+	if diag := DiagnoseLogError(strings.Join(alloc, "\n"), nil); !strings.Contains(diag, "G4 分配暂时不可用") {
+		t.Fatalf("full-log diagnosis should keep specific allocation reason, got %q", diag)
+	}
+	boot := []string{
+		"--- boot_g4.log tail ---",
+		"[boot_g4] FATAL: CUDA driver mismatch: requires sm_120",
+		"boot_pid_alive 123",
+		"[start_g4] ERROR: boot reported fatal — aborting",
+	}
+	got = TaskFailure(boot, errors.New("exit status 4"))
+	if !strings.Contains(got, "FATAL: CUDA driver mismatch") {
+		t.Fatalf("boot fatal masked by generic line: %q", got)
+	}
+}
+
 func TestRenderedOperationResults(t *testing.T) {
 	lines := []string{"auth_gate: unauth=401 wrong_key=401 (expected 401/401)", "OpenAI /v1/chat/completions: HTTP 200", "/health: HTTP 503 {raw}"}
 	if s := SmokeResult(lines); !strings.Contains(s, "✅ 鉴权") || !strings.Contains(s, "❌ 健康检查 · HTTP 503") || strings.Contains(s, "{raw}") {

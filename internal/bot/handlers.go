@@ -884,27 +884,45 @@ func (b *Bot) logsCardInfo(ctx context.Context, target string, lines int, expand
 	}
 	if target == "task" {
 		task := b.mgr.TaskState()
+		taskLines, logPath := b.mgr.TaskLogLines(lines)
 		var rawLines []string
-		if task.Name == "" {
+		if task.Name == "" && len(taskLines) == 0 {
 			rawLines = append(rawLines, "当前暂无运行中或最近完成的抢占/部署任务。")
 		} else {
 			statusLine := "状态: "
 			if task.Running {
 				statusLine += fmt.Sprintf("运行中 (%s) · 当前阶段: %s", formatElapsed(time.Since(task.StartedAt)), tgapi.Timeline(task.RecentLines))
 			} else if task.LastErr != "" {
-				statusLine += fmt.Sprintf("已失败 (%s)", task.LastErr)
+				if task.LastErr == context.Canceled.Error() {
+					statusLine += "已取消"
+				} else {
+					reason := task.LastErr
+					if d := tgapi.TaskFailure(taskLines, errors.New(task.LastErr)); d != "" {
+						reason = d
+					}
+					statusLine += fmt.Sprintf("已失败 (%s)", reason)
+				}
+			} else if task.Name == "" {
+				statusLine += "已归档（最近一次任务日志）"
 			} else {
 				statusLine += fmt.Sprintf("已完成 (%s)", task.FinishedAt.In(loc).Format("15:04:05"))
 			}
-			rawLines = append(rawLines, "任务: "+task.Name, statusLine, "----------------------------------------")
-			if len(task.RecentLines) == 0 {
+			nameLine := "任务: " + task.Name
+			if task.Name == "" {
+				nameLine = "任务: 最近一次任务日志（已归档）"
+			}
+			rawLines = append(rawLines, nameLine, statusLine, "----------------------------------------")
+			if len(taskLines) == 0 {
 				rawLines = append(rawLines, "(尚无标准输出)")
 			} else {
 				start := 0
-				if len(task.RecentLines) > lines {
-					start = len(task.RecentLines) - lines
+				if len(taskLines) > lines {
+					start = len(taskLines) - lines
 				}
-				rawLines = append(rawLines, task.RecentLines[start:]...)
+				rawLines = append(rawLines, taskLines[start:]...)
+			}
+			if logPath != "" {
+				rawLines = append(rawLines, "----------------------------------------", "任务日志文件: "+logPath)
 			}
 		}
 		logText := strings.Join(rawLines, "\n")
@@ -982,7 +1000,7 @@ func parseLogsRefreshCallback(data string) (string, int, bool, bool) {
 		return "", 0, false, false
 	}
 	expanded := len(parts) > 2 && parts[2] == "raw"
-	return parts[0], min(n, 100), expanded, true
+	return parts[0], min(n, 300), expanded, true
 }
 
 func (b *Bot) buildQuickBenchArgs() ([]string, error) {
@@ -1308,7 +1326,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			}
 		}
 		expanded := len(parts) > 4 && parts[4] == "raw"
-		lines = min(lines, 100)
+		lines = min(lines, 300)
 		if isKnownLogTarget(target) && target != "task" && !b.mgr.HasCachedLogs(target, lines) {
 			pbody, pkb := b.logsLoadingCard(target, lines, expanded)
 			editCard("", pbody, pkb)

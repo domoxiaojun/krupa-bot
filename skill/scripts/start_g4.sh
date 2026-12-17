@@ -165,6 +165,32 @@ START_LOCK_DIR="$LOG_DIR/start_g4.lockdir"
 
 log() { printf '[start_g4] %s\n' "$*"; }
 
+clean_log_reason() {
+  local s="$1"
+  s="$(printf '%s' "$s" | tr -d '\r' | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g')"
+  s="${s//$'\t'/ }"
+  s="$(printf '%s' "$s" | tr -s '[:blank:]' ' ')"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  if (( ${#s} > 240 )); then
+    s="${s:0:237}..."
+  fi
+  printf '%s' "$s"
+}
+
+last_output_line() {
+  local text="$1" line=""
+  line="$(printf '%s\n' "$text" | tr '\r' '\n' | awk 'NF{last=$0} END{print last}')"
+  clean_log_reason "${line:-no output}"
+}
+
+last_file_reason() {
+  local f="$1" line=""
+  [[ -s "$f" ]] || return 0
+  line="$(tr '\r' '\n' <"$f" | awk 'NF{last=$0} END{print last}')"
+  clean_log_reason "$line"
+}
+
 init_account_alloc_lock() {
   command -v flock >/dev/null 2>&1 || return 0
   local lock_dir="${XDG_CONFIG_HOME:-$HOME/.config}/colab-cli"
@@ -234,7 +260,7 @@ sessions_query() {
       return 0
     fi
     if (( i < tries )); then
-      log "sessions 查询失败 (rc=$rc, 第 $i/$tries 次)，${delay}s 后重试..."
+      log "sessions 查询失败 (rc=$rc, 第 $i/$tries 次)：$(last_output_line "$out")，${delay}s 后重试..."
       sleep "$delay"
     fi
   done
@@ -285,12 +311,14 @@ reconcile_session() {
   local out="" was_locked="$ALLOC_LOCK_ACTIVE" rc=3
   (( was_locked == 0 )) && lock_account_alloc
   if ! out="$(sessions_query 3 10)"; then
+    log "WARNING: sessions 查询仍失败：$(last_output_line "$out")"
     (( was_locked == 0 )) && unlock_account_alloc
     return 3
   fi
   if grep -q '^\[?\] ' <<<"$out"; then
     release_orphan_assignments "$out"
     if ! out="$(sessions_query 3 10)"; then
+      log "WARNING: sessions 查询仍失败（释放孤儿分配后）：$(last_output_line "$out")"
       (( was_locked == 0 )) && unlock_account_alloc
       return 3
     fi
@@ -668,6 +696,9 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   wall_limit=0
   RECON_PENDING="$PREFLIGHT_RECON_PENDING"
   ALLOC_UNCERTAIN=0
+  ALLOC_OUT_FILE="$LOG_DIR/alloc_last.out"
+  LAST_ALLOC_REASON=""
+  ATTEMPT_TIMEOUT_USED=120
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-0}}"
@@ -790,13 +821,28 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
           call_timeout="$remaining"
         fi
         log "G4 allocate attempt $attempt (timeout=${call_timeout}s)"
-        COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}" run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+        ATTEMPT_TIMEOUT_USED="$call_timeout"
+        : >"$ALLOC_OUT_FILE"
+        COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}" run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4 >"$ALLOC_OUT_FILE" 2>&1
       else
         log "G4 allocate attempt $attempt (timeout=120s)"
-        COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}" run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+        ATTEMPT_TIMEOUT_USED=120
+        : >"$ALLOC_OUT_FILE"
+        COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}" run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4 >"$ALLOC_OUT_FILE" 2>&1
       fi
       NEW_RC=$?
       set -e
+      if [[ -s "$ALLOC_OUT_FILE" ]]; then
+        cat "$ALLOC_OUT_FILE" || true
+      fi
+      ALLOC_REASON="$(last_file_reason "$ALLOC_OUT_FILE")"
+      if [[ -z "$ALLOC_REASON" && $NEW_RC -eq 124 ]]; then
+        ALLOC_REASON="timed out after ${ATTEMPT_TIMEOUT_USED}s"
+      fi
+      [[ -n "$ALLOC_REASON" ]] || ALLOC_REASON="rc=${NEW_RC}, no output"
+      if (( NEW_RC != 0 )); then
+        LAST_ALLOC_REASON="$ALLOC_REASON"
+      fi
       if (( NEW_RC == 0 )); then
         ALLOC_UNCERTAIN=0
       elif (( NEW_RC == 124 || NEW_RC >= 128 )); then
@@ -862,13 +908,13 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         if (( delay > remaining )); then delay=$remaining; fi
       fi
       if (( delay > 0 )); then
-        log "G4 allocate failed (rc=$NEW_RC); sleeping ${delay}s then retry"
+        log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); sleeping ${delay}s then retry"
         sleep "$delay"
       else
-        log "G4 allocate failed (rc=$NEW_RC); retrying immediately"
+        log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); retrying immediately"
       fi
     elif [[ $attempt -lt 5 ]]; then
-      log "G4 allocate failed (rc=$NEW_RC); retrying immediately"
+      log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); retrying immediately"
     fi
   done
   if [[ $NEW_RC -ne 0 ]]; then
@@ -879,7 +925,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       log "ERROR: COLAB_REUSE_SESSION=1 could not verify session $SESSION on $ACCOUNT"
       exit 2
     fi
-    log "ERROR: could not allocate G4 after retries (capacity/entitlement). No other-GPU fallback."
+    log "ERROR: could not allocate G4 after retries (${LAST_ALLOC_REASON:-capacity/entitlement}). No other-GPU fallback."
     exit 6
   fi
 fi
@@ -1301,6 +1347,9 @@ PY
 log "phase 1: waiting for remote .boot_ready (nonce=${BOOT_NONCE})..."
 BOOT_OK=0
 DEADLINE=$((SECONDS + 2700))
+BOOT_SEEN_FILE="$LOG_DIR/boot_seen.txt"
+BOOT_SNAPSHOT_FILE="$LOG_DIR/boot_tail_snapshot.txt"
+rm -f "$BOOT_SEEN_FILE" "$BOOT_SNAPSHOT_FILE"
 while (( SECONDS < DEADLINE )); do
   set +e
   noproxy_colab_timeout 60 -a "$ACCOUNT" exec -s "$SESSION" --timeout 45 <<'PY' >"$LOG_DIR/boot_tail.txt" 2>&1
@@ -1340,12 +1389,19 @@ PY
   if (( tail_rc != 0 )); then
     log "boot_tail probe returned rc=${tail_rc}; continuing retry loop"
   fi
-  tail -n 45 "$LOG_DIR/boot_tail.txt" || true
+  tail -n 45 "$LOG_DIR/boot_tail.txt" >"$BOOT_SNAPSHOT_FILE" || true
+  if [[ -f "$BOOT_SEEN_FILE" ]]; then
+    awk 'NR==FNR { seen[$0]=1; next } !($0 in seen)' "$BOOT_SEEN_FILE" "$BOOT_SNAPSHOT_FILE" || true
+  else
+    cat "$BOOT_SNAPSHOT_FILE" || true
+  fi
+  cp "$BOOT_SNAPSHOT_FILE" "$BOOT_SEEN_FILE" 2>/dev/null || true
 
   if grep -Eq '^\[boot_g4\] HARDWARE FUSE' "$LOG_DIR/boot_tail.txt"; then
     HARDWARE_FUSE_FAILED=1
   fi
   if grep -Eq '^\[boot_g4\] (HARDWARE FUSE|MISSING |FATAL:|(basalt-server|rag-gateway|llama-embed|llama-rerank|comfyui|audio-server) tmux exited early)' "$LOG_DIR/boot_tail.txt"; then
+    tail -n 45 "$LOG_DIR/boot_tail.txt" || true
     log "ERROR: boot reported fatal — aborting"
     exit 4
   fi

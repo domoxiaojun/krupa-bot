@@ -40,7 +40,7 @@ func TestLogLayoutVideoAllAndRefreshCallback(t *testing.T) {
 		t.Fatalf("parse refresh failed: target=%q lines=%d raw=%v ok=%v", target, lines, expanded, ok)
 	}
 	target, lines, expanded, ok = parseLogsRefreshCallback("logs:refresh:all:120:raw")
-	if !ok || target != "all" || lines != 100 || !expanded {
+	if !ok || target != "all" || lines != 120 || !expanded {
 		t.Fatalf("parse raw refresh failed: target=%q lines=%d raw=%v ok=%v", target, lines, expanded, ok)
 	}
 	if _, _, _, ok := parseLogsRefreshCallback("logs:refresh:video"); ok {

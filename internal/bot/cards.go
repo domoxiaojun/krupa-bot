@@ -366,8 +366,8 @@ func formatTaskOverview(task colab.TaskStatus, loc *time.Location) string {
 		if reason == "" {
 			reason = task.LastErr
 		}
-		if len([]rune(reason)) > 64 {
-			reason = string([]rune(reason)[:61]) + "..."
+		if len([]rune(reason)) > 160 {
+			reason = string([]rune(reason)[:157]) + "..."
 		}
 		if finTag != "" {
 			return fmt.Sprintf("任务: ❌ <code>%s</code> (<code>%s</code>) · %s",
@@ -2919,8 +2919,8 @@ func renderLogsView(target string, lines int, raw string, expanded bool, fetchEr
 		summaryLines := tgapi.FormatLogSummary(raw, loc, maxEvents)
 		body = tgapi.SafeExpandableHTML(header, summaryLines, footer, 3850)
 	}
-	window := 100
-	if lines == 100 {
+	window := 200
+	if lines >= 200 {
 		window = 50
 	}
 	refreshCB := fmt.Sprintf("logs:refresh:%s:%d", target, lines)

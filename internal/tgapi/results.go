@@ -518,22 +518,29 @@ func DiagnosticLines(raw string) string {
 	return strings.Join(lines, "\n")
 }
 
-// TaskFailure prioritizes the command's actual failure over earlier successful HTTP checks.
+// TaskFailure prioritizes concrete failure evidence over generic harness summary lines.
 func TaskFailure(lines []string, err error) string {
 	if err == nil {
 		return ""
 	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(CleanLogOutput(lines[i], ""))
+	clean := make([]string, 0, len(lines))
+	for _, raw := range lines {
+		line := strings.TrimSpace(CleanLogOutput(raw, ""))
+		if line != "" {
+			clean = append(clean, line)
+		}
+	}
+	for i := len(clean) - 1; i >= 0; i-- {
+		line := clean[i]
 		if message, passed := tunnelCheck(line); message != "" && !passed {
 			return message
 		}
+		if isGenericHarnessFailure(line) {
+			continue
+		}
 		low := strings.ToLower(line)
 		if strings.Contains(low, "error:") || strings.Contains(low, "fatal:") || strings.Contains(low, "unconfirmed") {
-			if len([]rune(line)) > 180 {
-				line = string([]rune(line)[:177]) + "…"
-			}
-			return line
+			return truncateFailureLine(line)
 		}
 		if m := httpCheck.FindStringSubmatch(line); m != nil && m[2] != "200" {
 			return m[1] + " 返回 HTTP " + m[2]
@@ -541,9 +548,12 @@ func TaskFailure(lines []string, err error) string {
 		if m := authCheck.FindStringSubmatch(line); m != nil && (m[1] != "401" || m[2] != "401") {
 			return "入口鉴权结果异常"
 		}
+		if diag := DiagnoseLogError(line, nil); diag != "" {
+			return diag
+		}
 	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(CleanLogOutput(lines[i], ""))
+	for i := len(clean) - 1; i >= 0; i-- {
+		line := clean[i]
 		if authCheck.MatchString(line) || httpCheck.MatchString(line) || strings.Contains(line, "expected 401") {
 			continue
 		}
@@ -551,8 +561,35 @@ func TaskFailure(lines []string, err error) string {
 			return diag
 		}
 	}
+	for i := len(clean) - 1; i >= 0; i-- {
+		line := clean[i]
+		if isGenericHarnessFailure(line) {
+			return truncateFailureLine(line)
+		}
+		if strings.Contains(strings.ToLower(line), "error:") {
+			return truncateFailureLine(line)
+		}
+	}
 	if diag := DiagnoseLogError(err.Error(), err); diag != "" {
 		return diag
 	}
 	return err.Error()
+}
+
+func isGenericHarnessFailure(line string) bool {
+	low := strings.ToLower(strings.TrimSpace(line))
+	if !strings.HasPrefix(low, "[start_g4] error:") {
+		return false
+	}
+	return strings.Contains(low, "boot reported fatal") ||
+		strings.Contains(low, "timed out waiting for remote .boot_ready") ||
+		strings.Contains(low, "could not allocate g4 after retries") ||
+		strings.Contains(low, "exited before writing .boot_ready")
+}
+
+func truncateFailureLine(line string) string {
+	if len([]rune(line)) > 180 {
+		return string([]rune(line)[:177]) + "…"
+	}
+	return line
 }

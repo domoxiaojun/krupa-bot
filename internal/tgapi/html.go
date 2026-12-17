@@ -377,6 +377,7 @@ func DiagnoseLogError(rawLog string, err error) string {
 		combined += "\n" + err.Error()
 	}
 	lower := strings.ToLower(combined)
+	timeoutLower := strings.ReplaceAll(lower, "timeout=", " ")
 
 	switch {
 	case strings.Contains(lower, "gpu 释放未确认") || strings.Contains(lower, "切换回滚未确认"):
@@ -395,6 +396,10 @@ func DiagnoseLogError(rawLog string, err error) string {
 		return "ComfyUI 生成任务超时（网关已自动中断释放 GPU）：请尝试开启 fast=true（4 步模式）、降低分辨率/帧数，或调大 COMFYUI_VIDEO_TIMEOUT_SEC。"
 	case strings.Contains(lower, "basalt-server tmux exited early"):
 		return "Basalt 推理进程异常退出，请查看「📜 日志 → 推理」定位显存/参数报错。"
+	case strings.Contains(lower, "[boot_g4] fatal:") || strings.Contains(lower, "[boot_g4] hardware fuse") || strings.Contains(lower, "hardware fuse"):
+		return "远端启动自检失败（HARDWARE FUSE / FATAL）：请查看「📜 日志 → 启动」定位具体硬件或依赖报错。"
+	case strings.Contains(lower, "tmux exited early"):
+		return "远端推理/媒体进程异常退出，请查看「📜 日志 → 启动」定位具体报错。"
 	case strings.Contains(lower, "no solution found when resolving dependencies"):
 		return "Python 依赖解析冲突（通常由 +cuXXX 约束或旧缓存引起），请升级到最新版脚本后重试热重启。"
 	case strings.Contains(lower, "dual race exit result=timeout"):
@@ -406,6 +411,8 @@ func DiagnoseLogError(rawLog string, err error) string {
 		strings.Contains(lower, "too many active sessions") ||
 		strings.Contains(lower, "too many assignments"):
 		return "Google 侧 G4 分配暂时不可用（HTTP 503 容量或 412 配额限制）：Colab 会话尚未创建，请稍后重试「🚀 抢占部署」并等待容量恢复。"
+	case strings.Contains(lower, "could not allocate g4"):
+		return "G4 分配重试结束仍未抢到可用实例（具体原因见分配失败日志）：请稍后重试「🚀 抢占部署」，并核对账号会话与配额状态。"
 	case strings.Contains(lower, "no_active_session") ||
 		(strings.Contains(lower, "session '") && strings.Contains(lower, "not found")) ||
 		(strings.Contains(lower, "no active sessions") && (strings.Contains(lower, "exec") || strings.Contains(lower, "log"))):
@@ -435,9 +442,9 @@ func DiagnoseLogError(rawLog string, err error) string {
 	case reHTTP401.MatchString(combined) ||
 		strings.Contains(lower, "unauthorized"):
 		return "接口或 Colab 鉴权失败（401），请核对登录态、BASALT_KEY 或隧道 Token。"
-	case strings.Contains(lower, "timeout") ||
-		strings.Contains(lower, "deadline exceeded") ||
-		strings.Contains(lower, "timed out"):
+	case strings.Contains(timeoutLower, "timeout") ||
+		strings.Contains(timeoutLower, "deadline exceeded") ||
+		strings.Contains(timeoutLower, "timed out"):
 		return "操作等待超时，可能是网络波动或当前无空闲 G4 实例，建议稍后重试。"
 	case strings.Contains(lower, "too many sessions") ||
 		strings.Contains(lower, "usage limit") ||

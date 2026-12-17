@@ -1089,13 +1089,13 @@ func TestRenderLogsCardExpandableFormattedAndTimestamp(t *testing.T) {
 	if strings.Count(sumBody, "• ") != 10 {
 		t.Fatalf("expected 10 formatted request lines (>4), got %d:\n%s", strings.Count(sumBody, "• "), sumBody)
 	}
-	if sumKB.InlineKeyboard[2][1].Text != "最近 100 行" {
-		t.Fatalf("expected toggle to 100 lines from 50, got %+v", sumKB.InlineKeyboard[2])
+	if sumKB.InlineKeyboard[2][1].Text != "最近 200 行" {
+		t.Fatalf("expected toggle to 200 lines from 50, got %+v", sumKB.InlineKeyboard[2])
 	}
 
 	cst := time.FixedZone("CST", 8*3600)
 	now := time.Date(2026, 12, 11, 16, 10, 30, 0, cst)
-	rawBody, rawKB := renderLogsView("basalt", 100, raw, true, nil, now)
+	rawBody, rawKB := renderLogsView("basalt", 200, raw, true, nil, now)
 	if tgapi.UTF16Len(rawBody) > tgapi.MaxMessageUTF16 {
 		t.Fatalf("expanded logs card exceeded 4096 UTF-16: %d", tgapi.UTF16Len(rawBody))
 	}

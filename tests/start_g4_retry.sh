@@ -67,6 +67,9 @@ if [[ $rc1 -ne 6 ]]; then echo "FAIL scenario1 rc=$rc1"; cat "$tmp1/out.log"; ex
 for want in "sessions 查询失败" "释放孤儿分配" "G4 allocate attempt 2" "could not allocate G4"; do
   grep -q "$want" "$tmp1/out.log" || { echo "FAIL scenario1 missing: $want"; cat "$tmp1/out.log"; exit 1; }
 done
+grep -q "sessions 查询失败 (rc=1, 第 1/3 次)：HTTP 503 Service Unavailable" "$tmp1/out.log" || { echo "FAIL scenario1 sessions retry reason missing"; cat "$tmp1/out.log"; exit 1; }
+grep -q "reason=\[colab\] Backend returned HTTP 503 while allocating G4\." "$tmp1/out.log" || { echo "FAIL scenario1 allocate reason missing"; cat "$tmp1/out.log"; exit 1; }
+grep -q "could not allocate G4 after retries (\[colab\] Backend returned HTTP 503 while allocating G4\." "$tmp1/out.log" || { echo "FAIL scenario1 final reason missing"; cat "$tmp1/out.log"; exit 1; }
 grep -q -- "-a acc1 stop -s https://ep-orphan.test" "$tmp1/calls.log" || { echo "FAIL orphan not released"; cat "$tmp1/calls.log"; exit 1; }
 
 # Scenario 2: sessions query stays unavailable after allocation attempt: must not stack new calls.
@@ -98,6 +101,7 @@ if [[ "$new_count" -ne 1 || "$sess_count" -lt 2 ]]; then
   echo "FAIL scenario2 stacked allocations: new=$new_count sessions=$sess_count"; cat "$tmp2/calls.log"; exit 1
 fi
 grep -q "分配状态暂不可确认" "$tmp2/out.log" || { echo "FAIL scenario2 missing reconcile warning"; cat "$tmp2/out.log"; exit 1; }
+grep -q "sessions 查询仍失败：HTTP 503 Service Unavailable" "$tmp2/out.log" || { echo "FAIL scenario2 reconcile reason missing"; cat "$tmp2/out.log"; exit 1; }
 
 # Scenario 3: ctl_g4 logs offline friendly marker (both "not found" and "appears to be lost").
 cat > "$tmp2/bin/colab" <<'COLAB'
