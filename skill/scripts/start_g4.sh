@@ -671,7 +671,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-15}}"
-    attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-120}"
+    attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-600}"
     if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ ]]; then
       log "ERROR: allocation time limits and retry delay must be valid integer seconds"; exit 2
     fi
@@ -781,7 +781,6 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     fi
     if [[ $NEW_RC -ne 0 ]]; then
       attempt=$((attempt + 1))
-      log "G4 allocate attempt $attempt"
       lock_account_alloc
       set +e
       OWNS_NEW_SESSION=1
@@ -790,8 +789,10 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         if (( wall_limit > 0 && remaining < call_timeout )); then
           call_timeout="$remaining"
         fi
+        log "G4 allocate attempt $attempt (timeout=${call_timeout}s)"
         run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
       else
+        log "G4 allocate attempt $attempt (timeout=120s)"
         run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
       fi
       NEW_RC=$?
