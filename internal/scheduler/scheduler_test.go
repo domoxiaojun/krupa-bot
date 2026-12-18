@@ -568,3 +568,55 @@ func TestScheduledGrabShutdownPreservesPendingSchedule(t *testing.T) {
 		t.Fatalf("expected shutdown cancel to preserve PendingScheduleUnix and not mark LastStartDate, got %+v", got)
 	}
 }
+
+func TestAutoRegrabUserCancelWritesManualStopAndStopsRetry(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+	fb := &fakeBackend{}
+	var alerts []string
+	sched := New(cfg, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	if !sched.launchAutoRegrab(context.Background(), now, "acc1", "g4_unbound", "会话回收") {
+		t.Fatal("expected auto_regrab launch")
+	}
+	fb.onDoneMap["auto_regrab"](context.Canceled, []string{"[start_g4] Backend returned HTTP 503 while allocating G4"})
+	if !sched.manualStopExists() {
+		t.Fatal("expected user cancel of auto_regrab to write manual_stop lock")
+	}
+	foundNotice := false
+	for _, a := range alerts {
+		if strings.Contains(a, "20h 自动重抢已手动取消") {
+			foundNotice = true
+			break
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("expected manual cancel alert for auto_regrab, got %#v", alerts)
+	}
+}
+
+func TestAutoRegrabShutdownPreservesState(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+	fb := &fakeBackend{}
+	var alerts []string
+	sched := New(cfg, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	if !sched.launchAutoRegrab(parentCtx, now, "acc1", "g4_unbound", "会话回收") {
+		t.Fatal("expected auto_regrab launch")
+	}
+	parentCancel()
+	fb.onDoneMap["auto_regrab"](context.Canceled, nil)
+	if sched.manualStopExists() {
+		t.Fatal("expected shutdown cancel of auto_regrab NOT to write manual_stop")
+	}
+}

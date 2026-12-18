@@ -155,9 +155,10 @@ type TaskStatus struct {
 
 // BenchLevel captures metrics for one concurrency tier in bench_agent.py.
 type BenchLevel struct {
-	Concurrency int
-	OK, Total   int
-	TPS         float64
+	Concurrency  int
+	OK, Total    int
+	TPS          float64
+	DecodeTPSP50 float64
 }
 
 // BenchSummary holds condensed metrics extracted from WORKDIR/logs/bench_quick.json.
@@ -175,9 +176,12 @@ type BenchSummary struct {
 	HasQuality                              bool
 	ColdTTFTMS                              float64
 	WarmTTFTMS                              float64
+	WarmCachedRatio                         float64
+	HasWarmCachedRatio                      bool
 	WarmDecodeTPS                           float64
 	HasPrefix                               bool
 	TrajectoryAvgTTFT                       float64
+	TrajectoryDecodeTPS                     float64
 	HasTrajectory                           bool
 	BurstPeakTPS                            float64
 	MTPMeanTokens                           float64
@@ -622,15 +626,17 @@ func loadBenchFile(path string) *BenchSummary {
 				Entries []struct {
 					Target  int `json:"target_tokens"`
 					Summary struct {
-						ColdTTFTMS      float64 `json:"cold_ttft_ms"`
-						WarmTTFTP50MS   float64 `json:"warm_ttft_p50_ms"`
-						WarmDecodeTPS50 float64 `json:"warm_decode_tps_p50"`
+						ColdTTFTMS      float64  `json:"cold_ttft_ms"`
+						WarmTTFTP50MS   float64  `json:"warm_ttft_p50_ms"`
+						WarmCachedRatio *float64 `json:"warm_cached_ratio"`
+						WarmDecodeTPS50 float64  `json:"warm_decode_tps_p50"`
 					} `json:"summary"`
 				} `json:"entries"`
 			} `json:"prefix"`
 			Trajectory *struct {
 				Summary struct {
-					AvgTTFTMS float64 `json:"avg_ttft_ms"`
+					AvgTTFTMS        float64 `json:"avg_ttft_ms"`
+					OverallDecodeTPS float64 `json:"overall_decode_tps"`
 				} `json:"summary"`
 			} `json:"trajectory"`
 			Burst *struct {
@@ -638,9 +644,12 @@ func loadBenchFile(path string) *BenchSummary {
 					Concurrency int `json:"concurrency"`
 					Summary     struct {
 						AggregateOutputTPS float64 `json:"aggregate_output_tps"`
-						Total              int     `json:"total_requests"`
-						Errors             int     `json:"error_requests"`
-						Leaks              int     `json:"cross_slot_leaks"`
+						DecodeTPS          struct {
+							P50 float64 `json:"p50"`
+						} `json:"decode_tps"`
+						Total  int `json:"total_requests"`
+						Errors int `json:"error_requests"`
+						Leaks  int `json:"cross_slot_leaks"`
 					} `json:"summary"`
 					EngineMetrics *struct {
 						MTPMeanTokens *float64 `json:"mtp_mean_tokens_per_step"`
@@ -674,17 +683,28 @@ func loadBenchFile(path string) *BenchSummary {
 		out.HasPrefix = true
 		out.ColdTTFTMS = last.Summary.ColdTTFTMS
 		out.WarmTTFTMS = last.Summary.WarmTTFTP50MS
+		if last.Summary.WarmCachedRatio != nil {
+			out.WarmCachedRatio = *last.Summary.WarmCachedRatio
+			out.HasWarmCachedRatio = true
+		}
 		out.WarmDecodeTPS = last.Summary.WarmDecodeTPS50
 	}
 	if doc.Scenarios.Trajectory != nil {
 		out.HasTrajectory = true
 		out.TrajectoryAvgTTFT = doc.Scenarios.Trajectory.Summary.AvgTTFTMS
+		out.TrajectoryDecodeTPS = doc.Scenarios.Trajectory.Summary.OverallDecodeTPS
 	}
 	if doc.Scenarios.Burst != nil && len(doc.Scenarios.Burst.Levels) > 0 {
 		out.HasBurst = true
 		for _, lvl := range doc.Scenarios.Burst.Levels {
 			if lvl.Concurrency > 0 {
-				out.Levels = append(out.Levels, BenchLevel{Concurrency: lvl.Concurrency, OK: lvl.Summary.Total - lvl.Summary.Errors, Total: lvl.Summary.Total, TPS: lvl.Summary.AggregateOutputTPS})
+				out.Levels = append(out.Levels, BenchLevel{
+					Concurrency:  lvl.Concurrency,
+					OK:           lvl.Summary.Total - lvl.Summary.Errors,
+					Total:        lvl.Summary.Total,
+					TPS:          lvl.Summary.AggregateOutputTPS,
+					DecodeTPSP50: lvl.Summary.DecodeTPS.P50,
+				})
 			}
 			out.BurstTotal += lvl.Summary.Total
 			out.BurstErrors += lvl.Summary.Errors

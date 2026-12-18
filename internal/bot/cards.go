@@ -3148,19 +3148,31 @@ func benchResult(r *colab.BenchSummary) string {
 			lines = append(lines, fmt.Sprintf("冷缓存首字 · %.0f ms", r.ColdTTFTMS))
 		}
 		if r.WarmTTFTMS > 0 {
-			lines = append(lines, fmt.Sprintf("热缓存首字 · %.0f ms", r.WarmTTFTMS))
+			if r.HasWarmCachedRatio {
+				lines = append(lines, fmt.Sprintf("热缓存首字 · %.0f ms（命中 %.0f%%）", r.WarmTTFTMS, r.WarmCachedRatio*100))
+			} else {
+				lines = append(lines, fmt.Sprintf("热缓存首字 · %.0f ms", r.WarmTTFTMS))
+			}
 		}
 		if r.WarmDecodeTPS > 0 {
 			lines = append(lines, fmt.Sprintf("热缓存生成速度 · %.1f tok/s", r.WarmDecodeTPS))
 		}
 	}
 	if r.HasTrajectory && r.TrajectoryAvgTTFT > 0 {
-		lines = append(lines, fmt.Sprintf("多轮平均首字 · %.0f ms", r.TrajectoryAvgTTFT))
+		if r.TrajectoryDecodeTPS > 0 {
+			lines = append(lines, fmt.Sprintf("多轮平均首字 · %.0f ms · 解码 %.1f tok/s", r.TrajectoryAvgTTFT, r.TrajectoryDecodeTPS))
+		} else {
+			lines = append(lines, fmt.Sprintf("多轮平均首字 · %.0f ms", r.TrajectoryAvgTTFT))
+		}
 	}
 	if r.HasBurst {
-		lines = append(lines, fmt.Sprintf("并发峰值吞吐 · %.1f tok/s", r.BurstPeakTPS))
+		lines = append(lines, fmt.Sprintf("并发峰值吞吐 · %.1f tok/s（含首字墙钟）", r.BurstPeakTPS))
 		for _, lv := range r.Levels[:min(len(r.Levels), 8)] {
-			lines = append(lines, fmt.Sprintf("　%d 并发 · %d/%d 成功 · %.1f tok/s", lv.Concurrency, lv.OK, lv.Total, lv.TPS))
+			if lv.DecodeTPSP50 > 0 {
+				lines = append(lines, fmt.Sprintf("　%d 并发 · %d/%d 成功 · 聚合 %.1f / 单槽解码 %.1f tok/s", lv.Concurrency, lv.OK, lv.Total, lv.TPS, lv.DecodeTPSP50))
+			} else {
+				lines = append(lines, fmt.Sprintf("　%d 并发 · %d/%d 成功 · %.1f tok/s", lv.Concurrency, lv.OK, lv.Total, lv.TPS))
+			}
 		}
 		if r.BurstTotal > 0 {
 			lines = append(lines, fmt.Sprintf("并发请求 · %d/%d 成功 · 串话 %d 次", r.BurstTotal-r.BurstErrors, r.BurstTotal, r.IsolationLeaks))

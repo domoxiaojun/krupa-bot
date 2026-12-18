@@ -409,6 +409,19 @@ func TestSmokeResultIncludesLastTunnelCheck(t *testing.T) {
 	}
 }
 
+func TestTaskFailureContextCanceledIgnoresPrior503(t *testing.T) {
+	lines := []string{
+		"[start_g4] G4 allocate attempt 22 (timeout=600s)",
+		"[colab] Backend returned HTTP 503 while allocating G4.",
+	}
+	if got := TaskFailure(lines, context.Canceled); got != "任务已取消" {
+		t.Fatalf("expected TaskFailure to prioritize context.Canceled, got %q", got)
+	}
+	if got := TaskFailure(lines, errors.New("context canceled")); got != "任务已取消" {
+		t.Fatalf("expected TaskFailure to prioritize context canceled string, got %q", got)
+	}
+}
+
 func TestFormatLogSummaryAndExpandableHTML(t *testing.T) {
 	loc := time.FixedZone("UTC+8", 8*3600)
 	var lines []string

@@ -240,12 +240,15 @@ func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account
 	}
 	s.mu.Unlock()
 	if err := s.mgr.StartTask(ctx, "auto_regrab", "start_g4.sh", nil, nil, nil, func(taskErr error, lines []string) {
+		userCanceled := errors.Is(taskErr, context.Canceled) && ctx.Err() == nil
+		shutdownCanceled := errors.Is(taskErr, context.Canceled) && ctx.Err() != nil
+		fatalAuth := taskErr != nil && !userCanceled && !shutdownCanceled && isFatalAuthFailure(lines)
 		s.mu.Lock()
-		if taskErr == nil {
+		if taskErr == nil || userCanceled || shutdownCanceled {
 			s.regrabFailStreak = 0
 			s.regrabRetryAfter = time.Time{}
 			s.prunedMissStreak = 0
-		} else if isFatalAuthFailure(lines) {
+		} else if fatalAuth {
 			s.regrabFailStreak++
 			s.regrabRetryAfter = time.Now().Add(60 * time.Minute)
 		} else {
@@ -254,6 +257,34 @@ func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account
 		}
 		nextWait := time.Until(s.regrabRetryAfter).Round(time.Minute)
 		s.mu.Unlock()
+		if shutdownCanceled {
+			log.Printf("[scheduler][%s] auto-regrab interrupted by shutdown; preserving online_state", s.logTag())
+			return
+		}
+		if userCanceled {
+			if strings.TrimSpace(s.cfg.WorkDir) != "" {
+				lockPath := filepath.Join(s.cfg.WorkDir, "logs", "manual_stop")
+				_ = os.MkdirAll(filepath.Dir(lockPath), 0o755)
+				_ = os.WriteFile(lockPath, []byte(time.Now().UTC().Format(time.RFC3339)+" user_canceled_auto_regrab\n"), 0o600)
+			}
+			log.Printf("[scheduler][%s] auto-regrab cancelled by user; wrote manual_stop to pause automatic retries", s.logTag())
+			if s.notify != nil {
+				kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
+				header := "⏹ <b>20h 自动重抢已手动取消</b>（已暂停自动重抢，重新部署后自动恢复）"
+				kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+					{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
+				}}}
+				if kept {
+					header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
+					kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+						{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
+						{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+					}}}
+				}
+				s.notifyDetached(header, kb)
+			}
+			return
+		}
 		if s.notify == nil {
 			return
 		}
@@ -261,7 +292,7 @@ func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account
 			s.notifyDetached(s.formatTaskLogAlert("🟢 <b>20h 回收自动重建完成，服务已恢复上线</b>", lines, nil), nil)
 			return
 		}
-		if isFatalAuthFailure(lines) {
+		if fatalAuth {
 			kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
 				{Text: "🔑 立即登录 " + account, CallbackData: config.AccountCallback("acc:login:", account), Style: "primary"},
 				{Text: "🏠 主控面板", CallbackData: "tab:home"},

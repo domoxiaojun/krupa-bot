@@ -1,7 +1,9 @@
 package tgapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -527,6 +529,9 @@ func DiagnosticLines(raw string) string {
 func TaskFailure(lines []string, err error) string {
 	if err == nil {
 		return ""
+	}
+	if errors.Is(err, context.Canceled) || strings.Contains(strings.ToLower(err.Error()), "context canceled") {
+		return "任务已取消"
 	}
 	clean := make([]string, 0, len(lines))
 	for _, raw := range lines {

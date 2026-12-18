@@ -98,16 +98,16 @@ func TestParseGrabEventLoadBenchSummaryAndSnapshotCache(t *testing.T) {
   "metadata": {"tag": "tg-quick", "model": "qwen4", "timestamp_utc": "2026-12-09T07:00:00Z"},
   "scenarios": {
     "quality": {"gate_passed": true, "passed": 5, "total": 5},
-    "prefix": {"entries": [{"summary": {"cold_ttft_ms": 420.5, "warm_ttft_p50_ms": 68.2, "warm_decode_tps_p50": 82.4}}]},
-    "trajectory": {"summary": {"avg_ttft_ms": 95.0}},
-    "burst": {"levels": [{"summary": {"aggregate_output_tps": 312.6}, "engine_metrics": {"mtp_mean_tokens_per_step": 3.42}}]}
+    "prefix": {"entries": [{"target_tokens": 8192, "summary": {"cold_ttft_ms": 420.5, "warm_ttft_p50_ms": 68.2, "warm_cached_ratio": 0.96, "warm_decode_tps_p50": 82.4}}]},
+    "trajectory": {"summary": {"avg_ttft_ms": 95.0, "overall_decode_tps": 480.5}},
+    "burst": {"levels": [{"concurrency": 4, "summary": {"total_requests": 8, "error_requests": 0, "aggregate_output_tps": 312.6, "decode_tps": {"p50": 198.4}}, "engine_metrics": {"mtp_mean_tokens_per_step": 3.42}}]}
   }
 }`
 	if err := os.WriteFile(filepath.Join(tmp, "logs", "bench_quick.json"), []byte(benchJSON), 0o600); err != nil {
 		t.Fatalf("write bench_quick.json: %v", err)
 	}
 	bs := LoadBenchSummary(tmp)
-	if bs == nil || !bs.GatePassed || bs.QualityPassed != 5 || bs.BurstPeakTPS != 312.6 || bs.MTPMeanTokens != 3.42 {
+	if bs == nil || !bs.GatePassed || bs.QualityPassed != 5 || bs.BurstPeakTPS != 312.6 || bs.MTPMeanTokens != 3.42 || !bs.HasWarmCachedRatio || bs.WarmCachedRatio != 0.96 || bs.TrajectoryDecodeTPS != 480.5 || len(bs.Levels) != 1 || bs.Levels[0].DecodeTPSP50 != 198.4 {
 		t.Fatalf("unexpected BenchSummary: %+v", bs)
 	}
 

@@ -1074,6 +1074,7 @@ class OpenAIClient:
         self.use_stream_options = use_stream_options
         self.extra_body = dict(extra_body or {})
         self._stream_opt_lock = threading.Lock()
+        self._tls = threading.local()
 
     def _new_conn(self, timeout: Optional[float] = None) -> http.client.HTTPConnection:
         to = self.timeout if timeout is None else timeout
@@ -1082,6 +1083,29 @@ class OpenAIClient:
                 self.host, self.port, timeout=to, context=self.ssl_context
             )
         return http.client.HTTPConnection(self.host, self.port, timeout=to)
+
+    def _get_thread_conn(self) -> Tuple[http.client.HTTPConnection, bool]:
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            if conn.sock is not None:
+                return conn, True
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._tls.conn = None
+        return self._new_conn(), False
+
+    def _discard_thread_conn(self, conn: Optional[http.client.HTTPConnection] = None) -> None:
+        cur = getattr(self._tls, "conn", None)
+        if cur is not None and (conn is None or cur is conn):
+            self._tls.conn = None
+        target = conn if conn is not None else cur
+        if target is not None:
+            try:
+                target.close()
+            except Exception:
+                pass
 
     def _build_headers(
         self,
@@ -1290,9 +1314,9 @@ class OpenAIClient:
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = self._build_headers(content_type="application/json")
         headers["Accept"] = "text/event-stream"
-        headers["Connection"] = "close"
+        headers["Connection"] = "keep-alive"
 
-        conn = self._new_conn()
+        conn, reused_conn = self._get_thread_conn()
         t_start = time.perf_counter()
         wall_deadline = t_start + max(self.timeout * 3.0, 600.0)
         saw_sse_data = False
@@ -1307,10 +1331,30 @@ class OpenAIClient:
         tool_calls_acc: Dict[int, Dict[str, Any]] = {}
         usage_obj: Optional[Dict[str, Any]] = None
         timings_obj: Optional[Dict[str, Any]] = None
+        resp: Optional[http.client.HTTPResponse] = None
+        keep_conn = False
 
         try:
-            conn.request("POST", f"{self.api_prefix}/chat/completions", body=body_bytes, headers=headers)
-            resp = conn.getresponse()
+            for attempt in range(2):
+                try:
+                    conn.request(
+                        "POST",
+                        f"{self.api_prefix}/chat/completions",
+                        body=body_bytes,
+                        headers=headers,
+                    )
+                    resp = conn.getresponse()
+                    break
+                except (http.client.HTTPException, OSError) as exc:
+                    if attempt == 0 and reused_conn and not isinstance(exc, TimeoutError):
+                        self._discard_thread_conn(conn)
+                        conn = self._new_conn()
+                        reused_conn = False
+                        t_start = time.perf_counter()
+                        wall_deadline = t_start + max(self.timeout * 3.0, 600.0)
+                        continue
+                    raise
+            assert resp is not None
             metrics.http_status = resp.status
             if resp.status != 200:
                 err_body = resp.read().decode("utf-8", errors="replace")[:1000]
@@ -1320,6 +1364,7 @@ class OpenAIClient:
                 return metrics
 
             max_line_bytes = 2 * 1024 * 1024
+            saw_done = False
             while True:
                 if time.perf_counter() > wall_deadline:
                     metrics.ok = False
@@ -1342,6 +1387,7 @@ class OpenAIClient:
                 if not data_str:
                     continue
                 if data_str == "[DONE]":
+                    saw_done = True
                     break
 
                 now = time.perf_counter()
@@ -1441,16 +1487,25 @@ class OpenAIClient:
                     token_timestamps.append(now)
 
             t_end = time.perf_counter()
+            if metrics.ok and resp is not None:
+                if saw_done and not resp.isclosed():
+                    # Drain trailing chunked-encoding terminator so HTTP keep-alive stays clean.
+                    try:
+                        resp.read()
+                    except Exception:
+                        pass
+                if resp.isclosed() and not resp.will_close:
+                    keep_conn = True
         except Exception as exc:
             metrics.ok = False
             metrics.error = f"{type(exc).__name__}: {exc}"
             metrics.e2e_s = round(time.perf_counter() - t_start, 4)
             return metrics
         finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            if keep_conn and conn.sock is not None:
+                self._tls.conn = conn
+            else:
+                self._discard_thread_conn(conn)
 
         # Assemble outputs & run hygiene checks
         if metrics.ok and not saw_sse_data:
@@ -1958,14 +2013,25 @@ def run_prefix_scenario(
             seed=seed + target_len,
             header_label=f"Prefix Benchmark Snapshot ({target_len} tok)",
         )
-        cold_prompt = (
-            repo_bundle
-            + "\n\n---\nTask A (Cold Analysis): Review the modules above. Summarize the overall architecture "
-            "and highlight the top 3 reliability or fencing invariants enforced across these services. Be concise."
-        )
-        cold_messages = [
+        # Place the shared repository snapshot in its own prefix turn so engines that
+        # checkpoint hybrid recurrent/KV state on message boundaries (e.g. Basalt Qwen4,
+        # vLLM APC, SGLang RadixAttention, llama.cpp) can reuse the entire shared prefix.
+        shared_prefix_messages = [
             {"role": "system", "content": AGENT_SYSTEM_PROMPT},
-            {"role": "user", "content": cold_prompt},
+            {"role": "user", "content": repo_bundle},
+            {
+                "role": "assistant",
+                "content": "I have reviewed the repository snapshot and am ready for your analysis tasks.",
+            },
+        ]
+        cold_messages = shared_prefix_messages + [
+            {
+                "role": "user",
+                "content": (
+                    "Task A (Cold Analysis): Review the modules above. Summarize the overall architecture "
+                    "and highlight the top 3 reliability or fencing invariants enforced across these services. Be concise."
+                ),
+            }
         ]
 
         m_before = scraper.scrape()
@@ -1993,9 +2059,8 @@ def run_prefix_scenario(
                 suffix = _WARM_SUFFIXES[w_idx % len(_WARM_SUFFIXES)]
                 if w_idx >= len(_WARM_SUFFIXES):
                     suffix = f"{suffix} (pass {w_idx + 1})"
-                warm_messages = [
-                    {"role": "system", "content": AGENT_SYSTEM_PROMPT},
-                    {"role": "user", "content": repo_bundle + suffix},
+                warm_messages = shared_prefix_messages + [
+                    {"role": "user", "content": suffix.lstrip("\n -")}
                 ]
                 w_res = client.stream_chat_completion(
                     label=f"prefix_{target_len}_warm_{w_idx + 1}",
@@ -3421,25 +3486,28 @@ def run_quality_scenario(
         salt=needle_salt,
         seed=seed + 999,
     )
+    needle_messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"{needle_repo_text}\n\n"
+                "## Production Billing Incident\n"
+                "Customers canceling mid-cycle are receiving prorated refunds that are 100x too large. "
+                "Per specification, the billing proration helper must compute "
+                "`unused_ratio = remaining_seconds / total_period_seconds`, clamp it to `[0.0, 1.0]`, "
+                "and return `round(amount_cents * unused_ratio)` in integer cents.\n\n"
+                "The complete verbatim source of every file is already provided in the repository snapshot above. "
+                "Find the exact buggy file and function, and emit an `edit_file` tool call with verbatim "
+                "`old_string` and corrected `new_string` to fix the bug (if you call `read_file` first to confirm, "
+                "you will receive the file contents and can emit `edit_file` on the next turn)."
+            ),
+        },
+    ]
     r5 = client.stream_chat_completion(
         label="quality_long_context_bug_needle",
         model=model,
-        messages=[
-            {"role": "system", "content": AGENT_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"{needle_repo_text}\n\n"
-                    "## Production Billing Incident\n"
-                    "Customers canceling mid-cycle are receiving prorated refunds that are 100x too large. "
-                    "Per specification, the billing proration helper must compute "
-                    "`unused_ratio = remaining_seconds / total_period_seconds`, clamp it to `[0.0, 1.0]`, "
-                    "and return `round(amount_cents * unused_ratio)` in integer cents.\n\n"
-                    "Find the exact buggy file and function in the repository snapshot above, and emit an "
-                    "`edit_file` tool call with verbatim `old_string` and corrected `new_string` to fix the bug."
-                ),
-            },
-        ],
+        messages=needle_messages,
         tools=AGENT_TOOLS,
         max_tokens=quality_max_tokens,
         temperature=temperature,
@@ -3447,18 +3515,78 @@ def run_quality_scenario(
         seed=seed + 5,
     )
     all_req_metrics.append(r5)
-    c5_errs: List[str] = []
-    patch_note = ""
-    if not r5.ok:
-        c5_errs.append(f"request_failed:{r5.error}")
-    else:
-        if r5.raw_tool_leak:
-            c5_errs.append("raw_tool_call_leaked_in_content")
+    r5_final = r5
+    r5_turns = 1
+    if r5.ok:
         edit_tcs = [
             tc for tc in r5._tool_calls if tc.get("function", {}).get("name") == "edit_file"
         ]
+        if not edit_tcs and r5._tool_calls:
+            # Realistic agent behavior: model may call read_file/search_code first to verify
+            # exact lines before issuing edit_file. Provide synthetic tool output for 1 follow-up turn.
+            decoy_map = {p.lstrip("./"): c for p, c in DECOY_BILLING_FILES}
+            needle_path_clean = needle_info["needle_path"].lstrip("./")
+            asst_msg: Dict[str, Any] = {
+                "role": "assistant",
+                "content": r5._clean_content or None,
+                "tool_calls": r5._tool_calls,
+            }
+            if r5._reasoning_text:
+                asst_msg["reasoning_content"] = r5._reasoning_text
+            followup_msgs = list(needle_messages) + [asst_msg]
+            for tc_idx, tc in enumerate(r5._tool_calls):
+                tc_id = tc.get("id") or f"call_needle_{tc_idx}"
+                fn_name = tc.get("function", {}).get("name", "")
+                try:
+                    fn_args = json.loads(tc.get("function", {}).get("arguments") or "{}")
+                except Exception:
+                    fn_args = {}
+                if fn_name == "read_file":
+                    req_path = str(fn_args.get("path", "")).lstrip("./")
+                    if req_path.endswith(needle_path_clean):
+                        tool_out = needle_info["needle_content"]
+                    elif req_path in decoy_map:
+                        tool_out = decoy_map[req_path]
+                    else:
+                        tool_out = f"File '{req_path}' is already shown in the repository snapshot above."
+                elif fn_name == "search_code":
+                    tool_out = f"{needle_info['needle_path']}:1: def compute_prorated_refund_cents(...)"
+                else:
+                    tool_out = "OK. Please now emit the `edit_file` tool call with the exact patch."
+                followup_msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": fn_name,
+                        "content": tool_out,
+                    }
+                )
+            r5_t2 = client.stream_chat_completion(
+                label="quality_long_context_bug_needle_turn2",
+                model=model,
+                messages=followup_msgs,
+                tools=AGENT_TOOLS,
+                max_tokens=quality_max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                seed=seed + 6,
+            )
+            all_req_metrics.append(r5_t2)
+            r5_final = r5_t2
+            r5_turns = 2
+
+    c5_errs: List[str] = []
+    patch_note = ""
+    if not r5_final.ok:
+        c5_errs.append(f"request_failed:{r5_final.error}")
+    else:
+        if r5.raw_tool_leak or r5_final.raw_tool_leak:
+            c5_errs.append("raw_tool_call_leaked_in_content")
+        edit_tcs = [
+            tc for tc in r5_final._tool_calls if tc.get("function", {}).get("name") == "edit_file"
+        ]
         if not edit_tcs:
-            c5_errs.append(f"expected_edit_file_call,got:{r5.tool_call_names}")
+            c5_errs.append(f"expected_edit_file_call,got:{r5_final.tool_call_names}")
         else:
             valid, args, s_errs = _validate_tool_call_schema(edit_tcs[0])
             c5_errs.extend(s_errs)
@@ -3476,10 +3604,11 @@ def run_quality_scenario(
                     )
                     if not p_ok:
                         c5_errs.append(patch_note)
-        if r5.reasoning_mode == "malformed_think_tags":
+        if r5.reasoning_mode == "malformed_think_tags" or r5_final.reasoning_mode == "malformed_think_tags":
             c5_errs.append("malformed_or_unclosed_think_tags")
-        if any(i.startswith(("ngram_", "consecutive_", "garbled_")) for i in r5.hygiene_issues):
-            c5_errs.extend(r5.hygiene_issues)
+        for rm in (r5, r5_final):
+            if any(i.startswith(("ngram_", "consecutive_", "garbled_")) for i in rm.hygiene_issues):
+                c5_errs.extend(rm.hygiene_issues)
 
     checks.append(
         {
@@ -3487,10 +3616,11 @@ def run_quality_scenario(
             "passed": len(c5_errs) == 0,
             "errors": c5_errs,
             "patch_verification": patch_note,
+            "turns_used": r5_turns,
             "needle_prompt_tokens": r5.prompt_tokens,
             "needle_depth_pct": needle_info["needle_depth_pct"],
-            "reasoning_mode": r5.reasoning_mode,
-            "metrics": r5.to_dict(),
+            "reasoning_mode": r5_final.reasoning_mode,
+            "metrics": r5_final.to_dict(),
         }
     )
 
