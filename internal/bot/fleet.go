@@ -1253,7 +1253,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		} else {
 			f.selectInstance(uid, args[0])
 			body, kb = f.panel(ctx, args[0])
-			body = "✅ 已创建实例。\n\n" + body
+			body = "✅ 已创建实例。\n<i>ℹ️ 新实例默认关闭「定时值班」与「自动重抢」，请按需在保活/值班设置中开启。</i>\n\n" + body
 			isSingletonPanel = true
 		}
 	case cmd == "instance" && arg == "add":

@@ -781,7 +781,9 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-0}}"
     attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-600}"
-    if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ ]]; then
+    backoff_503_max="${COLAB_ALLOC_503_BACKOFF_MAX:-30}"
+    TRANSIENT_503_STREAK=0
+    if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ && "$backoff_503_max" =~ ^(0|[1-9][0-9]*)$ ]]; then
       log "ERROR: allocation time limits and retry delay must be valid integer seconds"; exit 2
     fi
     if (( wall_limit == 0 )); then
@@ -931,6 +933,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       if (( NEW_RC == 0 )); then
         ALLOC_UNCERTAIN=0
         RATE_LIMIT_STREAK=0
+        TRANSIENT_503_STREAK=0
       elif [[ "$ALLOC_ERR_CLASS" == "fatal_auth" || "$ALLOC_ERR_CLASS" == "fatal_billing" ]]; then
         OWNS_NEW_SESSION=0
         ALLOC_UNCERTAIN=0
@@ -1000,6 +1003,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       delay=$retry_delay
       if [[ "$ALLOC_ERR_CLASS" == "rate_limit" ]]; then
         RATE_LIMIT_STREAK=$(( ${RATE_LIMIT_STREAK:-0} + 1 ))
+        TRANSIENT_503_STREAK=0
         rl_delay="$(extract_retry_after_sec "$ALLOC_OUT_FILE")"
         if [[ -z "$rl_delay" ]]; then
           case "$RATE_LIMIT_STREAK" in
@@ -1013,6 +1017,27 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         fi
       else
         RATE_LIMIT_STREAK=0
+        if grep -qiE 'HTTP 503|503 Service Unavailable|Service Unavailable' "$ALLOC_OUT_FILE" 2>/dev/null; then
+          TRANSIENT_503_STREAK=$(( ${TRANSIENT_503_STREAK:-0} + 1 ))
+          if (( backoff_503_max > 0 )); then
+            b503=0
+            if (( TRANSIENT_503_STREAK > 20 )); then
+              b503=30
+            elif (( TRANSIENT_503_STREAK > 10 )); then
+              b503=20
+            elif (( TRANSIENT_503_STREAK > 5 )); then
+              b503=10
+            fi
+            if (( b503 > backoff_503_max )); then
+              b503=$backoff_503_max
+            fi
+            if (( b503 > delay )); then
+              delay=$b503
+            fi
+          fi
+        else
+          TRANSIENT_503_STREAK=0
+        fi
       fi
       if (( wall_limit > 0 )); then
         remaining=$((wall_limit - (SECONDS - retry_start)))

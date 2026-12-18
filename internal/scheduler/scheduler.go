@@ -70,6 +70,25 @@ type onlineStateRecord struct {
 	HandoffUTC string `json:"handoff_utc"`
 }
 
+func (s *Scheduler) logTag() string {
+	var sess, acc string
+	if s.state != nil {
+		st := s.state.Snapshot()
+		sess = strings.TrimSpace(st.SessionName)
+		acc = strings.TrimSpace(st.ActiveAccount)
+	}
+	if acc == "" && s.cfg != nil {
+		acc = strings.TrimSpace(s.cfg.BoundAccount)
+	}
+	if sess == "" {
+		sess = "main"
+	}
+	if acc == "" {
+		return sess
+	}
+	return sess + "/" + acc
+}
+
 func retryBackoffDuration(failCount int) time.Duration {
 	switch {
 	case failCount <= 1:
@@ -305,13 +324,14 @@ func (s *Scheduler) tickKeepalive(ctx context.Context, now time.Time) {
 		return
 	}
 
+	tag := s.logTag()
 	res, failStreak, missStreak := s.mgr.RunKeepaliveOnce(ctx)
 	if res.Error != "" {
-		log.Printf("[keepalive] rc=%d status=%s ok=%v tfe=%s kernel=%s token=%s run_ms=%d gap=%ds err=%q",
-			res.ExitCode, res.Status, res.OK, res.TFE, res.Kernel, res.Token, res.RunMS, res.WallGapSec, res.Error)
+		log.Printf("[keepalive][%s] rc=%d status=%s ok=%v tfe=%s kernel=%s token=%s run_ms=%d gap=%ds err=%q",
+			tag, res.ExitCode, res.Status, res.OK, res.TFE, res.Kernel, res.Token, res.RunMS, res.WallGapSec, res.Error)
 	} else {
-		log.Printf("[keepalive] rc=%d status=%s ok=%v tfe=%s kernel=%s token=%s run_ms=%d gap=%ds",
-			res.ExitCode, res.Status, res.OK, res.TFE, res.Kernel, res.Token, res.RunMS, res.WallGapSec)
+		log.Printf("[keepalive][%s] rc=%d status=%s ok=%v tfe=%s kernel=%s token=%s run_ms=%d gap=%ds",
+			tag, res.ExitCode, res.Status, res.OK, res.TFE, res.Kernel, res.Token, res.RunMS, res.WallGapSec)
 	}
 
 	if res.ExitCode == 0 {
@@ -527,21 +547,26 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 		return
 	}
 	dayKey, dayHHMM := due.Format("2006-01-02"), due.Format("15:04")
-	log.Printf("[scheduler] triggering daily instance deployment at %s (%s)", dayHHMM, s.cfg.TZ)
+	tag := s.logTag()
+	log.Printf("[scheduler][%s] triggering daily instance deployment at %s (%s)", tag, dayHHMM, s.cfg.TZ)
 	// Persist the pending start and mark in-flight BEFORE launching so an
 	// immediately finishing task callback cannot be overwritten or lost.
 	if err := s.state.Update(func(d *config.BotStateData) { d.PendingScheduleUnix = due.Unix() }); err != nil {
-		log.Printf("[scheduler] save pending start: %v", err)
+		log.Printf("[scheduler][%s] save pending start: %v", tag, err)
 	}
 	s.mu.Lock()
 	s.startInFlight = true
 	s.mu.Unlock()
 	err := s.mgr.StartTask(ctx, "scheduled_grab", "start_g4.sh", nil, nil, nil, func(taskErr error, lines []string) {
-		fatalAuth := taskErr != nil && isFatalAuthFailure(lines)
+		// Distinguish explicit user cancellation (parent scheduler ctx still alive) from
+		// service shutdown / container restart (parent ctx cancelled).
+		userCanceled := errors.Is(taskErr, context.Canceled) && ctx.Err() == nil
+		shutdownCanceled := errors.Is(taskErr, context.Canceled) && ctx.Err() != nil
+		fatalAuth := taskErr != nil && !userCanceled && !shutdownCanceled && isFatalAuthFailure(lines)
 		var backoff time.Duration
 		s.mu.Lock()
 		s.startInFlight = false
-		if taskErr == nil {
+		if taskErr == nil || userCanceled || shutdownCanceled {
 			s.startFailStreak = 0
 			s.startRetryAfter = time.Time{}
 		} else if fatalAuth {
@@ -553,6 +578,11 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 			s.startRetryAfter = time.Now().Add(backoff)
 		}
 		s.mu.Unlock()
+		if shutdownCanceled {
+			// Preserve PendingScheduleUnix so the scheduled deployment can resume after restart.
+			log.Printf("[scheduler][%s] scheduled deployment interrupted by shutdown; preserving pending schedule for %s", tag, dayKey)
+			return
+		}
 		if taskErr == nil {
 			if saveErr := s.state.Update(func(d *config.BotStateData) {
 				if d.PendingScheduleUnix == due.Unix() {
@@ -560,10 +590,37 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 				}
 				d.LastStartDate = dayKey
 			}); saveErr != nil {
-				log.Printf("[scheduler] save completed start: %v", saveErr)
+				log.Printf("[scheduler][%s] save completed start: %v", tag, saveErr)
 			}
 			if s.notify != nil {
 				s.notifyDetached(s.formatTaskLogAlert("🌅 <b>定时值班抢卡部署成功</b>", lines, nil), nil)
+			}
+			return
+		}
+		if userCanceled {
+			// User explicitly cancelled the scheduled deployment: mark today's start done
+			// so the scheduler does not re-launch it automatically a few minutes later.
+			_ = s.state.Update(func(d *config.BotStateData) {
+				if d.PendingScheduleUnix == due.Unix() {
+					d.PendingScheduleUnix = 0
+				}
+				d.LastStartDate = dayKey
+			})
+			log.Printf("[scheduler][%s] scheduled deployment cancelled by user; skipping automatic retries for %s", tag, dayKey)
+			if s.notify != nil {
+				kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
+				header := "⏹ <b>定时值班抢卡已手动取消</b>（今日不再自动重试）"
+				kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+					{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
+				}}}
+				if kept {
+					header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
+					kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+						{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
+						{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+					}}}
+				}
+				s.notifyDetached(header, kb)
 			}
 			return
 		}
@@ -637,7 +694,7 @@ func (s *Scheduler) runScheduledStop(ctx context.Context, now, due time.Time) {
 	}
 	if st.PendingScheduleUnix != due.Unix() {
 		if err := s.state.Update(func(d *config.BotStateData) { d.PendingScheduleUnix = due.Unix() }); err != nil {
-			log.Printf("[scheduler] save pending stop: %v", err)
+			log.Printf("[scheduler][%s] save pending stop: %v", s.logTag(), err)
 			s.stopping.Store(false)
 			return
 		}

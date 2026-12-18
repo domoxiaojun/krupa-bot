@@ -501,3 +501,70 @@ func TestKeepaliveHealthDegradedAlertAndRecovery(t *testing.T) {
 		t.Fatalf("unexpected alert texts: %#v", alerts)
 	}
 }
+
+func TestScheduledGrabUserCancelDoesNotRetry(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	_ = st.Update(func(d *config.BotStateData) {
+		d.ScheduleEnabled = true
+		d.ScheduleStartHHMM = "08:50"
+		d.ScheduleStopHHMM = "02:00"
+		d.ScheduleSinceUnix = time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC).Unix()
+	})
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+	fb := &fakeBackend{}
+	var alerts []string
+	sched := New(cfg, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) {
+		alerts = append(alerts, msg)
+	})
+
+	startAt := time.Date(2026, 12, 18, 8, 50, 10, 0, time.UTC)
+	sched.tickSchedule(context.Background(), startAt)
+	if len(fb.startedTasks) != 1 {
+		t.Fatalf("expected initial scheduled_grab, got %v", fb.startedTasks)
+	}
+	fb.onDoneMap["scheduled_grab"](context.Canceled, []string{"[start_g4] G4 allocate attempt 10"})
+	if got := st.Snapshot(); got.LastStartDate != "2026-12-18" || got.PendingScheduleUnix != 0 {
+		t.Fatalf("expected user cancel to mark today's schedule done, got %+v", got)
+	}
+	sched.tickSchedule(context.Background(), startAt.Add(10*time.Minute))
+	if len(fb.startedTasks) != 1 {
+		t.Fatalf("expected no retry after user cancel, got %v", fb.startedTasks)
+	}
+	foundCancelNotice := false
+	for _, a := range alerts {
+		if strings.Contains(a, "已手动取消") {
+			foundCancelNotice = true
+			break
+		}
+	}
+	if !foundCancelNotice {
+		t.Fatalf("expected manual cancel notice in alerts, got %#v", alerts)
+	}
+}
+
+func TestScheduledGrabShutdownPreservesPendingSchedule(t *testing.T) {
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	_ = st.Update(func(d *config.BotStateData) {
+		d.ScheduleEnabled = true
+		d.ScheduleStartHHMM = "08:50"
+		d.ScheduleStopHHMM = "02:00"
+		d.ScheduleSinceUnix = time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC).Unix()
+	})
+	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
+	fb := &fakeBackend{}
+	sched := New(cfg, st, fb, nil)
+
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	startAt := time.Date(2026, 12, 18, 8, 50, 10, 0, time.UTC)
+	sched.tickSchedule(parentCtx, startAt)
+	if len(fb.startedTasks) != 1 {
+		t.Fatalf("expected initial scheduled_grab, got %v", fb.startedTasks)
+	}
+	parentCancel()
+	fb.onDoneMap["scheduled_grab"](context.Canceled, nil)
+	if got := st.Snapshot(); got.LastStartDate != "" || got.PendingScheduleUnix == 0 {
+		t.Fatalf("expected shutdown cancel to preserve PendingScheduleUnix and not mark LastStartDate, got %+v", got)
+	}
+}

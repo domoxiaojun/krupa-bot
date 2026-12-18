@@ -117,4 +117,16 @@ func TestRenderModelsAudioCardAndDrift(t *testing.T) {
 	if others := modelOtherComponentsLine(snap, st, "llm"); !strings.Contains(others, "🎙 语音开") {
 		t.Fatalf("expected LLM subpage other-components to include audio, got %q", others)
 	}
+
+	// Toggle button UX: when audio is ON, bottom button must be off (no green checkmark);
+	// when audio is OFF, bottom button must be on (audio:set:on) so users can re-enable it.
+	if kb.InlineKeyboard[3][0].CallbackData != "audio:set:off" || strings.Contains(kb.InlineKeyboard[3][0].Text, "✅") {
+		t.Fatalf("expected uncheckmarked off button when audio is on, got %+v", kb.InlineKeyboard[3][0])
+	}
+	offSt := st
+	offSt.AudioEnabled = "0"
+	_, offKB := RenderModelsAudioCard(colab.Snapshot{}, offSt)
+	if offKB.InlineKeyboard[3][0].CallbackData != "audio:set:on" || strings.Contains(offKB.InlineKeyboard[3][0].Text, "关闭语音") {
+		t.Fatalf("expected audio:set:on toggle button when audio is off, got %+v", offKB.InlineKeyboard[3][0])
+	}
 }

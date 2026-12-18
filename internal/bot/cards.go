@@ -1928,7 +1928,7 @@ func audioResidencyConflictWarning(snap colab.Snapshot, st config.BotStateData) 
 	if reason == "" {
 		return ""
 	}
-	return "⚠️ " + reason + "；热重启会自动降级为按需加载（或先在远端 env 设 AUDIO_ALLOW_* 强制常驻）"
+	return "⚠️ " + reason + "（已按你的选择保留常驻显存，如遇 OOM 可切回按需加载）"
 }
 
 type comboSpec struct {
@@ -2804,6 +2804,13 @@ func RenderModelsAudioCard(snap colab.Snapshot, st config.BotStateData) (string,
 		return btn
 	}
 
+	var toggleBtn tgapi.InlineKeyboardButton
+	if audioOn {
+		toggleBtn = tgapi.InlineKeyboardButton{Text: "🛑 关闭语音组件", CallbackData: "audio:set:off", Style: "danger"}
+	} else {
+		toggleBtn = tgapi.InlineKeyboardButton{Text: "🟢 开启语音组件", CallbackData: "audio:set:on", Style: "success"}
+	}
+
 	rows := [][]tgapi.InlineKeyboardButton{
 		{
 			mkBtn("🎙 标准 (识别+合成+克隆)", "audio:set:standard", audioOn && audioPacks == "standard"),
@@ -2818,7 +2825,7 @@ func RenderModelsAudioCard(snap colab.Snapshot, st config.BotStateData) (string,
 			mkBtn("🚀 常驻显存 (秒响应)", "audio:residency:resident", audioRes == "resident"),
 		},
 		{
-			mkBtn("⚪ 关闭语音组件", "audio:set:off", !audioOn),
+			toggleBtn,
 		},
 	}
 	return b.String(), appendModelSubNav(rows)

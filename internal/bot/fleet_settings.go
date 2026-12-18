@@ -319,7 +319,7 @@ func (f *Fleet) saveInstanceSetup(ctx context.Context, cq *tgapi.CallbackQuery, 
 				_ = f.root.tg.DeleteMessage(ctx, actor.chat, delID)
 			}
 		}
-		body = "✅ 实例配置已保存\n\n" + body
+		body = "✅ 实例配置已保存\n<i>ℹ️ 新实例默认关闭「定时值班」与「自动重抢」，请按需在保活/值班设置中开启。</i>\n\n" + body
 	} else {
 		body, kb = f.renderInstanceSetup(d)
 		body = "⚠️ " + tgapi.Escape(err.Error()) + "\n\n" + body

@@ -171,23 +171,11 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 	return b
 }
 
-// enforceAudioResidencyBudget auto-downgrades an impossible resident-audio setting to
-// on-demand after any settings change, mirroring boot_g4.run_dry-run VRAM budgeting.
+// enforceAudioResidencyBudget previously auto-downgraded resident audio to on-demand
+// under tight VRAM budgets. The hard block is intentionally removed so users can opt into
+// resident audio freely (with non-blocking warnings in UI).
 func (b *Bot) enforceAudioResidencyBudget() string {
-	if b == nil || b.state == nil || b.mgr == nil {
-		return ""
-	}
-	snap := b.mgr.QuickSnapshot()
-	st := b.state.Snapshot()
-	if !activeAudioEnabled(snap, st) || activeAudioResidency(snap, st) != "resident" {
-		return ""
-	}
-	reason := audioResidentBudgetConflict(snap, st, activeAudioPacks(snap, st))
-	if reason == "" {
-		return ""
-	}
-	_ = b.state.Update(func(s *config.BotStateData) { s.AudioResidency = "ondemand" })
-	return reason
+	return ""
 }
 
 // callbackPeers returns configured keepalive peers plus recently used login aliases
@@ -1586,7 +1574,6 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case strings.HasPrefix(data, "audio:set:"):
 		val := strings.TrimPrefix(data, "audio:set:")
-		prevRes := activeAudioResidency(b.mgr.QuickSnapshot(), b.state.Snapshot())
 		var toast string
 		if val == "off" || val == "0" {
 			if err := b.updateSettings(func(st *config.BotStateData) {
@@ -1596,6 +1583,21 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				return
 			}
 			toast = "已关闭语音组件 (Qwen3-ASR/TTS)，热重启后生效"
+		} else if val == "on" || val == "1" {
+			var chosenPacks string
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.AudioEnabled = "1"
+				if p, ok := config.NormalizeAudioPacks(st.AudioPacks); ok {
+					chosenPacks = p
+				} else {
+					st.AudioPacks = "standard"
+					chosenPacks = "standard"
+				}
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存语音开关失败: "+err.Error(), true)
+				return
+			}
+			toast = "已开启语音组件 (" + audioPackShortLabel(chosenPacks) + ")，热重启后生效"
 		} else {
 			packs, ok := config.NormalizeAudioPacks(val)
 			if !ok {
@@ -1613,9 +1615,6 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		}
 		snap := b.mgr.QuickSnapshot()
 		stAfter := b.state.Snapshot()
-		if prevRes == "resident" && activeAudioResidency(snap, stAfter) == "ondemand" {
-			toast += "（显存预算不足，语音驻留已自动切回「⚡ 按需加载」）"
-		}
 		body, kb := RenderModelsAudioCard(snap, stAfter)
 		editCard(toast, body, kb)
 
@@ -1626,20 +1625,6 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的语音显存策略: "+val, true)
 			return
 		}
-		snapPre := b.mgr.QuickSnapshot()
-		stPre := b.state.Snapshot()
-		if res == "resident" {
-			if reason := audioResidentBudgetConflict(snapPre, stPre, activeAudioPacks(snapPre, stPre)); reason != "" {
-				if err := b.updateSettings(func(st *config.BotStateData) { st.AudioResidency = "ondemand" }); err != nil {
-					_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存语音显存策略失败: "+err.Error(), true)
-					return
-				}
-				snap2 := b.mgr.QuickSnapshot()
-				body, kb := RenderModelsAudioCard(snap2, b.state.Snapshot())
-				editCard("⚠️ 已保持「⚡ 按需加载」："+reason+"（关闭 ComfyUI 或改用 asr/tts_basic 后可切常驻）", body, kb)
-				return
-			}
-		}
 		if err := b.updateSettings(func(st *config.BotStateData) {
 			st.AudioResidency = res
 		}); err != nil {
@@ -1647,8 +1632,14 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			return
 		}
 		snap := b.mgr.QuickSnapshot()
+		stAfter := b.state.Snapshot()
 		toast := "已切换语音显存策略为 " + audioResidencyShortLabel(res) + "，热重启后生效"
-		body, kb := RenderModelsAudioCard(snap, b.state.Snapshot())
+		if res == "resident" && activeAudioEnabled(snap, stAfter) {
+			if reason := audioResidentBudgetConflict(snap, stAfter, activeAudioPacks(snap, stAfter)); reason != "" {
+				toast = "已切换为常驻显存（⚠️ " + reason + "），热重启后生效"
+			}
+		}
+		body, kb := RenderModelsAudioCard(snap, stAfter)
 		editCard(toast, body, kb)
 
 	case strings.HasPrefix(data, "comfy:set:"):
@@ -2318,7 +2309,9 @@ func (b *Bot) launchStreamTaskWithEnv(
 			finalKB := &tgapi.InlineKeyboardMarkup{
 				InlineKeyboard: actionRows,
 			}
-			relocate := b.panels.isBuried(chatID, threadID, updater.MessageID())
+			// Always send a fresh bottom message for start_g4.sh so Telegram triggers a push
+			// notification even when the progress card is already the latest message in the chat.
+			relocate := scriptRel == "start_g4.sh" || b.panels.isBuried(chatID, threadID, updater.MessageID())
 			if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
 				wait := cd + 500*time.Millisecond
 				if wait > 65*time.Second {
