@@ -232,6 +232,10 @@ func (f *Fleet) askSetupValue(ctx context.Context, cq *tgapi.CallbackQuery, acto
 		"host": "输入独立 Cloudflare 域名，例如 <code>model-b.example.com</code>。",
 		"port": "输入 SSH 模型回源端口，范围 1–65535。",
 	}[field]
+	originMsgID := 0
+	if cq.Message != nil {
+		originMsgID = cq.Message.MessageID
+	}
 	_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "请回复输入卡片", false)
 	err := f.root.askCardInput(ctx, actor, prompt, func(ctx context.Context, input string) {
 		f.setupMu.Lock()
@@ -250,7 +254,14 @@ func (f *Fleet) askSetupValue(ctx context.Context, cq *tgapi.CallbackQuery, acto
 			}
 		case "host":
 			current.host = strings.ToLower(input)
-			_, validation = f.root.cfg.Bind(config.Instance{Name: current.name, Account: current.account, Route: current.route(), Key: "pending"})
+			inst := config.Instance{Name: current.name, Account: current.account, Route: current.route(), Key: "pending"}
+			var boundCfg *config.Config
+			boundCfg, validation = f.root.cfg.Bind(inst)
+			if validation == nil {
+				f.mu.RLock()
+				validation = f.checkAvailable(inst, boundCfg)
+				f.mu.RUnlock()
+			}
 		case "port":
 			port, err := strconv.ParseUint(input, 10, 16)
 			if err != nil || port == 0 {
@@ -284,6 +295,16 @@ func (f *Fleet) askSetupValue(ctx context.Context, cq *tgapi.CallbackQuery, acto
 		body, kb := f.renderInstanceSetup(current)
 		if validation != nil {
 			body = "⚠️ " + tgapi.Escape(validation.Error()) + "\n\n" + body
+		}
+		if originMsgID > 0 {
+			if editErr := f.root.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
+				ChatID:      actor.chat,
+				MessageID:   originMsgID,
+				Text:        body,
+				ReplyMarkup: kb,
+			}); editErr == nil {
+				return
+			}
 		}
 		f.root.sendSettingsCard(ctx, actor, body, kb)
 	})

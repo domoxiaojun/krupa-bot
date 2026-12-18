@@ -16,18 +16,13 @@ func (m *Manager) EnsureValidModelComfyCombo() (string, error) {
 	st := m.state.Snapshot()
 	eff := m.cfg.EffectiveDeployment()
 	preset, _, mRepo, mName, _ := m.ModelDeployment()
-	isMX8 := config.IsMXFP8Model(mName, mRepo) ||
-		(!st.ModelPresetSelected && config.IsMXFP8Model(preset.FileName, preset.HFRepo))
-	if !isMX8 {
-		return "", nil
-	}
 	packs := st.ComfyUIPacks
 	if packs == "" {
 		packs = eff.ComfyUIPacks
 	}
-	targetID, label := "official-nvfp4", "官方 NVFP4 (34.4G)"
-	if config.ComfyUIPacksIsAdult(packs) || config.IsUnboundModel(preset.ID, mName, mRepo) {
-		targetID, label = "unbound-nvfp4-q8ple", "无审查 NVFP4 (44.6G)"
+	targetID, label, needed := config.ResolveComfyModelCorrection(preset.ID, mName, mRepo, packs, st.ModelPresetSelected)
+	if !needed {
+		return "", nil
 	}
 	if err := m.state.Update(func(d *config.BotStateData) {
 		d.ModelPreset = targetID

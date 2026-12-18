@@ -316,6 +316,27 @@ func LookupPreset(id string) (ModelPreset, bool) {
 	return ModelPreset{}, false
 }
 
+// ResolveComfyModelCorrection returns the NVFP4 fallback preset when ComfyUI is enabled
+// alongside an MXFP8 weight (rule #413): adult/unbound packs -> unbound-nvfp4-q8ple,
+// official SFW -> official-nvfp4. Single authoritative implementation shared by
+// SaveInstance, colab.Manager, and bot handlers.
+func ResolveComfyModelCorrection(presetID, modelName, hfRepo, comfyPacks string, modelPresetSelected bool) (targetID, targetLabel string, needed bool) {
+	if migrated, ok := MigrateLegacyPresetID(presetID); ok {
+		presetID = migrated
+	}
+	preset, found := LookupPreset(presetID)
+	isMX8 := IsMXFP8Model(modelName, hfRepo) ||
+		(found && modelPresetSelected && IsMXFP8Model(preset.FileName, preset.HFRepo)) ||
+		(!modelPresetSelected && found && IsMXFP8Model(preset.FileName, preset.HFRepo))
+	if !isMX8 {
+		return "", "", false
+	}
+	if ComfyUIPacksIsAdult(comfyPacks) || IsUnboundModel(presetID, modelName, hfRepo) || (found && IsUnboundModel(preset.ID, preset.FileName, preset.HFRepo)) {
+		return "unbound-nvfp4-q8ple", "无审查 NVFP4 (44.6G)", true
+	}
+	return "official-nvfp4", "官方 NVFP4 (34.4G)", true
+}
+
 // Config holds static process configuration resolved from env and files.
 type Config struct {
 	BaseDir              string
@@ -514,6 +535,21 @@ func LoadState(workDir string) (*BotState, error) {
 		st.data.ComfyUIPacks = packs
 	} else {
 		st.data.ComfyUIPacks = ""
+	}
+	if audio, ok := NormalizeAudioEnabled(st.data.AudioEnabled); ok {
+		st.data.AudioEnabled = audio
+	} else {
+		st.data.AudioEnabled = ""
+	}
+	if aPacks, ok := NormalizeAudioPacks(st.data.AudioPacks); ok {
+		st.data.AudioPacks = aPacks
+	} else {
+		st.data.AudioPacks = ""
+	}
+	if aRes, ok := NormalizeAudioResidency(st.data.AudioResidency); ok {
+		st.data.AudioResidency = aRes
+	} else {
+		st.data.AudioResidency = ""
 	}
 	return st, nil
 }
@@ -745,6 +781,17 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 		parts = append(parts, "--kv-pool "+kvPool)
 	} else if kvPool := strings.TrimSpace(e.BasaltKVPool); kvPool != "" {
 		parts = append(parts, "--kv-pool "+kvPool)
+	}
+	if v, ok := NormalizeAudioEnabled(e.AudioEnabled); ok && v == "1" {
+		aPacks := strings.TrimSpace(e.AudioPacks)
+		if aPacks == "" {
+			aPacks = "standard"
+		}
+		aRes := strings.TrimSpace(e.AudioResidency)
+		if aRes == "" {
+			aRes = "ondemand"
+		}
+		parts = append(parts, fmt.Sprintf("Audio(%s/%s)", aPacks, aRes))
 	}
 	return strings.Join(parts, " · ")
 }

@@ -196,14 +196,10 @@ func (c *Config) SaveInstance(i Instance, preset string) (*Config, *BotState, er
 		return nil, nil, err
 	}
 	defer os.RemoveAll(tmp)
-	if pd, ok := LookupPreset(preset); ok && IsMXFP8Model(pd.FileName, pd.HFRepo) {
-		if rawComfy := strings.TrimSpace(child.DeploymentVars()["COMFYUI_ENABLED"]); rawComfy == "1" {
-			packs := child.DeploymentVars()["COMFYUI_PACKS"]
-			if ComfyUIPacksIsAdult(packs) || IsUnboundModel(preset, pd.FileName, pd.HFRepo) {
-				preset = "unbound-nvfp4-q8ple"
-			} else {
-				preset = "official-nvfp4"
-			}
+	if rawComfy := strings.TrimSpace(child.DeploymentVars()["COMFYUI_ENABLED"]); rawComfy == "1" {
+		packs := child.DeploymentVars()["COMFYUI_PACKS"]
+		if targetID, _, needed := ResolveComfyModelCorrection(preset, "", "", packs, true); needed {
+			preset = targetID
 		}
 	}
 	state := DefaultState(filepath.Join(tmp, "bot_state.json"))

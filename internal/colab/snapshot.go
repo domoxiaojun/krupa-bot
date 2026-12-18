@@ -1022,7 +1022,7 @@ func (m *Manager) EnsureHardware(ctx context.Context, forceRefresh bool) *Hardwa
 		m.hwMu.Unlock()
 		return &cp
 	}
-	if fl := m.hwFlight; fl != nil {
+	if fl := m.hwFlight; fl != nil && (!forceRefresh || fl.forced) {
 		m.hwMu.Unlock()
 		select {
 		case <-fl.done:
@@ -1035,7 +1035,7 @@ func (m *Manager) EnsureHardware(ctx context.Context, forceRefresh bool) *Hardwa
 			return m.CachedHardware(targetAcc, targetSess)
 		}
 	}
-	fl := &hwCall{done: make(chan struct{})}
+	fl := &hwCall{done: make(chan struct{}), forced: forceRefresh}
 	m.hwFlight = fl
 	m.hwMu.Unlock()
 
@@ -1382,23 +1382,34 @@ func (m *Manager) FetchLogsForce(ctx context.Context, target string, lines int) 
 	m.logFlights[key] = fl
 	m.logMu.Unlock()
 
-	// Independent timeout so one canceled Telegram callback does not abort a shared fetch.
-	bgCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	text, err := m.fetchLogsUncached(bgCtx, target, lines)
-	cancel()
+	// Independent timeout in a background goroutine so the leader also respects ctx.Done()
+	// without aborting a shared fetch for other waiters.
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		text, err := m.fetchLogsUncached(bgCtx, target, lines)
+		cancel()
 
-	m.logMu.Lock()
-	fl.text, fl.err = text, err
-	if err == nil || errors.Is(err, ErrNoActiveSession) {
-		if m.logCache == nil {
-			m.logCache = make(map[string]logCacheEntry)
+		m.logMu.Lock()
+		fl.text, fl.err = text, err
+		if err == nil || errors.Is(err, ErrNoActiveSession) {
+			if m.logCache == nil {
+				m.logCache = make(map[string]logCacheEntry)
+			}
+			m.logCache[key] = logCacheEntry{text: text, at: time.Now(), err: err}
 		}
-		m.logCache[key] = logCacheEntry{text: text, at: time.Now(), err: err}
+		close(fl.done)
+		if m.logFlights[key] == fl {
+			delete(m.logFlights, key)
+		}
+		m.logMu.Unlock()
+	}()
+
+	select {
+	case <-fl.done:
+		return fl.text, fl.err
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	close(fl.done)
-	delete(m.logFlights, key)
-	m.logMu.Unlock()
-	return text, err
 }
 
 func nonEmptyFile(path string) bool {

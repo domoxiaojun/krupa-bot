@@ -374,12 +374,7 @@ func (b *Bot) handleHFCommand(ctx context.Context, msg *tgapi.Message, arg strin
 	switch {
 	case trimmed == "" || low == "status":
 		body, kb := RenderHFStatusCard(b.hfConfig(), nil)
-		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
-			ChatID:          msg.Chat.ID,
-			MessageThreadID: msg.MessageThreadID,
-			Text:            body,
-			ReplyMarkup:     kb,
-		})
+		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 	case low == "login":
 		b.startHFLoginFlow(ctx, uid, msg.Chat.ID, msg.MessageThreadID)
 	case low == "logout" || low == "clear":
@@ -472,37 +467,51 @@ func (b *Bot) handleHFCallback(ctx context.Context, cq *tgapi.CallbackQuery, dat
 			b.ackAndEditCard(ctx, cq, false, "当前未配置 HF Token", body, kb)
 			return true
 		}
-		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "正在检测 HF 账号与 LTX-2.5 权限...", false)
-		vCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		res, err := colab.VerifyHFToken(vCtx, tok)
-		if err != nil {
-			body, kb := RenderHFStatusCard(b.hfConfig(), nil)
-			body = "⚠️ <b>实时检测失败</b>: <code>" + tgapi.Escape(err.Error()) + "</code>\n\n" + body
-			_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
+		seq := b.nextCardSeq(chatID, msgID)
+		bodyPre, kbPre := RenderHFStatusCard(b.hfConfig(), nil)
+		b.ackAndEditCard(ctx, cq, false, "正在检测 HF 账号与 LTX-2.5 权限...", bodyPre+"\n<i>🔄 正在检测 HF 权限…</i>", kbPre)
+		baseCtx := b.bgContext(ctx)
+		if baseCtx.Err() != nil {
+			return true
+		}
+		go func() {
+			vCtx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+			defer cancel()
+			res, err := colab.VerifyHFToken(vCtx, tok)
+			if !b.isCardSeqCurrent(chatID, msgID, seq) {
+				return
+			}
+			if err != nil {
+				body, kb := RenderHFStatusCard(b.hfConfig(), nil)
+				body = "⚠️ <b>实时检测失败</b>: <code>" + tgapi.Escape(err.Error()) + "</code>\n\n" + body
+				_ = b.tg.EditMessageText(vCtx, tgapi.EditMessageTextReq{
+					ChatID:      chatID,
+					MessageID:   msgID,
+					Text:        body,
+					ReplyMarkup: kb,
+				})
+				return
+			}
+			if src == "bot" {
+				_ = config.SaveHFToken(b.hfRootDir(), tok, config.HFMeta{
+					Username:    res.Username,
+					FullName:    res.FullName,
+					AccountType: res.AccountType,
+					LTX25Access: res.LTX25Access,
+				})
+				b.invalidateAllHF()
+			}
+			if !b.isCardSeqCurrent(chatID, msgID, seq) {
+				return
+			}
+			body, kb := RenderHFStatusCard(b.hfConfig(), &res)
+			_ = b.tg.EditMessageText(vCtx, tgapi.EditMessageTextReq{
 				ChatID:      chatID,
 				MessageID:   msgID,
 				Text:        body,
 				ReplyMarkup: kb,
 			})
-			return true
-		}
-		if src == "bot" {
-			_ = config.SaveHFToken(b.hfRootDir(), tok, config.HFMeta{
-				Username:    res.Username,
-				FullName:    res.FullName,
-				AccountType: res.AccountType,
-				LTX25Access: res.LTX25Access,
-			})
-			b.invalidateAllHF()
-		}
-		body, kb := RenderHFStatusCard(b.hfConfig(), &res)
-		_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
-			ChatID:      chatID,
-			MessageID:   msgID,
-			Text:        body,
-			ReplyMarkup: kb,
-		})
+		}()
 		return true
 
 	case "hf:logout":

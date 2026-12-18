@@ -634,10 +634,14 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 		manageBtn := tgapi.InlineKeyboardButton{Text: "🎛 管理 " + it.Name, CallbackData: "fleet:use:" + it.Name}
 		if snap.Task.Running {
 			manageBtn.Style = "primary"
+			cancelLbl := "⏹ 取消"
+			if snap.Task.G4Allocated && isDeployTaskName(snap.Task.Name) {
+				cancelLbl = "⏹ 取消(保卡)"
+			}
 			instRow = append(instRow,
 				manageBtn,
 				tgapi.InlineKeyboardButton{Text: "📜 进度", CallbackData: "i:" + it.Name + ":tab:logs:task:50", Style: "primary"},
-				tgapi.InlineKeyboardButton{Text: "⏹ 取消", CallbackData: fmt.Sprintf("i:%s:cancel:task:%d", it.Name, snap.Task.StartedAt.UnixNano()), Style: "danger"},
+				tgapi.InlineKeyboardButton{Text: cancelLbl, CallbackData: fmt.Sprintf("i:%s:cancel:task:%d", it.Name, snap.Task.StartedAt.UnixNano()), Style: "danger"},
 			)
 		} else if isRunning {
 			manageBtn.Style = "primary"
@@ -981,6 +985,12 @@ func isDeployTaskName(name string) bool {
 // RenderHomeCard renders the Layer-2 Instance Overview Dashboard with structured blockquote sections
 // and 4 categorized action rows.
 func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	return RenderHomeCardForInstance(snap, st, "")
+}
+
+// RenderHomeCardForInstance renders the Layer-2 Instance Overview Dashboard for a known instance name.
+// Passing the explicit instance name avoids guessing managed instances from SessionName prefixes.
+func RenderHomeCardForInstance(snap colab.Snapshot, st config.BotStateData, instanceName string) (string, *tgapi.InlineKeyboardMarkup) {
 	boundAU, hasBound := findAccountInSnapshot(snap, st.ActiveAccount)
 	isUnauth := hasBound && boundAU.AuthState == "unauthenticated"
 
@@ -1031,6 +1041,15 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 	}
 	if comfyLine := comfySummaryLine(snap, st); comfyLine != "" {
 		svcLines = append(svcLines, comfyLine)
+	}
+	if activeAudioEnabled(snap, st) {
+		aPacks := activeAudioPacks(snap, st)
+		aRes := activeAudioResidency(snap, st)
+		aDot := "🟢"
+		if snap.Audio != nil && !snap.Audio.OK {
+			aDot = "🟡"
+		}
+		svcLines = append(svcLines, fmt.Sprintf("语音: %s %s (%s)", aDot, tgapi.Escape(audioPackShortLabel(aPacks)), tgapi.Escape(audioResidencyShortLabel(aRes))))
 	}
 	if hasDrift {
 		svcLines = append(svcLines, "配置状态: "+tgapi.Escape(applyStatus))
@@ -1141,9 +1160,13 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 	var row1 []tgapi.InlineKeyboardButton
 	switch {
 	case snap.Task.Running:
+		cancelLbl := "⏹ 取消任务"
+		if snap.Task.G4Allocated && isDeployTaskName(snap.Task.Name) {
+			cancelLbl = "⏹ 取消部署 (保卡)"
+		}
 		row1 = []tgapi.InlineKeyboardButton{
 			{Text: "📜 查看任务进度", CallbackData: "tab:logs:task:50", Style: "primary"},
-			{Text: "⏹ 取消任务", CallbackData: fmt.Sprintf("cancel:task:%d", snap.Task.StartedAt.UnixNano()), Style: "danger"},
+			{Text: cancelLbl, CallbackData: fmt.Sprintf("cancel:task:%d", snap.Task.StartedAt.UnixNano()), Style: "danger"},
 		}
 	case isUnauth:
 		row1 = []tgapi.InlineKeyboardButton{
@@ -1186,12 +1209,8 @@ func RenderHomeCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi
 			{Text: "‹ 实例控制台", CallbackData: "fleet:list"},
 		},
 	}
-	if instName := strings.TrimPrefix(st.SessionName, "g4_"); st.SessionName != "" &&
-		strings.HasPrefix(st.SessionName, "g4_") &&
-		instName != "" &&
-		!strings.EqualFold(instName, "main") &&
-		instName != "unbound" &&
-		config.ValidInstanceName(instName) {
+	instName := strings.TrimSpace(instanceName)
+	if instName != "" && !strings.EqualFold(instName, "main") && config.ValidInstanceName(instName) {
 		busyTag := ""
 		if snap.Task.Running || hasG4 || snap.HealthOK || snap.ModelsOK || (snap.SSHRoute != nil && snap.SSHRoute.OK) {
 			busyTag = " (需空闲)"
@@ -1243,6 +1262,11 @@ func renderManageCard(snap colab.Snapshot, alias string, st config.BotStateData)
 	if activeComfyUIEnabled(snap, st) {
 		epLines = append(epLines,
 			"生图工作台 (ComfyUI): <code>"+tgapi.Escape(base+"/")+"</code>",
+		)
+	}
+	if activeAudioEnabled(snap, st) {
+		epLines = append(epLines,
+			"语音 (ASR/TTS): <code>"+tgapi.Escape(base+"/v1/audio/speech")+"</code> · <code>/v1/audio/transcriptions</code>",
 		)
 	}
 	if ssh := snap.SSHRoute; ssh != nil {
@@ -2288,8 +2312,17 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 				diffs = append(diffs, "隧道模式")
 			}
 		}
-		if br.KVPool != "" && snap.Env.BasaltKVPool != "" {
-			if kvPoolMarker := "--kv-pool " + strings.TrimSpace(snap.Env.BasaltKVPool); !strings.Contains(snap.EngineFeatures, kvPoolMarker) {
+		if brPool := strings.TrimSpace(br.KVPool); brPool != "" {
+			wantPool := strings.TrimSpace(snap.Env.BasaltKVPool)
+			if wantPool == "" {
+				if idx := strings.Index(snap.EngineFeatures, "--kv-pool "); idx >= 0 {
+					rest := strings.TrimSpace(snap.EngineFeatures[idx+len("--kv-pool "):])
+					if fields := strings.Fields(rest); len(fields) > 0 {
+						wantPool = fields[0]
+					}
+				}
+			}
+			if wantPool != "" && brPool != wantPool {
 				diffs = append(diffs, "KV底限")
 			}
 		}

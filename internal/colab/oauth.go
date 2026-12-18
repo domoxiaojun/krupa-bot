@@ -244,14 +244,6 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 	if aRes, ok := config.NormalizeAudioResidency(st.AudioResidency); ok {
 		envMap["AUDIO_RESIDENCY"] = aRes
 		envMap["COLAB_BOT_AUDIO_RESIDENCY"] = aRes
-		if aRes == "resident" {
-			if strings.TrimSpace(envMap["AUDIO_ALLOW_COMFY_CO_RESIDENT"]) == "" {
-				envMap["AUDIO_ALLOW_COMFY_CO_RESIDENT"] = "1"
-			}
-			if strings.TrimSpace(envMap["AUDIO_ALLOW_MXFP8"]) == "" {
-				envMap["AUDIO_ALLOW_MXFP8"] = "1"
-			}
-		}
 	} else if strings.TrimSpace(envMap["AUDIO_RESIDENCY"]) == "" {
 		if aRes, ok := config.NormalizeAudioResidency(eff.AudioResidency); ok {
 			envMap["AUDIO_RESIDENCY"] = aRes

@@ -38,9 +38,13 @@ type cardMsgKey struct {
 	msg  int
 }
 
+const maxTrackedCards = 4096
+
 type cardTracker struct {
-	mu  sync.Mutex
-	seq map[cardMsgKey]uint64
+	mu      sync.Mutex
+	nextSeq uint64
+	seq     map[cardMsgKey]uint64
+	order   []cardMsgKey
 }
 
 type panelSlot struct {
@@ -112,6 +116,7 @@ func (p *panelRegistry) replaceActive(chatID, threadID int64, newMsgID int) int 
 // Bot handles Telegram long-polling updates, command routing, and card callbacks.
 type Bot struct {
 	fleet          *Fleet
+	instanceName   string
 	cfg            *config.Config
 	state          *config.BotState
 	tg             *tgapi.Client
@@ -231,18 +236,15 @@ func (b *Bot) ensureValidComfyModelCombo() (string, error) {
 	if b == nil || b.mgr == nil || !b.mgr.ComfyUIEnabled() {
 		return "", nil
 	}
-	_, _, mRepo, mName, _ := b.mgr.ModelDeployment()
-	if !config.IsMXFP8Model(mName, mRepo) {
-		return "", nil
-	}
+	preset, _, mRepo, mName, _ := b.mgr.ModelDeployment()
 	st := b.state.Snapshot()
 	packs := st.ComfyUIPacks
 	if packs == "" {
 		packs = b.cfg.EffectiveDeployment().ComfyUIPacks
 	}
-	targetID, targetLabel := "official-nvfp4", "官方 NVFP4 (34.4G)"
-	if config.ComfyUIPacksIsAdult(packs) || config.IsUnboundModel(st.ModelPreset, mName, mRepo) {
-		targetID, targetLabel = "unbound-nvfp4-q8ple", "无审查 NVFP4 (44.6G)"
+	targetID, targetLabel, needed := config.ResolveComfyModelCorrection(preset.ID, mName, mRepo, packs, st.ModelPresetSelected)
+	if !needed {
+		return "", nil
 	}
 	if err := b.updateSettings(func(s *config.BotStateData) {
 		s.ModelPreset = targetID
@@ -251,6 +253,10 @@ func (b *Bot) ensureValidComfyModelCombo() (string, error) {
 		return "", err
 	}
 	return "已自动切换至" + targetLabel + "以配合 ComfyUI(" + packs + ")", nil
+}
+
+func (b *Bot) renderHomeCard(snap colab.Snapshot) (string, *tgapi.InlineKeyboardMarkup) {
+	return RenderHomeCardForInstance(snap, b.state.Snapshot(), b.instanceName)
 }
 
 func (b *Bot) reactAsync(ctx context.Context, chatID int64, msgID int, emoji string) {
@@ -700,12 +706,28 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID, Text: "已取消本次 HuggingFace 登录。"})
 			return
 		}
-		if name, ok := b.mgr.CancelTask(); ok {
+		tsBefore := b.mgr.TaskState()
+		if name, ok, keptG4 := b.mgr.CancelTaskAuto(); ok {
+			if !tsBefore.StartedAt.IsZero() {
+				b.triggerCancelUI(tsBefore.StartedAt.UnixNano())
+			}
 			b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
-			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
-				ChatID: msg.Chat.ID,
-				Text:   fmt.Sprintf("🛑 已向任务 <code>%s</code> 发送终止信号。", tgapi.Escape(name)),
-			})
+			if keptG4 {
+				_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
+					ChatID: msg.Chat.ID,
+					Text: fmt.Sprintf("⏹ 已向任务 <code>%s</code> 发送终止信号。\n⚠️ <b>已保留已抢占的 G4 会话（未释放，正在计费）</b>，如需停机释放请点击下方按钮。",
+						tgapi.Escape(name)),
+					ReplyMarkup: &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+						{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+						{Text: "🏠 主控面板", CallbackData: "tab:home"},
+					}}},
+				})
+			} else {
+				_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
+					ChatID: msg.Chat.ID,
+					Text:   fmt.Sprintf("🛑 已向任务 <code>%s</code> 发送终止信号。", tgapi.Escape(name)),
+				})
+			}
 		} else {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
 				ChatID: msg.Chat.ID,
@@ -727,7 +749,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		fallthrough
 	case "panel", "status", "instances":
 		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
-		body, kb := RenderHomeCard(snap, b.state.Snapshot())
+		body, kb := b.renderHomeCard(snap)
 		if !hasCache {
 			body += "\n<i>⏳ 正在同步在线状态…</i>"
 		}
@@ -740,7 +762,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 				if fresh.Hardware == nil {
 					b.mgr.PrefetchHardwareAsync(bgCtx)
 				}
-				return RenderHomeCard(fresh, b.state.Snapshot())
+				return b.renderHomeCard(fresh)
 			})
 		}
 
@@ -807,26 +829,36 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 
 	case "stop":
 		body, kb := RenderStopConfirmCard(b.state.Snapshot())
-		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
-			ChatID:          msg.Chat.ID,
-			MessageThreadID: msg.MessageThreadID,
-			Text:            body,
-			ReplyMarkup:     kb,
-		})
+		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 
 	case "logs":
 		target := strings.TrimSpace(arg)
 		if target == "" {
 			target = "basalt"
 		}
-		body, kb := b.logsCard(ctx, target, 50, false)
-		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
-			ChatID:          msg.Chat.ID,
-			MessageThreadID: msg.MessageThreadID,
-			Text:            body,
-			ReplyMarkup:     kb,
-		})
-		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
+		if isKnownLogTarget(target) && target != "task" && !b.mgr.HasCachedLogs(target, 50) {
+			pbody, pkb := b.logsLoadingCard(target, 50, false)
+			sent, _ := b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, pbody, pkb)
+			b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
+			if sent != nil {
+				seq := b.nextCardSeq(msg.Chat.ID, sent.MessageID)
+				b.scheduleSWRUpdate(ctx, msg.Chat.ID, sent.MessageID, seq, pbody, pkb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, 50, false, true)
+					return nb, nkb
+				})
+			}
+			return
+		}
+		body, kb, stale, remote := b.logsCardInfo(ctx, target, 50, false, false)
+		sent, _ := b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
+		b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
+		if sent != nil && stale && remote {
+			seq := b.nextCardSeq(msg.Chat.ID, sent.MessageID)
+			b.scheduleSWRUpdate(ctx, msg.Chat.ID, sent.MessageID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, 50, false, true)
+				return nb, nkb
+			})
+		}
 
 	case "smoke":
 		b.launchStreamTask(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "端到端安全冒烟", "ctl_g4.sh", []string{"smoke"})
@@ -881,14 +913,14 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 
 	case "settings":
 		body, kb := renderSettingsCard(b.state.Snapshot())
-		b.sendSettingsCard(ctx, actorOf(msg, uid), body, kb)
+		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 
 	case "schedule":
 		fields := strings.Fields(arg)
 		if len(fields) == 0 {
 			snap := b.mgr.QuickSnapshot()
 			body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
-			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID, Text: body, ReplyMarkup: kb})
+			_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 			return
 		}
 		if len(fields) != 2 || !reHHMM.MatchString(fields[0]) || !reHHMM.MatchString(fields[1]) || fields[0] == fields[1] {
@@ -980,15 +1012,32 @@ func (b *Bot) logsCardInfo(ctx context.Context, target string, lines int, expand
 		}
 		body, kb := renderLogsView("task", lines, logText, expanded, nil, time.Now().In(loc))
 		if task.Running && kb != nil {
-			cancelText := "⏹ 取消当前任务 (" + task.Name + ")"
-			if task.Name == "部署模型" {
-				cancelText = "⏹ 取消部署 (释放新机)"
+			var cancelRow []tgapi.InlineKeyboardButton
+			nano := task.StartedAt.UnixNano()
+			if isDeployTaskName(task.Name) && task.G4Allocated {
+				if task.G4Reused {
+					cancelRow = []tgapi.InlineKeyboardButton{{
+						Text:         "⏹ 取消部署 (保留原机)",
+						CallbackData: fmt.Sprintf("cancel:keep:%d", nano),
+						Style:        "danger",
+					}}
+				} else {
+					cancelRow = []tgapi.InlineKeyboardButton{
+						{Text: "⏹ 取消部署 (保卡)", CallbackData: fmt.Sprintf("cancel:keep:%d", nano)},
+						{Text: "🛑 取消并释放 G4", CallbackData: fmt.Sprintf("cancel:release:%d", nano), Style: "danger"},
+					}
+				}
+			} else {
+				cancelText := "⏹ 取消当前任务 (" + task.Name + ")"
+				if isDeployTaskName(task.Name) {
+					cancelText = "⏹ 取消排队"
+				}
+				cancelRow = []tgapi.InlineKeyboardButton{{
+					Text:         cancelText,
+					CallbackData: fmt.Sprintf("cancel:task:%d", nano),
+					Style:        "danger",
+				}}
 			}
-			cancelRow := []tgapi.InlineKeyboardButton{{
-				Text:         cancelText,
-				CallbackData: fmt.Sprintf("cancel:task:%d", task.StartedAt.UnixNano()),
-				Style:        "danger",
-			}}
 			kb.InlineKeyboard = append([][]tgapi.InlineKeyboardButton{cancelRow}, kb.InlineKeyboard...)
 		}
 		return body, kb, false, false
@@ -1101,8 +1150,17 @@ func (b *Bot) nextCardSeq(chatID int64, msgID int) uint64 {
 		b.cards.seq = make(map[cardMsgKey]uint64)
 	}
 	k := cardMsgKey{chat: chatID, msg: msgID}
-	b.cards.seq[k]++
-	return b.cards.seq[k]
+	if _, exists := b.cards.seq[k]; !exists {
+		if len(b.cards.order) >= maxTrackedCards {
+			oldest := b.cards.order[0]
+			b.cards.order = b.cards.order[1:]
+			delete(b.cards.seq, oldest)
+		}
+		b.cards.order = append(b.cards.order, k)
+	}
+	b.cards.nextSeq++
+	b.cards.seq[k] = b.cards.nextSeq
+	return b.cards.nextSeq
 }
 
 func (b *Bot) isCardSeqCurrent(chatID int64, msgID int, seq uint64) bool {
@@ -1236,7 +1294,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "tab:home":
 		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
-		body, kb := RenderHomeCard(snap, b.state.Snapshot())
+		body, kb := b.renderHomeCard(snap)
 		if !hasCache {
 			body += "\n<i>⏳ 正在同步在线状态…</i>"
 		}
@@ -1250,7 +1308,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				if fresh.Hardware == nil {
 					b.mgr.PrefetchHardwareAsync(bgCtx)
 				}
-				return RenderHomeCard(fresh, b.state.Snapshot())
+				return b.renderHomeCard(fresh)
 			})
 		}
 
@@ -1260,8 +1318,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		var body string
 		var kb *tgapi.InlineKeyboardMarkup
 		if hasCache {
-			body, kb = RenderHomeCard(snap, b.state.Snapshot())
-			editCard("", body+"\n<i>🔄 正在同步最新状态…</i>", kb)
+			body, kb = b.renderHomeCard(snap)
+			body += "\n<i>🔄 正在同步最新状态…</i>"
+			editCard("", body, kb)
 		} else {
 			body, kb = RenderLoadingCard("🖥 实例总览", "正在同步实例与账号状态…", "refresh:home", "fleet:list", "‹ 实例控制台")
 			editCard("", body, kb)
@@ -1271,7 +1330,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			if fresh.Hardware == nil {
 				b.mgr.PrefetchHardwareAsync(bgCtx)
 			}
-			return RenderHomeCard(fresh, b.state.Snapshot())
+			return b.renderHomeCard(fresh)
 		})
 
 	case data == "tab:settings":
@@ -1313,7 +1372,8 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		if !missing {
 			snap := b.mgr.QuickSnapshot()
 			body, kb = RenderHardwareCard(snap, b.state.Snapshot())
-			editCard("", body+"\n<i>🔄 正在采集最新数据…</i>", kb)
+			body += "\n<i>🔄 正在采集最新数据…</i>"
+			editCard("", body, kb)
 		} else {
 			body, kb = RenderHardwareLoadingCard(b.state.Snapshot())
 			editCard("", body, kb)
@@ -1363,7 +1423,8 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		var kb *tgapi.InlineKeyboardMarkup
 		if hasCache {
 			body, kb = RenderAccountsCard(snap, b.state.Snapshot())
-			editCard("", body+"\n<i>🔄 正在刷新配额…</i>", kb)
+			body += "\n<i>🔄 正在刷新配额…</i>"
+			editCard("", body, kb)
 		} else {
 			body, kb = RenderLoadingCard("💳 本实例账号", "正在读取账号状态与算力余额…", "refresh:accounts", "tab:home", "‹ 实例总览")
 			editCard("", body, kb)
@@ -1664,23 +1725,10 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			if err := b.updateSettings(func(st *config.BotStateData) {
 				st.ComfyUIEnabled = "1"
 				st.ComfyUIPacks = packs
-				curID := st.ModelPreset
-				if migrated, mOK := config.MigrateLegacyPresetID(curID); mOK {
-					curID = migrated
-					st.ModelPreset = migrated
-				}
-				curPreset, found := config.LookupPreset(curID)
-				isCurMXFP8 := !found || config.IsMXFP8Model(curPreset.FileName, curPreset.HFRepo) ||
-					(!st.ModelPresetSelected && config.IsMXFP8Model(curName, curRepo))
-				if isCurMXFP8 {
-					if config.ComfyUIPacksIsAdult(packs) || config.IsUnboundModel(curID, curName, curRepo) {
-						st.ModelPreset = "unbound-nvfp4-q8ple"
-						autoSwitchedTarget = "无审查 NVFP4 (44.6G)"
-					} else {
-						st.ModelPreset = "official-nvfp4"
-						autoSwitchedTarget = "官方 NVFP4 (34.4G)"
-					}
+				if targetID, targetLabel, needed := config.ResolveComfyModelCorrection(st.ModelPreset, curName, curRepo, packs, st.ModelPresetSelected); needed {
+					st.ModelPreset = targetID
 					st.ModelPresetSelected = true
+					autoSwitchedTarget = targetLabel
 				}
 			}); err != nil {
 				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存 ComfyUI 设置失败: "+err.Error(), true)
@@ -1817,6 +1865,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		data == "act:cancel":
 		var (
 			stopped bool
+			keptG4  bool
 			kind    string
 		)
 		if k, id, ok := strings.Cut(strings.TrimPrefix(data, "cancel:"), ":"); ok {
@@ -1825,13 +1874,19 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				switch kind {
 				case "draft":
 					stopped = b.tg.StopDraft(chatID, n)
-				case "task", "release":
+				case "task":
+					stopped, keptG4 = b.mgr.CancelTaskStartedAtAuto(n)
+					if stopped {
+						b.triggerCancelUI(n)
+					}
+				case "release":
 					stopped = b.mgr.CancelTaskStartedAtWithMode(n, true)
 					if stopped {
 						b.triggerCancelUI(n)
 					}
 				case "keep":
 					stopped = b.mgr.CancelTaskStartedAtWithMode(n, false)
+					keptG4 = stopped
 					if stopped {
 						b.triggerCancelUI(n)
 					}
@@ -1847,8 +1902,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			isLogCard := strings.Contains(originText, "服务日志") || strings.Contains(originText, "任务:")
 			isFleetCard := b.fleet != nil && strings.Contains(originText, "实例控制台")
 			if stopped {
-				cancellingBody := "<b>⏳ 正在取消当前任务...</b>\n\n" +
-					tgapi.QuoteBlock("已发送终止信号，正在执行安全清理（部署任务如释放新分配的 G4 会话可能需要数秒），完成后将自动更新结果。")
+				cleanNote := "已发送终止信号，正在执行安全清理，完成后将自动更新结果。"
+				if keptG4 {
+					cleanNote = "已发送终止信号，将保留已抢占的 G4 会话（未释放），完成后将自动更新结果。"
+				}
+				cancellingBody := "<b>⏳ 正在取消当前任务...</b>\n\n" + tgapi.QuoteBlock(cleanNote)
 				cancellingKB := &tgapi.InlineKeyboardMarkup{
 					InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
 						{Text: "🔄 刷新", CallbackData: "refresh:home"},
@@ -1884,7 +1942,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 						case isLogCard:
 							newBody, newKB = b.logsCard(waitCtx, "task", 50, true)
 						default:
-							newBody, newKB = RenderHomeCard(b.mgr.CollectSnapshotCached(waitCtx, false), b.state.Snapshot())
+							newBody, newKB = b.renderHomeCard(b.mgr.CollectSnapshotCached(waitCtx, false))
 						}
 						if !b.isCardSeqCurrent(chatID, msgID, seq) || newBody == "" {
 							return
@@ -1910,7 +1968,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			case isLogCard:
 				body, kb = b.logsCard(ctx, "task", 50, true)
 			default:
-				body, kb = RenderHomeCard(b.mgr.CollectSnapshotCached(ctx, false), b.state.Snapshot())
+				body, kb = b.renderHomeCard(b.mgr.CollectSnapshotCached(ctx, false))
 			}
 			editCard("该任务已结束，已刷新当前面板", body, kb)
 			return
@@ -2119,7 +2177,9 @@ func (b *Bot) launchStreamTaskWithEnv(
 		tsNano := taskStartedNano
 		taskStartedMu.Unlock()
 		if scriptRel == "start_g4.sh" && tsNano > 0 {
-			_ = b.mgr.CancelTaskStartedAtWithMode(tsNano, true)
+			// Check g4Allocated atomically under taskMu so a cancel click arriving right after
+			// G4 allocation never silently destroys a freshly grabbed GPU.
+			_, _ = b.mgr.CancelTaskStartedAtAuto(tsNano)
 		}
 		cancelTask()
 		markCancelling()
@@ -2428,6 +2488,9 @@ func (b *Bot) startLoginFlow(ctx context.Context, chatID, threadID, uid int64, a
 	}
 	b.loginMu.Lock()
 	if b.loginAliases == nil {
+		b.loginAliases = make(map[string]struct{})
+	}
+	if len(b.loginAliases) >= 256 {
 		b.loginAliases = make(map[string]struct{})
 	}
 	b.loginAliases[acc] = struct{}{}

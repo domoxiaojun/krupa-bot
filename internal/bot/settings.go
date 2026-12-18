@@ -77,7 +77,7 @@ func (b *Bot) handleCardReply(ctx context.Context, msg *tgapi.Message) bool {
 		}
 	}
 	if ok {
-		b.inputs.pending[key] = cardInput{expires: input.expires}
+		delete(b.inputs.pending, key)
 	}
 	b.inputs.mu.Unlock()
 	if otherOwner {
@@ -90,8 +90,13 @@ func (b *Bot) handleCardReply(ctx context.Context, msg *tgapi.Message) bool {
 		b.sendSettingsCard(ctx, actor, "输入已过期，请从设置卡片重新打开。", nil)
 		return true
 	}
-	if input.apply != nil && strings.TrimSpace(msg.Text) != "/cancel" {
-		input.apply(ctx, strings.TrimSpace(msg.Text))
+	trimmed := strings.TrimSpace(msg.Text)
+	if trimmed == "/cancel" {
+		b.sendSettingsCard(ctx, actor, "⏹ 已取消本次输入。", nil)
+		return true
+	}
+	if input.apply != nil {
+		input.apply(ctx, trimmed)
 	}
 	return true
 }
@@ -180,12 +185,16 @@ func renderDutyEditor(original, draft dutyHours, view, tz string) (string, *tgap
 		rows = append(rows,
 			[]tgapi.InlineKeyboardButton{settingsButton("启动小时", callback("h0")), settingsButton("启动分钟", callback("m0"))},
 			[]tgapi.InlineKeyboardButton{settingsButton("停机小时", callback("h1")), settingsButton("停机分钟", callback("m1"))},
+			[]tgapi.InlineKeyboardButton{settingsButton("⌨️ 手动输入 (HH:MM)", callback("custom"))},
 			[]tgapi.InlineKeyboardButton{settingsButton("保存时段", callback("save")), settingsButton("取消", "tab:schedule")},
 		)
 	} else {
+		isMin := view[0] == 'm'
 		count := 24
-		if view[0] == 'm' {
+		step := 1
+		if isMin {
 			count = 60
+			step = 5
 		}
 		start := view[1] == '0'
 		selected := draft.stop
@@ -197,13 +206,18 @@ func renderDutyEditor(original, draft dutyHours, view, tz string) (string, *tgap
 			body = "<b>选择启动时间</b>"
 		}
 		body += " · " + tgapi.Code(selected)
-		for i := 0; i < count; i++ {
-			if i%6 == 0 {
+		if isMin {
+			body += "\n<i>5 分钟步进；需要精确到分钟可点下方「手动输入」。</i>"
+		}
+		col := 0
+		for i := 0; i < count; i += step {
+			if col%6 == 0 {
 				rows = append(rows, nil)
 			}
+			col++
 			number := fmt.Sprintf("%02d", i)
 			choice := number + selected[2:]
-			if count == 60 {
+			if isMin {
 				choice = selected[:3] + number
 			}
 			next := draft
@@ -217,7 +231,11 @@ func renderDutyEditor(original, draft dutyHours, view, tz string) (string, *tgap
 			}
 			rows[len(rows)-1] = append(rows[len(rows)-1], settingsButton(number, "duty:"+original.packed()+":"+next.packed()+":edit"))
 		}
-		rows = append(rows, []tgapi.InlineKeyboardButton{settingsButton("返回时段", callback("edit"))})
+		if isMin {
+			rows = append(rows, []tgapi.InlineKeyboardButton{settingsButton("⌨️ 手动输入精确分钟", callback("custom")), settingsButton("返回时段", callback("edit"))})
+		} else {
+			rows = append(rows, []tgapi.InlineKeyboardButton{settingsButton("返回时段", callback("edit"))})
+		}
 	}
 	return body, settingsMarkup(rows...)
 }
@@ -246,6 +264,26 @@ func (b *Bot) handleSchedulerSetting(ctx context.Context, cq *tgapi.CallbackQuer
 		case "edit", "h0", "h1", "m0", "m1":
 			body, kb := renderDutyEditor(original, draft, parts[3], b.cfg.TZ)
 			edit("", body, kb)
+		case "custom":
+			actor := actorOf(cq.Message, cq.From.ID)
+			prompt := fmt.Sprintf("输入每日启停时间（24 小时制 <code>HH:MM HH:MM</code>，例如 <code>%s %s</code>），输入 /cancel 取消。", draft.start, draft.stop)
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "请回复输入卡片", false)
+			if err := b.askCardInput(ctx, actor, prompt, func(ctx context.Context, raw string) {
+				fields := strings.Fields(raw)
+				returnRow := []tgapi.InlineKeyboardButton{settingsButton("重新输入", data), settingsButton("返回值班", "tab:schedule")}
+				if len(fields) != 2 || !reHHMM.MatchString(fields[0]) || !reHHMM.MatchString(fields[1]) || fields[0] == fields[1] {
+					b.sendSettingsCard(ctx, actor, "⚠️ 格式无效，请输入两个不同的 HH:MM（如 <code>08:50 02:00</code>）。", settingsMarkup(returnRow))
+					return
+				}
+				if err := b.saveDuty(dutyHours{fields[0], fields[1]}, &original, false); err != nil {
+					b.sendSettingsCard(ctx, actor, "⚠️ "+tgapi.Escape(err.Error()), settingsMarkup(returnRow))
+					return
+				}
+				body, kb := b.schedulerCard(ctx)
+				b.sendSettingsCard(ctx, actor, "✅ 时段已保存\n\n"+body, kb)
+			}); err != nil {
+				b.sendSettingsCard(ctx, actor, "输入卡片发送失败，请重试。", settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("重试输入", data)}))
+			}
 		case "save":
 			if err := b.saveDuty(draft, &original, false); err != nil {
 				answer(err.Error())

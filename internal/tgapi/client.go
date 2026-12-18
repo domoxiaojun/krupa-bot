@@ -149,7 +149,7 @@ func (c *Client) scopeMarkup(k *InlineKeyboardMarkup) *InlineKeyboardMarkup {
 		buttons := append([]InlineKeyboardButton(nil), row...)
 		for i := range buttons {
 			s := buttons[i].CallbackData
-			if s != "" && !strings.HasPrefix(s, "fleet:") {
+			if s != "" && !strings.HasPrefix(s, "fleet:") && !strings.HasPrefix(s, "i:") {
 				buttons[i].CallbackData = "i:" + c.scope + ":" + s
 			}
 		}
@@ -161,7 +161,11 @@ func (c *Client) scopeText(text string) string {
 	if c.scope == "" || text == "" {
 		return text
 	}
-	return "<b>实例 · " + Escape(c.scope) + "</b>\n" + text
+	prefix := "<b>实例 · " + Escape(c.scope) + "</b>\n"
+	if strings.HasPrefix(text, prefix) {
+		return text
+	}
+	return prefix + text
 }
 
 func (c *Client) isDraftUnsupported() bool {

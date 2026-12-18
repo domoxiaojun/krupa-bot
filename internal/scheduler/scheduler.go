@@ -704,9 +704,14 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 	}
 	s.mu.Lock()
 	s.startInFlight = false
+	s.startFailStreak++
+	backoff := retryBackoffDuration(s.startFailStreak)
+	s.startRetryAfter = now.Add(backoff)
+	firstNotify := s.startFailStreak == 1
 	s.mu.Unlock()
-	if s.notify != nil {
-		s.notify(ctx, fmt.Sprintf("⏳ 定时任务 %s 未能启动，将重试：%s", dayHHMM, tgapi.Escape(err.Error())), nil)
+	if firstNotify && s.notify != nil {
+		s.notify(ctx, fmt.Sprintf("⏳ 定时任务 %s 未能启动（%s），将在 %d 分钟后自动重试",
+			dayHHMM, tgapi.Escape(err.Error()), int(backoff.Minutes())), nil)
 	}
 }
 

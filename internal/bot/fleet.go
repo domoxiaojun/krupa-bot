@@ -2,9 +2,12 @@ package bot
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -75,6 +78,35 @@ func (b *Bot) EnableFleet(ctx context.Context) error {
 		if i.Name != entry.Name() || i.Name == "main" {
 			return fmt.Errorf("实例目录与名称不符：%s", entry.Name())
 		}
+		// Migrate legacy placeholder key "pending" safely when the instance is offline (no online_state.json).
+		if i.Key == "pending" {
+			onlineMarker := filepath.Join(dir, entry.Name(), "logs", "online_state.json")
+			if _, statErr := os.Stat(onlineMarker); os.IsNotExist(statErr) {
+				newKey := strings.TrimSpace(b.cfg.RootValue("BASALT_KEY", ""))
+				if newKey == "" || newKey == "pending" {
+					var buf [32]byte
+					if _, rErr := rand.Read(buf[:]); rErr == nil {
+						newKey = hex.EncodeToString(buf[:])
+					}
+				}
+				if newKey != "" && newKey != "pending" {
+					i.Key = newKey
+					if updated, mErr := json.Marshal(i); mErr == nil {
+						instPath := filepath.Join(dir, entry.Name(), "instance.json")
+						tmpPath := instPath + ".tmp"
+						if wErr := os.WriteFile(tmpPath, updated, 0o600); wErr == nil {
+							if rErr := os.Rename(tmpPath, instPath); rErr == nil {
+								log.Printf("[fleet] migrated placeholder BASALT_KEY for offline instance %s", i.Name)
+							} else {
+								_ = os.Remove(tmpPath)
+							}
+						}
+					}
+				}
+			} else {
+				log.Printf("[fleet] WARN: instance %s has placeholder BASALT_KEY=\"pending\" while online_state.json exists; skipped auto-rotation to avoid breaking live auth", i.Name)
+			}
+		}
 		cfg, err := b.cfg.Bind(i)
 		if err != nil {
 			return err
@@ -105,6 +137,7 @@ func (f *Fleet) attach(name string, cfg *config.Config, st *config.BotState) *Bo
 	}
 	child := New(cfg, st, f.root.tg.Scoped(name), mgr)
 	child.fleet = f
+	child.instanceName = name
 	child.inputs = f.root.inputs
 	child.hfLogins = f.root.hfLogins
 	if f.root.cards != nil {
@@ -177,6 +210,57 @@ func instanceInUse(snap colab.Snapshot, account string) bool {
 	return false
 }
 
+// verifyInstanceIdle performs a live-or-fresh snapshot check so cold/stale caches
+// never allow deleting or renaming an instance that holds an active billing G4 session.
+func (f *Fleet) verifyInstanceIdle(ctx context.Context, name string, child *Bot, verb string) error {
+	if child == nil || child.mgr == nil {
+		return nil
+	}
+	if child.mgr.TaskState().Running {
+		return fmt.Errorf("实例 %s 有任务正在运行，请先取消或等待完成", name)
+	}
+	acct := child.state.Snapshot().ActiveAccount
+	snap, hasCache, stale := child.mgr.CachedSnapshotStatus()
+	if hasCache && instanceInUse(snap, acct) {
+		return fmt.Errorf("实例 %s 仍在线或持有 G4 会话，请先停机释放后再%s", name, verb)
+	}
+	if !hasCache || stale {
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = f.ctx
+		}
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		probeCtx, cancel := context.WithTimeout(baseCtx, 6*time.Second)
+		snap = child.mgr.CollectSnapshotCached(probeCtx, true)
+		probeErr := probeCtx.Err()
+		cancel()
+		if instanceInUse(snap, acct) {
+			return fmt.Errorf("实例 %s 仍在线或持有 G4 会话，请先停机释放后再%s", name, verb)
+		}
+		if probeErr != nil {
+			return fmt.Errorf("无法确认实例 %s 是否空闲（状态探测超时），为防误操作计费中的 G4，请刷新确认后再%s", name, verb)
+		}
+		for _, a := range snap.Accounts {
+			if strings.EqualFold(a.Account, acct) && a.AuthState == "error" {
+				return fmt.Errorf("无法确认实例 %s 的远端会话状态（%s），请刷新确认后再%s", name, a.AuthNote, verb)
+			}
+		}
+		if child.cfg != nil {
+			onlinePath := filepath.Join(child.cfg.WorkDir, "logs", "online_state.json")
+			if _, err := os.Stat(onlinePath); err == nil {
+				for _, a := range snap.Accounts {
+					if strings.EqualFold(a.Account, acct) && a.AuthState == "cli_missing" {
+						return fmt.Errorf("实例 %s 存在在线记录但当前无法探测远端会话，请先确认已释放后再%s", name, verb)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (f *Fleet) add(args []string) error {
 	if len(args) != 4 {
 		return fmt.Errorf("用法：/instance add 名称 账号 模型预设 入口")
@@ -199,6 +283,8 @@ func (f *Fleet) add(args []string) error {
 	if err = f.checkAvailable(i, cfg); err != nil {
 		return err
 	}
+	// Clear placeholder key so SaveInstance inherits BASALT_KEY or generates a 32-byte random hex key.
+	i.Key = ""
 	cfg, st, err := f.root.cfg.SaveInstance(i, args[2])
 	if err != nil {
 		return err
@@ -212,13 +298,20 @@ func (f *Fleet) remove(name string) error {
 	if name == "" || strings.EqualFold(name, "main") {
 		return fmt.Errorf("主实例 main 不可移除")
 	}
+	child := f.get(name)
+	if child == nil {
+		return fmt.Errorf("未找到实例 %s", name)
+	}
+	if err := f.verifyInstanceIdle(f.ctx, name, child, "删除"); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	child, ok := f.bots[name]
 	if !ok || child == nil {
 		return fmt.Errorf("未找到实例 %s", name)
 	}
-	if child.mgr != nil && child.mgr.TaskState().Running {
+	if child.mgr != nil && child.mgr.HasActiveTask() {
 		return fmt.Errorf("实例 %s 有任务正在运行，请先取消或等待完成", name)
 	}
 	if child.mgr != nil && instanceInUse(child.mgr.QuickSnapshot(), child.state.Snapshot().ActiveAccount) {
@@ -256,13 +349,20 @@ func (f *Fleet) rename(oldName, newName string) error {
 	if oldName == newName {
 		return nil
 	}
+	child := f.get(oldName)
+	if child == nil {
+		return fmt.Errorf("未找到实例 %s", oldName)
+	}
+	if err := f.verifyInstanceIdle(f.ctx, oldName, child, "重命名"); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	child, ok := f.bots[oldName]
 	if !ok || child == nil {
 		return fmt.Errorf("未找到实例 %s", oldName)
 	}
-	if child.mgr != nil && child.mgr.TaskState().Running {
+	if child.mgr != nil && child.mgr.HasActiveTask() {
 		return fmt.Errorf("实例 %s 有任务正在运行，请先取消或等待完成", oldName)
 	}
 	if child.mgr != nil && instanceInUse(child.mgr.QuickSnapshot(), child.state.Snapshot().ActiveAccount) {
@@ -344,12 +444,8 @@ func (f *Fleet) askInstanceRename(ctx context.Context, cq *tgapi.CallbackQuery, 
 		return
 	}
 	inst := f.get(oldName)
-	if inst.mgr != nil && inst.mgr.TaskState().Running {
-		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "实例有任务运行中，请先取消部署或等待任务完成后再重命名", true)
-		return
-	}
-	if inst.mgr != nil && instanceInUse(inst.mgr.QuickSnapshot(), inst.state.Snapshot().ActiveAccount) {
-		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "实例仍在线或持有 G4 会话，请先停机释放后再重命名", true)
+	if err := f.verifyInstanceIdle(ctx, oldName, inst, "重命名"); err != nil {
+		_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, err.Error(), true)
 		return
 	}
 	actor := actorOf(cq.Message, cq.From.ID)
@@ -712,7 +808,7 @@ func (f *Fleet) panelInstant(name string) (string, *tgapi.InlineKeyboardMarkup, 
 	if hasCache && snap.Hardware == nil {
 		b.mgr.PrefetchHardwareAsync(f.ctx)
 	}
-	body, kb := RenderHomeCard(snap, b.state.Snapshot())
+	body, kb := RenderHomeCardForInstance(snap, b.state.Snapshot(), name)
 	if !hasCache {
 		body += "\n<i>⏳ 正在同步在线状态…</i>"
 	}
@@ -945,6 +1041,14 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 
 		if strings.HasPrefix(data, "i:") {
 			name, action, ok := strings.Cut(data[2:], ":")
+			if ok && (strings.HasPrefix(action, "acc:login:") || strings.HasPrefix(action, "hf:")) {
+				// Global flows (Google OAuth & shared HF token) always execute on root
+				// without mutating selected instance or prepending an instance scope header.
+				copy := *cq
+				copy.Data = action
+				f.root.handleCallback(ctx, &copy)
+				return true
+			}
 			target := f.get(name)
 			if ok && target != nil {
 				if f.selected(cq.From.ID) == nil {
@@ -952,10 +1056,17 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 				}
 				copy := *cq
 				copy.Data = action
-				if strings.HasPrefix(action, "acc:login:") {
-					f.root.handleCallback(ctx, &copy)
-				} else {
-					target.handleCallback(ctx, &copy)
+				target.handleCallback(ctx, &copy)
+				return true
+			}
+			if ok {
+				body, kb, stale := f.cardInstant(0)
+				seq := f.root.nextCardSeq(cq.Message.Chat.ID, cq.Message.MessageID)
+				f.root.ackAndEditCard(ctx, cq, false, "实例 "+name+" 不存在或已重命名，已返回控制台", body, kb)
+				if stale {
+					f.root.scheduleSWRUpdate(ctx, cq.Message.Chat.ID, cq.Message.MessageID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+						return f.card(bgCtx, 0, true)
+					})
 				}
 				return true
 			}
@@ -999,10 +1110,15 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 			}
 		case strings.HasPrefix(data, "fleet:delete:"):
 			name := strings.TrimPrefix(data, "fleet:delete:")
-			if strings.EqualFold(name, "main") || f.get(name) == nil {
+			inst := f.get(name)
+			if strings.EqualFold(name, "main") || inst == nil {
 				body = "❌ 主实例不可删除，或该实例不存在。"
 				kb = settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("返回实例管理", "fleet:list")})
 				break
+			}
+			if err := f.verifyInstanceIdle(ctx, name, inst, "删除"); err != nil {
+				_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, err.Error(), true)
+				return true
 			}
 			body = fmt.Sprintf("确认删除实例 <code>%s</code> ？\n\n<blockquote>仅删除本地实例目录、配置与绑定，不可恢复。\n若实例仍在线或持有 G4 会话，请先到该实例执行停机释放，否则会继续计费。</blockquote>", tgapi.Escape(name))
 			kb = settingsMarkup(
@@ -1143,10 +1259,52 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 				}
 			}
 		case data == "fleet:add_account":
-			body, kb = f.addAccountCard(ctx)
+			if f.root != nil && f.root.mgr != nil {
+				if probed, hasCache, st := f.root.mgr.CachedAccountsStatus(); hasCache {
+					entries := f.buildAccountEntries(probed)
+					var unlogged []string
+					for _, e := range entries {
+						if e.Usage.AuthState == "unauthenticated" {
+							unlogged = append(unlogged, e.Usage.Account)
+						}
+					}
+					body, kb = RenderAddAccountGuideCard(unlogged, nextAutoAccountAlias(entries))
+					stale = st
+				}
+			}
+			if body == "" {
+				ackEarly("正在查询账号池...")
+				body, kb = f.addAccountCard(ctx)
+			} else if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.addAccountCard(bgCtx)
+				}
+			}
 		case data == "fleet:add" || strings.HasPrefix(data, "page:add_instance:"):
 			page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:add_instance:"))
-			body, kb = f.addGuideCard(ctx, page)
+			if f.root != nil && f.root.mgr != nil {
+				if probed, hasCache, st := f.root.mgr.CachedAccountsStatus(); hasCache {
+					entries := f.buildAccountEntries(probed)
+					var ready []GlobalAccountEntry
+					hasAnyLogged := false
+					for _, entry := range entries {
+						hasAnyLogged = hasAnyLogged || entry.Usage.AuthState == "ok"
+						if accountCanDeploy(entry) {
+							ready = append(ready, entry)
+						}
+					}
+					body, kb = RenderAddInstanceGuideCard(ready, hasAnyLogged, f.exampleSSHPort(), page)
+					stale = st
+				}
+			}
+			if body == "" {
+				ackEarly("正在查询可用账号...")
+				body, kb = f.addGuideCard(ctx, page)
+			} else if stale {
+				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					return f.addGuideCard(bgCtx, page)
+				}
+			}
 		case strings.HasPrefix(data, "page:instances:"):
 			page, _ := strconv.Atoi(strings.TrimPrefix(data, "page:instances:"))
 			body, kb, stale = f.cardInstant(page)
@@ -1210,16 +1368,36 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 	}
 	if cmd == "cancel" && !f.root.hasActiveLogin(uid) {
 		if target := f.selected(uid); target == nil || target.mgr == nil || !target.mgr.TaskState().Running {
-			var running *Bot
-			count := 0
+			var runningNames []string
+			var runningBots []*Bot
 			for _, name := range f.list() {
 				if inst := f.get(name); inst != nil && inst.mgr != nil && inst.mgr.TaskState().Running {
-					running = inst
-					count++
+					runningNames = append(runningNames, name)
+					runningBots = append(runningBots, inst)
 				}
 			}
-			if count == 1 {
-				running.handleMessage(ctx, m)
+			if len(runningBots) == 1 {
+				runningBots[0].handleMessage(ctx, m)
+				return true
+			}
+			if len(runningBots) > 1 {
+				var rows [][]tgapi.InlineKeyboardButton
+				for idx, inst := range runningBots {
+					name := runningNames[idx]
+					ts := inst.mgr.TaskState()
+					rows = append(rows, []tgapi.InlineKeyboardButton{
+						{Text: "⏹ 取消 " + name + " (" + ts.Name + ")", CallbackData: fmt.Sprintf("i:%s:cancel:task:%d", name, ts.StartedAt.UnixNano()), Style: "danger"},
+					})
+				}
+				rows = append(rows, []tgapi.InlineKeyboardButton{{Text: "🗂 实例控制台", CallbackData: "fleet:list"}})
+				if msg, err := f.root.tg.SendMessage(ctx, tgapi.SendMessageReq{
+					ChatID:          m.Chat.ID,
+					MessageThreadID: m.MessageThreadID,
+					Text:            "⚠️ <b>当前有多个实例正在执行任务</b>，请选择要取消的实例：",
+					ReplyMarkup:     &tgapi.InlineKeyboardMarkup{InlineKeyboard: rows},
+				}); err == nil && msg != nil {
+					f.root.panels.noteLatest(m.Chat.ID, m.MessageThreadID, msg.MessageID)
+				}
 				return true
 			}
 		}
@@ -1301,9 +1479,17 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		} else {
 			var stale bool
 			body, kb, stale = f.cardInstant(0)
+			if strings.TrimSpace(arg) != "" {
+				body = fmt.Sprintf("⚠️ 未找到实例 <code>%s</code>，请从下方选择。\n\n", tgapi.Escape(arg)) + body
+			}
 			if stale {
+				badArg := strings.TrimSpace(arg)
 				msgSWR = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
-					return f.card(bgCtx, 0, true)
+					b, k := f.card(bgCtx, 0, true)
+					if badArg != "" {
+						b = fmt.Sprintf("⚠️ 未找到实例 <code>%s</code>，请从下方选择。\n\n", tgapi.Escape(badArg)) + b
+					}
+					return b, k
 				}
 			}
 		}
@@ -1312,6 +1498,9 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		_ = f.root.tg.SendPersistentKeyboard(ctx, m.Chat.ID, m.MessageThreadID,
 			"已载入快捷菜单：下方可直达实例总览、实例管理、全局账号与硬件监控。",
 			[][]string{{menuHome, menuGrab}, {menuAccounts, menuHardware}})
+		if cmd == "menu" {
+			return true
+		}
 		var stale bool
 		body, kb, stale = f.cardInstant(0)
 		if stale {
@@ -1444,7 +1633,7 @@ func (f *Fleet) panel(ctx context.Context, name string) (string, *tgapi.InlineKe
 	if snap.Hardware == nil {
 		b.mgr.PrefetchHardwareAsync(ctx)
 	}
-	body, kb := RenderHomeCard(snap, b.state.Snapshot())
+	body, kb := RenderHomeCardForInstance(snap, b.state.Snapshot(), name)
 	return b.tg.ScopeText(body), b.tg.ScopeMarkup(kb)
 }
 
@@ -1460,7 +1649,7 @@ func (f *Fleet) panelSWR(ctx context.Context, name string) (string, *tgapi.Inlin
 	if snap.Hardware == nil {
 		b.mgr.PrefetchHardwareAsync(ctx)
 	}
-	body, kb := RenderHomeCard(snap, b.state.Snapshot())
+	body, kb := RenderHomeCardForInstance(snap, b.state.Snapshot(), name)
 	return b.tg.ScopeText(body), b.tg.ScopeMarkup(kb), stale
 }
 

@@ -41,11 +41,18 @@ func TestSettingsCardsPersistPerInstance(t *testing.T) {
 	cards.click(10, 7, cards.button("启动小时"))
 	cards.click(10, 7, cards.button("09"))
 	cards.click(10, 7, cards.button("启动分钟"))
-	cards.click(10, 7, cards.button("17"))
+	cards.click(10, 7, cards.button("15"))
 	save := cards.button("保存时段")
 	cards.click(10, 7, save)
-	if got := beta.state.Snapshot(); got.ScheduleStartHHMM != "09:17" || got.ScheduleEnabled || f.get("main").state.Snapshot().ScheduleStartHHMM == "09:17" {
+	if got := beta.state.Snapshot(); got.ScheduleStartHHMM != "09:15" || got.ScheduleEnabled || f.get("main").state.Snapshot().ScheduleStartHHMM == "09:15" {
 		t.Fatalf("time picker changed the wrong settings: %+v", got)
+	}
+	// Exact minute via custom HH:MM input
+	cards.click(10, 7, cards.buttonContaining("修改开关机时间"))
+	cards.click(10, 7, cards.buttonContaining("手动输入"))
+	cards.reply(10, 7, cards.replyPrompt(), "09:17 02:00")
+	if got := beta.state.Snapshot(); got.ScheduleStartHHMM != "09:17" || got.ScheduleStopHHMM != "02:00" {
+		t.Fatalf("custom duty input failed: %+v", got)
 	}
 	cards.click(10, 7, scope+"sched:set:duty:1")
 	cards.click(10, 7, scope+"sched:set:duty:1")

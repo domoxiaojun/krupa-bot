@@ -255,6 +255,26 @@ func (m *Manager) writeCancelReleaseMarker(cur *activeTask) {
 	}
 }
 
+// CancelTaskAuto terminates any active heavy task while preserving an already-allocated G4
+// (checked atomically under taskMu at cancel time). If G4 has not yet been allocated, it
+// writes the release marker so an in-flight allocation does not leak.
+func (m *Manager) CancelTaskAuto() (name string, ok bool, keptG4 bool) {
+	m.taskMu.Lock()
+	cur := m.current
+	if cur == nil {
+		m.taskMu.Unlock()
+		return "", false, false
+	}
+	releaseNewG4 := !(cur.script == "start_g4.sh" && cur.g4Allocated)
+	keptG4 = cur.script == "start_g4.sh" && cur.g4Allocated
+	m.taskMu.Unlock()
+	if releaseNewG4 {
+		m.writeCancelReleaseMarker(cur)
+	}
+	cur.cancel()
+	return cur.name, true, keptG4
+}
+
 // CancelTaskWithMode terminates any active heavy task. When releaseNewG4 is true and
 // the task is start_g4.sh, it writes the deploy-scoped release marker before SIGTERM so
 // newly allocated G4 runtimes are released; when false, already-allocated G4s are kept.
@@ -272,9 +292,29 @@ func (m *Manager) CancelTaskWithMode(releaseNewG4 bool) (string, bool) {
 	return cur.name, true
 }
 
-// CancelTask terminates any active heavy task process group (releasing any newly owned G4).
+// CancelTask terminates any active heavy task process group, preserving an already-allocated G4.
 func (m *Manager) CancelTask() (string, bool) {
-	return m.CancelTaskWithMode(true)
+	name, ok, _ := m.CancelTaskAuto()
+	return name, ok
+}
+
+// CancelTaskStartedAtAuto cancels the matching task safely: if start_g4.sh already holds a G4
+// (checked atomically under taskMu), it keeps the G4; otherwise it writes the release marker.
+func (m *Manager) CancelTaskStartedAtAuto(started int64) (stopped bool, keptG4 bool) {
+	m.taskMu.Lock()
+	cur := m.current
+	if cur == nil || cur.startedAt.UnixNano() != started {
+		m.taskMu.Unlock()
+		return false, false
+	}
+	releaseNewG4 := !(cur.script == "start_g4.sh" && cur.g4Allocated)
+	keptG4 = cur.script == "start_g4.sh" && cur.g4Allocated
+	m.taskMu.Unlock()
+	if releaseNewG4 {
+		m.writeCancelReleaseMarker(cur)
+	}
+	cur.cancel()
+	return true, keptG4
 }
 
 // CancelTaskStartedAtWithMode cancels the matching task with explicit G4 release/keep semantics.
@@ -293,9 +333,10 @@ func (m *Manager) CancelTaskStartedAtWithMode(started int64, releaseNewG4 bool) 
 	return true
 }
 
-// CancelTaskStartedAt ignores buttons from an earlier task (releases newly owned G4 by default).
+// CancelTaskStartedAt ignores buttons from an earlier task and preserves an already-allocated G4.
 func (m *Manager) CancelTaskStartedAt(started int64) bool {
-	return m.CancelTaskStartedAtWithMode(started, true)
+	stopped, _ := m.CancelTaskStartedAtAuto(started)
+	return stopped
 }
 
 // DrainTask waits for the active script to finish its shutdown handlers.

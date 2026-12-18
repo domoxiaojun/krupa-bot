@@ -456,8 +456,9 @@ type snapCall struct {
 }
 
 type hwCall struct {
-	done chan struct{}
-	hw   *HardwareTelemetry
+	done   chan struct{}
+	hw     *HardwareTelemetry
+	forced bool
 }
 
 type logCacheEntry struct {
