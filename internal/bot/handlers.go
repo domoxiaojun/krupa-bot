@@ -1703,6 +1703,41 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		body, kb := RenderModelsAudioCard(snap, stAfter)
 		editCard(toast, body, kb)
 
+	case strings.HasPrefix(data, "comfy:toggle:"):
+		pack := strings.TrimSpace(strings.ToLower(strings.TrimPrefix(data, "comfy:toggle:")))
+		if !isComfyPackToken(pack) {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的 ComfyUI 模型: "+pack, true)
+			return
+		}
+		curPacks := activeComfyUIPacks(b.mgr.QuickSnapshot(), b.state.Snapshot())
+		newPacks := toggleComfyPack(curPacks, pack)
+		autoSwitchedTarget := ""
+		_, _, curRepo, curName, _ := b.mgr.ModelDeployment()
+		if err := b.updateSettings(func(st *config.BotStateData) {
+			st.ComfyUIEnabled = "1"
+			st.ComfyUIPacks = newPacks
+			if targetID, targetLabel, needed := config.ResolveComfyModelCorrection(st.ModelPreset, curName, curRepo, newPacks, st.ModelPresetSelected); needed {
+				st.ModelPreset = targetID
+				st.ModelPresetSelected = true
+				autoSwitchedTarget = targetLabel
+			}
+		}); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存 ComfyUI 自定义组合失败: "+err.Error(), true)
+			return
+		}
+		label := comfyPackShortLabel(newPacks)
+		var toast string
+		switch {
+		case newPacks == "none":
+			toast = "已清空全部生图/视频模型（仅空壳，不拉权重），热重启后生效"
+		case autoSwitchedTarget != "":
+			toast = "已更新自定义组合 (" + label + ") 并自动切至" + autoSwitchedTarget + "，热重启生效"
+		default:
+			toast = "已更新自定义组合 (" + label + ")，热重启后生效"
+		}
+		body, kb := RenderModelsComfyCard(b.mgr.QuickSnapshot(), b.state.Snapshot())
+		editCard(toast, body, kb)
+
 	case strings.HasPrefix(data, "comfy:set:"):
 		val := strings.TrimPrefix(data, "comfy:set:")
 		var toast string

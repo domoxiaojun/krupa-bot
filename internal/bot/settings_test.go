@@ -467,6 +467,72 @@ func TestComboAndComfyUICallbackAutoSwitchGuards(t *testing.T) {
 	}
 }
 
+func TestComfyFineGrainedCustomizationToggles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+	_, cards := settingsFixture(t, dir)
+	const scope = "i:main:"
+
+	// Start from Plan B preset (chroma + illustrious + wan22_hq), then turn off video only.
+	cards.click(10, 7, scope+"combo:plan_b_adult")
+	cards.click(10, 7, scope+"comfy:toggle:wan22_hq")
+	st := cards.root.state.Snapshot()
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "adult_img" {
+		t.Fatalf("expected video-off custom combo canonicalized to adult_img, got %+v", st)
+	}
+
+	// Add FP8 video back: chroma+illustrious+wan22_fp8 canonicalizes to adult_fp8.
+	cards.click(10, 7, scope+"comfy:toggle:wan22_fp8")
+	st = cards.root.state.Snapshot()
+	if st.ComfyUIPacks != "adult_fp8" {
+		t.Fatalf("expected adding FP8 video to canonicalize to adult_fp8, got %q", st.ComfyUIPacks)
+	}
+
+	// Remove illustrious -> custom comma list chroma,wan22_fp8 (no meta preset match).
+	cards.click(10, 7, scope+"comfy:toggle:illustrious")
+	st = cards.root.state.Snapshot()
+	if st.ComfyUIPacks != "chroma,wan22_fp8" {
+		t.Fatalf("expected custom comma selection chroma,wan22_fp8, got %q", st.ComfyUIPacks)
+	}
+	if !strings.Contains(cards.lastText(), "细选自定义") || !strings.Contains(cards.lastText(), "Chroma 写实") {
+		t.Fatalf("expected granular customization card text, got %q", cards.lastText())
+	}
+	if cb := cards.buttonContaining("Chroma 写实"); cb != scope+"comfy:toggle:chroma" {
+		t.Fatalf("unexpected Chroma toggle callback: %q", cb)
+	}
+	if cb := cards.buttonContaining("Wan2.2 FP8"); cb != scope+"comfy:toggle:wan22_fp8" {
+		t.Fatalf("unexpected Wan2.2 FP8 toggle callback: %q", cb)
+	}
+
+	// Clearing all keeps ComfyUI enabled as empty shell with packs=none.
+	cards.click(10, 7, scope+"comfy:set:none")
+	st = cards.root.state.Snapshot()
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "none" {
+		t.Fatalf("expected empty shell packs=none, got %+v", st)
+	}
+
+	// Toggling a single adult image pack from an MXFP8 official model auto-switches to unbound-nvfp4-q8ple.
+	cards.click(10, 7, scope+"model:set:official-mxfp8")
+	if cards.root.state.Snapshot().ComfyUIEnabled != "0" {
+		t.Fatalf("expected MXFP8 model switch to disable ComfyUI")
+	}
+	cards.click(10, 7, scope+"comfy:toggle:chroma")
+	st = cards.root.state.Snapshot()
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "chroma" || st.ModelPreset != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected toggle chroma from MXFP8 to auto-switch unbound-nvfp4-q8ple, got %+v", st)
+	}
+
+	// Toggling an official pack from unbound-mxfp8 preserves Unbound preference.
+	cards.click(10, 7, scope+"model:set:unbound-mxfp8")
+	cards.click(10, 7, scope+"comfy:toggle:krea2")
+	st = cards.root.state.Snapshot()
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "chroma,krea2" || st.ModelPreset != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected toggle krea2 on unbound-mxfp8 to keep unbound-nvfp4-q8ple, got %+v", st)
+	}
+}
+
 func TestPlanBAdultComboAndPacksValidation(t *testing.T) {
 	dir := t.TempDir()
 	st, err := config.LoadState(dir)
@@ -715,7 +781,7 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 		makeCheck("L2-Home", bHome, kHome, 5),
 		makeCheck("L3-Models", bModels, kModels, 6),
 		makeCheck("L4-LLM", bLLM, kLLM, 5),
-		makeCheck("L4-Comfy", bComfy, kComfy, 6),
+		makeCheck("L4-Comfy", bComfy, kComfy, 9),
 		makeCheck("L4-RAG", bRAG, kRAG, 4),
 		makeCheck("L3-Schedule", bSched, kSched, 7),
 		makeCheck("L3-Manage", bManage, kManage, 5),
