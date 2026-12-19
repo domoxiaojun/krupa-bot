@@ -1739,6 +1739,22 @@ def _parse_comfy_ws_event(
     return None
 
 
+def _check_comfy_stall(
+    now_mono: float,
+    running_since_mono: Optional[float],
+    last_activity_mono: Optional[float],
+    stall_timeout_sec: float,
+) -> tuple[bool, float]:
+    """Return (stalled, idle_sec) when a running ComfyUI prompt has had no step/node activity."""
+    if stall_timeout_sec <= 0 or running_since_mono is None:
+        return (False, 0.0)
+    anchor = running_since_mono
+    if last_activity_mono is not None and last_activity_mono > anchor:
+        anchor = last_activity_mono
+    idle_sec = max(0.0, now_mono - anchor)
+    return (idle_sec >= stall_timeout_sec, idle_sec)
+
+
 def validate_requested_comfy_pack(
     family: str,
     model_id: str,
@@ -3146,12 +3162,21 @@ def build_web_app(args: argparse.Namespace) -> Any:
             raise ValueError
     except ValueError:
         video_lost_grace_sec = 45.0
+    try:
+        video_stall_timeout_sec = float(os.environ.get("COMFYUI_VIDEO_STALL_TIMEOUT_SEC", "300"))
+        if not 0.0 <= video_stall_timeout_sec <= 3600.0:
+            raise ValueError
+    except ValueError:
+        video_stall_timeout_sec = 300.0
+    comfy_auto_restart = os.environ.get("COMFYUI_AUTO_RESTART", "1").strip().lower() not in ("0", "false", "no", "off")
     comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "60")))
+    comfy_restart_lock = asyncio.Lock()
     comfy_state: dict[str, Any] = {
         "last_family": "",
         "idle_task": None,
         "idle_gen": 0,
         "draining_prompts": set(),
+        "last_restart_mono": 0.0,
     }
     reaper_state = _ComfyIdleReaperState()
 
@@ -3314,6 +3339,71 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 return False
             await asyncio.sleep(0.5)
 
+    async def comfy_soft_restart(
+        session: "aiohttp.ClientSession",
+        *,
+        reason: str = "stalled",
+        wait_ready_sec: float = 90.0,
+    ) -> bool:
+        """Soft-restart only the ComfyUI tmux service without touching Basalt, RAG, or tunnels."""
+        if not comfy_auto_restart:
+            return False
+        runner = Path("/content/work/run_comfyui.sh")
+        if not runner.is_file():
+            return False
+        async with comfy_restart_lock:
+            import subprocess
+
+            now_mono = time.monotonic()
+            last_restart = float(comfy_state.get("last_restart_mono") or 0.0)
+            if last_restart > 0.0 and (now_mono - last_restart) < 120.0:
+                print(
+                    f"[rag-gateway] comfy_soft_restart skipped (cooldown {int(120 - (now_mono - last_restart))}s, reason={reason})",
+                    flush=True,
+                )
+                return False
+            comfy_state["last_restart_mono"] = now_mono
+            print(f"[rag-gateway] soft-restarting ComfyUI tmux session (reason={reason})", flush=True)
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["tmux", "kill-session", "-t", "comfyui"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(2.0)
+            comfy_state["draining_prompts"].clear()
+            comfy_state["last_family"] = ""
+            try:
+                res = await asyncio.to_thread(
+                    subprocess.run,
+                    ["tmux", "new-session", "-d", "-s", "comfyui", "bash", str(runner)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if res.returncode != 0:
+                    print(
+                        f"[rag-gateway] comfy_soft_restart tmux launch failed rc={res.returncode}: {res.stderr.strip()[:200]}",
+                        flush=True,
+                    )
+                    return False
+            except Exception as exc:  # noqa: BLE001
+                print(f"[rag-gateway] comfy_soft_restart failed: {exc}", flush=True)
+                return False
+            ready_deadline = time.monotonic() + max(10.0, float(wait_ready_sec))
+            while time.monotonic() < ready_deadline:
+                ok_c, _ = await check_comfy_status(session, timeout_sec=3.0)
+                if ok_c:
+                    print(f"[rag-gateway] ComfyUI soft-restart recovered (reason={reason})", flush=True)
+                    return True
+                await asyncio.sleep(2.0)
+            print(f"[rag-gateway] ComfyUI soft-restart timed out waiting for /system_stats ({int(wait_ready_sec)}s)", flush=True)
+            return False
+
     async def comfy_drain_stale_prompts(
         session: "aiohttp.ClientSession",
         *,
@@ -3328,6 +3418,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
             if not ok:
                 still_busy.append(stale_pid)
         if still_busy:
+            if await comfy_soft_restart(session, reason=f"stale_drain_{still_busy[0]}"):
+                return
             raise RuntimeError(
                 f"ComfyUI is still draining interrupted prompt(s) {', '.join(still_busy)}; "
                 f"refusing to queue another workflow until the GPU is free"
@@ -3408,6 +3500,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         async def _watch() -> None:
             ws_state: dict[str, Any] = {}
             last_sig: Any = None
+            last_node: str = ""
             last_log_mono = 0.0
             try:
                 async with session.ws_connect(ws_url, autoping=True, heartbeat=30.0, timeout=10.0) as ws:
@@ -3419,8 +3512,14 @@ def build_web_app(args: argparse.Namespace) -> Any:
                             target_prompt_id=target_ref.get("prompt_id", ""),
                             state=ws_state,
                         )
+                        cur_node = str(ws_state.get("active_node") or "")
+                        if cur_node and cur_node != last_node:
+                            last_node = cur_node
+                            job_record["active_node"] = cur_node
+                            job_record["last_activity_mono"] = time.monotonic()
                         if prog is not None:
                             job_record["progress"] = prog
+                            job_record["last_activity_mono"] = time.monotonic()
                             sig = (prog.get("node"), prog.get("step"), prog.get("max_steps"))
                             now_mono = time.monotonic()
                             if sig != last_sig or (now_mono - last_log_mono) >= 5.0:
@@ -3452,6 +3551,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         stage: str = "",
         lost_grace_sec: Optional[float] = None,
         heartbeat_sec: Optional[float] = None,
+        stall_timeout_sec: Optional[float] = None,
     ) -> list[dict[str, str]]:
         wait_start = time.monotonic()
         deadline = wait_start + timeout_sec
@@ -3459,16 +3559,22 @@ def build_web_app(args: argparse.Namespace) -> Any:
         job_id = str(job_record.get("id") or "") if isinstance(job_record, dict) else ""
         grace = float(video_lost_grace_sec if lost_grace_sec is None else lost_grace_sec)
         hb = float(video_progress_heartbeat_sec if heartbeat_sec is None else heartbeat_sec)
+        eff_stall = float(
+            (video_stall_timeout_sec if job_record is not None else 0.0)
+            if stall_timeout_sec is None
+            else stall_timeout_sec
+        )
         unreachable_limit = max(90.0, grace * 2.0)
 
         def _vwait(event: str, **fields: Any) -> None:
             if job_record is not None:
                 video_job_log(event, job_id=job_id, prompt_id=prompt_id, stage=stage or "workflow", **fields)
 
-        _vwait("wait_start", timeout_s=int(timeout_sec))
+        _vwait("wait_start", timeout_s=int(timeout_sec), stall_timeout_s=int(eff_stall))
         next_heartbeat = wait_start + hb
         last_queue_probe = 0.0
         last_seen_mono: Optional[float] = None
+        running_since_mono: Optional[float] = None
         first_missing_mono: Optional[float] = None
         unreachable_since: Optional[float] = None
         in_running = False
@@ -3517,6 +3623,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         pending_items = qdata.get("queue_pending") or []
                         queue_running = len(running_items) if isinstance(running_items, list) else 0
                         queue_pending = len(pending_items) if isinstance(pending_items, list) else 0
+                        if in_running and running_since_mono is None:
+                            running_since_mono = now_mono
                         if in_running or in_pending:
                             if last_seen_mono is None:
                                 _vwait("seen_in_queue", running=in_running, pending=in_pending, queue_running=queue_running, queue_pending=queue_pending)
@@ -3535,6 +3643,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                             f"ComfyUI unreachable for {int(now_mono - unreachable_since)}s while waiting for prompt {prompt_id}"
                         )
                         _vwait("comfy_unreachable", elapsed_s=round(now_mono - wait_start, 1), error=err_msg)
+                        await comfy_soft_restart(session, reason=f"unreachable_{prompt_id}")
                         raise RuntimeError(err_msg)
                 if first_missing_mono is not None and (now_mono - first_missing_mono) >= grace:
                     err_msg = (
@@ -3543,6 +3652,24 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     )
                     _vwait("lost_prompt", grace_s=int(grace), elapsed_s=round(now_mono - wait_start, 1), error=err_msg)
                     raise RuntimeError(err_msg)
+                if eff_stall > 0 and in_running and running_since_mono is not None:
+                    last_act = float(job_record.get("last_activity_mono") or 0.0) if isinstance(job_record, dict) else 0.0
+                    stalled, idle_s = _check_comfy_stall(now_mono, running_since_mono, last_act or None, eff_stall)
+                    if stalled:
+                        active_node = str(job_record.get("active_node") or "") if isinstance(job_record, dict) else ""
+                        _vwait(
+                            "stall_timeout",
+                            elapsed_s=round(now_mono - wait_start, 1),
+                            stall_s=round(idle_s, 1),
+                            node=active_node or "unknown",
+                        )
+                        drained = await comfy_cancel_prompt(session, prompt_id, reason=f"stall_{int(eff_stall)}s", wait_sec=30.0)
+                        if not drained:
+                            await comfy_soft_restart(session, reason=f"stall_undrained_{prompt_id}")
+                        raise TimeoutError(
+                            f"ComfyUI prompt {prompt_id} stalled with no progress for {int(idle_s)}s "
+                            f"(node={active_node or 'unknown'})"
+                        )
                 if now_mono >= next_heartbeat:
                     next_heartbeat = now_mono + hb
                     if job_record is None:
@@ -3573,11 +3700,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         _vwait("heartbeat", **fields)
         except asyncio.CancelledError:
             _vwait("wait_cancelled", elapsed_s=round(time.monotonic() - wait_start, 1))
-            await asyncio.shield(comfy_cancel_prompt(session, prompt_id, reason="cancelled", wait_sec=30.0))
+            drained = await asyncio.shield(comfy_cancel_prompt(session, prompt_id, reason="cancelled", wait_sec=30.0))
+            if not drained:
+                await asyncio.shield(comfy_soft_restart(session, reason=f"cancel_undrained_{prompt_id}"))
             raise
         if history_entry is None:
             _vwait("timeout", elapsed_s=round(time.monotonic() - wait_start, 1), timeout_s=int(timeout_sec))
-            await comfy_cancel_prompt(session, prompt_id, reason=f"timeout_{int(timeout_sec)}s", wait_sec=30.0)
+            drained = await comfy_cancel_prompt(session, prompt_id, reason=f"timeout_{int(timeout_sec)}s", wait_sec=30.0)
+            if not drained:
+                await comfy_soft_restart(session, reason=f"timeout_undrained_{prompt_id}")
             raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {int(timeout_sec)}s")
         outputs = comfy_workflows.extract_history_outputs(history_entry)
         if not outputs:
@@ -4062,6 +4193,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         job_record["started_at"] = int(time.time())
                         job_record["first_frame_model"] = ff_model_id
                         job_record["progress"] = None
+                        job_record["active_node"] = ""
+                        job_record["last_activity_mono"] = time.monotonic()
                         video_job_log(
                             "phase_start",
                             job_id=str(job_record.get("id") or job_id),
@@ -4139,6 +4272,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         job_record["seed"] = used_seed
                         job_record["meta"] = meta
                         job_record["progress"] = None
+                        job_record["active_node"] = ""
+                        job_record["last_activity_mono"] = time.monotonic()
                         video_job_log(
                             "phase_start",
                             job_id=str(job_record.get("id") or job_id),
@@ -4255,6 +4390,9 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     job_record["phase"] = "generating_video"
                     job_record["started_at"] = int(time.time())
                     job_record["progress"] = None
+                    job_record["last_activity_mono"] = time.monotonic()
+                    # Proactively evict any cached image or prior video weights before loading heavy video DiTs.
+                    await comfy_free_if_idle(session, unload_models=True)
                     video_job_log(
                         "phase_start",
                         job_id=job_id,
@@ -6484,6 +6622,13 @@ def run_self_test() -> int:
     assert ps_ev == {"node": "85", "step": 3, "max_steps": 10, "percent": 30.0, "updated_at": 103}
     assert set(_COMFY_IMAGE_FAMILIES) == {"qwen_image_unc", "qwen_image", "noobai"}
     assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "ltx25_unc"}
+    # Stall watchdog checks
+    assert _check_comfy_stall(500.0, None, None, 300.0) == (False, 0.0)
+    assert _check_comfy_stall(500.0, 100.0, None, 0.0) == (False, 0.0)
+    assert _check_comfy_stall(350.0, 100.0, None, 300.0) == (False, 250.0)
+    assert _check_comfy_stall(401.0, 100.0, None, 300.0) == (True, 301.0)
+    assert _check_comfy_stall(401.0, 100.0, 350.0, 300.0) == (False, 51.0)
+    assert _check_comfy_stall(660.0, 100.0, 350.0, 300.0) == (True, 310.0)
     assert resolve_route("GET", "/v1/videos/generations", comfy_enabled=True) == ("videos_list", "/v1/videos/generations")
     assert build_comfy_model_entry("qwen_image", ["qwen_image"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
     assert build_comfy_model_entry("qwen_image_unc", ["qwen_image_unc"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
