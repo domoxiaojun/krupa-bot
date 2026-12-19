@@ -771,7 +771,7 @@ func TestPlanAComfyUIComboEnvAndQuickSnapshot(t *testing.T) {
 	if envMap["COMFYUI_PACKS"] != "krea2" || envMap["COLAB_BOT_COMFYUI_PACKS"] != "krea2" {
 		t.Fatalf("expected COMFYUI_PACKS=krea2, got %q / %q", envMap["COMFYUI_PACKS"], envMap["COLAB_BOT_COMFYUI_PACKS"])
 	}
-	if envMap["BASALT_KV_DTYPE"] != "nvfp4" || envMap["MODEL_NAME"] != "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt" {
+	if envMap["BASALT_KV_DTYPE"] != "nvfp4" || envMap["MODEL_NAME"] != "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt" {
 		t.Fatalf("unexpected model/kv env: kv=%q model=%q", envMap["BASALT_KV_DTYPE"], envMap["MODEL_NAME"])
 	}
 

@@ -126,7 +126,7 @@ esac
 	f, cards := settingsFixture(t, dir)
 	cards.click(10, 7, "fleet:add")
 	cards.click(10, 7, cards.button("选择 acc2"))
-	preset := cards.buttonContaining("官方 MXFP8")
+	preset := cards.buttonContaining("Swift MXFP8")
 	cards.click(20, 7, preset)
 	if len(f.list()) != 1 {
 		t.Fatal("another admin used the draft")
@@ -891,7 +891,7 @@ func TestConfigApplyStatusDriftMatrix(t *testing.T) {
 			OK: true,
 			Services: &colab.ServiceMetrics{
 				BootReady: &colab.BootReadyInfo{
-					Model:          "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+					Model:          "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
 					KVDtype:        "nvfp4",
 					RAGEnabled:     false,
 					ComfyUIEnabled: true,
@@ -919,7 +919,7 @@ func TestConfigApplyStatusDriftMatrix(t *testing.T) {
 		OK: true,
 		Services: &colab.ServiceMetrics{
 			BootReady: &colab.BootReadyInfo{
-				Model:          "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+				Model:          "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
 				KVDtype:        "",
 				RAGEnabled:     false,
 				ComfyUIEnabled: true,
@@ -947,7 +947,7 @@ func TestConfigApplyStatusDriftMatrix(t *testing.T) {
 			OK: true,
 			Services: &colab.ServiceMetrics{
 				BootReady: &colab.BootReadyInfo{
-					Model:          "Qwen4-35B-A3B-MXFP8.basalt",
+					Model:          "Swift-Qwen4-35B-A3B-MXFP8.basalt",
 					KVDtype:        "int8",
 					RAGEnabled:     true,
 					ComfyUIEnabled: false,
@@ -968,7 +968,7 @@ func TestConfigApplyStatusDriftMatrix(t *testing.T) {
 			OK: true,
 			Services: &colab.ServiceMetrics{
 				BootReady: &colab.BootReadyInfo{
-					Model:          "Qwen4-35B-A3B-NVFP4.basalt",
+					Model:          "Swift-Qwen4-35B-A3B-NVFP4.basalt",
 					KVDtype:        "nvfp4",
 					RAGEnabled:     true,
 					ComfyUIEnabled: true,

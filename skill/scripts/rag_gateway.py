@@ -517,7 +517,7 @@ _QUANT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|[-_.])(Q8_0|Q6_K_L|Q6_K|Q5_K_M|Q5_K_S|Q5_K|Q4_K_M|Q4_K_S|Q4_K|IQ4_NL|IQ4_XS)(?:$|[-_.])", re.IGNORECASE), ""),
 )
 _PLE_QUANT_RE = re.compile(
-    r"(?:^|[-_.])PLE[-_.]?(Q8_0|Q6_K|Q5_K|Q4_K|F16|BF16|FP16|NVFP4|MXFP8)(?:$|[-_.])",
+    r"(?:^|[-_.])(?:PLE[-_.]?(Q8_0|Q8|Q6_K|Q5_K|Q4_K|F16|BF16|FP16|NVFP4|MXFP8)|(Q8_0|Q8|Q6_K|Q5_K|Q4_K|F16|BF16|FP16)[-_.]?PLE)(?:$|[-_.])",
     re.IGNORECASE,
 )
 
@@ -585,8 +585,9 @@ def _infer_quant_from_filename(name: str) -> str:
         if stem.lower().endswith(ext):
             stem = stem[: -len(ext)]
             break
-    # Strip trailing PLE suffix before detecting main weight quantization so PLE-Q8_0 never masks NVFP4.
-    stem_no_ple = _PLE_QUANT_RE.sub("", stem)
+    # Strip PLE suffix before detecting main weight quantization so PLE-Q8_0 / Q8PLE never masks NVFP4,
+    # keeping a separator so adjacent tokens stay bounded.
+    stem_no_ple = _PLE_QUANT_RE.sub("-", stem)
     for pat, label in _QUANT_PATTERNS:
         m = pat.search(stem_no_ple)
         if m:
@@ -598,13 +599,22 @@ def _infer_ple_quant_from_filename(name: str) -> str:
     if not name:
         return ""
     m = _PLE_QUANT_RE.search(_safe_basename(name))
-    return m.group(1).upper() if m else ""
+    if not m:
+        return ""
+    raw = (m.group(1) or m.group(2) or "").upper()
+    return "Q8_0" if raw == "Q8" else raw
 
 
 def _infer_model_variant(weight_file: str, hf_repo: str) -> str:
     combined = f"{weight_file} {hf_repo}".lower()
+    if "heretic" in combined:
+        return "swift-heretic" if "swift" in combined else "heretic"
     if "unbound" in combined:
         return "unbound"
+    if "uncensored" in combined or "abliterated" in combined:
+        return "uncensored"
+    if "swift" in combined:
+        return "swift"
     if (hf_repo or "").strip().lower() == "jesdga/qwen4-35b-a3b-basalt":
         return "official"
     return ""
@@ -6365,6 +6375,10 @@ def run_self_test() -> int:
     assert _infer_ple_quant_from_filename("Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt") == "Q8_0"
     assert _infer_quant_from_filename("Qwen4-35B-A3B-MXFP8.basalt") == "MXFP8"
     assert _infer_quant_from_filename("Qwen3-Embedding-4B-Q6_K.gguf") == "Q6_K"
+    assert _infer_quant_from_filename("Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt") == "NVFP4"
+    assert _infer_ple_quant_from_filename("Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt") == "Q8_0"
+    assert _infer_model_variant("Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt", "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt") == "swift-heretic"
+    assert _infer_model_variant("Swift-Qwen4-35B-A3B-MXFP8.basalt", "ukisai/Swift-Qwen4-35B-A3B-Basalt") == "swift"
     assert _infer_model_variant("Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt", "nokeepai/Qwen4-35B-A3B-Unbound-Basalt") == "unbound"
     assert _infer_model_variant("Qwen4-35B-A3B-MXFP8.basalt", "jesdga/Qwen4-35B-A3B-Basalt") == "official"
     assert _infer_model_variant("Custom-Model.basalt", "someone/custom") == ""

@@ -100,7 +100,7 @@ func TestConfigApplyStatusDetectsKVPoolDrift(t *testing.T) {
 			OK: true,
 			Services: &colab.ServiceMetrics{
 				BootReady: &colab.BootReadyInfo{
-					Model:   "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+					Model:   "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
 					KVDtype: "nvfp4",
 					KVPool:  "524288",
 				},

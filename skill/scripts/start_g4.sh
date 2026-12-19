@@ -454,8 +454,8 @@ mode = os.environ["GEN_MODE"]
 rows = [
     ("BASALT_KEY", os.environ["GEN_KEY"]),
     ("MODEL_SOURCE", os.environ.get("MODEL_SOURCE", "hf") or "hf"),
-    ("MODEL_HF_REPO", os.environ.get("MODEL_HF_REPO", "jesdga/Qwen4-35B-A3B-Basalt") or "jesdga/Qwen4-35B-A3B-Basalt"),
-    ("MODEL_NAME", os.environ.get("MODEL_NAME", "Qwen4-35B-A3B-MXFP8.basalt") or "Qwen4-35B-A3B-MXFP8.basalt"),
+    ("MODEL_HF_REPO", os.environ.get("MODEL_HF_REPO", "ukisai/Swift-Qwen4-35B-A3B-Basalt") or "ukisai/Swift-Qwen4-35B-A3B-Basalt"),
+    ("MODEL_NAME", os.environ.get("MODEL_NAME", "Swift-Qwen4-35B-A3B-MXFP8.basalt") or "Swift-Qwen4-35B-A3B-MXFP8.basalt"),
     ("MODEL_ALIAS", os.environ.get("MODEL_ALIAS", "qwen4") or "qwen4"),
     ("TUNNEL_MODE", mode),
 ]
@@ -491,9 +491,9 @@ PY
   ACCOUNT="${REQUESTED_ACCOUNT:-${COLAB_ACCOUNT:-acc1}}"
   SESSION="${REQUESTED_SESSION:-${COLAB_SESSION:-g4_unbound}}"
   MODEL_SOURCE="${MODEL_SOURCE:-hf}"
-  MODEL_HF_REPO="${MODEL_HF_REPO:-jesdga/Qwen4-35B-A3B-Basalt}"
+  MODEL_HF_REPO="${MODEL_HF_REPO:-ukisai/Swift-Qwen4-35B-A3B-Basalt}"
   COLAB_MOUNT_DRIVE="${COLAB_MOUNT_DRIVE:-0}"
-  MODEL_NAME="${MODEL_NAME:-Qwen4-35B-A3B-MXFP8.basalt}"
+  MODEL_NAME="${MODEL_NAME:-Swift-Qwen4-35B-A3B-MXFP8.basalt}"
   MODEL_ALIAS="${MODEL_ALIAS:-qwen4}"
   BASALT_PORT="${BASALT_PORT:-18060}"
   LLAMA_RAG_ENABLED="${LLAMA_RAG_ENABLED:-1}"

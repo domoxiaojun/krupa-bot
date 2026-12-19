@@ -63,34 +63,34 @@ type ModelPreset struct {
 var BuiltinModelPresets = []ModelPreset{
 	{
 		ID:       "official-mxfp8",
-		Label:    "🏛 官方 MXFP8 (61.9G)",
-		Desc:     "官方原版 · MXFP8 (61.9G · 纯推理独享)",
-		HFRepo:   "jesdga/Qwen4-35B-A3B-Basalt",
-		FileName: "Qwen4-35B-A3B-MXFP8.basalt",
+		Label:    "⚡ Swift MXFP8 (61.9G)",
+		Desc:     "Swift 正常版 · MXFP8 (61.9G · 思考减半 · 纯推理独享)",
+		HFRepo:   "ukisai/Swift-Qwen4-35B-A3B-Basalt",
+		FileName: "Swift-Qwen4-35B-A3B-MXFP8.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "official-nvfp4",
-		Label:    "🏛 官方 NVFP4 (34.4G)",
-		Desc:     "官方原版 · NVFP4 (34.4G · 可共卡)",
-		HFRepo:   "jesdga/Qwen4-35B-A3B-Basalt",
-		FileName: "Qwen4-35B-A3B-NVFP4.basalt",
+		Label:    "⚡ Swift NVFP4 (34.4G)",
+		Desc:     "Swift 正常版 · NVFP4 (34.4G · 思考减半 · 可共卡)",
+		HFRepo:   "ukisai/Swift-Qwen4-35B-A3B-Basalt",
+		FileName: "Swift-Qwen4-35B-A3B-NVFP4.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "unbound-mxfp8",
 		Label:    "🔓 无审查 MXFP8 (61.9G)",
-		Desc:     "Unbound v1.2 无审查 · MXFP8 (61.9G · 纯推理独享)",
-		HFRepo:   "geoffsym/nokeepai_Qwen4-35B-A3B-Unbound-MXFP8-basalt",
-		FileName: "nokeepai_Qwen4-35B-A3B-Unbound-MXFP8.basalt",
+		Desc:     "Swift-Heretic v3 无审查 · MXFP8 (61.9G · 多语言修复 · 纯推理)",
+		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt",
+		FileName: "Swift-Qwen4-35B-A3B-Heretic-MXFP8-Multilingual-Fix.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "unbound-nvfp4-q8ple",
 		Label:    "🔓 无审查 NVFP4 (44.6G)",
-		Desc:     "Unbound v1.3 无审查 · NVFP4+Q8 PLE (44.6G · 可共卡)",
-		HFRepo:   "nokeepai/Qwen4-35B-A3B-Unbound-Basalt",
-		FileName: "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt",
+		Desc:     "Swift-Heretic v3 无审查 · NVFP4+Q8 PLE (44.6G · 多语言修复 · 可共卡)",
+		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt",
+		FileName: "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
 		Alias:    "qwen4",
 	},
 }
@@ -113,11 +113,13 @@ func IsMXFP8Model(modelName, hfRepo string) bool {
 		strings.Contains(strings.ToLower(hfRepo), "mxfp8")
 }
 
-// IsUnboundModel reports whether the preset ID, model filename, or HF repo belongs to the uncensored Unbound family.
+// IsUnboundModel reports whether the preset ID, model filename, or HF repo belongs to an uncensored/abliterated family.
 func IsUnboundModel(presetID, modelName, hfRepo string) bool {
-	return strings.Contains(strings.ToLower(presetID), "unbound") ||
-		strings.Contains(strings.ToLower(modelName), "unbound") ||
-		strings.Contains(strings.ToLower(hfRepo), "unbound")
+	combined := strings.ToLower(presetID + " " + modelName + " " + hfRepo)
+	return strings.Contains(combined, "unbound") ||
+		strings.Contains(combined, "heretic") ||
+		strings.Contains(combined, "uncensored") ||
+		strings.Contains(combined, "abliterated")
 }
 
 // MigrateLegacyPresetID upgrades removed legacy preset IDs to their direct replacement.
@@ -334,7 +336,7 @@ func ResolveComfyModelCorrection(presetID, modelName, hfRepo, comfyPacks string,
 	if ComfyUIPacksIsAdult(comfyPacks) || IsUnboundModel(presetID, modelName, hfRepo) || (found && IsUnboundModel(preset.ID, preset.FileName, preset.HFRepo)) {
 		return "unbound-nvfp4-q8ple", "无审查 NVFP4 (44.6G)", true
 	}
-	return "official-nvfp4", "官方 NVFP4 (34.4G)", true
+	return "official-nvfp4", "Swift NVFP4 (34.4G)", true
 }
 
 // Config holds static process configuration resolved from env and files.
@@ -1122,8 +1124,8 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		PublicURL:               strings.TrimRight(url, "/"),
 		BasaltKey:               get("BASALT_KEY", ""),
 		ModelSource:             get("MODEL_SOURCE", "hf"),
-		ModelHFRepo:             get("MODEL_HF_REPO", "jesdga/Qwen4-35B-A3B-Basalt"),
-		ModelName:               get("MODEL_NAME", "Qwen4-35B-A3B-MXFP8.basalt"),
+		ModelHFRepo:             get("MODEL_HF_REPO", "ukisai/Swift-Qwen4-35B-A3B-Basalt"),
+		ModelName:               get("MODEL_NAME", "Swift-Qwen4-35B-A3B-MXFP8.basalt"),
 		ModelAlias:              get("MODEL_ALIAS", "qwen4"),
 		KeepalivePeers:          peers,
 		TunnelMode:              tunnelMode,

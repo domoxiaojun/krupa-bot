@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Colab G4 runtime bootstrapper for Basalt (main >= e9273b75d, v0.7.3+ with qwen4exp --kv-pool floor) + multi-tunnel mode (cf | ssh | both).
+"""Colab G4 runtime bootstrapper for Basalt (main >= 1a30e60d3, v0.9.0+ with qwen4exp --kv-pool floor & DFlash 2 CUDA graphs) + multi-tunnel mode (cf | ssh | both).
 
 Features:
   - Hardware fuse verifying RTX PRO 6000 / Blackwell (sm_120)
   - Single-instance flock guard preventing duplicate parallel boots
-  - Parallel Basalt `main` (>= e9273b75d, v0.7.3+) source build + HuggingFace hf_xet model download
+  - Parallel Basalt `main` (>= 1a30e60d3, v0.9.0+) source build + HuggingFace hf_xet model download
   - Zero mandatory Google Drive dependency (optional Drive cache / MODEL_SOURCE=drive fallback)
   - Tuned Basalt inference & cache settings (strictly WITHOUT --image-remote-only)
   - Decoupled tmux sessions (`basalt-server` and `cf-tunnel` / `ssh-tunnel`) enabling hot restarts
@@ -42,9 +42,9 @@ DRIVE_ROOT = Path("/content/drive/MyDrive")
 
 MODEL_SOURCE = os.environ.get("MODEL_SOURCE", "hf").strip().lower()
 MODEL_HF_REPO = os.environ.get(
-    "MODEL_HF_REPO", "jesdga/Qwen4-35B-A3B-Basalt"
+    "MODEL_HF_REPO", "ukisai/Swift-Qwen4-35B-A3B-Basalt"
 ).strip()
-MODEL_NAME = os.environ.get("MODEL_NAME", "Qwen4-35B-A3B-MXFP8.basalt").strip()
+MODEL_NAME = os.environ.get("MODEL_NAME", "Swift-Qwen4-35B-A3B-MXFP8.basalt").strip()
 MODEL_ALIAS = os.environ.get("MODEL_ALIAS", "qwen4")
 BOOT_NONCE = (
     os.environ.get("BOOT_NONCE", "").strip()
@@ -889,9 +889,9 @@ def validate_comfyui_config() -> None:
     if (not COMFYUI_ALLOW_MXFP8) and ("mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()):
         raise SystemExit(
             "[boot_g4] FATAL: COMFYUI_ENABLED=1 is incompatible with MXFP8 weights (~40+ GiB VRAM). "
-            "Switch to NVFP4 (e.g. nokeepai/Qwen4-35B-A3B-Unbound-Basalt / "
-            "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt or jesdga/Qwen4-35B-A3B-Basalt / "
-            "Qwen4-35B-A3B-NVFP4.basalt) or set COMFYUI_ALLOW_MXFP8=1 to override."
+            "Switch to NVFP4 (e.g. CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt / "
+            "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt or "
+            "ukisai/Swift-Qwen4-35B-A3B-Basalt / Swift-Qwen4-35B-A3B-NVFP4.basalt) or set COMFYUI_ALLOW_MXFP8=1 to override."
         )
 
 
@@ -1007,7 +1007,7 @@ _RE_SSH_USER = re.compile(r"^[A-Za-z0-9._-]+$")
 _RE_SSH_BIND = re.compile(r"^[A-Za-z0-9._:\[\]*-]+$")
 
 BASALT_REPO = os.environ.get("BASALT_REPO", "https://github.com/jesdga95/basalt")
-BASALT_MIN_COMMIT = os.environ.get("BASALT_MIN_COMMIT", "e9273b75d")
+BASALT_MIN_COMMIT = os.environ.get("BASALT_MIN_COMMIT", "1a30e60d3")
 BASALT_BUILD_MODE = os.environ.get("BASALT_BUILD_MODE", "auto")  # auto|source|drive-only
 BASALT_V071_TGZ = "basalt-v0.7.1-linux-x64.tar.gz"
 BASALT_PKG_ITEMS = ("bin", "serve", "tools", "data", "pyproject.toml", "uv.lock", "requirements.txt")
@@ -1524,7 +1524,7 @@ def _build_basalt_from_source(pkg_dir: Path) -> Path:
             timeout=180,
         )
 
-    # Verify commit >= BASALT_MIN_COMMIT (e9273b75d: includes fc721dec2 v0.7.3+ fixes AND qwen4exp --kv-pool full|N floor)
+    # Verify commit >= BASALT_MIN_COMMIT (1a30e60d3: v0.9.0+ incl. --kv-pool floor, DFlash2 CUDA graphs & startup headroom release)
     rc = subprocess.call(
         ["git", "-C", str(src_dir), "merge-base", "--is-ancestor", BASALT_MIN_COMMIT, "HEAD"],
         timeout=30,
@@ -1605,7 +1605,7 @@ def _basalt_bin_supports_kv_pool_floor(basalt_bin: Path) -> bool:
 
 
 def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
-    """Return (basalt_bin, pkg_root). Prefers main >= e9273b75d (v0.7.3+ with qwen4exp --kv-pool floor)."""
+    """Return (basalt_bin, pkg_root). Prefers main >= 1a30e60d3 (v0.9.0+ with --kv-pool floor & DFlash 2 CUDA graphs)."""
     pkg = WORK / "basalt_pkg"
     commit_marker = pkg / ".basalt_commit"
 
