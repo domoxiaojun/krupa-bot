@@ -27,12 +27,25 @@ DEFAULT_KREA2_UNET = "krea2_turbo_bf16.safetensors"
 DEFAULT_KREA2_CLIP = "qwen3vl_4b_bf16.safetensors"
 DEFAULT_KREA2_VAE = "qwen_image_vae.safetensors"
 
+# Qwen-Image 2.1 (SFW Turbo BF16 & Uncensored Omni BF16 + 4-step Turbo LoRA; shared Qwen3-VL-8B INT8 + VAE)
+DEFAULT_QWEN_IMAGE_UNET = "qwen_image_2.1_turbo_bf16.safetensors"
+DEFAULT_QWEN_IMAGE_UNC_UNET = "chatrlabs_qwen_image21_step90000_bf16.safetensors"
+DEFAULT_QWEN_IMAGE_UNC_LORA = "chatrlabs-omni-turbo-4step-fp32.safetensors"
+DEFAULT_QWEN_IMAGE_CLIP = "qwen3vl_8b_int8_convrot.safetensors"
+DEFAULT_QWEN_IMAGE_VAE = "qwen_image_2.1_vae_bf16.safetensors"
+
 DEFAULT_LTX25_UNET = "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
 DEFAULT_LTX25_CLIP = "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
 DEFAULT_LTX25_VIDEO_VAE = "ltx-2.5-video-vae-bf16.safetensors"
 DEFAULT_LTX25_AUDIO_VAE = "ltx-2.5-audio-vae-bf16.safetensors"
 DEFAULT_LTX25_UPSCALER = "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
 DEFAULT_LTX25_NEGATIVE = "pc game, console game, video game, cartoon, childish, ugly"
+
+# LTX-2.5 Uncensored v1.1 FP8_scaled (public ungated, synced audio + Eros10/DMD/IC-LoRA baked-in)
+DEFAULT_LTX25_UNC_UNET = "ltx25_uncensored_v1.1-fp8_scaled.safetensors"
+DEFAULT_LTX25_UNC_CLIP = "gemma4_12b_ltx25_uncensored-int8.safetensors"
+DEFAULT_LTX25_UNC_VIDEO_VAE = "ltx25_uncensored_video_vae.safetensors"
+DEFAULT_LTX25_UNC_AUDIO_VAE = "ltx25_uncensored_audio_vae.safetensors"
 
 # --- Plan B (Adult Max-Quality) default asset names ---
 DEFAULT_CHROMA_UNET = "Chroma1-HD.safetensors"
@@ -52,8 +65,8 @@ DEFAULT_ILLUSTRIOUS_NEGATIVE = (
     "username, blurry, bad feet, ugly, duplicate, morbid, mutilated, censor"
 )
 
-# Optional — Anima Turbo v1.2 (2B anime DiT, Qwen3-0.6B, Qwen-Image VAE)
-DEFAULT_ANIMA_UNET = "anima-turbo-v1.2.safetensors"
+# Optional — Anima Turbo v1.2b (2B anime DiT, Qwen3-0.6B, Qwen-Image VAE)
+DEFAULT_ANIMA_UNET = "anima-turbo-v1.2b.safetensors"
 DEFAULT_ANIMA_CLIP = "qwen_3_06b_base.safetensors"
 DEFAULT_ANIMA_VAE = "qwen_image_vae.safetensors"
 DEFAULT_ANIMA_NEGATIVE = "lowres, bad anatomy, bad hands, extra fingers, watermark, signature, text, blurry"
@@ -620,6 +633,188 @@ def build_krea2_edit_workflow(
             "model": model_ref,
             "positive": ["6", 0],
             "negative": ["13", 0],
+            "latent_image": latent_ref,
+        },
+    }
+    return wf, used_seed
+
+
+# ==============================================================================
+# 1b. Qwen-Image 2.1 (SFW Turbo BF16 & Uncensored Omni BF16 + 4-step Turbo LoRA)
+# ==============================================================================
+
+def build_qwen_image_t2i_workflow(
+    prompt: str,
+    *,
+    width: int = 1024,
+    height: int = 1024,
+    batch_size: int = 1,
+    steps: int = 8,
+    cfg: float = 1.0,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    unet_name: str = DEFAULT_QWEN_IMAGE_UNET,
+    clip_name: str = DEFAULT_QWEN_IMAGE_CLIP,
+    vae_name: str = DEFAULT_QWEN_IMAGE_VAE,
+    uncensored: bool = False,
+    filename_prefix: str = "api_qwen_image_t2i",
+) -> tuple[dict[str, Any], int]:
+    """Build ComfyUI core API workflow for Qwen-Image 2.1 T2I (native TextEncodeQwenImage21 + ModelSamplingFlux)."""
+    used_seed = resolve_seed(seed)
+    w = align_multiple(width, 32, minimum=256, maximum=2048)
+    h = align_multiple(height, 32, minimum=256, maximum=2048)
+    n = max(1, min(4, int(batch_size)))
+    st = max(1, min(60, int(steps)))
+    cfg_val = max(0.5, min(15.0, float(cfg)))
+
+    eff_unet = unet_name
+    eff_loras = list(normalize_loras(loras))
+    if uncensored and unet_name == DEFAULT_QWEN_IMAGE_UNET:
+        eff_unet = DEFAULT_QWEN_IMAGE_UNC_UNET
+    if uncensored and st <= 8 and not any(l["name"] == DEFAULT_QWEN_IMAGE_UNC_LORA for l in eff_loras):
+        eff_loras.insert(0, {"name": DEFAULT_QWEN_IMAGE_UNC_LORA, "strength_model": 1.0, "strength_clip": 1.0, "target": "both"})
+
+    wf: dict[str, Any] = {
+        "10": {"class_type": "UNETLoader", "inputs": {"unet_name": eff_unet, "weight_dtype": "default"}},
+        "11": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "qwen_image", "device": "default"}},
+        "12": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "6": {
+            "class_type": "TextEncodeQwenImage21",
+            "inputs": {
+                "clip": ["11", 0],
+                "prompt": prompt,
+                "negative_prompt": negative_prompt.strip() if (negative_prompt.strip() and cfg_val > 1.0) else "",
+                "resolution": max(w, h),
+                "vae": ["12", 0],
+            },
+        },
+        "5": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": n}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["12", 0]}},
+        "29": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref = _chain_model_only_loras(wf, ["10", 0], eff_loras, id_prefix="qimg_lora")
+    wf["14"] = {
+        "class_type": "ModelSamplingFlux",
+        "inputs": {
+            "model": model_ref,
+            "max_shift": 0.6935483870967742,
+            "base_shift": 0.5,
+            "width": w,
+            "height": h,
+        },
+    }
+    neg_ref: list[Any] = ["6", 1]
+    if cfg_val <= 1.0 or not negative_prompt.strip():
+        wf["13"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["6", 0]}}
+        neg_ref = ["13", 0]
+    wf["3"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": 1.0,
+            "model": ["14", 0],
+            "positive": ["6", 0],
+            "negative": neg_ref,
+            "latent_image": ["5", 0],
+        },
+    }
+    return wf, used_seed
+
+
+def build_qwen_image_edit_workflow(
+    prompt: str,
+    image_filename: str,
+    *,
+    mask_filename: Optional[str] = None,
+    mask_from_alpha: bool = True,
+    denoise: float = 1.0,
+    steps: int = 8,
+    cfg: float = 1.0,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    unet_name: str = DEFAULT_QWEN_IMAGE_UNET,
+    clip_name: str = DEFAULT_QWEN_IMAGE_CLIP,
+    vae_name: str = DEFAULT_QWEN_IMAGE_VAE,
+    uncensored: bool = False,
+    resolution: int = 1024,
+    filename_prefix: str = "api_qwen_image_edit",
+) -> tuple[dict[str, Any], int]:
+    """Build native Qwen-Image 2.1 Omni edit workflow (reference image spliced into TextEncodeQwenImage21)."""
+    used_seed = resolve_seed(seed)
+    st = max(1, min(60, int(steps)))
+    cfg_val = max(0.5, min(15.0, float(cfg)))
+    res = align_multiple(resolution, 32, minimum=512, maximum=2048)
+
+    eff_unet = unet_name
+    eff_loras = list(normalize_loras(loras))
+    if uncensored and unet_name == DEFAULT_QWEN_IMAGE_UNET:
+        eff_unet = DEFAULT_QWEN_IMAGE_UNC_UNET
+    if uncensored and st <= 8 and not any(l["name"] == DEFAULT_QWEN_IMAGE_UNC_LORA for l in eff_loras):
+        eff_loras.insert(0, {"name": DEFAULT_QWEN_IMAGE_UNC_LORA, "strength_model": 1.0, "strength_clip": 1.0, "target": "both"})
+
+    wf: dict[str, Any] = {
+        "10": {"class_type": "UNETLoader", "inputs": {"unet_name": eff_unet, "weight_dtype": "default"}},
+        "11": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "qwen_image", "device": "default"}},
+        "12": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "20": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
+        "6": {
+            "class_type": "TextEncodeQwenImage21",
+            "inputs": {
+                "clip": ["11", 0],
+                "prompt": prompt,
+                "negative_prompt": negative_prompt.strip() if (negative_prompt.strip() and cfg_val > 1.0) else "",
+                "resolution": res,
+                "vae": ["12", 0],
+                "images.image_1": ["20", 0],
+            },
+        },
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["12", 0]}},
+        "29": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref = _chain_model_only_loras(wf, ["10", 0], eff_loras, id_prefix="qimg_lora")
+    wf["14"] = {
+        "class_type": "ModelSamplingFlux",
+        "inputs": {
+            "model": model_ref,
+            "max_shift": 0.6935483870967742,
+            "base_shift": 0.5,
+            "width": res,
+            "height": res,
+        },
+    }
+    neg_ref: list[Any] = ["6", 1]
+    if cfg_val <= 1.0 or not negative_prompt.strip():
+        wf["13"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["6", 0]}}
+        neg_ref = ["13", 0]
+
+    # When an explicit inpaint mask is supplied, fall back to VAEEncode + SetLatentNoiseMask with denoise;
+    # otherwise use Qwen-Image 2.1's native full-sequence reference-conditioned editing (denoise=1.0).
+    if mask_filename:
+        dn = max(0.05, min(1.0, float(denoise)))
+        wf["21"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": ["12", 0]}}
+        latent_ref = _attach_edit_mask(wf, ["21", 0], mask_filename, mask_from_alpha)
+    else:
+        dn = 1.0
+        latent_ref = ["6", 2]
+
+    wf["3"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": dn,
+            "model": ["14", 0],
+            "positive": ["6", 0],
+            "negative": neg_ref,
             "latent_image": latent_ref,
         },
     }
@@ -1752,11 +1947,28 @@ def run_self_test() -> int:
     assert _png_alpha_has_transparency(1, 1, 8, 6, bomb_zlib) is None
     assert png_has_alpha(_make_png(1, 1, 6, b"", raw_zlib=bomb_zlib)) is True
 
-    # Plan A Krea-2 & LTX-2.5
+    # Plan A Krea-2, Qwen-Image 2.1 (SFW & Uncensored), LTX-2.5 (Official & Uncensored)
     wf_t2i, s1 = build_krea2_t2i_workflow("cyberpunk ramen shop", seed=42)
     assert s1 == 42 and wf_t2i["11"]["inputs"]["type"] == "krea2" and wf_t2i["3"]["inputs"]["steps"] == 8
+    wf_qi, sqi = build_qwen_image_t2i_workflow("neon sign reading 夜市拉面", seed=43)
+    assert sqi == 43 and wf_qi["10"]["inputs"]["unet_name"] == DEFAULT_QWEN_IMAGE_UNET
+    assert wf_qi["11"]["inputs"]["type"] == "qwen_image" and wf_qi["6"]["class_type"] == "TextEncodeQwenImage21"
+    wf_qiu, _ = build_qwen_image_t2i_workflow("portrait", steps=4, uncensored=True, seed=44)
+    assert wf_qiu["10"]["inputs"]["unet_name"] == DEFAULT_QWEN_IMAGE_UNC_UNET
+    assert wf_qiu["qimg_lora_0"]["inputs"]["lora_name"] == DEFAULT_QWEN_IMAGE_UNC_LORA
+    wf_qie, _ = build_qwen_image_edit_workflow("change jacket to leather", "src.png", uncensored=True, steps=4, seed=45)
+    assert wf_qie["6"]["inputs"]["images.image_1"] == ["20", 0] and wf_qie["3"]["inputs"]["latent_image"] == ["6", 2]
     wf_ltx, _, m_ltx = build_ltx25_video_workflow("zoom in", image_filename="start.png", duration_sec=15, fps=24, seed=10)
     assert m_ltx["frames"] == 361 and wf_ltx["351"]["class_type"] == "ImageScale"
+    wf_ltxu, _, m_ltxu = build_ltx25_video_workflow(
+        "cinematic motion",
+        unet_name=DEFAULT_LTX25_UNC_UNET,
+        clip_name=DEFAULT_LTX25_UNC_CLIP,
+        video_vae_name=DEFAULT_LTX25_UNC_VIDEO_VAE,
+        audio_vae_name=DEFAULT_LTX25_UNC_AUDIO_VAE,
+        seed=15,
+    )
+    assert wf_ltxu["384"]["inputs"]["unet_name"] == DEFAULT_LTX25_UNC_UNET and m_ltxu["frames"] == 121
 
     # Plan B Chroma1-HD (BF16 + T5TokenizerOptions + ModelSamplingAuraFlow + EmptySD3LatentImage)
     wf_ch, _ = build_chroma_t2i_workflow("portrait photography", loras=[{"name": "detail.safetensors", "strength": 0.7}], seed=5)

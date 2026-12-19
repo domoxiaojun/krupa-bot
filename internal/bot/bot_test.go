@@ -1248,7 +1248,7 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 	if tgapi.UTF16Len(body) > tgapi.MaxMessageUTF16 {
 		t.Fatalf("Plan A RenderModelsCard exceeds 4096 UTF-16: %d", tgapi.UTF16Len(body))
 	}
-	if !strings.Contains(body, "🟢 开启 · 官方全套 (Krea2+LTX-2.5音视频)") {
+	if !strings.Contains(body, "🟢 开启 · 正常全套 (Qwen图2.1+LTX-2.5音视频)") {
 		t.Fatalf("expected active ComfyUI line in RenderModelsCard, got %s", body)
 	}
 	if !strings.Contains(body, "自定义组合") {
@@ -1289,8 +1289,11 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 		"kv:set:nvfp4":                  false,
 		"comfy:set:off":                 false,
 		"comfy:set:all":                 false,
-		"comfy:set:krea2":               false,
-		"comfy:set:ltx25":               false,
+		"comfy:toggle:qwen_image":       false,
+		"comfy:toggle:qwen_image_unc":   false,
+		"comfy:toggle:ltx25_unc":        false,
+		"comfy:toggle:krea2":            false,
+		"comfy:toggle:ltx25":            false,
 		"comfy:set:adult":               false,
 		"tab:models":                    false,
 	}
@@ -1313,7 +1316,7 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 	}
 
 	homeBody, _ := RenderHomeCard(snap, st)
-	if !strings.Contains(homeBody, "ComfyUI: 🟢 <code>官方全套 (Krea2+LTX-2.5音视频)</code>") {
+	if !strings.Contains(homeBody, "ComfyUI: 🟢 <code>正常全套 (Qwen图2.1+LTX-2.5音视频)</code>") {
 		t.Fatalf("expected ComfyUI online status in RenderHomeCard, got %s", homeBody)
 	}
 	manageBody, _ := renderManageCard(snap, "qwen4", st)

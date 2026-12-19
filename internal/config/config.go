@@ -214,13 +214,15 @@ func NormalizeAudioPacks(raw string) (string, bool) {
 	return strings.Join(parts, ","), true
 }
 
-// NormalizeComfyUIPacks validates supported ComfyUI model pack selectors (Plan A + Plan B Adult).
+// NormalizeComfyUIPacks validates supported ComfyUI model pack selectors (Plan A + Plan B Adult + Qwen-Image 2.1 + LTX-2.5 Uncensored).
 func NormalizeComfyUIPacks(raw string) (string, bool) {
 	norm := strings.ToLower(strings.TrimSpace(raw))
 	switch norm {
-	case "all", "krea2,ltx25", "ltx25,krea2":
+	case "all", "qwen_image,ltx25", "ltx25,qwen_image", "krea2,ltx25", "ltx25,krea2":
 		return "all", true
-	case "adult", "adult_fp8", "adult_img", "anime", "photo", "krea2", "ltx25", "chroma", "illustrious", "anima", "zimage", "noobai", "wan22_hq", "wan22_fp8", "none":
+	case "adult", "adult_fp8", "adult_img", "anime", "photo",
+		"krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc",
+		"chroma", "illustrious", "anima", "zimage", "noobai", "wan22_hq", "wan22_fp8", "none":
 		return norm, true
 	}
 	if !strings.Contains(norm, ",") {
@@ -229,7 +231,9 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 	allowed := map[string]bool{
 		"all": true, "adult": true, "adult_fp8": true, "adult_img": true,
 		"anime": true, "photo": true,
-		"krea2": true, "ltx25": true, "chroma": true, "illustrious": true,
+		"krea2": true, "qwen_image": true, "qwen_image_unc": true,
+		"ltx25": true, "ltx25_unc": true,
+		"chroma": true, "illustrious": true,
 		"anima": true, "zimage": true, "noobai": true,
 		"wan22_hq": true, "wan22_fp8": true, "none": true,
 	}
@@ -276,7 +280,7 @@ func ComfyUIPacksIsWan720(raw string) bool {
 			hasWan = true
 		case "chroma":
 			hasChroma = true
-		case "illustrious", "krea2", "ltx25", "adult", "adult_fp8", "all":
+		case "illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc", "adult", "adult_fp8", "all":
 			blocked = true
 		}
 	}
@@ -301,7 +305,7 @@ func ComfyUIPacksHasHeavyVideo(raw string) bool {
 func ComfyUIPacksIsAdult(raw string) bool {
 	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
 		switch strings.TrimSpace(p) {
-		case "adult", "adult_fp8", "adult_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "noobai", "wan22_hq", "wan22_fp8":
+		case "adult", "adult_fp8", "adult_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "noobai", "qwen_image_unc", "wan22_hq", "wan22_fp8", "ltx25_unc":
 			return true
 		}
 	}

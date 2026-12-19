@@ -222,7 +222,7 @@ func TestMobileFriendlyButtonLayoutAndCallbackCompatibility(t *testing.T) {
 		{
 			"ModelsComfy",
 			func() (string, *tgapi.InlineKeyboardMarkup) { return RenderModelsComfyCard(snap, st) },
-			[]string{"comfy:set:adult", "comfy:set:adult_fp8", "comfy:set:anime", "comfy:set:photo", "comfy:set:adult_img", "comfy:set:off", "comfy:set:all", "comfy:set:krea2", "comfy:set:ltx25", "hf:panel", "act:restart_basalt", "tab:models", "tab:home"},
+			[]string{"comfy:toggle:qwen_image_unc", "comfy:toggle:qwen_image", "comfy:toggle:ltx25_unc", "comfy:toggle:ltx25", "comfy:set:adult", "comfy:set:adult_fp8", "comfy:set:anime", "comfy:set:photo", "comfy:set:adult_img", "comfy:set:off", "comfy:set:all", "hf:panel", "act:restart_basalt", "tab:models", "tab:home"},
 		},
 		{
 			"ModelsRAG",
@@ -357,5 +357,65 @@ func TestCallbackDuringLong429CooldownAlertsImmediately(t *testing.T) {
 	}
 	if len(alertTexts) != 1 || !alertFlags[0] || !strings.Contains(alertTexts[0], "限流冷却中") {
 		t.Fatalf("expected single show_alert cooldown notice, got texts=%v flags=%v", alertTexts, alertFlags)
+	}
+}
+
+func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
+	snap := colab.Snapshot{
+		Preset: config.BuiltinModelPresets[3], // unbound-nvfp4-q8ple (44.6G)
+	}
+	// 1. Comfortable custom combo: NVFP4 + Qwen-Image Uncensored + LTX-2.5 Uncensored, RAG off.
+	stOK := config.BotStateData{
+		ModelPreset:         "unbound-nvfp4-q8ple",
+		ModelPresetSelected: true,
+		KVDtype:             "nvfp4",
+		RAGEnabled:          "0",
+		ComfyUIEnabled:      "1",
+		ComfyUIPacks:        "qwen_image_unc,ltx25_unc",
+		AudioEnabled:        "0",
+	}
+	estOK := estimateComboResources(snap, stOK)
+	if !strings.Contains(estOK.VRAMLevel, "充裕") || !strings.Contains(estOK.DiskLevel, "充裕") {
+		t.Fatalf("expected comfortable VRAM/disk for qwen_image_unc+ltx25_unc, got %+v", estOK)
+	}
+	if len(estOK.Warnings) != 0 {
+		t.Fatalf("expected no warnings for balanced combo, got %+v", estOK.Warnings)
+	}
+
+	// 2. Disk-overflow combo: picking both Wan2.2 FP16 + Wan2.2 FP8 + LTX-2.5 + Chroma exceeds 185G disk.
+	stDiskOver := stOK
+	stDiskOver.ComfyUIPacks = "chroma,qwen_image_unc,wan22_hq,wan22_fp8,ltx25_unc"
+	estDisk := estimateComboResources(snap, stDiskOver)
+	if !strings.Contains(estDisk.DiskLevel, "爆盘") || len(estDisk.Warnings) == 0 {
+		t.Fatalf("expected disk overflow warning, got %+v", estDisk)
+	}
+
+	// 3. VRAM-overflow combo: Wan 720p (52G) + resident full audio (17.2G) + NVFP4 (22G) leaves < 8G KV.
+	stVRAMOver := stOK
+	stVRAMOver.ComfyUIPacks = "noobai,wan22_hq"
+	stVRAMOver.AudioEnabled = "1"
+	stVRAMOver.AudioPacks = "full"
+	stVRAMOver.AudioResidency = "resident"
+	estVRAM := estimateComboResources(snap, stVRAMOver)
+	if !strings.Contains(estVRAM.VRAMLevel, "挤爆") {
+		t.Fatalf("expected VRAM overflow warning, got %+v", estVRAM)
+	}
+
+	// 4. Shared encoder disk deduplication: qwen_image + qwen_image_unc deducts ~10G shared Qwen3-VL-8B+VAE.
+	singleSum := comfyPackDiskGiB("qwen_image") + comfyPackDiskGiB("qwen_image_unc")
+	combined := comfyPackDiskGiB("qwen_image,qwen_image_unc")
+	if combined >= singleSum-5.0 {
+		t.Fatalf("expected shared Qwen-Image encoder/VAE deduplication, singleSum=%.1f combined=%.1f", singleSum, combined)
+	}
+
+	// 5. RenderModelsComfyCard includes feature guide and resource estimate block.
+	body, kb := RenderModelsComfyCard(snap, stOK)
+	if len(kb.InlineKeyboard) > 12 {
+		t.Fatalf("RenderModelsComfyCard exceeded 12 rows: %d", len(kb.InlineKeyboard))
+	}
+	for _, want := range []string{"资源预估", "Qwen-Img 无审查", "LTX-2.5 无审查", "Anima v1.2b"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %q in RenderModelsComfyCard, got:\n%s", want, body)
+		}
 	}
 }

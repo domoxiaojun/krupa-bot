@@ -741,9 +741,9 @@ def load_instance_meta(meta_path: str) -> dict[str, Any]:
 
 def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     """Return canonical real-parameter specification for a ComfyUI media pack (derived from comfy_workflows)."""
-    has_t2i = any(p in active_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai"))
+    has_t2i = any(p in active_packs for p in ("chroma", "illustrious", "krea2", "qwen_image", "qwen_image_unc", "anima", "zimage", "noobai"))
     def_img_fam, def_img_id = resolve_image_backend("auto", active_packs) if has_t2i else ("", "")
-    has_vid = any(p in active_packs for p in ("wan22_hq", "wan22_fp8", "ltx25"))
+    has_vid = any(p in active_packs for p in ("wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc"))
     def_vid_fam, def_vid_id = resolve_video_backend("auto", active_packs) if has_vid else ("", "")
     _ = (def_img_fam, def_vid_fam)
 
@@ -864,6 +864,89 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             "weights": {"checkpoint": comfy_workflows.DEFAULT_NOOBAI_CKPT},
             "_primary_asset_kind": "checkpoints",
             "_primary_assets": [comfy_workflows.DEFAULT_NOOBAI_CKPT],
+        }
+    if pack == "qwen_image":
+        return {
+            "id": "qwen-image-2.1",
+            "task": "image_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "aliases": ["qwen_image", "qwen-image", "qwen-image-2.1-turbo", "qwen21"],
+            "default_for": ["image"] if def_img_id == "qwen-image-2.1" else [],
+            "capabilities": {
+                "text_to_image": True,
+                "image_to_image": True,
+                "inpainting": True,
+                "negative_prompt": True,
+                "negative_prompt_requires_cfg_gt_1": True,
+                "loras": True,
+                "lora_targets": ["model"],
+            },
+            "parameters": {
+                "precision": "BF16",
+                "sampler": "euler",
+                "scheduler": "simple",
+                "default_size": "1024x1024",
+                "default_width": 1024,
+                "default_height": 1024,
+                "size_step": 32,
+                "min_size": 256,
+                "max_size": 2048,
+                "default_steps": 8,
+                "default_cfg": 1.0,
+                "default_denoise": 1.0,
+                "default_inpaint_denoise": 0.75,
+                "max_loras": 6,
+            },
+            "weights": {
+                "backbone": comfy_workflows.DEFAULT_QWEN_IMAGE_UNET,
+                "text_encoder": comfy_workflows.DEFAULT_QWEN_IMAGE_CLIP,
+                "vae": comfy_workflows.DEFAULT_QWEN_IMAGE_VAE,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [comfy_workflows.DEFAULT_QWEN_IMAGE_UNET],
+        }
+    if pack == "qwen_image_unc":
+        return {
+            "id": "qwen-image-2.1-uncensored",
+            "task": "image_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "aliases": ["qwen_image_unc", "qwen-image-unc", "qwen-image-omni", "qwen-image-2.1-omni"],
+            "default_for": ["image"] if def_img_id == "qwen-image-2.1-uncensored" else [],
+            "capabilities": {
+                "text_to_image": True,
+                "image_to_image": True,
+                "inpainting": True,
+                "negative_prompt": True,
+                "negative_prompt_requires_cfg_gt_1": True,
+                "loras": True,
+                "lora_targets": ["model"],
+            },
+            "parameters": {
+                "precision": "BF16",
+                "sampler": "euler",
+                "scheduler": "simple",
+                "default_size": "1024x1024",
+                "default_width": 1024,
+                "default_height": 1024,
+                "size_step": 32,
+                "min_size": 256,
+                "max_size": 2048,
+                "default_steps": 4,
+                "default_cfg": 1.0,
+                "default_denoise": 1.0,
+                "default_inpaint_denoise": 0.75,
+                "max_loras": 6,
+            },
+            "weights": {
+                "backbone": comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET,
+                "turbo_lora": comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_LORA,
+                "text_encoder": comfy_workflows.DEFAULT_QWEN_IMAGE_CLIP,
+                "vae": comfy_workflows.DEFAULT_QWEN_IMAGE_VAE,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET],
         }
     if pack == "krea2":
         return {
@@ -1105,6 +1188,48 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 comfy_workflows.DEFAULT_WAN22_T2V_HIGH_FP8,
                 comfy_workflows.DEFAULT_WAN22_T2V_LOW_FP8,
             ],
+        }
+    if pack == "ltx25_unc":
+        return {
+            "id": "ltx-2.5-uncensored",
+            "task": "video_generation",
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video", "audio"]},
+            "endpoints": ["/v1/videos/generations"],
+            "aliases": ["ltx_unc", "ltx25_unc", "ltx-2.5-unc", "ltx2.5-uncensored"],
+            "default_for": ["video"] if def_vid_id == "ltx-2.5-uncensored" else [],
+            "capabilities": {
+                "text_to_video": True,
+                "image_to_video": True,
+                "audio": True,
+                "async": True,
+                "tiled_vae": True,
+                "loras": False,
+            },
+            "parameters": {
+                "precision": "FP8_SCALED",
+                "default_size": "1280x704",
+                "default_width": 1280,
+                "default_height": 704,
+                "size_step": 64,
+                "min_size": 512,
+                "max_size": 1920,
+                "default_fps": 24,
+                "default_duration_sec": 5.0,
+                "max_duration_sec": 20.0,
+                "min_frames": 25,
+                "max_frames": 481,
+                "frame_rule": "8k+1",
+                "default_strength": 0.7,
+            },
+            "weights": {
+                "backbone": comfy_workflows.DEFAULT_LTX25_UNC_UNET,
+                "text_encoder": comfy_workflows.DEFAULT_LTX25_UNC_CLIP,
+                "video_vae": comfy_workflows.DEFAULT_LTX25_UNC_VIDEO_VAE,
+                "audio_vae": comfy_workflows.DEFAULT_LTX25_UNC_AUDIO_VAE,
+                "upscaler": comfy_workflows.DEFAULT_LTX25_UPSCALER,
+            },
+            "_primary_asset_kind": "diffusion_models",
+            "_primary_assets": [comfy_workflows.DEFAULT_LTX25_UNC_UNET],
         }
     return {
         "id": "ltx-2.5",
@@ -1690,7 +1815,7 @@ def find_model_entry(models_payload: Mapping[str, Any], raw_model_id: str) -> Op
 
 
 _COMFY_META_PACKS: dict[str, tuple[str, ...]] = {
-    "all": ("krea2", "ltx25"),
+    "all": ("qwen_image", "ltx25"),
     "adult": ("chroma", "illustrious", "wan22_hq"),
     "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
     "adult_img": ("chroma", "illustrious"),
@@ -1704,7 +1829,10 @@ _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
     "wan22_hq": "wan2.2-hq",
     "wan22_fp8": "wan2.2-fp8",
     "krea2": "krea2-turbo",
+    "qwen_image": "qwen-image-2.1",
+    "qwen_image_unc": "qwen-image-2.1-uncensored",
     "ltx25": "ltx-2.5",
+    "ltx25_unc": "ltx-2.5-uncensored",
     "anima": "anima-turbo",
     "zimage": "z-image",
     "noobai": "noobai-xl",
@@ -1735,7 +1863,7 @@ def _wan_portrait_720(active_packs: list[str]) -> bool:
     """Plan C/D default Wan canvas is 720x1280. Plan B (Illustrious present) keeps 832x480."""
     if "wan22_hq" not in active_packs:
         return False
-    if any(p in active_packs for p in ("illustrious", "krea2", "ltx25")):
+    if any(p in active_packs for p in ("illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc")):
         return False
     if any(p in active_packs for p in ("noobai", "anima", "zimage")):
         return True
@@ -1750,12 +1878,20 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
     if m in ("realistic", "photo"):
         if "chroma" in active_packs:
             return ("chroma", "chroma1-hd")
+        if "qwen_image_unc" in active_packs:
+            return ("qwen_image_unc", "qwen-image-2.1-uncensored")
         if "zimage" in active_packs:
             return ("zimage", "z-image")
+        if "qwen_image" in active_packs:
+            return ("qwen_image", "qwen-image-2.1")
         if "krea2" in active_packs:
             return ("krea2", "krea2-turbo")
         return ("chroma", "chroma1-hd")
-    if m in ("anima", "anima-turbo", "anima-v1.2", "anima-turbo-v1.2"):
+    if m in ("qwen_image_unc", "qwen-image-unc", "qwen-image-2.1-uncensored", "qwen-image-omni", "qwen-image-2.1-omni"):
+        return ("qwen_image_unc", "qwen-image-2.1-uncensored")
+    if m in ("qwen_image", "qwen-image", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen21"):
+        return ("qwen_image", "qwen-image-2.1")
+    if m in ("anima", "anima-turbo", "anima-v1.2", "anima-turbo-v1.2", "anima-v1.2b", "anima-turbo-v1.2b"):
         return ("anima", "anima-turbo")
     if m in ("zimage", "z-image", "z-image-base", "zimage-base"):
         return ("zimage", "z-image")
@@ -1774,6 +1910,8 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
     if m in ("", "auto", "default", "dall-e-3", "dall-e-2", "gpt-image-1", "gpt-image"):
         for pack, fam, cid in (
             ("chroma", "chroma", "chroma1-hd"),
+            ("qwen_image_unc", "qwen_image_unc", "qwen-image-2.1-uncensored"),
+            ("qwen_image", "qwen_image", "qwen-image-2.1"),
             ("zimage", "zimage", "z-image"),
             ("anima", "anima", "anima-turbo"),
             ("noobai", "noobai", "noobai-xl"),
@@ -1782,7 +1920,7 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
         ):
             if pack in active_packs:
                 return (fam, cid)
-        return ("krea2", "krea2-turbo")
+        return ("qwen_image", "qwen-image-2.1")
     raise ValueError(f"unsupported or unknown image model {requested_model!r}")
 
 
@@ -1799,18 +1937,24 @@ def resolve_video_backend(requested_model: str, active_packs: list[str]) -> tupl
         if "wan22_fp8" in active_packs:
             return ("wan22_fp8", "wan2.2-fp8")
         return ("wan22_hq", "wan2.2-hq")
+    if m in ("ltx25_unc", "ltx_unc", "ltx-2.5-unc", "ltx-2.5-uncensored", "ltx2.5-uncensored"):
+        return ("ltx25_unc", "ltx-2.5-uncensored")
     if m in ("ltx", "ltx2.5", "ltx-2.5", "ltx25"):
+        if "ltx25" in active_packs:
+            return ("ltx25", "ltx-2.5")
+        if "ltx25_unc" in active_packs:
+            return ("ltx25_unc", "ltx-2.5-uncensored")
         return ("ltx25", "ltx-2.5")
     if m in ("", "auto", "default", "sora", "sora-2", "video"):
-        for pack, cid in (("wan22_hq", "wan2.2-hq"), ("wan22_fp8", "wan2.2-fp8"), ("ltx25", "ltx-2.5")):
+        for pack, cid in (("wan22_hq", "wan2.2-hq"), ("wan22_fp8", "wan2.2-fp8"), ("ltx25_unc", "ltx-2.5-uncensored"), ("ltx25", "ltx-2.5")):
             if pack in active_packs:
                 return (pack, cid)
         return ("ltx25", "ltx-2.5")
     raise ValueError(f"unsupported or unknown video model {requested_model!r}")
 
 
-_COMFY_IMAGE_FAMILIES = ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai")
-_COMFY_VIDEO_FAMILIES = ("wan22_hq", "wan22_fp8", "ltx25")
+_COMFY_IMAGE_FAMILIES = ("chroma", "illustrious", "krea2", "qwen_image", "qwen_image_unc", "anima", "zimage", "noobai")
+_COMFY_VIDEO_FAMILIES = ("wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc")
 
 
 def _comfy_queue_prompt_state(qdata: Any, prompt_id: str) -> tuple[bool, bool, int]:
@@ -4005,6 +4149,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 default_size, step_align, size_min, size_max = (1024, 1536), 16, 512, 2048
             elif family == "noobai":
                 default_size, step_align, size_min, size_max = (832, 1216), 8, 512, 1536
+            elif family in ("qwen_image", "qwen_image_unc"):
+                default_size, step_align, size_min, size_max = (1024, 1024), 32, 256, 2048
             else:
                 default_size, step_align, size_min, size_max = (1024, 1024), 16, 256, 2048
             w, h = comfy_workflows.parse_size(
@@ -4059,6 +4205,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 wf, used_seed = comfy_workflows.build_illustrious_t2i_workflow(
                     prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
                     seed=seed, negative_prompt=neg, loras=loras,
+                )
+            elif family in ("qwen_image", "qwen_image_unc"):
+                is_unc = family == "qwen_image_unc"
+                def_steps = 4 if is_unc else 8
+                steps = _opt_int(fields, "steps", def_steps) or def_steps
+                cfg_val = _opt_float(fields, "cfg", 1.0)
+                wf, used_seed = comfy_workflows.build_qwen_image_t2i_workflow(
+                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
+                    seed=seed, negative_prompt=neg, loras=loras, uncensored=is_unc,
                 )
             else:
                 steps = _opt_int(fields, "steps", 8) or 8
@@ -4198,6 +4353,16 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
                     denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
                 )
+            elif family in ("qwen_image", "qwen_image_unc"):
+                is_unc = family == "qwen_image_unc"
+                def_steps = 4 if is_unc else 8
+                steps = _opt_int(fields, "steps", def_steps) or def_steps
+                cfg_val = _opt_float(fields, "cfg", 1.0)
+                wf, used_seed = comfy_workflows.build_qwen_image_edit_workflow(
+                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
+                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg,
+                    loras=loras, uncensored=is_unc,
+                )
             else:
                 steps = _opt_int(fields, "steps", 8) or 8
                 cfg_val = _opt_float(fields, "cfg", 1.0)
@@ -4288,6 +4453,11 @@ def build_web_app(args: argparse.Namespace) -> Any:
         elif ff_family == "noobai":
             kf_wf, kf_seed = comfy_workflows.build_noobai_t2i_workflow(
                 kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
+            )
+        elif ff_family in ("qwen_image", "qwen_image_unc"):
+            is_unc = ff_family == "qwen_image_unc"
+            kf_wf, kf_seed = comfy_workflows.build_qwen_image_t2i_workflow(
+                kf_prompt, width=kw, height=kh, steps=(4 if is_unc else 8), seed=seed, uncensored=is_unc
             )
         elif ff_family == "krea2":
             kf_wf, kf_seed = comfy_workflows.build_krea2_t2i_workflow(
@@ -4649,7 +4819,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
             # Wan 2.2 HQ (full FP16 I2V) without an input image automatically runs 2-stage T2I -> I2V!
             if family == "wan22_hq" and not img_bytes:
-                if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2", "anima", "zimage", "noobai")):
+                if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2", "qwen_image", "qwen_image_unc", "anima", "zimage", "noobai")):
                     return web.json_response(
                         {
                             "error": {
@@ -4683,7 +4853,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 elif style == "anime":
                     ff_default = "anime"
                 elif style in ("realistic", "photo") and any(
-                    p in active_comfy_packs for p in ("chroma", "zimage", "krea2")
+                    p in active_comfy_packs for p in ("chroma", "qwen_image_unc", "zimage", "qwen_image", "krea2")
                 ):
                     ff_default = style
                 else:
@@ -4944,6 +5114,26 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     seed=seed,
                     negative_prompt=neg,
                     loras=loras,
+                )
+            elif family == "ltx25_unc":
+                wf, used_seed, meta = comfy_workflows.build_ltx25_video_workflow(
+                    prompt,
+                    image_filename=uploaded_img,
+                    width=w,
+                    height=h,
+                    duration_sec=duration,
+                    frames=frames,
+                    fps=fps,
+                    seed=seed,
+                    strength=strength,
+                    video_cfg=v_cfg,
+                    audio_cfg=a_cfg,
+                    negative_prompt=neg or comfy_workflows.DEFAULT_LTX25_NEGATIVE,
+                    unet_name=comfy_workflows.DEFAULT_LTX25_UNC_UNET,
+                    clip_name=comfy_workflows.DEFAULT_LTX25_UNC_CLIP,
+                    video_vae_name=comfy_workflows.DEFAULT_LTX25_UNC_VIDEO_VAE,
+                    audio_vae_name=comfy_workflows.DEFAULT_LTX25_UNC_AUDIO_VAE,
+                    filename_prefix="video/api_ltx25_unc",
                 )
             else:
                 wf, used_seed, meta = comfy_workflows.build_ltx25_video_workflow(
@@ -6161,7 +6351,7 @@ def run_self_test() -> int:
         "qwen4",
         "qwen3-embed",
         "qwen3-rerank",
-        "krea2-turbo",
+        "qwen-image-2.1",
         "ltx-2.5",
     ]
     merged_krea_only = merge_models_payload(
@@ -6252,10 +6442,12 @@ def run_self_test() -> int:
     assert resolve_image_backend("anime", ["anima", "wan22_hq"]) == ("anima", "anima-turbo")
     assert resolve_image_backend("realistic", ["zimage", "wan22_hq"]) == ("zimage", "z-image")
     assert resolve_image_backend("photo", ["krea2", "ltx25"]) == ("krea2", "krea2-turbo")
-    assert resolve_image_backend("auto", _expand_comfy_packs("all")) == ("krea2", "krea2-turbo")
+    assert resolve_image_backend("auto", _expand_comfy_packs("all")) == ("qwen_image", "qwen-image-2.1")
+    assert resolve_image_backend("auto", ["qwen_image_unc", "ltx25_unc"]) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
     assert resolve_video_backend("auto", _expand_comfy_packs("adult")) == ("wan22_hq", "wan2.2-hq")
     assert resolve_video_backend("auto", _expand_comfy_packs("adult_fp8")) == ("wan22_fp8", "wan2.2-fp8")
     assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25", "ltx-2.5")
+    assert resolve_video_backend("auto", ["qwen_image_unc", "ltx25_unc"]) == ("ltx25_unc", "ltx-2.5-uncensored")
     for bad_img_model in ("flux-dev", "midjourney-v7", "unknown-model"):
         try:
             resolve_image_backend(bad_img_model, _expand_comfy_packs("adult"))
@@ -6728,8 +6920,8 @@ def run_self_test() -> int:
         now=103,
     )
     assert ps_ev == {"node": "85", "step": 3, "max_steps": 10, "percent": 30.0, "updated_at": 103}
-    assert set(_COMFY_IMAGE_FAMILIES) == {"chroma", "illustrious", "krea2", "anima", "zimage", "noobai"}
-    assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "wan22_fp8", "ltx25"}
+    assert set(_COMFY_IMAGE_FAMILIES) == {"chroma", "illustrious", "krea2", "qwen_image", "qwen_image_unc", "anima", "zimage", "noobai"}
+    assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc"}
     assert resolve_route("GET", "/v1/videos/generations", comfy_enabled=True) == ("videos_list", "/v1/videos/generations")
     assert build_comfy_model_entry("krea2", ["krea2"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
     assert build_comfy_model_entry("anima", ["anima"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True

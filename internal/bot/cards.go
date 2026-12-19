@@ -1834,7 +1834,7 @@ func audioResidentBudgetConflict(snap colab.Snapshot, st config.BotStateData, pa
 }
 
 var comfyPackMeta = map[string][]string{
-	"all":       {"krea2", "ltx25"},
+	"all":       {"qwen_image", "ltx25"},
 	"adult":     {"chroma", "illustrious", "wan22_hq"},
 	"adult_fp8": {"chroma", "illustrious", "wan22_fp8"},
 	"adult_img": {"chroma", "illustrious"},
@@ -1842,21 +1842,223 @@ var comfyPackMeta = map[string][]string{
 	"photo":     {"chroma", "wan22_hq"},
 }
 
-var comfyImagePackOrder = []string{"chroma", "illustrious", "noobai", "anima", "zimage", "krea2"}
-var comfyVideoPackOrder = []string{"wan22_hq", "wan22_fp8", "ltx25"}
+var comfyImagePackOrder = []string{"qwen_image_unc", "qwen_image", "chroma", "illustrious", "noobai", "anima", "zimage", "krea2"}
+var comfyVideoPackOrder = []string{"wan22_hq", "wan22_fp8", "ltx25_unc", "ltx25"}
 var comfyMetaCanonicalOrder = []string{"all", "adult", "adult_fp8", "adult_img", "anime", "photo"}
 
-// Approximate download size in decimal GB for each individual ComfyUI pack (mirrors boot_g4.COMPYUI_PACK_SPECS).
+// Approximate download size in decimal GB for each individual ComfyUI pack (mirrors boot_g4.COMFYUI_PACK_SPECS).
 var comfyPackDiskGB = map[string]float64{
-	"krea2":       35.4,
-	"ltx25":       40.0,
-	"chroma":      23.3,
-	"illustrious": 6.9,
-	"noobai":      7.1,
-	"anima":       5.6,
-	"zimage":      20.7,
-	"wan22_hq":    66.6,
-	"wan22_fp8":   69.0,
+	"qwen_image":     24.3,
+	"qwen_image_unc": 24.9,
+	"krea2":          35.4,
+	"ltx25":          40.0,
+	"ltx25_unc":      37.7,
+	"chroma":         23.3,
+	"illustrious":    6.9,
+	"noobai":         7.1,
+	"anima":          5.6,
+	"zimage":         20.7,
+	"wan22_hq":       66.6,
+	"wan22_fp8":      69.0,
+}
+
+// comfyPackSharedEncoderDeductionGB subtracts shared text encoders/VAEs/upscalers when packs are co-selected.
+func comfyPackDiskGiB(packs string) float64 {
+	tokens := comfyPackTokens(packs)
+	has := map[string]bool{}
+	total := 0.0
+	for _, t := range tokens {
+		has[t] = true
+		total += comfyPackDiskGB[t]
+	}
+	// Qwen-Image 2.1 SFW & Uncensored share Qwen3-VL-8B INT8 (9.35G) + VAE (0.68G) = ~10.0G.
+	if has["qwen_image"] && has["qwen_image_unc"] {
+		total -= 10.0
+	}
+	// Wan2.2 FP16 & FP8 share UMT5 (6.73G) + VAE (0.25G) + I2V LoRAs (2.45G) = ~9.4G.
+	if has["wan22_hq"] && has["wan22_fp8"] {
+		total -= 9.4
+	}
+	// LTX-2.5 Official & Uncensored share spatial/temporal upscalers (~1.26G).
+	if has["ltx25"] && has["ltx25_unc"] {
+		total -= 1.26
+	}
+	if total < 0 {
+		return 0
+	}
+	return total
+}
+
+// resourceEstimate summarizes predicted GPU VRAM, elastic KV room, and NVMe disk footprint for the current combo.
+type resourceEstimate struct {
+	TotalVRAMGiB    float64
+	LLMVRAMGiB      float64
+	RAGVRAMGiB      float64
+	ComfyReserveGiB float64
+	AudioVRAMGiB    float64
+	KVFreeGiB       float64
+	DiskTotalGiB    float64
+	DiskLimitGiB    float64
+	VRAMLevel       string // "🟢 充裕" / "🟡 偏紧" / "🔴 会挤爆"
+	DiskLevel       string // "🟢 充裕" / "🟡 偏紧" / "🔴 会爆盘"
+	Warnings        []string
+}
+
+func estimateComboResources(snap colab.Snapshot, st config.BotStateData) resourceEstimate {
+	const totalVRAM = 95.6
+	const usableDisk = 185.0 // Colab G4 /content overlay (~236G total, ~50G OS/CUDA/venvs)
+
+	_, _, _, modelFile := resolvedModelDetail(snap, st)
+	isMXFP8 := config.IsMXFP8Model(modelFile, snap.Env.ModelHFRepo)
+	ragOn := activeRAGEnabled(snap, st)
+	comfyOn := activeComfyUIEnabled(snap, st)
+	comfyPacks := activeComfyUIPacks(snap, st)
+	comfyTokens := comfyPackTokens(comfyPacks)
+	audioOn := activeAudioEnabled(snap, st)
+	audioPacks := activeAudioPacks(snap, st)
+	audioRes := activeAudioResidency(snap, st)
+	activeKV := activeKVDtype(snap, st)
+
+	est := resourceEstimate{
+		TotalVRAMGiB: totalVRAM,
+		DiskLimitGiB: usableDisk,
+	}
+
+	// 1. LLM VRAM & Disk
+	if isMXFP8 {
+		est.LLMVRAMGiB = 41.0
+		est.DiskTotalGiB += 61.9
+	} else {
+		est.LLMVRAMGiB = 22.0
+		lowFile := strings.ToLower(modelFile)
+		if strings.Contains(lowFile, "q8ple") || strings.Contains(lowFile, "q8_0") {
+			est.DiskTotalGiB += 44.6
+		} else {
+			est.DiskTotalGiB += 34.4
+		}
+	}
+
+	// 2. RAG VRAM & Disk
+	if ragOn {
+		if comfyOn {
+			est.RAGVRAMGiB = 7.5
+			est.DiskTotalGiB += 6.8
+		} else {
+			est.RAGVRAMGiB = 10.5
+			est.DiskTotalGiB += 8.7
+		}
+	}
+
+	// 3. ComfyUI Reserve VRAM & Disk
+	if comfyOn && len(comfyTokens) > 0 {
+		est.ComfyReserveGiB = comfyReserveGiB(comfyPacks, ragOn)
+		est.DiskTotalGiB += comfyPackDiskGiB(comfyPacks)
+	}
+
+	// 4. Audio VRAM & Disk
+	if audioOn {
+		nModels := audioPackModelCount(audioPacks)
+		est.DiskTotalGiB += float64(nModels) * 4.5
+		if audioRes == "resident" {
+			est.AudioVRAMGiB = float64(nModels) * 4.3
+		} else {
+			// On-demand spawns temporary ~6G worker on demand (shared with ComfyUI reserve if enabled)
+			if !comfyOn {
+				est.AudioVRAMGiB = 6.0
+			}
+		}
+	}
+
+	est.KVFreeGiB = totalVRAM - est.LLMVRAMGiB - est.RAGVRAMGiB - est.ComfyReserveGiB - est.AudioVRAMGiB
+
+	switch {
+	case isMXFP8 && comfyOn:
+		est.VRAMLevel = "🔴 显存冲突"
+		est.Warnings = append(est.Warnings, "🔴 MXFP8 (41G VRAM) 不能与生图/视频共卡，应用时会自动回切 NVFP4")
+	case est.KVFreeGiB < 8.0:
+		est.VRAMLevel = "🔴 显存会挤爆"
+		est.Warnings = append(est.Warnings, fmt.Sprintf("🔴 剩余 KV 仅 %.1fG（<8G），极易 OOM；请关闭 RAG、改语音为按需加载或减少重视频组合", est.KVFreeGiB))
+	case est.KVFreeGiB < 14.0:
+		est.VRAMLevel = "🟡 显存偏紧"
+		est.Warnings = append(est.Warnings, fmt.Sprintf("🟡 剩余 KV 约 %.1fG，建议 KV 用 nvfp4；若跑 Wan2.2 720p 建议关 RAG", est.KVFreeGiB))
+	default:
+		est.VRAMLevel = "🟢 显存充裕"
+	}
+
+	if activeKV == "fp16" && comfyOn && est.KVFreeGiB < 20.0 {
+		est.Warnings = append(est.Warnings, "🟡 共卡场景选 fp16 KV 会缩短上下文窗口，建议改 nvfp4 KV")
+	}
+
+	switch {
+	case est.DiskTotalGiB > usableDisk:
+		est.DiskLevel = "🔴 磁盘会爆盘"
+		est.Warnings = append(est.Warnings, fmt.Sprintf("🔴 预计权重 %.1fG 超过 Colab 可用盘 (~%.0fG)，下载必然爆盘！请精简视频/生图多选", est.DiskTotalGiB, usableDisk))
+	case est.DiskTotalGiB > 145.0:
+		est.DiskLevel = "🟡 磁盘偏紧"
+		est.Warnings = append(est.Warnings, fmt.Sprintf("🟡 预计权重 %.1fG（上限 ~%.0fG），下载缓存空间紧张，建议只保留 1 个视频模型", est.DiskTotalGiB, usableDisk))
+	default:
+		est.DiskLevel = "🟢 磁盘充裕"
+	}
+
+	if warn := audioResidencyConflictWarning(snap, st); warn != "" {
+		est.Warnings = append(est.Warnings, "🟡 "+strings.TrimSpace(warn)+"（启动时会自动降级为按需加载）")
+	}
+	return est
+}
+
+func formatResourceBudgetBlock(est resourceEstimate) []string {
+	parts := []string{fmt.Sprintf("对话 %.0fG", est.LLMVRAMGiB)}
+	if est.RAGVRAMGiB > 0 {
+		parts = append(parts, fmt.Sprintf("RAG %.1fG", est.RAGVRAMGiB))
+	}
+	if est.ComfyReserveGiB > 0 {
+		parts = append(parts, fmt.Sprintf("生图视频预留 %.0fG", est.ComfyReserveGiB))
+	}
+	if est.AudioVRAMGiB > 0 {
+		parts = append(parts, fmt.Sprintf("语音 %.1fG", est.AudioVRAMGiB))
+	}
+	kvDisp := est.KVFreeGiB
+	if kvDisp < 0 {
+		kvDisp = 0
+	}
+	lines := []string{
+		fmt.Sprintf("📊 <b>资源预估 (G4 95.6G VRAM / ~%.0fG 可用盘)</b>", est.DiskLimitGiB),
+		fmt.Sprintf("显存: %s · %s · 剩余KV <code>~%.1fG</code>", est.VRAMLevel, strings.Join(parts, " + "), kvDisp),
+		fmt.Sprintf("磁盘: %s · 预计总权重 <code>~%.1fG / %.0fG</code>", est.DiskLevel, est.DiskTotalGiB, est.DiskLimitGiB),
+	}
+	lines = append(lines, est.Warnings...)
+	return lines
+}
+
+func comfyTokenFeatureDesc(id string) string {
+	switch id {
+	case "qwen_image_unc":
+		return "<b>Qwen-Img 无审查</b> (25G·BF16·免HF)：全能生图+原生指令改图，中文排版极强，内置4步加速，无审查"
+	case "qwen_image":
+		return "<b>Qwen-Img 2.1</b> (24G·BF16·免HF)：正常版全能生图+原生改图，中英文文字渲染天花板，8步出图"
+	case "chroma":
+		return "<b>Chroma 写实</b> (23G·BF16·免HF)：无审查长提示词写实主力，光影质感真实，支持 LoRA"
+	case "illustrious":
+		return "<b>二次元 v17</b> (7G·FP16·免HF)：WAI-NSFW-Illustrious，轻快二次元/半写实全能"
+	case "noobai":
+		return "<b>NoobAI 二次元</b> (7G·V-Pred·免HF)：强角色/画师标签遵循，显性二次元主力（禁商用）"
+	case "anima":
+		return "<b>Anima v1.2b</b> (6G·2B·免HF)：超轻极速日系插画（8步），仅 5.6G 盘"
+	case "zimage":
+		return "<b>Z-Image 写实</b> (21G·BF16·免HF)：Apache 2.0 商用写实，自然光影与人像构图强"
+	case "krea2":
+		return "<b>Krea2 官方</b> (35G·BF16·免HF)：旧版官方极速生图（现推荐用 Qwen-Img 2.1）"
+	case "wan22_hq":
+		return "<b>Wan2.2 FP16</b> (67G·无声·免HF)：开源画质天花板，默认图生视频/两段式文生视频，支持4步草稿"
+	case "wan22_fp8":
+		return "<b>Wan2.2 FP8</b> (69G·无声·免HF)：内置原生 T2V+I2V 双模型，省一步生图但占盘略大"
+	case "ltx25_unc":
+		return "<b>LTX-2.5 无审查</b> (38G·带同步音频·免HF)：Eros10+DMD 4-8步极速出片，原生人声/音效同步"
+	case "ltx25":
+		return "<b>LTX-2.5 官方</b> (40G·带同步音频·需HF)：官方22B音视频同步最长20s，需登录 HF 授权"
+	default:
+		return id
+	}
 }
 
 func isComfyPackToken(p string) bool {
@@ -1951,14 +2153,6 @@ func comfyPackTokens(packs string) []string {
 	return out
 }
 
-func comfyPackDiskGiB(packs string) float64 {
-	total := 0.0
-	for _, t := range comfyPackTokens(packs) {
-		total += comfyPackDiskGB[t]
-	}
-	return total
-}
-
 // comfyReserveGiB mirrors boot_g4 photo/heavy/wan720 VRAM reserve selection.
 func comfyReserveGiB(packs string, ragOn bool) float64 {
 	packList := comfyPackTokens(packs)
@@ -1966,7 +2160,7 @@ func comfyReserveGiB(packs string, ragOn bool) float64 {
 	wan720 := heavy &&
 		containsAll(packList, "wan22_hq") &&
 		containsAny(packList, "noobai", "anima", "zimage", "chroma") &&
-		!containsAny(packList, "illustrious", "krea2", "ltx25")
+		!containsAny(packList, "illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc")
 	switch {
 	case wan720:
 		if ragOn {
@@ -1988,6 +2182,10 @@ func comfyReserveGiB(packs string, ragOn bool) float64 {
 
 func comfyTokenShortLabel(id string) string {
 	switch id {
+	case "qwen_image_unc":
+		return "Qwen图·无审查"
+	case "qwen_image":
+		return "Qwen图 2.1"
 	case "chroma":
 		return "Chroma 写实"
 	case "illustrious":
@@ -1995,17 +2193,19 @@ func comfyTokenShortLabel(id string) string {
 	case "noobai":
 		return "NoobAI 二次元"
 	case "anima":
-		return "Anima 二次元"
+		return "Anima v1.2b"
 	case "zimage":
 		return "Z-Image 写实"
 	case "krea2":
-		return "Krea2 官方生图"
+		return "Krea2 官方"
 	case "wan22_hq":
-		return "Wan2.2 FP16 HQ"
+		return "Wan2.2 FP16"
 	case "wan22_fp8":
 		return "Wan2.2 FP8"
+	case "ltx25_unc":
+		return "LTX2.5 无审查"
 	case "ltx25":
-		return "LTX-2.5 视频"
+		return "LTX2.5 官方"
 	default:
 		return id
 	}
@@ -2036,11 +2236,17 @@ func comfyPackShortLabel(packs string) string {
 	case "photo":
 		return "方案D 写实 (Chroma1-HD + Wan 720p)"
 	case "all":
-		return "官方全套 (Krea2+LTX-2.5音视频)"
+		return "正常全套 (Qwen图2.1+LTX-2.5音视频)"
+	case "qwen_image":
+		return "Qwen-Image 2.1 (中文/改图 BF16)"
+	case "qwen_image_unc":
+		return "Qwen-Image 2.1 无审查 (4步全能)"
 	case "krea2":
 		return "仅Krea2生图 (BF16)"
 	case "ltx25":
 		return "仅LTX-2.5音视频 (需HF)"
+	case "ltx25_unc":
+		return "LTX-2.5 无审查音视频 (免HF)"
 	case "none":
 		return "仅空壳 (不拉权重)"
 	case "noobai":
@@ -2050,7 +2256,7 @@ func comfyPackShortLabel(packs string) string {
 	case "illustrious":
 		return "WAI-Illustrious v17 (二次元生图)"
 	case "anima":
-		return "Anima Turbo (二次元生图)"
+		return "Anima Turbo v1.2b (二次元生图)"
 	case "zimage":
 		return "Z-Image (快速生图)"
 	case "wan22_hq":
@@ -2075,11 +2281,17 @@ func comfyPackDisplayLabel(packs string) string {
 	case "photo":
 		return "方案D 写实 (Chroma1-HD BF16 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
 	case "all":
-		return "官方全套 (Krea2 + LTX-2.5 音视频 · 75G · LTX 需HF)"
+		return "正常全套 (Qwen-Image 2.1 + LTX-2.5 音视频 · 64G · LTX 需HF)"
+	case "qwen_image":
+		return "Qwen-Image 2.1 Turbo BF16 (~24G · 中文排版/改图 · 免HF)"
+	case "qwen_image_unc":
+		return "Qwen-Image 2.1 无审查 Omni BF16 (~25G · 4步生图+改图 · 免HF)"
 	case "krea2":
-		return "仅官方生图 (Krea2 Turbo BF16 · 35G · 免HF)"
+		return "仅 Krea2 生图 (Krea2 Turbo BF16 · 35G · 免HF)"
 	case "ltx25":
 		return "仅官方视频 (LTX-2.5 INT8 音视频 · 40G · 需HF)"
+	case "ltx25_unc":
+		return "LTX-2.5 无审查 v1.1 音视频 (FP8 · 38G · 免HF)"
 	case "none":
 		return "仅空壳 (仅启 ComfyUI 服务，不自动拉模型)"
 	case "noobai":
@@ -2654,15 +2866,17 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		statusLines = append(statusLines, fmt.Sprintf("💾 磁盘权重: %d 个文件（共 <code>%s</code>，切换自动清理）",
 			len(snap.Hardware.Host.ModelFiles), formatDiskG(snap.Hardware.Host.ModelBytes)))
 	}
+	statusLines = append(statusLines, "")
+	statusLines = append(statusLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)
 	b.WriteString(tgapi.QuoteBlock(strings.Join(statusLines, "\n")) + "\n\n")
 
 	guideLines := []string{
 		"<b>📚 一键整套方案（选好后点「应用配置」生效）</b>",
-		"• <b>🔥 方案B 成人全套</b>：无审查对话 + 写实/二次元生图 + Wan2.2 视频，免 HF",
+		"• <b>🔥 方案B 成人全套</b>：无审查对话 + Chroma/二次元生图 + Wan2.2 视频，免 HF",
 		"• <b>🌸 方案C 二次元</b>：NoobAI 二次元生图 + Wan2.2 720p 视频，免 HF",
 		"• <b>📷 方案D 写实</b>：Chroma 写实生图 + Wan2.2 720p 视频，免 HF",
-		"• <b>🏛 方案A 官方全套</b>：官方对话 + RAG 检索 + Krea2 生图 + LTX 音视频",
-		"• <b>🔓/🏛 纯对话满血</b>：62G 高精度模型独享显存 + RAG，关闭生图",
+		"• <b>🏛 方案A 正常全套</b>：Swift 正常对话 + RAG + Qwen-Image 2.1 + LTX-2.5 音视频",
+		"• <b>🔓/🏛 纯对话满血</b>：62G MXFP8 独享显存 + RAG，关闭生图",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 
@@ -2727,13 +2941,16 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 	if comfyOn {
 		infoLines = append(infoLines, "⚠️ 生图 (ComfyUI) 已开启，若切到 61.9G MXFP8 将自动关闭生图以防显存溢出。")
 	}
+	infoLines = append(infoLines, "")
+	infoLines = append(infoLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)
 	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
 
 	guideLines := []string{
-		"<b>📖 怎么选？</b>",
-		"• <b>左列 MXFP8 (62G)</b>：最高精度，仅限纯对话，不能同时开生图",
-		"• <b>右列 NVFP4 (34G/45G)</b>：省显存，支持与生图/视频 (ComfyUI) 共存",
-		"• <b>上下文缓存 (KV)</b>：<code>nvfp4</code> 上下文最长（生图共卡推荐）· <code>int8</code> 均衡 · <code>fp16</code> 无损",
+		"<b>📖 各模型特性对比</b>",
+		"• <b>⚡ Swift 正常版 (MXFP8 62G / NVFP4 34G)</b>：思考 token 减半(-54%)，编程/Agent 强，默认安全对齐",
+		"• <b>🔓 Swift-Heretic 无审查 (MXFP8 62G / NVFP4+Q8PLE 45G)</b>：无拒答 + 多语言防串码 + 思考减半，Q8PLE 提升记忆/细节",
+		"• <b>左列 MXFP8</b> 占 ~41G 显存（仅纯对话独享）· <b>右列 NVFP4</b> 占 ~22G 显存（支持生图/视频共卡）",
+		"• <b>KV 缓存</b>：<code>nvfp4</code> 上下文最长(共卡推荐) · <code>int8</code> 均衡 · <code>fp16</code> 无损",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 
@@ -2840,32 +3057,39 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		"HF 授权: " + tgapi.Escape(hfNote) + "<i>（仅官方 LTX-2.5 需要，成人/二次元/写实免授权）</i>",
 	}
 	if selected["ltx25"] && !snap.Env.HasHFToken {
-		infoLines = append(infoLines, "⚠️ 已选 LTX-2.5 但未登录 HF，需先点「🤗 HF 授权管理」")
+		infoLines = append(infoLines, "⚠️ 已选官方 LTX-2.5 但未登录 HF，可改选免授权的「LTX2.5 无审查」或先点「🤗 HF 授权管理」")
 	}
-	if selected["ltx25"] && (selected["wan22_hq"] || selected["wan22_fp8"]) {
-		infoLines = append(infoLines, "⚠️ 同时选择 LTX-2.5 与 Wan2.2 会保留两套视频模型（磁盘占用较大）")
+	if (selected["ltx25"] || selected["ltx25_unc"]) && (selected["wan22_hq"] || selected["wan22_fp8"]) {
+		infoLines = append(infoLines, "⚠️ 同时选择 LTX-2.5 与 Wan2.2 会保留两套视频模型（总磁盘 >100G）")
 	}
 	if selected["wan22_hq"] && selected["wan22_fp8"] {
-		infoLines = append(infoLines, "⚠️ 同时选择 Wan2.2 FP16 与 FP8 会双份下载，建议二选一")
+		infoLines = append(infoLines, "⚠️ 同时选择 Wan2.2 FP16 与 FP8 会双份下载（~126G），建议二选一")
 	}
 	if len(tokens) == 0 {
 		infoLines = append(infoLines, "ℹ️ 未选任何模型：仅启用 ComfyUI 空壳，不拉取权重")
 	}
+	infoLines = append(infoLines, "")
+	infoLines = append(infoLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)
 	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
 
-	guideLines := []string{
-		"<b>🧩 细选自定义（可任意组合，生图与视频互相独立）</b>",
-		"• 下方<b>生图模型</b>可多选（写实/二次元/官方 Krea2），<b>视频模型</b>可单独选 FP16/FP8/LTX-2.5",
-		"• 可只开生图不开视频、只开视频不开生图，或任意混搭；点按钮即切换，热重启后生效",
-		"• 显存预留自动按所选模型计算（含 Wan2.2 视频 42G，720p 组合 52G）",
-		"",
-		"<b>⚡ 快捷预设（一键套用，之后仍可继续细选微调）</b>",
-		"• <b>成人满血</b>：Chroma 写实 + 二次元 v17 + Wan2.2 FP16 视频",
-		"• <b>成人 FP8</b>：双生图 + Wan2.2 FP8 双视频",
-		"• <b>方案C 二次元</b>：NoobAI-XL + Wan2.2 720p · <b>方案D 写实</b>：Chroma + Wan2.2 720p",
-		"• <b>仅成人双生图</b>：无视频，最省空间 · <b>官方全套</b>：Krea2 + LTX-2.5（LTX 需HF）",
+	var featLines []string
+	featLines = append(featLines, "<b>🧩 细选自定义 · 模型特性速查（点击下方按钮任意组合）</b>", "<i>🖼 生图模型：</i>")
+	for _, id := range comfyImagePackOrder {
+		mark := "⬜"
+		if selected[id] {
+			mark = "✅"
+		}
+		featLines = append(featLines, fmt.Sprintf("%s %s", mark, comfyTokenFeatureDesc(id)))
 	}
-	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
+	featLines = append(featLines, "<i>🎬 视频模型：</i>")
+	for _, id := range comfyVideoPackOrder {
+		mark := "⬜"
+		if selected[id] {
+			mark = "✅"
+		}
+		featLines = append(featLines, fmt.Sprintf("%s %s", mark, comfyTokenFeatureDesc(id)))
+	}
+	b.WriteString("<blockquote expandable>" + strings.Join(featLines, "\n") + "</blockquote>")
 
 	toggleBtn := func(id string) tgapi.InlineKeyboardButton {
 		btn := tgapi.InlineKeyboardButton{Text: "⬜ " + comfyTokenShortLabel(id), CallbackData: "comfy:toggle:" + id}
@@ -2884,49 +3108,36 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 	}
 
 	comfyOffBtn := tgapi.InlineKeyboardButton{Text: "⚪ 关闭生图视频", CallbackData: "comfy:set:off"}
-	comfyClearBtn := tgapi.InlineKeyboardButton{Text: "🧹 清空全部", CallbackData: "comfy:set:none"}
-	comfyAdultBtn := tgapi.InlineKeyboardButton{Text: "🔞 成人满血 (FP16)", CallbackData: "comfy:set:adult"}
-	comfyAdultFP8Btn := tgapi.InlineKeyboardButton{Text: "🔞 成人 FP8 双视频", CallbackData: "comfy:set:adult_fp8"}
-	comfyAdultImgBtn := tgapi.InlineKeyboardButton{Text: "🔞 仅成人双生图", CallbackData: "comfy:set:adult_img"}
-	comfyAnimeBtn := tgapi.InlineKeyboardButton{Text: "🌸 方案C · 二次元", CallbackData: "comfy:set:anime"}
-	comfyPhotoBtn := tgapi.InlineKeyboardButton{Text: "📷 方案D · 写实", CallbackData: "comfy:set:photo"}
-	comfyAllBtn := tgapi.InlineKeyboardButton{Text: "🏛 官方全套", CallbackData: "comfy:set:all"}
-	comfyKreaBtn := tgapi.InlineKeyboardButton{Text: "🖼 仅 Krea2 生图", CallbackData: "comfy:set:krea2"}
-	comfyLtxBtn := tgapi.InlineKeyboardButton{Text: "🎬 仅 LTX-2.5 (需HF)", CallbackData: "comfy:set:ltx25"}
+	comfyAdultBtn := tgapi.InlineKeyboardButton{Text: "🔞 成人满血", CallbackData: "comfy:set:adult"}
+	comfyAdultFP8Btn := tgapi.InlineKeyboardButton{Text: "🔞 成人 FP8", CallbackData: "comfy:set:adult_fp8"}
+	comfyAdultImgBtn := tgapi.InlineKeyboardButton{Text: "🔞 仅成人双图", CallbackData: "comfy:set:adult_img"}
+	comfyAnimeBtn := tgapi.InlineKeyboardButton{Text: "🌸 方案C 二次元", CallbackData: "comfy:set:anime"}
+	comfyPhotoBtn := tgapi.InlineKeyboardButton{Text: "📷 方案D 写实", CallbackData: "comfy:set:photo"}
+	comfyAllBtn := tgapi.InlineKeyboardButton{Text: "🏛 正常全套", CallbackData: "comfy:set:all"}
 	comfyHFBtn := tgapi.InlineKeyboardButton{Text: "🤗 HF 授权管理", CallbackData: "hf:panel"}
 	if !comfyOn {
 		comfyOffBtn.Text = "✅ 关闭生图视频"
 		comfyOffBtn.Style = "success"
 	} else {
-		if comfyPacks == "none" {
-			comfyClearBtn.Text = "✅ 已清空 (空壳)"
-			comfyClearBtn.Style = "success"
-		}
 		switch comfyPacks {
 		case "adult":
-			comfyAdultBtn.Text = "✅ 成人满血 (FP16)"
+			comfyAdultBtn.Text = "✅ 成人满血"
 			comfyAdultBtn.Style = "success"
 		case "adult_fp8":
-			comfyAdultFP8Btn.Text = "✅ 成人 FP8 双视频"
+			comfyAdultFP8Btn.Text = "✅ 成人 FP8"
 			comfyAdultFP8Btn.Style = "success"
 		case "adult_img":
-			comfyAdultImgBtn.Text = "✅ 仅成人双生图"
+			comfyAdultImgBtn.Text = "✅ 仅成人双图"
 			comfyAdultImgBtn.Style = "success"
 		case "anime":
-			comfyAnimeBtn.Text = "✅ 方案C · 二次元"
+			comfyAnimeBtn.Text = "✅ 方案C 二次元"
 			comfyAnimeBtn.Style = "success"
 		case "photo":
-			comfyPhotoBtn.Text = "✅ 方案D · 写实"
+			comfyPhotoBtn.Text = "✅ 方案D 写实"
 			comfyPhotoBtn.Style = "success"
 		case "all":
-			comfyAllBtn.Text = "✅ 官方全套"
+			comfyAllBtn.Text = "✅ 正常全套"
 			comfyAllBtn.Style = "success"
-		case "krea2":
-			comfyKreaBtn.Text = "✅ 仅 Krea2 生图"
-			comfyKreaBtn.Style = "success"
-		case "ltx25":
-			comfyLtxBtn.Text = "✅ 仅 LTX-2.5 (需HF)"
-			comfyLtxBtn.Style = "success"
 		}
 	}
 
@@ -2935,12 +3146,14 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		row := imgBtns[i:min(i+2, len(imgBtns))]
 		rows = append(rows, row)
 	}
-	rows = append(rows, vidBtns[0:2], []tgapi.InlineKeyboardButton{vidBtns[2], comfyClearBtn})
+	for i := 0; i < len(vidBtns); i += 2 {
+		row := vidBtns[i:min(i+2, len(vidBtns))]
+		rows = append(rows, row)
+	}
 	rows = append(rows,
 		[]tgapi.InlineKeyboardButton{comfyAdultBtn, comfyAdultFP8Btn},
 		[]tgapi.InlineKeyboardButton{comfyAnimeBtn, comfyPhotoBtn},
 		[]tgapi.InlineKeyboardButton{comfyAdultImgBtn, comfyAllBtn},
-		[]tgapi.InlineKeyboardButton{comfyKreaBtn, comfyLtxBtn},
 		[]tgapi.InlineKeyboardButton{comfyOffBtn, comfyHFBtn},
 	)
 	return b.String(), appendModelSubNav(rows)
@@ -2973,6 +3186,8 @@ func RenderModelsRAGCard(snap colab.Snapshot, st config.BotStateData) (string, *
 		fmt.Sprintf("其他组件: %s", tgapi.Escape(modelOtherComponentsLine(snap, st, "rag"))),
 		fmt.Sprintf("接口路径: <code>/v1/embeddings</code> · <code>/v1/rerank</code>"),
 	}
+	infoLines = append(infoLines, "")
+	infoLines = append(infoLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)
 	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
 
 	guideLines := []string{
@@ -3029,14 +3244,17 @@ func RenderModelsAudioCard(snap colab.Snapshot, st config.BotStateData) (string,
 	if warn := audioResidencyConflictWarning(snap, st); warn != "" {
 		infoLines = append(infoLines, warn)
 	}
+	infoLines = append(infoLines, "")
+	infoLines = append(infoLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)
 	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
 
 	guideLines := []string{
-		"<b>📖 选型说明（全公开免 HF 授权）</b>",
-		"• <b>标准包</b>：语音转文字 (ASR) + 文字转语音 (9音色) + 声音克隆",
-		"• <b>全套包</b>：标准包 + 自然语言捏声 (VoiceDesign)",
-		"• <b>按需加载</b>：用完 2 分钟自动释放全部显存，不和生图/视频抢卡",
-		"• <b>常驻显存</b>：随时秒回复，适合关生图或单选语音包时使用",
+		"<b>📖 各语音模型与策略特性（全公开免 HF）</b>",
+		"• <b>Qwen3-ASR 1.7B</b> (4.4G)：中英多语高精度语音识别",
+		"• <b>Qwen3-TTS CustomVoice + Base</b> (9.0G)：9 预设音色 + 零样本声音克隆",
+		"• <b>Qwen3-TTS VoiceDesign</b> (+4.5G)：用自然语言描述捏出任意新音色",
+		"• <b>⚡ 按需加载</b>：空闲 120s 彻底释放显存，推荐与生图/视频共卡",
+		"• <b>🚀 常驻显存</b>：0s 响应，每模型占 ~4.3G 显存（装不下时自动降级按需）",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 

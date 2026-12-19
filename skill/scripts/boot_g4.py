@@ -377,12 +377,12 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             7_105_350_110,
         ),
     ),
-    # Optional — Anima Turbo v1.2 (not the Plan C default)
+    # Optional — Anima Turbo v1.2b (not the Plan C default)
     "anima": (
         (
             "circlestone-labs/Anima",
-            "split_files/diffusion_models/anima-turbo-v1.2.safetensors",
-            "models/diffusion_models/anima-turbo-v1.2.safetensors",
+            "split_files/diffusion_models/anima-turbo-v1.2b.safetensors",
+            "models/diffusion_models/anima-turbo-v1.2b.safetensors",
             4_182_230_656,
         ),
         (
@@ -396,6 +396,93 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             "split_files/vae/qwen_image_vae.safetensors",
             "models/vae/qwen_image_vae.safetensors",
             253_806_246,
+        ),
+    ),
+    # Qwen-Image 2.1 Turbo BF16 (SFW flagship: crisp Chinese/English text rendering, T2I + native Edit)
+    "qwen_image": (
+        (
+            "Comfy-Org/Qwen-Image-2.1",
+            "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors",
+            "models/diffusion_models/qwen_image_2.1_turbo_bf16.safetensors",
+            14_230_280_616,
+        ),
+        (
+            "Comfy-Org/Qwen-Image-2.1",
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            "models/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            9_350_798_360,
+        ),
+        (
+            "Comfy-Org/Qwen-Image-2.1",
+            "vae/qwen_image_2.1_vae_bf16.safetensors",
+            "models/vae/qwen_image_2.1_vae_bf16.safetensors",
+            675_509_688,
+        ),
+    ),
+    # Qwen-Image 2.1 Uncensored Omni BF16 + 4-step Turbo LoRA (public ungated, T2I + native Edit)
+    "qwen_image_unc": (
+        (
+            "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+            "qwen-image-2.1-step90000-BF16/diffusion_pytorch_model.safetensors",
+            "models/diffusion_models/chatrlabs_qwen_image21_step90000_bf16.safetensors",
+            14_230_284_680,
+        ),
+        (
+            "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+            "chatrlabs-omni-turbo-4step-fp32.safetensors",
+            "models/loras/chatrlabs-omni-turbo-4step-fp32.safetensors",
+            671_148_320,
+        ),
+        (
+            "Comfy-Org/Qwen-Image-2.1",
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            "models/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            9_350_798_360,
+        ),
+        (
+            "Comfy-Org/Qwen-Image-2.1",
+            "vae/qwen_image_2.1_vae_bf16.safetensors",
+            "models/vae/qwen_image_2.1_vae_bf16.safetensors",
+            675_509_688,
+        ),
+    ),
+    # LTX-2.5 Uncensored v1.1 FP8_scaled (public ungated, synced audio + video, 4-8 step DMD + Eros10 baked-in)
+    "ltx25_unc": (
+        (
+            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+            "split/diffusion_models/ltx25_uncensored_v1.1-fp8_scaled.safetensors",
+            "models/diffusion_models/ltx25_uncensored_v1.1-fp8_scaled.safetensors",
+            21_473_651_432,
+        ),
+        (
+            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+            "split/text_encoders/gemma4_12b_ltx25_uncensored-int8.safetensors",
+            "models/text_encoders/gemma4_12b_ltx25_uncensored-int8.safetensors",
+            13_157_517_698,
+        ),
+        (
+            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+            "split/vae/ltx25_uncensored_video_vae.safetensors",
+            "models/vae/ltx25_uncensored_video_vae.safetensors",
+            1_472_223_346,
+        ),
+        (
+            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+            "split/vae/ltx25_uncensored_audio_vae.safetensors",
+            "models/vae/ltx25_uncensored_audio_vae.safetensors",
+            364_866_540,
+        ),
+        (
+            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+            "split/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+            "models/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+            995_778_752,
+        ),
+        (
+            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+            "split/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
+            "models/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
+            261_944_000,
         ),
     ),
     # Optional — Z-Image Base BF16 (Apache 2.0 photoreal; same ae.safetensors as Chroma)
@@ -422,7 +509,7 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
 }
 
 COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
-    "all": ("krea2", "ltx25"),
+    "all": ("qwen_image", "ltx25"),
     "adult": ("chroma", "illustrious", "wan22_hq"),
     "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
     "adult_img": ("chroma", "illustrious"),
@@ -489,7 +576,7 @@ def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
         return False
     if "wan22_hq" not in packs:
         return False
-    if any(p in packs for p in ("illustrious", "krea2", "ltx25")):
+    if any(p in packs for p in ("illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc")):
         return False
     if "noobai" in packs or "anima" in packs or "zimage" in packs:
         return True
@@ -5213,11 +5300,21 @@ def run_dry_run() -> int:
                 f"models/diffusion_models/{_cw.DEFAULT_KREA2_UNET}",
                 f"models/text_encoders/{_cw.DEFAULT_KREA2_CLIP}",
                 f"models/vae/{_cw.DEFAULT_KREA2_VAE}",
+                f"models/diffusion_models/{_cw.DEFAULT_QWEN_IMAGE_UNET}",
+                f"models/diffusion_models/{_cw.DEFAULT_QWEN_IMAGE_UNC_UNET}",
+                f"models/loras/{_cw.DEFAULT_QWEN_IMAGE_UNC_LORA}",
+                f"models/text_encoders/{_cw.DEFAULT_QWEN_IMAGE_CLIP}",
+                f"models/vae/{_cw.DEFAULT_QWEN_IMAGE_VAE}",
+                f"models/diffusion_models/{_cw.DEFAULT_ANIMA_UNET}",
                 f"models/diffusion_models/{_cw.DEFAULT_LTX25_UNET}",
                 f"models/text_encoders/{_cw.DEFAULT_LTX25_CLIP}",
                 f"models/vae/{_cw.DEFAULT_LTX25_VIDEO_VAE}",
                 f"models/vae/{_cw.DEFAULT_LTX25_AUDIO_VAE}",
                 f"models/latent_upscale_models/{_cw.DEFAULT_LTX25_UPSCALER}",
+                f"models/diffusion_models/{_cw.DEFAULT_LTX25_UNC_UNET}",
+                f"models/text_encoders/{_cw.DEFAULT_LTX25_UNC_CLIP}",
+                f"models/vae/{_cw.DEFAULT_LTX25_UNC_VIDEO_VAE}",
+                f"models/vae/{_cw.DEFAULT_LTX25_UNC_AUDIO_VAE}",
                 f"models/diffusion_models/{_cw.DEFAULT_CHROMA_UNET}",
                 f"models/text_encoders/{_cw.DEFAULT_CHROMA_CLIP}",
                 f"models/vae/{_cw.DEFAULT_CHROMA_VAE}",
