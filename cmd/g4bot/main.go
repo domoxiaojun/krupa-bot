@@ -18,6 +18,7 @@ import (
 	"colab-g4-tgbot/internal/bot"
 	"colab-g4-tgbot/internal/colab"
 	"colab-g4-tgbot/internal/config"
+	"colab-g4-tgbot/internal/gateway"
 
 	"colab-g4-tgbot/internal/tgapi"
 )
@@ -144,6 +145,40 @@ func buildHTTPMuxWithHealth(
 
 	if mode == "webhook" && tgBot != nil {
 		mux.Handle(cfg.TGWebhookPath, tgBot.WebhookHandler(ctx, cfg.TGWebhookSecret))
+	}
+
+	// Gateway multi-key metering proxy (/v1/) and embedded Web UI + TG Mini App (/panel/).
+	if cfg != nil && cfg.WorkDir != "" {
+		gwDir := filepath.Join(cfg.WorkDir, "gateway")
+		gwStore, err := gateway.NewStore(gwDir, 90)
+		if err != nil {
+			log.Printf("[gateway] warn init store: %v", err)
+		} else {
+			gwResolver := &fleetGatewayResolver{
+				rootCfg:   cfg,
+				rootState: state,
+				rootMgr:   mgr,
+				tgBot:     tgBot,
+			}
+			gwProxy := gateway.NewProxy(gwStore, gwResolver)
+			mux.Handle("/v1/", gwProxy)
+			if gwAuth, aerr := gateway.NewPanelAuth(gateway.PanelAuthConfig{
+				StoreDir:      gwDir,
+				TGBotToken:    cfg.TGBotToken,
+				AllowedUsers:  cfg.AllowedUsers,
+				PanelAdminKey: cfg.PanelAdminKey,
+				BotAPIKey:     cfg.APIKey,
+			}); aerr != nil {
+				log.Printf("[gateway] warn init panel auth: %v", aerr)
+			} else {
+				gwPanel := gateway.NewPanelHandler(gwStore, gwResolver, gwAuth)
+				mux.Handle("/panel", gwPanel)
+				mux.Handle("/panel/", gwPanel)
+			}
+			if ctx != nil {
+				go gwStore.StartRetentionLoop(ctx)
+			}
+		}
 	}
 	return mux
 }

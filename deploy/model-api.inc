@@ -8,11 +8,29 @@
 #   - 若还希望直接在浏览器通过本域名打开 ComfyUI 完整前端页面（/、/assets/*、/api/*），
 #     请参见同目录 `openresty-1panel-full.conf` 将精确的 g4bot 路径分流到 18092、根路径 `/` 回源到 18090。
 
-# 1. OpenAI / Anthropic / RAG / OpenAI 兼容图片与视频生成 API（含 /v1/health）
-location ^~ /v1/ {
-    proxy_pass http://127.0.0.1:18090;
+# 0. 网关用量与密钥控制台（Web UI + Telegram Mini App）
+location = /panel {
+    return 302 /panel/;
+}
+
+location ^~ /panel/ {
+    proxy_pass http://127.0.0.1:18092;
     proxy_http_version 1.1;
-    proxy_set_header Host 127.0.0.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 60s;
+    proxy_send_timeout 30s;
+}
+
+# 1. OpenAI / Anthropic / RAG / OpenAI 兼容图片与视频生成 API（经 18092 g4bot 网关多 Key 鉴权与用量计量）
+location ^~ /v1/ {
+    proxy_pass http://127.0.0.1:18092;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Real-IP $remote_addr;

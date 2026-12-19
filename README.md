@@ -183,6 +183,8 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 | `GET /healthz` | 无 | 容器存活检查、当前模式 (`polling`/`webhook`)、保活摘要 |
 | `GET /api/v1/status` | `Authorization: Bearer <BOT_API_KEY>`（未设置时返回 503） | 用 `?instance=beta` 查询指定实例的账号、算力与压测快照；加 `refresh=1` 强制重采 |
 | `POST /telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + `update_id` 去重 | 仅在 `TG_MODE=webhook` 时挂载接收 Telegram 推送 |
+| `GET /panel/` & `/panel/api/*` | Telegram Mini App (`initData` HMAC + `TG_ALLOWED_USERS`) 或 Web 登录 (`PANEL_ADMIN_KEY` / `BOT_API_KEY`) | 网关用量与虚拟 API Key 控制台（Web UI + TG Mini App 同源合一） |
+| `ANY /v1/*` | 虚拟 Key (`sk-g4-...`) 或原有主密钥 (`BASALT_KEY`) | 多实例 Fleet 计量反代：校验权限/模型白名单、记录 Token 与媒体调用统计、注入真实 `BASALT_KEY` 转发到绑定实例 |
 
 ### 切换方式
 - **默认 Polling 模式**（零域名零配置）：`TG_MODE=polling`，启动时会自动 `deleteWebhook`。
@@ -204,7 +206,7 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 
 同一台 Colab 可以并行运行 `cf-tunnel` 和 `ssh-tunnel`。CF 入口沿用原域名。SSH 由 Colab 主动连到原来的 `g4bot` 容器。容器里的 `sshd` 接收连接，专用用户为 `forward`。
 
-1Panel 可以单独使用 [compose.1panel.yml](compose.1panel.yml)。`/v1/` 回源到 `127.0.0.1:18090`，Colab 主动接入 TCP `18091`，`/telegram/webhook`、`/api/v1/status` 和 `/healthz` 回源到 `127.0.0.1:18092`。迁移旧编排时，需在同一次切换中更新模型和 Bot 的反代目标，随后为已运行的实例重新接入 SSH。
+1Panel 可以单独使用 [compose.1panel.yml](compose.1panel.yml)。`/v1/`、`/panel/`、`/telegram/webhook`、`/api/v1/status` 和 `/healthz` 统一回源到 `127.0.0.1:18092`（由 `g4bot` 网关校验虚拟 Key、记录用量并转发到本机回环 `18090/18095..18099`），Colab 主动接入 TCP `18091`。ComfyUI Web UI `/` 和 `/ws` 仍回源到 `127.0.0.1:18090`。可选在 `.env` 配置 `PANEL_ADMIN_KEY`（Web 登录独立密钥，未设时回退 `BOT_API_KEY`）与 `PANEL_URL`（显式覆盖 Mini App 地址，默认由 `TG_WEBHOOK_URL` 自动推导 `https://<域名>/panel/`）。迁移旧编排时，需在同一次切换中更新模型和 Bot 的反代目标，随后为已运行的实例重新接入 SSH。
 
 使用通用 Compose 时，在同一步编排中加载 `docker-compose.yml` 和 `compose.tunnel.yml`（后者只补充 `g4bot` 的环境变量、端口和凭据卷），在 `.env` 设置 `SSH_TUNNEL_HOST=your-domain.example.com`（须直达宿主机）和可选的 `SSH_TUNNEL_PORT=18091`。允许 Colab 连接此 TCP 端口。宿主机 `127.0.0.1:18090` 映射到同一 `g4bot` 容器的 `18090`，该监听由 SSH 反向转发建立，目标是 Colab 内的 `127.0.0.1:18060`。保留 Compose 的 `tunnel-host` 和 `tunnel-client` 凭据卷。
 
@@ -214,7 +216,7 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 
 [完整 Nginx 模板](deploy/nginx-g4bot.conf)已包含 `/v1/` 与同域 ComfyUI/WebSocket。在 1Panel OpenResty 站点上提供两种零冲突方案：
 - **仅补齐全部 API / 健康检查 / ComfyUI 接口（不改现有 `proxy/root.conf`）**：将 [deploy/model-api.inc](deploy/model-api.inc) 保存为站点 `proxy/colab-model-api.conf`，即可打通 `/v1/*`（含 `/v1/images/*`、`/v1/videos/*`、`/v1/health`）、`/health`、`/metrics`、`/ws`、`/view`、`/upload/*`、`/prompt`、`/history/*`、`/system_stats`、`/_comfy_auth/*`；
-- **同域打开完整 ComfyUI 浏览器 Web UI + g4bot Webhook/API**：用 [deploy/openresty-1panel-full.conf](deploy/openresty-1panel-full.conf) 替换 `proxy/root.conf`（精确将 `/telegram/webhook`、`/api/v1/status`、`/healthz` 分流到 `18092`，其余 `/v1/`、`/ws` 和 `/` 统一回源到 `18090`），注意不要在同一 `server` 下重复加载 `location /` 或 `location ^~ /v1/`。
+- **同域打开完整 ComfyUI 浏览器 Web UI + g4bot Webhook/API + 网关面板**：用 [deploy/openresty-1panel-full.conf](deploy/openresty-1panel-full.conf) 替换 `proxy/root.conf`（将 `/telegram/webhook`、`/api/v1/status`、`/healthz`、`/panel/` 和 `/v1/` 分流到 `18092`，`/ws` 和 `/` 统一回源到 `18090`），注意不要在同一 `server` 下重复加载 `location /` 或 `location ^~ /v1/`。
 
 宿主机访问 `http://127.0.0.1:18090/v1/models` 应收到 401，携带实例模型密钥应能列出 `qwen4`。
 

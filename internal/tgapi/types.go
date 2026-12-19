@@ -81,11 +81,17 @@ type CopyTextButton struct {
 	Text string `json:"text"`
 }
 
-// InlineKeyboardButton implements Bot API inline buttons including `style` and `copy_text`.
+// WebAppInfo describes a Telegram Mini App URL opened from an inline button.
+type WebAppInfo struct {
+	URL string `json:"url"`
+}
+
+// InlineKeyboardButton implements Bot API inline buttons including `style`, `copy_text`, and `web_app`.
 type InlineKeyboardButton struct {
 	Text         string          `json:"text"`
 	CallbackData string          `json:"callback_data,omitempty"`
 	URL          string          `json:"url,omitempty"`
+	WebApp       *WebAppInfo     `json:"web_app,omitempty"`
 	CopyText     *CopyTextButton `json:"copy_text,omitempty"`
 	Style        string          `json:"style,omitempty"` // "primary", "success", "danger"
 }

@@ -368,9 +368,30 @@ type Config struct {
 	HTTPListen           string
 	HealthListen         string
 	APIKey               string
+	PanelAdminKey        string
+	PanelURL             string
 	TZ                   string
 	Location             *time.Location
 	SendStartupCard      bool
+}
+
+// ResolvedPanelURL returns the public HTTPS URL for the embedded Web UI / Telegram Mini App.
+// Uses explicit PANEL_URL when set, otherwise derives https://<host>/panel/ from TG_WEBHOOK_URL.
+func (c *Config) ResolvedPanelURL() string {
+	if c == nil {
+		return ""
+	}
+	if raw := strings.TrimSpace(c.PanelURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Scheme == "https" && u.Host != "" {
+			return u.String()
+		}
+	}
+	if wh := strings.TrimSpace(c.TGWebhookURL); wh != "" {
+		if u, err := url.Parse(wh); err == nil && u.Scheme == "https" && u.Host != "" {
+			return "https://" + u.Host + "/panel/"
+		}
+	}
+	return ""
 }
 
 // NormalizeWebhookConfig validates TG_MODE ("polling" | "webhook") and aligns
@@ -912,6 +933,8 @@ func LoadFromEnv() (*Config, error) {
 		HTTPListen:           httpListen,
 		HealthListen:         httpListen,
 		APIKey:               strings.TrimSpace(os.Getenv("BOT_API_KEY")),
+		PanelAdminKey:        strings.TrimSpace(os.Getenv("PANEL_ADMIN_KEY")),
+		PanelURL:             strings.TrimSpace(os.Getenv("PANEL_URL")),
 		TZ:                   tzName,
 		Location:             loc,
 		SendStartupCard:      envOrDefault("TG_SEND_STARTUP_CARD", "") == "1" || strings.EqualFold(envOrDefault("TG_SEND_STARTUP_CARD", ""), "true"),

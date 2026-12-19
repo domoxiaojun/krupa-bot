@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>G4 网关控制台</title>
+  <link rel="stylesheet" href="/panel/style.css" />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <div id="auth-view" class="auth-shell hidden">
+    <div class="auth-card">
+      <div class="brand-badge">G4 GATEWAY</div>
+      <h1>网关用量与密钥控制台</h1>
+      <p id="auth-subtitle" class="muted">请输入管理密钥（PANEL_ADMIN_KEY / BOT_API_KEY）登录，或直接从 Telegram Bot 菜单以 Mini App 打开。</p>
+      <form id="login-form">
+        <label class="field-label" for="admin-key-input">管理密钥</label>
+        <input id="admin-key-input" type="password" autocomplete="current-password" placeholder="输入管理密钥..." required />
+        <button type="submit" class="btn btn-primary btn-full">登录控制台</button>
+      </form>
+      <div id="auth-error" class="alert alert-danger hidden"></div>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="logo-dot"></span>
+        <div>
+          <div class="topbar-title">G4 网关控制台</div>
+          <div id="actor-label" class="topbar-sub">已登录</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-refresh" class="btn btn-ghost btn-sm" type="button">刷新</button>
+        <button id="btn-logout" class="btn btn-ghost btn-sm" type="button">退出</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" type="button">总览统计</button>
+      <button class="tab" data-tab="keys" type="button">Key 管理</button>
+      <button class="tab" data-tab="logs" type="button">调用明细</button>
+    </nav>
+
+    <main class="container">
+      <!-- OVERVIEW TAB -->
+      <section id="tab-overview" class="tab-panel">
+        <div class="toolbar">
+          <div class="seg-group" id="range-group">
+            <button class="seg active" data-range="24h" type="button">24小时</button>
+            <button class="seg" data-range="7d" type="button">7天</button>
+            <button class="seg" data-range="30d" type="button">30天</button>
+            <button class="seg" data-range="all" type="button">全部</button>
+          </div>
+          <div class="filter-row">
+            <select id="ov-instance" class="select-sm" aria-label="按实例筛选">
+              <option value="">全部实例</option>
+            </select>
+            <select id="ov-key" class="select-sm" aria-label="按 Key 筛选">
+              <option value="">全部 Key</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="kpi-grid" id="kpi-grid"></div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>请求与用量趋势</h2>
+            <div class="seg-group" id="chart-metric-group">
+              <button class="seg active" data-metric="requests" type="button">请求数</button>
+              <button class="seg" data-metric="tokens" type="button">Tokens</button>
+            </div>
+          </div>
+          <div id="trend-chart" class="chart-box"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>模型调用排行</h2></div>
+            <div class="table-wrap"><table class="table" id="tbl-models"></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Key 用量分布</h2></div>
+            <div class="table-wrap"><table class="table" id="tbl-key-stats"></table></div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h2>实例流量分布</h2></div>
+            <div class="table-wrap"><table class="table" id="tbl-instances"></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>能力分类汇总</h2></div>
+            <div class="table-wrap"><table class="table" id="tbl-categories"></table></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- KEYS TAB -->
+      <section id="tab-keys" class="tab-panel hidden">
+        <div class="toolbar">
+          <div class="muted">虚拟 Key 在 VPS 网关校验并自动映射至绑定实例的真实密钥，Colab 回收不丢数据。</div>
+          <button id="btn-open-create" class="btn btn-primary" type="button">+ 新建 Key</button>
+        </div>
+
+        <div id="new-key-banner" class="alert alert-success hidden">
+          <div class="banner-row">
+            <div>
+              <strong>新密钥已生成（仅展示一次，请立即保存）：</strong>
+              <div class="mono-secret" id="new-key-value"></div>
+            </div>
+            <button id="btn-copy-new-key" class="btn btn-primary btn-sm" type="button">复制密钥</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="table-wrap"><table class="table" id="tbl-keys"></table></div>
+        </div>
+      </section>
+
+      <!-- LOGS TAB -->
+      <section id="tab-logs" class="tab-panel hidden">
+        <div class="toolbar">
+          <div class="filter-row">
+            <select id="log-key" class="select-sm"><option value="">全部 Key</option></select>
+            <select id="log-instance" class="select-sm"><option value="">全部实例</option></select>
+            <select id="log-category" class="select-sm">
+              <option value="">全部类型</option>
+              <option value="chat">对话 (chat)</option>
+              <option value="rag">检索 (rag)</option>
+              <option value="image">生图 (image)</option>
+              <option value="video">视频 (video)</option>
+              <option value="audio">音频 (audio)</option>
+            </select>
+            <select id="log-status" class="select-sm">
+              <option value="">全部状态</option>
+              <option value="ok">仅成功</option>
+              <option value="error">仅失败</option>
+            </select>
+            <input id="log-model" class="input-sm" type="search" placeholder="筛选模型..." />
+          </div>
+        </div>
+        <div class="card">
+          <div class="table-wrap"><table class="table" id="tbl-logs"></table></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- CREATE / EDIT KEY MODAL -->
+  <div id="key-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title">新建 API Key</h3>
+        <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <form id="key-form" class="form-stack">
+        <input type="hidden" id="kf-id" />
+        <div>
+          <label class="field-label" for="kf-name">名称 / 备注用途 *</label>
+          <input id="kf-name" type="text" maxlength="80" placeholder="例如：OpenWebUI / 朋友测试 / Codex" required />
+        </div>
+        <div>
+          <label class="field-label" for="kf-instance">绑定实例</label>
+          <select id="kf-instance"></select>
+        </div>
+        <div>
+          <label class="field-label">允许的能力（不选表示全部放行）</label>
+          <div class="check-row" id="kf-caps">
+            <label><input type="checkbox" value="chat" /> 对话</label>
+            <label><input type="checkbox" value="rag" /> RAG</label>
+            <label><input type="checkbox" value="image" /> 生图</label>
+            <label><input type="checkbox" value="video" /> 视频</label>
+            <label><input type="checkbox" value="audio" /> 音频</label>
+          </div>
+        </div>
+        <div>
+          <label class="field-label" for="kf-models">允许的模型白名单（逗号分隔，支持 * 通配，留空不限）</label>
+          <input id="kf-models" type="text" placeholder="例如：qwen*, wan2.2-hq" />
+        </div>
+        <div>
+          <label class="field-label" for="kf-expires">过期时间（留空永不过期）</label>
+          <input id="kf-expires" type="datetime-local" />
+        </div>
+        <div>
+          <label class="field-label" for="kf-note">附加说明</label>
+          <input id="kf-note" type="text" maxlength="200" placeholder="可选备注" />
+        </div>
+        <div id="modal-error" class="alert alert-danger hidden"></div>
+        <div class="modal-foot">
+          <button id="btn-cancel-modal" class="btn btn-ghost" type="button">取消</button>
+          <button id="btn-submit-modal" class="btn btn-primary" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/panel/app.js"></script>
+</body>
+</html>

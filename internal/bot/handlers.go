@@ -337,6 +337,7 @@ func (b *Bot) RegisterCommands(ctx context.Context) {
 		{Command: "start", Description: "打开实例控制台"},
 		{Command: "menu", Description: "恢复底部快捷按钮"},
 		{Command: "panel", Description: "查看当前实例总览"},
+		{Command: "gateway", Description: "打开网关用量与密钥控制台"},
 		{Command: "hw", Description: "查看 GPU 显存与主机负载"},
 		{Command: "status", Description: "查看服务与账号状态"},
 		{Command: "instances", Description: "管理所有实例"},
@@ -765,6 +766,26 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 				return b.renderHomeCard(fresh)
 			})
 		}
+
+	case "gateway":
+		panelURL := ""
+		if b.cfg != nil {
+			panelURL = b.cfg.ResolvedPanelURL()
+		}
+		if panelURL == "" {
+			_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID,
+				"<b>📊 网关用量与密钥控制台</b>\n\n未检测到公网 HTTPS 地址，无法以 Telegram Mini App 打开。\n请在 <code>.env</code> 中配置 <code>PANEL_URL=https://你的域名/panel/</code> 或启用 HTTPS <code>TG_WEBHOOK_URL</code>。", nil)
+			return
+		}
+		kb := &tgapi.InlineKeyboardMarkup{
+			InlineKeyboard: [][]tgapi.InlineKeyboardButton{
+				{{Text: "📊 打开网关控制台 (Mini App)", WebApp: &tgapi.WebAppInfo{URL: panelURL}, Style: "primary"}},
+				{{Text: "🌐 浏览器打开", URL: panelURL}},
+			},
+		}
+		_, _ = b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID,
+			"<b>📊 网关用量与密钥控制台</b>\n\n点击下方按钮在 Telegram 内免密打开（支持查看全部实例模型调用统计、创建/管理虚拟 API Key 及查看单 Key 用量明细）。\n也可直接在浏览器访问：<code>"+tgapi.Escape(panelURL)+"</code>", kb)
+		b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
 
 	case "hw":
 		_, missing, hwStale := b.mgr.HardwareCacheStatus()

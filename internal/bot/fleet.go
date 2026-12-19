@@ -531,6 +531,18 @@ func (b *Bot) InstanceBackend(n string) (*config.BotState, *colab.Manager, bool)
 	return v.state, v.mgr, true
 }
 
+// InstanceConfig returns the full bound Config, BotState, and Manager for an instance.
+func (b *Bot) InstanceConfig(n string) (*config.Config, *config.BotState, *colab.Manager, bool) {
+	if b == nil || b.fleet == nil {
+		return nil, nil, nil, false
+	}
+	v := b.fleet.get(n)
+	if v == nil {
+		return nil, nil, nil, false
+	}
+	return v.cfg, v.state, v.mgr, true
+}
+
 func (b *Bot) DrainInstances(ctx context.Context) error {
 	var wg sync.WaitGroup
 	names := b.InstanceNames()
@@ -658,6 +670,20 @@ func (f *Fleet) now() time.Time {
 	return time.Now().UTC()
 }
 
+func (f *Fleet) attachGatewayPanelButton(kb *tgapi.InlineKeyboardMarkup) *tgapi.InlineKeyboardMarkup {
+	if kb == nil || f == nil || f.root == nil || f.root.cfg == nil {
+		return kb
+	}
+	panelURL := f.root.cfg.ResolvedPanelURL()
+	if panelURL == "" {
+		return kb
+	}
+	kb.InlineKeyboard = append(kb.InlineKeyboard, []tgapi.InlineKeyboardButton{
+		{Text: "📊 网关用量与密钥面板", WebApp: &tgapi.WebAppInfo{URL: panelURL}, Style: "primary"},
+	})
+	return kb
+}
+
 func (f *Fleet) card(ctx context.Context, page int, forceRefresh bool) (string, *tgapi.InlineKeyboardMarkup) {
 	names := f.list()
 	probeTimeout := 8 * time.Second
@@ -715,7 +741,8 @@ func (f *Fleet) card(ctx context.Context, page int, forceRefresh bool) (string, 
 	if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
 		botMode = f.root.cfg.TGMode
 	}
-	return RenderFleetCard(items, poolAccounts, page, botMode, f.now())
+	body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
+	return body, f.attachGatewayPanelButton(kb)
 }
 
 func (f *Fleet) cardInstant(page int) (string, *tgapi.InlineKeyboardMarkup, bool) {
@@ -726,7 +753,7 @@ func (f *Fleet) cardInstant(page int) (string, *tgapi.InlineKeyboardMarkup, bool
 			botMode = f.root.cfg.TGMode
 		}
 		body, kb := RenderFleetCard(nil, nil, page, botMode, f.now())
-		return body, kb, false
+		return body, f.attachGatewayPanelButton(kb), false
 	}
 
 	var poolAccounts []colab.AccountUsage
@@ -771,7 +798,7 @@ func (f *Fleet) cardInstant(page int) (string, *tgapi.InlineKeyboardMarkup, bool
 			botMode = f.root.cfg.TGMode
 		}
 		body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
-		return body + "\n<i>⏳ 正在同步在线状态与算力余额…</i>", kb, true
+		return body + "\n<i>⏳ 正在同步在线状态与算力余额…</i>", f.attachGatewayPanelButton(kb), true
 	}
 
 	botMode := "polling"
@@ -779,7 +806,7 @@ func (f *Fleet) cardInstant(page int) (string, *tgapi.InlineKeyboardMarkup, bool
 		botMode = f.root.cfg.TGMode
 	}
 	body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
-	return body, kb, anyStale
+	return body, f.attachGatewayPanelButton(kb), anyStale
 }
 
 func (f *Fleet) accountsCardInstant(page int, filter string) (string, *tgapi.InlineKeyboardMarkup, bool) {
@@ -879,7 +906,7 @@ func (f *Fleet) cardSWR(ctx context.Context, page int) (string, *tgapi.InlineKey
 		botMode = f.root.cfg.TGMode
 	}
 	body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
-	return body, kb, stale
+	return body, f.attachGatewayPanelButton(kb), stale
 }
 
 func (f *Fleet) accountsCard(ctx context.Context, page int, forceRefresh bool) (string, *tgapi.InlineKeyboardMarkup) {
