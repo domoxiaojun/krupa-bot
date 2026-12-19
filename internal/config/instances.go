@@ -153,7 +153,13 @@ func (c *Config) Bind(i Instance) (*Config, error) {
 		if mode == "ssh" {
 			v["PUBLIC_HOST"] = host
 			v["PUBLIC_URL"] = endpoint.String()
-			v["ALLOWED_HOSTS"] = host + ",127.0.0.1,localhost"
+			allowed := []string{host}
+			for _, defHost := range []string{"127.0.0.1", "localhost"} {
+				if !slices.Contains(allowed, defHost) {
+					allowed = append(allowed, defHost)
+				}
+			}
+			v["ALLOWED_HOSTS"] = strings.Join(allowed, ",")
 		}
 		v["SSH_TUNNEL_KEY_FILE"] = c.RootValue("SSH_TUNNEL_KEY_FILE", filepath.Join(c.WorkDir, "ssh-tunnel.key"))
 		v["SSH_TUNNEL_KNOWN_HOSTS_FILE"] = c.RootValue("SSH_TUNNEL_KNOWN_HOSTS_FILE", filepath.Join(c.WorkDir, "ssh-tunnel.known_hosts"))

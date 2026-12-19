@@ -634,7 +634,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		}
 		b.loginMu.Unlock()
 		if ok {
-			b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "⚡")
+			b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "⚡")
 			defer b.releaseLogin(uid, pend)
 			out, err := b.mgr.CompleteOAuthLogin(ctx, pend.account, text)
 			if err == nil {
@@ -647,7 +647,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 				} else if b.mgr != nil {
 					b.mgr.InvalidateSnapshotCache()
 				}
-				b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
+				b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
 				email := lookupMetaEmail(config.ReadColabAccountMeta(), pend.account, out)
 				okMsg := fmt.Sprintf("✅ 账号 <b>%s</b> 已完成登录授权（点击下方账号池刷新后将自动同步 Google 邮箱）。", tgapi.Escape(pend.account))
 				if email != "" {
@@ -669,7 +669,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 					ReplyMarkup: &tgapi.InlineKeyboardMarkup{InlineKeyboard: kbRows},
 				})
 			} else {
-				b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "❌")
+				b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "❌")
 				_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
 					ChatID: msg.Chat.ID,
 					Text: fmt.Sprintf("❌ <b>账号 <code>%s</code> 授权失败</b>\n<blockquote expandable>%s</blockquote>",
@@ -715,7 +715,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 			if !tsBefore.StartedAt.IsZero() {
 				b.triggerCancelUI(tsBefore.StartedAt.UnixNano())
 			}
-			b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
+			b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
 			if keptG4 {
 				_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
 					ChatID: msg.Chat.ID,
@@ -903,7 +903,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		if b.mgr != nil {
 			b.mgr.InvalidateSnapshotCache()
 		}
-		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
+		b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
 		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
 			ChatID: msg.Chat.ID,
 			Text:   fmt.Sprintf("✅ 已更新 <code>%s</code> 的备注。", tgapi.Escape(acc)),
@@ -941,7 +941,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 			})
 			return
 		}
-		b.tg.SetReaction(ctx, msg.Chat.ID, msg.MessageID, "✅")
+		b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
 		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
 			ChatID:          msg.Chat.ID,
 			MessageThreadID: msg.MessageThreadID,
@@ -1888,7 +1888,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			if b.isCardSeqCurrent(chatID, msgID, seq) {
 				snap := b.mgr.QuickSnapshot()
 				body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
-				_ = b.tg.EditMessageText(kaCtx, tgapi.EditMessageTextReq{
+				_ = b.tg.EditMessageText(tgapi.WithNo429Retry(kaCtx), tgapi.EditMessageTextReq{
 					ChatID:      chatID,
 					MessageID:   msgID,
 					Text:        body,
@@ -1896,7 +1896,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				})
 			}
 			if res.ExitCode == 4 {
-				_, _ = b.tg.SendMessage(kaCtx, tgapi.SendMessageReq{
+				_, _ = b.tg.SendMessage(tgapi.WithNo429Retry(kaCtx), tgapi.SendMessageReq{
 					ChatID: chatID,
 					Text:   fmt.Sprintf("🔑 <b>账号尚未登录</b> (<code>%s</code>)\n请先完成登录授权，再执行保活心跳。", tgapi.Escape(res.Account)),
 					ReplyMarkup: &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
@@ -1908,7 +1908,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				if diag == "" {
 					diag = fmt.Sprintf("rc=%d status=%s %s", res.ExitCode, res.Status, res.Error)
 				}
-				_, _ = b.tg.SendMessage(kaCtx, tgapi.SendMessageReq{
+				_, _ = b.tg.SendMessage(tgapi.WithNo429Retry(kaCtx), tgapi.SendMessageReq{
 					ChatID: chatID,
 					Text:   fmt.Sprintf("⚠️ <b>心跳检测未通过</b>\n<blockquote>%s</blockquote>", tgapi.Escape(diag)),
 				})

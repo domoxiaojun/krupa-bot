@@ -233,12 +233,12 @@ if [[ -z "$endpoint" ]]; then
     fi
   done <<<"$orphan_eps"
 else
-  echo "[stop_g4] stopping remote tunnels, rag-gateway, comfyui, llama sidecars & basalt-server on $ACCOUNT/$SESSION"
+  echo "[stop_g4] stopping remote tunnels, rag-gateway, comfyui, audio-server, llama sidecars & basalt-server on $ACCOUNT/$SESSION"
   noproxy_colab_timeout 30 -a "$ACCOUNT" exec -s "$SESSION" --timeout 25 <<'PY' >/dev/null 2>&1 || true
 import subprocess
-for sess in ('cf-tunnel', 'ssh-tunnel', 'rag-gateway', 'comfyui', 'basalt-server', 'llama-embed', 'llama-rerank'):
+for sess in ('cf-tunnel', 'ssh-tunnel', 'rag-gateway', 'comfyui', 'audio-server', 'basalt-server', 'llama-embed', 'llama-rerank'):
     subprocess.run(['tmux', 'kill-session', '-t', sess], check=False)
-for pat in ('cloudflared tunnel', 'run_ssh_tunnel\\.sh', 'ssh-tunnel\\.key', 'rag_gateway\\.py', 'ComfyUI/main\\.py', 'serve\\.server', 'llama-server'):
+for pat in ('cloudflared tunnel', 'run_ssh_tunnel\\.sh', 'ssh-tunnel\\.key', 'rag_gateway\\.py', 'ComfyUI/main\\.py', 'audio_server\\.py', 'serve\\.server', 'llama-server'):
     subprocess.run(['pkill', '-TERM', '-f', pat], check=False)
 PY
 

@@ -1476,7 +1476,7 @@ def _atomic_write_targz_to_drive(src_dir: Path, archive_name: str) -> None:
     dst_dir = DRIVE_ROOT / "basalt_g4"
     dst_dir.mkdir(parents=True, exist_ok=True)
     local_tmp = WORK / f".{archive_name}.tmp"
-    subprocess.check_call(["tar", "-czf", str(local_tmp), "-C", str(src_dir), "."])
+    subprocess.check_call(["tar", "-czf", str(local_tmp), "-C", str(src_dir), "."], timeout=300)
     drive_tmp = dst_dir / f".{archive_name}.tmp"
     drive_final = dst_dir / archive_name
     log(f"[boot_g4] caching built Basalt archive atomically to {drive_final}")
@@ -1485,7 +1485,7 @@ def _atomic_write_targz_to_drive(src_dir: Path, archive_name: str) -> None:
         fo.flush()
         os.fsync(fo.fileno())
     os.replace(drive_tmp, drive_final)
-    subprocess.run(["sync"], check=False)
+    subprocess.run(["sync"], check=False, timeout=60)
     local_tmp.unlink(missing_ok=True)
 
 
@@ -1512,20 +1512,22 @@ def _build_basalt_from_source(pkg_dir: Path) -> Path:
     src_dir = WORK / "basalt-src"
     if (src_dir / ".git").is_dir():
         log(f"[boot_g4] updating existing source at {src_dir}")
-        subprocess.check_call(["git", "-C", str(src_dir), "fetch", "origin", "main"])
-        subprocess.check_call(["git", "-C", str(src_dir), "checkout", "main"])
-        subprocess.check_call(["git", "-C", str(src_dir), "reset", "--hard", "origin/main"])
+        subprocess.check_call(["git", "-C", str(src_dir), "fetch", "origin", "main"], timeout=180)
+        subprocess.check_call(["git", "-C", str(src_dir), "checkout", "main"], timeout=60)
+        subprocess.check_call(["git", "-C", str(src_dir), "reset", "--hard", "origin/main"], timeout=60)
     else:
         if src_dir.exists():
             shutil.rmtree(src_dir)
         log(f"[boot_g4] cloning {BASALT_REPO} -> {src_dir}")
         subprocess.check_call(
-            ["git", "clone", "--filter=blob:none", BASALT_REPO, str(src_dir)]
+            ["git", "clone", "--filter=blob:none", BASALT_REPO, str(src_dir)],
+            timeout=180,
         )
 
     # Verify commit >= BASALT_MIN_COMMIT (e9273b75d: includes fc721dec2 v0.7.3+ fixes AND qwen4exp --kv-pool full|N floor)
     rc = subprocess.call(
-        ["git", "-C", str(src_dir), "merge-base", "--is-ancestor", BASALT_MIN_COMMIT, "HEAD"]
+        ["git", "-C", str(src_dir), "merge-base", "--is-ancestor", BASALT_MIN_COMMIT, "HEAD"],
+        timeout=30,
     )
     if rc != 0:
         raise SystemExit(
@@ -1533,7 +1535,7 @@ def _build_basalt_from_source(pkg_dir: Path) -> Path:
         )
 
     sha = subprocess.check_output(
-        ["git", "-C", str(src_dir), "rev-parse", "--short", "HEAD"], text=True
+        ["git", "-C", str(src_dir), "rev-parse", "--short", "HEAD"], text=True, timeout=30
     ).strip()
     gen_name = "Ninja" if use_ninja else "Unix Makefiles"
     _clear_mismatched_cmake_cache(src_dir / "build", gen_name)
@@ -1546,11 +1548,11 @@ def _build_basalt_from_source(pkg_dir: Path) -> Path:
         "-DBASALT_MODELS=qwen4exp",
         "-DCMAKE_CUDA_ARCHITECTURES=120",
     ]
-    subprocess.check_call(cmake_cfg, stdin=subprocess.DEVNULL)
+    _run_timed_pg(cmake_cfg, timeout_sec=300, check=True)
     build_cmd = ["cmake", "--build", str(src_dir / "build")]
     if not use_ninja:
         build_cmd.append("--parallel")
-    subprocess.check_call(build_cmd, stdin=subprocess.DEVNULL)
+    _run_timed_pg(build_cmd, timeout_sec=900, check=True)
     log(f"[boot_g4] Basalt build finished in {time.time() - t0:.1f}s")
 
     if pkg_dir.exists():
@@ -1647,7 +1649,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                 shutil.rmtree(pkg)
             pkg.mkdir(parents=True, exist_ok=True)
             log(f"[boot_g4] extracting cached Basalt main {drive_main} -> {pkg}")
-            subprocess.check_call(["tar", "-xzf", str(drive_main), "-C", str(pkg)])
+            subprocess.check_call(["tar", "-xzf", str(drive_main), "-C", str(pkg)], timeout=180)
             b = _find_basalt_bin_in_pkg(pkg)
             if b:
                 pkg_root = b.parent.parent
@@ -1688,7 +1690,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
         if pkg.exists():
             shutil.rmtree(pkg)
         pkg.mkdir(parents=True, exist_ok=True)
-        subprocess.check_call(["tar", "-xzf", str(v071), "-C", str(pkg)])
+        subprocess.check_call(["tar", "-xzf", str(v071), "-C", str(pkg)], timeout=180)
         b = _find_basalt_bin_in_pkg(pkg)
         if not b:
             raise SystemExit("[boot_g4] bin/basalt missing in v0.7.1 archive")
@@ -1721,7 +1723,7 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
                 shutil.rmtree(llama_pkg)
             llama_pkg.mkdir(parents=True, exist_ok=True)
             log(f"[boot_g4] extracting cached llama-server {drive_tgz} -> {llama_pkg}")
-            subprocess.check_call(["tar", "-xzf", str(drive_tgz), "-C", str(llama_pkg)])
+            subprocess.check_call(["tar", "-xzf", str(drive_tgz), "-C", str(llama_pkg)], timeout=180)
             if llama_bin.is_file():
                 llama_bin.chmod(0o755)
                 if not commit_marker.is_file():
@@ -1735,22 +1737,22 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
     src_dir = WORK / "llama.cpp-src"
     if (src_dir / ".git").is_dir():
         log(f"[boot_g4] updating llama.cpp source at {src_dir}")
-        subprocess.check_call(["git", "-C", str(src_dir), "fetch", "--depth", "1", "origin"])
-        subprocess.check_call(["git", "-C", str(src_dir), "reset", "--hard", "FETCH_HEAD"])
+        subprocess.check_call(["git", "-C", str(src_dir), "fetch", "--depth", "1", "origin"], timeout=180)
+        subprocess.check_call(["git", "-C", str(src_dir), "reset", "--hard", "FETCH_HEAD"], timeout=60)
     else:
         if src_dir.exists():
             shutil.rmtree(src_dir)
         log(f"[boot_g4] shallow-cloning {LLAMA_CPP_REPO} -> {src_dir}")
-        subprocess.check_call(["git", "clone", "--depth", "1", LLAMA_CPP_REPO, str(src_dir)])
+        subprocess.check_call(["git", "clone", "--depth", "1", LLAMA_CPP_REPO, str(src_dir)], timeout=180)
 
     sha = subprocess.check_output(
-        ["git", "-C", str(src_dir), "rev-parse", "--short", "HEAD"], text=True
+        ["git", "-C", str(src_dir), "rev-parse", "--short", "HEAD"], text=True, timeout=30
     ).strip()
     gen_name = "Ninja" if use_ninja else "Unix Makefiles"
     _clear_mismatched_cmake_cache(src_dir / "build", gen_name)
     log(f"[boot_g4] building llama-server@{sha} (CUDA sm_120, gen={'Ninja' if use_ninja else 'Makefiles'})...")
     t0 = time.time()
-    subprocess.check_call(
+    _run_timed_pg(
         [
             "cmake", "-S", str(src_dir), "-B", str(src_dir / "build"),
             "-G", gen_name,
@@ -1762,12 +1764,13 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
             "-DLLAMA_BUILD_TOOLS=ON",
             "-DLLAMA_CURL=OFF",
         ],
-        stdin=subprocess.DEVNULL,
+        timeout_sec=300,
+        check=True,
     )
     llama_build_cmd = ["cmake", "--build", str(src_dir / "build"), "--target", "llama-server"]
     if not use_ninja:
         llama_build_cmd.append("--parallel")
-    subprocess.check_call(llama_build_cmd, stdin=subprocess.DEVNULL)
+    _run_timed_pg(llama_build_cmd, timeout_sec=900, check=True)
     log(f"[boot_g4] llama-server build finished in {time.time() - t0:.1f}s")
 
     src_bin_dir = src_dir / "build" / "bin"
@@ -1934,9 +1937,9 @@ def ensure_gateway_python(preferred_python: str) -> str:
         uv_bin = shutil.which("uv")
         log(f"[boot_g4] installing aiohttp into gateway python: {target}")
         if uv_bin:
-            subprocess.check_call([uv_bin, "pip", "install", "--python", target, "aiohttp"])
+            _run_timed_pg([uv_bin, "pip", "install", "--python", target, "aiohttp"], timeout_sec=180, check=True)
         else:
-            subprocess.check_call([target, "-m", "pip", "install", "-q", "aiohttp"])
+            _run_timed_pg([target, "-m", "pip", "install", "-q", "aiohttp"], timeout_sec=180, check=True)
     return target
 
 
@@ -2805,21 +2808,21 @@ def ensure_comfyui_install() -> tuple[Path, str]:
     if (comfy_dir / ".git").is_dir():
         if COMFYUI_REF:
             log(f"[boot_g4] checking out ComfyUI ref={COMFYUI_REF} in {comfy_dir}")
-            subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF])
-            subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"])
+            subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
+            subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"], timeout=60)
         else:
             log(f"[boot_g4] reusing existing ComfyUI checkout at {comfy_dir}")
     else:
         if comfy_dir.exists():
             shutil.rmtree(comfy_dir)
         log(f"[boot_g4] shallow-cloning {COMFYUI_REPO} -> {comfy_dir}")
-        subprocess.check_call(["git", "clone", "--depth", "1", COMFYUI_REPO, str(comfy_dir)])
+        subprocess.check_call(["git", "clone", "--depth", "1", COMFYUI_REPO, str(comfy_dir)], timeout=180)
         if COMFYUI_REF:
-            subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF])
-            subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"])
+            subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
+            subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"], timeout=60)
 
     sha = subprocess.check_output(
-        ["git", "-C", str(comfy_dir), "rev-parse", "--short", "HEAD"], text=True
+        ["git", "-C", str(comfy_dir), "rev-parse", "--short", "HEAD"], text=True, timeout=30
     ).strip()
     log(f"[boot_g4] ComfyUI@{sha} ready at {comfy_dir}")
 
@@ -2872,7 +2875,7 @@ def ensure_comfyui_install() -> tuple[Path, str]:
         "print(json.dumps(present))"
     )
     present_torch_pkgs: dict[str, str] = {}
-    probe_proc = subprocess.run([str(venv_py), "-c", probe_py], capture_output=True, text=True)
+    probe_proc = subprocess.run([str(venv_py), "-c", probe_py], capture_output=True, text=True, timeout=60)
     has_cuda_torch = probe_proc.returncode == 0
     if has_cuda_torch:
         try:
@@ -2924,7 +2927,8 @@ def ensure_comfyui_install() -> tuple[Path, str]:
             check=True,
         )
         subprocess.check_call(
-            [str(venv_py), "-c", "import torch, av, soundfile; assert torch.cuda.is_available()"]
+            [str(venv_py), "-c", "import torch, av, soundfile; assert torch.cuda.is_available()"],
+            timeout=60,
         )
         marker.write_text(f"{sha}\n", encoding="utf-8")
 
@@ -2984,7 +2988,8 @@ def _ensure_audio_venv(venv_dir: Path, pkg_name: str, extra_pkgs: tuple[str, ...
         )
         mod_check = pkg_name.replace("-", "_")
         subprocess.check_call(
-            [str(venv_py), "-c", f"import torch, soundfile, {mod_check}; assert torch.cuda.is_available()"]
+            [str(venv_py), "-c", f"import torch, soundfile, {mod_check}; assert torch.cuda.is_available()"],
+            timeout=60,
         )
         marker.write_text(f"{pkg_name}\n", encoding="utf-8")
     return str(venv_py)
@@ -4333,12 +4338,33 @@ def ensure_tunnel_runner(kind: str, runner: Path, changed: bool, use_tmux: bool)
                  "cloudflared.pid" if kind == "cf" else "ssh_tunnel.pid", use_tmux)
 
 
+def _http_health_payload_ready(body: str, *, require_loaded: bool = False) -> bool:
+    """Evaluate a /health JSON body; when require_loaded=True, wait for Basalt weights to finish loading."""
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return not require_loaded
+    if not isinstance(data, dict):
+        return not require_loaded
+    st = str(data.get("status", "")).lower()
+    if st in ("loading model", "error", "unavailable"):
+        return False
+    if require_loaded:
+        if data.get("loading") is True:
+            return False
+        if data.get("loaded") is False:
+            return False
+    return True
+
+
 def _wait_local_http_ok(
     port: int,
     session: str,
     log_name: str,
     use_tmux: bool,
     timeout_sec: int = 180,
+    *,
+    require_loaded: bool = False,
 ) -> None:
     deadline = time.time() + timeout_sec
     url = f"http://127.0.0.1:{port}/health"
@@ -4346,16 +4372,9 @@ def _wait_local_http_ok(
         try:
             with urllib.request.urlopen(url, timeout=3) as resp:
                 body = resp.read().decode("utf-8", "replace")
-                if resp.status == 200:
-                    try:
-                        data = json.loads(body)
-                        st = str(data.get("status", "")).lower()
-                        if st not in ("loading model", "error", "unavailable"):
-                            log(f"[boot_g4] {session} ready on :{port}: {body.strip()}")
-                            return
-                    except json.JSONDecodeError:
-                        log(f"[boot_g4] {session} ready 200 on :{port}")
-                        return
+                if resp.status == 200 and _http_health_payload_ready(body, require_loaded=require_loaded):
+                    log(f"[boot_g4] {session} ready on :{port}: {body.strip()}")
+                    return
         except (urllib.error.URLError, OSError):
             pass
 
@@ -4555,7 +4574,14 @@ def _launch_decoupled_services(
         # Wait for Basalt to load weights & size VRAM reserve before launching ComfyUI.
         basalt_port = basalt_listen_port(bool(rag_services), True, audio_runner is not None)
         ready_timeout = int(os.environ.get("BASALT_READY_TIMEOUT", "300"))
-        _wait_local_http_ok(basalt_port, "basalt-server", "basalt_server.log", use_tmux, timeout_sec=ready_timeout)
+        _wait_local_http_ok(
+            basalt_port,
+            "basalt-server",
+            "basalt_server.log",
+            use_tmux,
+            timeout_sec=ready_timeout,
+            require_loaded=True,
+        )
         c_runner, _ = comfy_runner
         start_runner("comfyui", c_runner, "comfyui.pid", use_tmux)
         _wait_local_comfyui_ok(use_tmux, timeout_sec=180)
@@ -5004,6 +5030,15 @@ def run_dry_run() -> int:
         ready_text = ready_tmp.read_text(encoding="utf-8")
         cmd_str = " ".join(cmd)
 
+        assert not _http_health_payload_ready(
+            '{"status":"ok","loaded":false,"loading":true}', require_loaded=True
+        ), "must wait while Basalt is still loading weights"
+        assert not _http_health_payload_ready("not-json", require_loaded=True), "malformed JSON must not pass require_loaded"
+        assert not _http_health_payload_ready('{"status":"loading model"}', require_loaded=False)
+        assert _http_health_payload_ready(
+            '{"status":"ok","loaded":true,"loading":false}', require_loaded=True
+        ), "must succeed once Basalt reports loaded=true"
+        assert _http_health_payload_ready('{"status":"ok"}', require_loaded=False)
         assert "--image-remote-only" not in cmd_str, "unexpected --image-remote-only"
         assert "tools" in BASALT_PKG_ITEMS, "BASALT_PKG_ITEMS missing tools"
         assert "uv.lock" in BASALT_PKG_ITEMS and "pyproject.toml" in BASALT_PKG_ITEMS, (
