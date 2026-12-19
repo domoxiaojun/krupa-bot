@@ -207,7 +207,7 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 
 同一台 Colab 可以并行运行 `cf-tunnel` 和 `ssh-tunnel`。CF 入口沿用原域名。SSH 由 Colab 主动连到原来的 `g4bot` 容器。容器里的 `sshd` 接收连接，专用用户为 `forward`。
 
-1Panel 可以单独使用 [compose.1panel.yml](compose.1panel.yml)。`/v1/`、`/panel/`、`/telegram/webhook`、`/api/v1/status` 和 `/healthz` 统一回源到 `127.0.0.1:18092`（由 `g4bot` 网关校验虚拟 Key、记录用量并转发到本机回环 `18090/18095..18099`），Colab 主动接入 TCP `18091`。ComfyUI Web UI `/` 和 `/ws` 仍回源到 `127.0.0.1:18090`。可选在 `.env` 配置 `PANEL_ADMIN_KEY`（Web 登录独立密钥，未设时回退 `BOT_API_KEY`）与 `PANEL_URL`（显式覆盖 Mini App 地址，默认由 `TG_WEBHOOK_URL` 自动推导 `https://<域名>/panel/`）。迁移旧编排时，需在同一次切换中更新模型和 Bot 的反代目标，随后为已运行的实例重新接入 SSH。
+1Panel 可以单独使用 [compose.1panel.yml](compose.1panel.yml)。`/v1/`、`/panel/`、`/telegram/webhook`、`/api/v1/status` 和 `/healthz` 统一回源到 `127.0.0.1:18092`（由 `g4bot` 网关校验虚拟 Key、记录用量并转发到本机回环 `18090/18095..18099`），Colab 主动接入 TCP `18091`。ComfyUI Web UI `/` 和 `/ws` 等直连路径回源到当前要展示的实例隧道端口（默认主实例 `127.0.0.1:18090`；改用第二个实例时改为 `127.0.0.1:18095`，其余 `18096..18099` 同理）；注意 `upstream g4bot_backend` 必须始终是 `127.0.0.1:18092`，且直连路径保留 `proxy_set_header Host 127.0.0.1`。可选在 `.env` 配置 `PANEL_ADMIN_KEY`（Web 登录独立密钥，未设时回退 `BOT_API_KEY`）与 `PANEL_URL`（显式覆盖 Mini App 地址，默认由 `TG_WEBHOOK_URL` 自动推导 `https://<域名>/panel/`）。迁移旧编排时，需在同一次切换中更新模型和 Bot 的反代目标，随后为已运行的实例重新接入 SSH。
 
 使用通用 Compose 时，在同一步编排中加载 `docker-compose.yml` 和 `compose.tunnel.yml`（后者只补充 `g4bot` 的环境变量、端口和凭据卷），在 `.env` 设置 `SSH_TUNNEL_HOST=your-domain.example.com`（须直达宿主机）和可选的 `SSH_TUNNEL_PORT=18091`。允许 Colab 连接此 TCP 端口。宿主机 `127.0.0.1:18090` 映射到同一 `g4bot` 容器的 `18090`，该监听由 SSH 反向转发建立，目标是 Colab 内的 `127.0.0.1:18060`。保留 Compose 的 `tunnel-host` 和 `tunnel-client` 凭据卷。
 
