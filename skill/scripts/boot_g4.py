@@ -175,47 +175,9 @@ KV_DTYPE = _RAW_KV_DTYPE.lower() or "int8"
 VISION_MODE = os.environ.get("BASALT_VISION", "").strip() or ("dynamic" if COMFYUI_ENABLED else "0")
 PORT = _parse_positive_int("BASALT_PORT", 18060, max_val=65535)
 
-# Active ComfyUI model packs (3 image packs: qwen_image, qwen_image_unc, noobai; 4 video packs):
+# Active ComfyUI model packs (3 image packs: qwen_image_unc, qwen_image, noobai; 2 video packs: wan22_hq, ltx25_unc):
 # (hf_repo, hf_path, relative_target_under_ComfyUI, approx_bytes)
 COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
-    "ltx25": (
-        (
-            "Lightricks/LTX-2.5",
-            "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
-            "models/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
-            21_500_000_000,
-        ),
-        (
-            "Lightricks/LTX-2.5",
-            "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
-            "models/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
-            15_370_000_000,
-        ),
-        (
-            "Lightricks/LTX-2.5",
-            "vae/ltx-2.5-video-vae-bf16.safetensors",
-            "models/vae/ltx-2.5-video-vae-bf16.safetensors",
-            1_470_000_000,
-        ),
-        (
-            "Lightricks/LTX-2.5",
-            "vae/ltx-2.5-audio-vae-bf16.safetensors",
-            "models/vae/ltx-2.5-audio-vae-bf16.safetensors",
-            360_000_000,
-        ),
-        (
-            "Lightricks/LTX-2.5",
-            "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
-            "models/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
-            1_000_000_000,
-        ),
-        (
-            "Lightricks/LTX-2.5",
-            "latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
-            "models/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
-            260_000_000,
-        ),
-    ),
     # Max-quality Wan 2.2 14B MoE I2V full FP16 (+ scaled FP8 UMT5 + official LightX2V 4-step LoRAs)
     "wan22_hq": (
         (
@@ -252,69 +214,6 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
             "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
             "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-            1_225_000_000,
-        ),
-    ),
-    # Optional Dual T2V+I2V — Wan 2.2 14B FP8_scaled (both I2V & native T2V pairs)
-    "wan22_fp8": (
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
-            "models/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
-            14_290_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
-            "models/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
-            14_290_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
-            "models/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
-            14_290_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
-            "models/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
-            14_290_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
-            "models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
-            6_730_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/vae/wan_2.1_vae.safetensors",
-            "models/vae/wan_2.1_vae.safetensors",
-            254_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
-            "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
-            1_225_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-            "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-            1_225_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
-            "models/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
-            1_225_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
-            "models/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
             1_225_000_000,
         ),
     ),
@@ -417,24 +316,26 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
 }
 
 COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
-    "all": ("qwen_image", "ltx25"),
+    "all": ("qwen_image", "ltx25_unc"),
     "adult_omni": ("qwen_image_unc", "ltx25_unc"),
     "omni_img": ("qwen_image_unc", "noobai"),
     "adult": ("qwen_image_unc", "noobai", "wan22_hq"),
-    "adult_fp8": ("qwen_image_unc", "noobai", "wan22_fp8"),
+    "adult_fp8": ("qwen_image_unc", "noobai", "wan22_hq"),
     "adult_img": ("qwen_image_unc", "noobai"),
     # Plan C / D share Wan 2.2 FP16 with Plan B. They do not download a second video stack.
     "anime": ("noobai", "wan22_hq"),
     "photo": ("qwen_image_unc", "wan22_hq"),
 }
 
-# Legacy removed image packs mapped to their current replacements for backward-compatible .env / state migration.
+# Legacy removed packs mapped to their current replacements for backward-compatible .env / state migration.
 COMFYUI_LEGACY_PACK_MAP: dict[str, str] = {
     "krea2": "qwen_image",
     "zimage": "qwen_image",
     "chroma": "qwen_image_unc",
     "illustrious": "noobai",
     "anima": "noobai",
+    "ltx25": "ltx25_unc",
+    "wan22_fp8": "wan22_hq",
 }
 
 _COMFYUI_IMAGE_PACKS = ("qwen_image_unc", "qwen_image", "noobai")
@@ -477,7 +378,7 @@ def _is_heavy_video_pack(raw: str = COMFYUI_PACKS) -> bool:
     if not COMFYUI_ENABLED:
         return False
     try:
-        return any(p in ("wan22_hq", "wan22_fp8") for p in resolve_comfyui_packs(raw))
+        return "wan22_hq" in resolve_comfyui_packs(raw)
     except SystemExit:
         return False
 
@@ -495,7 +396,7 @@ def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
         return False
     if "wan22_hq" not in packs:
         return False
-    if any(p in packs for p in ("wan22_fp8", "ltx25", "ltx25_unc")):
+    if "ltx25_unc" in packs:
         return False
     img_count = sum(1 for p in packs if p in _COMFYUI_IMAGE_PACKS)
     return img_count <= 1
@@ -885,12 +786,7 @@ def validate_comfyui_config() -> None:
         )
     if not COMFYUI_ENABLED:
         return
-    packs = resolve_comfyui_packs(COMFYUI_PACKS)
-    if "ltx25" in packs and not os.environ.get("HF_TOKEN", "").strip():
-        log(
-            "[boot_g4] NOTE: COMFYUI_PACKS includes 'ltx25' (Lightricks/LTX-2.5 is a gated HuggingFace repo); "
-            "ensure HF_TOKEN is set with license accepted if weights are not already staged."
-        )
+    _ = resolve_comfyui_packs(COMFYUI_PACKS)
     if (not COMFYUI_ALLOW_MXFP8) and ("mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()):
         raise SystemExit(
             "[boot_g4] FATAL: COMFYUI_ENABLED=1 is incompatible with MXFP8 weights (~40+ GiB VRAM). "
@@ -2801,7 +2697,7 @@ def ensure_disk_headroom_for_models(comfy_dir: Path) -> None:
             f"[boot_g4] FATAL: insufficient disk space in {WORK}: "
             f"free={free_after / (1024**3):.1f} GiB < required≈{required / (1024**3):.1f} GiB "
             f"(missing models≈{missing_bytes / (1024**3):.1f} GiB + 10 GiB margin). "
-            "Prune unused weights or switch COMFYUI_PACKS=qwen_image|noobai|ltx25|none."
+            "Prune unused weights or switch COMFYUI_PACKS=qwen_image|noobai|ltx25_unc|none."
         )
     log(f"[boot_g4] disk headroom recovered: free={free_after / (1024**3):.1f} GiB")
 
@@ -5221,10 +5117,6 @@ def run_dry_run() -> int:
                 f"models/text_encoders/{_cw.DEFAULT_QWEN_IMAGE_CLIP}",
                 f"models/vae/{_cw.DEFAULT_QWEN_IMAGE_VAE}",
                 f"models/checkpoints/{_cw.DEFAULT_NOOBAI_CKPT}",
-                f"models/diffusion_models/{_cw.DEFAULT_LTX25_UNET}",
-                f"models/text_encoders/{_cw.DEFAULT_LTX25_CLIP}",
-                f"models/vae/{_cw.DEFAULT_LTX25_VIDEO_VAE}",
-                f"models/vae/{_cw.DEFAULT_LTX25_AUDIO_VAE}",
                 f"models/latent_upscale_models/{_cw.DEFAULT_LTX25_UPSCALER}",
                 f"models/diffusion_models/{_cw.DEFAULT_LTX25_UNC_UNET}",
                 f"models/text_encoders/{_cw.DEFAULT_LTX25_UNC_CLIP}",
@@ -5232,16 +5124,10 @@ def run_dry_run() -> int:
                 f"models/vae/{_cw.DEFAULT_LTX25_UNC_AUDIO_VAE}",
                 f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_HIGH_FP16}",
                 f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_LOW_FP16}",
-                f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_HIGH_FP8}",
-                f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_LOW_FP8}",
-                f"models/diffusion_models/{_cw.DEFAULT_WAN22_T2V_HIGH_FP8}",
-                f"models/diffusion_models/{_cw.DEFAULT_WAN22_T2V_LOW_FP8}",
                 f"models/text_encoders/{_cw.DEFAULT_WAN22_CLIP}",
                 f"models/vae/{_cw.DEFAULT_WAN22_VAE}",
                 f"models/loras/{_cw.DEFAULT_WAN22_I2V_LORA_HIGH}",
                 f"models/loras/{_cw.DEFAULT_WAN22_I2V_LORA_LOW}",
-                f"models/loras/{_cw.DEFAULT_WAN22_T2V_LORA_HIGH}",
-                f"models/loras/{_cw.DEFAULT_WAN22_T2V_LORA_LOW}",
             ):
                 assert expected_rel in all_targets, f"workflow default missing from COMFYUI_PACK_SPECS: {expected_rel}"
         meta_text = instance_meta_path.read_text(encoding="utf-8")

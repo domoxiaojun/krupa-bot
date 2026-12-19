@@ -743,7 +743,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     """Return canonical real-parameter specification for a ComfyUI media pack (derived from comfy_workflows)."""
     has_t2i = any(p in active_packs for p in ("qwen_image_unc", "qwen_image", "noobai"))
     def_img_fam, def_img_id = resolve_image_backend("auto", active_packs) if has_t2i else ("", "")
-    has_vid = any(p in active_packs for p in ("wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc"))
+    has_vid = any(p in active_packs for p in ("wan22_hq", "ltx25_unc"))
     def_vid_fam, def_vid_id = resolve_video_backend("auto", active_packs) if has_vid else ("", "")
     _ = (def_img_fam, def_vid_fam)
 
@@ -933,64 +933,6 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP16,
             ],
         }
-    if pack == "wan22_fp8":
-        return {
-            "id": "wan2.2-fp8",
-            "description": "Uncensored Wan 2.2 14B FP8_scaled video (silent, native T2V + I2V dual weights, 20-step default / 4-step fast).",
-            "task": "video_generation",
-            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video"]},
-            "endpoints": ["/v1/videos/generations"],
-            "aliases": (
-                ["wan22-fp8", "wan22_fp8", "wan-fp8", "wan2.2-t2v"]
-                + (["wan", "wan2.2", "wan22", "wan2.2-i2v"] if "wan22_hq" not in active_packs else [])
-            ),
-            "default_for": ["video"] if def_vid_id == "wan2.2-fp8" else [],
-            "capabilities": {
-                "image_to_video": True,
-                "text_to_video": True,
-                "native_t2v": True,
-                "audio": False,
-                "fast_mode": True,
-                "async": True,
-                "tiled_vae": True,
-                "loras": True,
-                "lora_targets": ["both", "high", "low"],
-            },
-            "parameters": {
-                "precision": "FP8_scaled",
-                "default_size": "832x480",
-                "default_width": 832,
-                "default_height": 480,
-                "size_step": 16,
-                "min_size": 320,
-                "max_size": 1280,
-                "default_fps": 16,
-                "default_duration_sec": 5.0,
-                "min_frames": 17,
-                "max_frames": 161,
-                "frame_rule": "4k+1",
-                "default_steps": 20,
-                "default_cfg": 3.5,
-                "fast_steps": 4,
-                "fast_cfg": 1.0,
-                "max_loras": 6,
-            },
-            "weights": {
-                "i2v_high_noise": comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP8,
-                "i2v_low_noise": comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP8,
-                "t2v_high_noise": comfy_workflows.DEFAULT_WAN22_T2V_HIGH_FP8,
-                "t2v_low_noise": comfy_workflows.DEFAULT_WAN22_T2V_LOW_FP8,
-                "text_encoder": comfy_workflows.DEFAULT_WAN22_CLIP,
-                "vae": comfy_workflows.DEFAULT_WAN22_VAE,
-            },
-            "_primary_asset_kind": "diffusion_models",
-            "_primary_assets": [
-                comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP8,
-                comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP8,
-                comfy_workflows.DEFAULT_WAN22_T2V_HIGH_FP8,
-                comfy_workflows.DEFAULT_WAN22_T2V_LOW_FP8,
-            ],
-        }
     if pack == "ltx25_unc":
         return {
             "id": "ltx-2.5-uncensored",
@@ -998,7 +940,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             "task": "video_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video", "audio"]},
             "endpoints": ["/v1/videos/generations"],
-            "aliases": ["ltx_unc", "ltx25_unc", "ltx-2.5-unc", "ltx2.5-uncensored"],
+            "aliases": ["ltx_unc", "ltx25_unc", "ltx-2.5-unc", "ltx2.5-uncensored", "ltx", "ltx2.5", "ltx-2.5", "ltx25"],
             "default_for": ["video"] if def_vid_id == "ltx-2.5-uncensored" else [],
             "capabilities": {
                 "text_to_video": True,
@@ -1034,49 +976,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             "_primary_asset_kind": "diffusion_models",
             "_primary_assets": [comfy_workflows.DEFAULT_LTX25_UNC_UNET],
         }
-    return {
-        "id": "ltx-2.5",
-        "description": "SFW LTX-2.5 22B INT8 video + synced 48kHz audio (up to 20s / 481 frames, T2V & I2V).",
-        "task": "video_generation",
-        "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video", "audio"]},
-        "endpoints": ["/v1/videos/generations"],
-        "aliases": ["ltx", "ltx2.5", "ltx25"],
-        "default_for": ["video"] if def_vid_id == "ltx-2.5" else [],
-        "capabilities": {
-            "text_to_video": True,
-            "image_to_video": True,
-            "audio": True,
-            "async": True,
-            "tiled_vae": True,
-            "loras": False,
-        },
-        "parameters": {
-            "precision": "INT8",
-            "default_size": "1280x704",
-            "default_width": 1280,
-            "default_height": 704,
-            "size_step": 64,
-            "min_size": 512,
-            "max_size": 1920,
-            "default_fps": 24,
-            "default_duration_sec": 5.0,
-            "max_duration_sec": 20.0,
-            "min_frames": 25,
-            "max_frames": 481,
-            "frame_rule": "8k+1",
-            "default_strength": 0.7,
-        },
-        "weights": {
-            "backbone": comfy_workflows.DEFAULT_LTX25_UNET,
-            "text_encoder": comfy_workflows.DEFAULT_LTX25_CLIP,
-            "video_vae": comfy_workflows.DEFAULT_LTX25_VIDEO_VAE,
-            "audio_vae": comfy_workflows.DEFAULT_LTX25_AUDIO_VAE,
-            "upscaler": comfy_workflows.DEFAULT_LTX25_UPSCALER,
-        },
-        "_primary_asset_kind": "diffusion_models",
-        "_primary_assets": [comfy_workflows.DEFAULT_LTX25_UNET],
-    }
-
+    raise ValueError(f"unsupported ComfyUI pack: {pack!r}")
 
 def enrich_basalt_model_entry(
     item: dict[str, Any],
@@ -1619,11 +1519,11 @@ def find_model_entry(models_payload: Mapping[str, Any], raw_model_id: str) -> Op
 
 
 _COMFY_META_PACKS: dict[str, tuple[str, ...]] = {
-    "all": ("qwen_image", "ltx25"),
+    "all": ("qwen_image", "ltx25_unc"),
     "adult_omni": ("qwen_image_unc", "ltx25_unc"),
     "omni_img": ("qwen_image_unc", "noobai"),
     "adult": ("qwen_image_unc", "noobai", "wan22_hq"),
-    "adult_fp8": ("qwen_image_unc", "noobai", "wan22_fp8"),
+    "adult_fp8": ("qwen_image_unc", "noobai", "wan22_hq"),
     "adult_img": ("qwen_image_unc", "noobai"),
     "anime": ("noobai", "wan22_hq"),
     "photo": ("qwen_image_unc", "wan22_hq"),
@@ -1635,6 +1535,8 @@ _COMFY_LEGACY_PACK_MAP: dict[str, str] = {
     "chroma": "qwen_image_unc",
     "illustrious": "noobai",
     "anima": "noobai",
+    "ltx25": "ltx25_unc",
+    "wan22_fp8": "wan22_hq",
 }
 
 _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
@@ -1642,8 +1544,6 @@ _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
     "qwen_image": "qwen-image-2.1",
     "noobai": "noobai-xl",
     "wan22_hq": "wan2.2-hq",
-    "wan22_fp8": "wan2.2-fp8",
-    "ltx25": "ltx-2.5",
     "ltx25_unc": "ltx-2.5-uncensored",
 }
 
@@ -1676,7 +1576,7 @@ def _wan_portrait_720(active_packs: list[str]) -> bool:
     """
     if "wan22_hq" not in active_packs:
         return False
-    if any(p in active_packs for p in ("wan22_fp8", "ltx25", "ltx25_unc")):
+    if "ltx25_unc" in active_packs:
         return False
     img_count = sum(1 for p in active_packs if p in _COMFY_IMAGE_FAMILIES)
     return img_count <= 1
@@ -1714,34 +1614,22 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
 def resolve_video_backend(requested_model: str, active_packs: list[str]) -> tuple[str, str]:
     """Resolve requested video model string to (family, canonical_model_id)."""
     m = (requested_model or "").strip().lower()
-    if m in ("wan2.2-hq", "wan22-hq", "wan22_hq", "wan-hq"):
+    if m in ("wan2.2-hq", "wan22-hq", "wan22_hq", "wan-hq", "wan", "wan2.2", "wan22", "wan2.2-i2v"):
         return ("wan22_hq", "wan2.2-hq")
-    if m in ("wan2.2-fp8", "wan22-fp8", "wan22_fp8", "wan-fp8", "wan2.2-t2v"):
-        return ("wan22_fp8", "wan2.2-fp8")
-    if m in ("wan", "wan2.2", "wan22", "wan2.2-i2v"):
-        if "wan22_hq" in active_packs:
-            return ("wan22_hq", "wan2.2-hq")
-        if "wan22_fp8" in active_packs:
-            return ("wan22_fp8", "wan2.2-fp8")
-        return ("wan22_hq", "wan2.2-hq")
-    if m in ("ltx25_unc", "ltx_unc", "ltx-2.5-unc", "ltx-2.5-uncensored", "ltx2.5-uncensored"):
+    if m in ("ltx25_unc", "ltx_unc", "ltx-2.5-unc", "ltx-2.5-uncensored", "ltx2.5-uncensored", "ltx", "ltx2.5", "ltx-2.5", "ltx25"):
         return ("ltx25_unc", "ltx-2.5-uncensored")
-    if m in ("ltx", "ltx2.5", "ltx-2.5", "ltx25"):
-        if "ltx25" in active_packs:
-            return ("ltx25", "ltx-2.5")
-        if "ltx25_unc" in active_packs:
-            return ("ltx25_unc", "ltx-2.5-uncensored")
-        return ("ltx25", "ltx-2.5")
     if m in ("", "auto", "default", "sora", "sora-2", "video"):
-        for pack, cid in (("wan22_hq", "wan2.2-hq"), ("wan22_fp8", "wan2.2-fp8"), ("ltx25_unc", "ltx-2.5-uncensored"), ("ltx25", "ltx-2.5")):
+        for pack, cid in (("wan22_hq", "wan2.2-hq"), ("ltx25_unc", "ltx-2.5-uncensored")):
             if pack in active_packs:
                 return (pack, cid)
-        return ("ltx25", "ltx-2.5")
-    raise ValueError(f"unsupported or unknown video model {requested_model!r}")
+        return ("ltx25_unc", "ltx-2.5-uncensored")
+    avail = [_COMFY_PACK_TO_MODEL_ID[p] for p in active_packs if p in _COMFY_VIDEO_FAMILIES]
+    hint = f" (active video models: {', '.join(avail)})" if avail else ""
+    raise ValueError(f"unsupported or unknown video model {requested_model!r}{hint}")
 
 
 _COMFY_IMAGE_FAMILIES = ("qwen_image_unc", "qwen_image", "noobai")
-_COMFY_VIDEO_FAMILIES = ("wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc")
+_COMFY_VIDEO_FAMILIES = ("wan22_hq", "ltx25_unc")
 
 
 def _comfy_queue_prompt_state(qdata: Any, prompt_id: str) -> tuple[bool, bool, int]:
@@ -4457,7 +4345,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
             family, model_id = resolve_video_backend(str(fields.get("model") or "auto"), active_comfy_packs)
             validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="video")
-            is_wan = family in ("wan22_hq", "wan22_fp8")
+            is_wan = family == "wan22_hq"
 
             img_bytes: Optional[bytes] = None
             img_fname = "start.png"
@@ -4717,7 +4605,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 fast = _opt_bool(fields, "fast", False)
                 steps = _opt_int(fields, "steps")
                 cfg_val = _opt_float(fields, "cfg", None)
-                precision = "fp8" if family == "wan22_fp8" else "fp16"
+                precision = "fp16"
                 req_fp = _video_request_fingerprint(
                     model_id=model_id,
                     family=family,
@@ -6041,7 +5929,7 @@ def run_self_test() -> int:
         "qwen3-embed",
         "qwen3-rerank",
         "qwen-image-2.1",
-        "ltx-2.5",
+        "ltx-2.5-uncensored",
     ]
     merged_qwen_only = merge_models_payload(
         {"object": "list", "data": [{"id": "qwen4"}]},
@@ -6126,18 +6014,19 @@ def run_self_test() -> int:
     # Pack expansion & backend routing checks
     assert resolve_route("GET", "/v1/loras", rag_enabled=False, comfy_enabled=True) == ("loras_list", "/v1/loras")
     assert _comfy_model_ids_for_packs("adult") == ["qwen-image-2.1-uncensored", "noobai-xl", "wan2.2-hq"]
-    assert _comfy_model_ids_for_packs("adult_fp8") == ["qwen-image-2.1-uncensored", "noobai-xl", "wan2.2-fp8"]
+    assert _comfy_model_ids_for_packs("adult_fp8") == ["qwen-image-2.1-uncensored", "noobai-xl", "wan2.2-hq"]
     assert _comfy_model_ids_for_packs("adult_img") == ["qwen-image-2.1-uncensored", "noobai-xl"]
+    assert _expand_comfy_packs("ltx25") == ["ltx25_unc"]
+    assert _expand_comfy_packs("wan22_fp8") == ["wan22_hq"]
     assert resolve_image_backend("auto", _expand_comfy_packs("adult")) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
     assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("noobai", "noobai-xl")
     assert resolve_image_backend("anime", ["noobai", "wan22_hq"]) == ("noobai", "noobai-xl")
     assert resolve_image_backend("realistic", ["qwen_image_unc", "wan22_hq"]) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
-    assert resolve_image_backend("photo", ["qwen_image", "ltx25"]) == ("qwen_image", "qwen-image-2.1")
+    assert resolve_image_backend("photo", ["qwen_image", "ltx25_unc"]) == ("qwen_image", "qwen-image-2.1")
     assert resolve_image_backend("auto", _expand_comfy_packs("all")) == ("qwen_image", "qwen-image-2.1")
     assert resolve_image_backend("auto", ["qwen_image_unc", "ltx25_unc"]) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
     assert resolve_video_backend("auto", _expand_comfy_packs("adult")) == ("wan22_hq", "wan2.2-hq")
-    assert resolve_video_backend("auto", _expand_comfy_packs("adult_fp8")) == ("wan22_fp8", "wan2.2-fp8")
-    assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25", "ltx-2.5")
+    assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25_unc", "ltx-2.5-uncensored")
     assert resolve_video_backend("auto", ["qwen_image_unc", "ltx25_unc"]) == ("ltx25_unc", "ltx-2.5-uncensored")
     for bad_img_model in ("flux-dev", "midjourney-v7", "unknown-model", "krea2", "chroma", "illustrious", "anima", "zimage"):
         try:
@@ -6145,7 +6034,7 @@ def run_self_test() -> int:
             raise AssertionError(f"expected ValueError for unknown image model {bad_img_model}")
         except ValueError:
             pass
-    for bad_vid_model in ("veo-9", "kling-unknown", "unknown-video"):
+    for bad_vid_model in ("veo-9", "kling-unknown", "unknown-video", "wan2.2-fp8", "wan22_fp8"):
         try:
             resolve_video_backend(bad_vid_model, _expand_comfy_packs("adult"))
             raise AssertionError(f"expected ValueError for unknown video model {bad_vid_model}")
@@ -6214,12 +6103,12 @@ def run_self_test() -> int:
     # Installed-pack validation checks (prevents broken LTX-2.5 workflows on Plan B instances)
     validate_requested_comfy_pack("wan22_hq", "wan2.2-hq", _expand_comfy_packs("adult"), media_kind="video")
     validate_requested_comfy_pack("qwen_image_unc", "qwen-image-2.1-uncensored", _expand_comfy_packs("adult"), media_kind="image")
-    validate_requested_comfy_pack("ltx25", "ltx-2.5", [], media_kind="video")  # standalone graceful degrade
+    validate_requested_comfy_pack("ltx25_unc", "ltx-2.5-uncensored", [], media_kind="video")  # standalone graceful degrade
     try:
-        validate_requested_comfy_pack("ltx25", "ltx-2.5", _expand_comfy_packs("adult"), media_kind="video")
-        raise AssertionError("expected ValueError for uninstalled ltx25 on Plan B")
+        validate_requested_comfy_pack("ltx25_unc", "ltx-2.5-uncensored", _expand_comfy_packs("adult"), media_kind="video")
+        raise AssertionError("expected ValueError for uninstalled ltx25_unc on Plan B")
     except ValueError as exc:
-        assert "wan2.2-hq" in str(exc) and "ltx-2.5" in str(exc)
+        assert "wan2.2-hq" in str(exc) and "ltx-2.5-uncensored" in str(exc)
     try:
         validate_requested_comfy_pack("qwen_image", "qwen-image-2.1", _expand_comfy_packs("adult"), media_kind="image")
         raise AssertionError("expected ValueError for uninstalled qwen_image on Plan B")
@@ -6543,26 +6432,6 @@ def run_self_test() -> int:
     assert "reserve_vram_gib" not in nb_entry["comfyui"]
     qi_entry = build_comfy_model_entry("qwen_image", ["qwen_image"])
     assert qi_entry["parameters"]["sampler"] == "euler" and qi_entry["parameters"]["scheduler"] == "simple"
-    wan_fp8_partial = build_comfy_model_entry(
-        "wan22_fp8",
-        ["wan22_fp8"],
-        comfy_probe={"diffusion_models": [comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP8, comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP8]},
-    )
-    assert wan_fp8_partial["comfyui"]["assets_ready"] is False
-    wan_fp8_full = build_comfy_model_entry(
-        "wan22_fp8",
-        ["wan22_fp8"],
-        comfy_probe={
-            "diffusion_models": [
-                comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP8,
-                comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP8,
-                comfy_workflows.DEFAULT_WAN22_T2V_HIGH_FP8,
-                comfy_workflows.DEFAULT_WAN22_T2V_LOW_FP8,
-            ]
-        },
-    )
-    assert wan_fp8_full["comfyui"]["assets_ready"] is True
-
     # Regression checks: secondary Basalt row must NOT receive primary's file_meta; missing `spill` computes expert_total - expert_slots
     secondary_row = enrich_basalt_model_entry(
         {"id": "other-model", "object": "model"},
@@ -6614,7 +6483,7 @@ def run_self_test() -> int:
     )
     assert ps_ev == {"node": "85", "step": 3, "max_steps": 10, "percent": 30.0, "updated_at": 103}
     assert set(_COMFY_IMAGE_FAMILIES) == {"qwen_image_unc", "qwen_image", "noobai"}
-    assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc"}
+    assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "ltx25_unc"}
     assert resolve_route("GET", "/v1/videos/generations", comfy_enabled=True) == ("videos_list", "/v1/videos/generations")
     assert build_comfy_model_entry("qwen_image", ["qwen_image"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
     assert build_comfy_model_entry("qwen_image_unc", ["qwen_image_unc"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True

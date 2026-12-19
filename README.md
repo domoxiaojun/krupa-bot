@@ -145,7 +145,8 @@ docker compose logs -f g4bot
      - **`qwen-image-2.1-uncensored`**（`qwen_image_unc`，BF16 + 4 步 Turbo LoRA）：无审查全能生图 + 原生指令改图 + 中英文排版，支持模型 LoRA；
      - **`qwen-image-2.1`**（`qwen_image`，BF16，8 步）：正常版全能生图 + 原生改图 + 文字渲染，支持模型 LoRA；
      - **`noobai-xl`**（`noobai`，NoobAI-XL V-Pred 1.0 FP16）：二次元顶配，Euler + v-prediction + ZSNR，支持全功能 UNet+CLIP `LoraLoader`（Fair AI 非商用协议）；
-     - **`wan2.2-hq`**（`wan22_hq`）：`Wan 2.2 14B MoE` 满血 FP16 High/Low 双专家 I2V（默认 20 步 CFG 3.5 满血画质，`fast=true` 切 4 步 LightX2V 极速；无输入图时网关自动两段式 `Qwen/NoobAI 1MP 首帧 → 卸载显存 → Wan 2.2 FP16 I2V`）；可选 `adult_fp8` 含原生 T2V+I2V 双全 FP8；
+     - **`wan2.2-hq`**（`wan22_hq`）：`Wan 2.2 14B MoE` 满血 FP16 High/Low 双专家 I2V（默认 20 步 CFG 3.5 满血画质，`fast=true` 切 4 步 LightX2V 极速；无输入图时网关自动两段式 `Qwen/NoobAI 1MP 首帧 → 卸载显存 → Wan 2.2 FP16 I2V`）；
+     - **`ltx-2.5-uncensored`**（`ltx25_unc`）：LTX-2.5 22B v1.1 FP8 音视频同步（最高 20 秒 / 481 帧，4–8 步 DMD 极速，公开免 HF 授权）；
      - 支持通过 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"` 预拉取自定义社区 LoRA，以及 `GET /v1/loras` 动态发现。
 2. **方案 C · 二次元**（`COMFYUI_PACKS=anime`，免 HF）
    - 生图 `noobai-xl`：`Laxhar/noobai-XL-Vpred-1.0`，Euler、v-prediction、ZSNR、30 步、CFG 4.5、CLIP skip -2，默认 `832x1216`。许可证是 Fair AI Public License 1.0-SD：不要出售生成图，也不要做付费生图。
@@ -154,7 +155,7 @@ docker compose logs -f g4bot
    - 生图 `qwen-image-2.1-uncensored`：无审查 Qwen-Image 2.1 Omni BF16，单图配 `wan2.2-hq` 触发 720p。
    - 视频同样是 `wan2.2-hq` / `720x1280`，配额与方案 C 相同。
 4. **🏛 方案 A · 正常全套**
-   - `Swift` 正常 NVFP4 (34.4G) + `nvfp4` KV + `vram-reserve-mib: 28672`（100% 10,240 专家 + 4M KV 池）+ 精简 Q6_K RAG 常驻 + ComfyUI（`qwen-image-2.1` BF16 + `ltx-2.5` INT8 音视频同步，最高 20 秒 / 481 帧；`Lightricks/LTX-2.5` 需 `/hf` 登录授权）。
+   - `Swift` 正常 NVFP4 (34.4G) + `nvfp4` KV + `vram-reserve-mib: 28672`（100% 10,240 专家 + 4M KV 池）+ 精简 Q6_K RAG 常驻 + ComfyUI（`qwen-image-2.1` BF16 + `ltx-2.5-uncensored` FP8 音视频同步，免 HF 授权）。
 5. **🔓 纯推理 · 无审查 / 🏛 纯推理 · 官方**
    - 分别为 `Unbound` MXFP8 (61.9G) 与 `Swift` 官方 MXFP8 (61.9G) + `int8` KV + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）。
 - **显存与安全硬隔离**：ComfyUI 视频跑完立刻 `/free unload_models=true` 释放显存，图片空闲 60 秒自动卸载回 177 GiB 主机内存；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。

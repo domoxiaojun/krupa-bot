@@ -222,7 +222,7 @@ func TestMobileFriendlyButtonLayoutAndCallbackCompatibility(t *testing.T) {
 		{
 			"ModelsComfy",
 			func() (string, *tgapi.InlineKeyboardMarkup) { return RenderModelsComfyCard(snap, st) },
-			[]string{"comfy:toggle:qwen_image_unc", "comfy:toggle:qwen_image", "comfy:toggle:noobai", "comfy:toggle:ltx25_unc", "comfy:toggle:ltx25", "comfy:set:adult", "comfy:set:adult_fp8", "comfy:set:anime", "comfy:set:photo", "comfy:set:omni_img", "comfy:set:off", "comfy:set:all", "hf:panel", "act:restart_basalt", "tab:models", "tab:home"},
+			[]string{"comfy:toggle:qwen_image_unc", "comfy:toggle:qwen_image", "comfy:toggle:noobai", "comfy:toggle:ltx25_unc", "comfy:toggle:wan22_hq", "comfy:set:adult", "comfy:set:adult_omni", "comfy:set:anime", "comfy:set:photo", "comfy:set:omni_img", "comfy:set:off", "comfy:set:all", "hf:panel", "act:restart_basalt", "tab:models", "tab:home"},
 		},
 		{
 			"ModelsRAG",
@@ -382,9 +382,12 @@ func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
 		t.Fatalf("expected no warnings for balanced combo, got %+v", estOK.Warnings)
 	}
 
-	// 2. Disk-overflow combo: picking both Wan2.2 FP16 + Wan2.2 FP8 + LTX-2.5 + Chroma exceeds 185G disk.
+	// 2. Disk-overflow combo: selecting all image + both video models + RAG + full audio exceeds 185G disk.
 	stDiskOver := stOK
-	stDiskOver.ComfyUIPacks = "chroma,qwen_image_unc,wan22_hq,wan22_fp8,ltx25_unc"
+	stDiskOver.ComfyUIPacks = "qwen_image_unc,qwen_image,noobai,wan22_hq,ltx25_unc"
+	stDiskOver.RAGEnabled = "1"
+	stDiskOver.AudioEnabled = "1"
+	stDiskOver.AudioPacks = "full"
 	estDisk := estimateComboResources(snap, stDiskOver)
 	if !strings.Contains(estDisk.DiskLevel, "爆盘") || len(estDisk.Warnings) == 0 {
 		t.Fatalf("expected disk overflow warning, got %+v", estDisk)
@@ -413,7 +416,7 @@ func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
 	if len(kb.InlineKeyboard) > 12 {
 		t.Fatalf("RenderModelsComfyCard exceeded 12 rows: %d", len(kb.InlineKeyboard))
 	}
-	for _, want := range []string{"资源预估", "Qwen图·无审查", "LTX2.5 无审查", "NoobAI 二次元"} {
+	for _, want := range []string{"资源预估", "Qwen图·无审查", "LTX2.5 音视频", "NoobAI 二次元"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected %q in RenderModelsComfyCard, got:\n%s", want, body)
 		}

@@ -483,18 +483,18 @@ func TestComfyFineGrainedCustomizationToggles(t *testing.T) {
 		t.Fatalf("expected video-off custom combo canonicalized to omni_img, got %+v", st)
 	}
 
-	// Add FP8 video back: qwen_image_unc+noobai+wan22_fp8 canonicalizes to adult_fp8.
-	cards.click(10, 7, scope+"comfy:toggle:wan22_fp8")
+	// Add LTX-2.5 video: qwen_image_unc+noobai+ltx25_unc is a custom combo (no meta preset match).
+	cards.click(10, 7, scope+"comfy:toggle:ltx25_unc")
 	st = cards.root.state.Snapshot()
-	if st.ComfyUIPacks != "adult_fp8" {
-		t.Fatalf("expected adding FP8 video to canonicalize to adult_fp8, got %q", st.ComfyUIPacks)
+	if st.ComfyUIPacks != "qwen_image_unc,noobai,ltx25_unc" {
+		t.Fatalf("expected adding LTX-2.5 video to yield custom list qwen_image_unc,noobai,ltx25_unc, got %q", st.ComfyUIPacks)
 	}
 
-	// Remove noobai -> custom comma list qwen_image_unc,wan22_fp8 (no meta preset match).
+	// Remove noobai -> canonicalizes to adult_omni (qwen_image_unc+ltx25_unc).
 	cards.click(10, 7, scope+"comfy:toggle:noobai")
 	st = cards.root.state.Snapshot()
-	if st.ComfyUIPacks != "qwen_image_unc,wan22_fp8" {
-		t.Fatalf("expected custom comma selection qwen_image_unc,wan22_fp8, got %q", st.ComfyUIPacks)
+	if st.ComfyUIPacks != "adult_omni" {
+		t.Fatalf("expected removing noobai to canonicalize to adult_omni, got %q", st.ComfyUIPacks)
 	}
 	if !strings.Contains(cards.lastText(), "细选自定义") || !strings.Contains(cards.lastText(), "Qwen图·无审查") {
 		t.Fatalf("expected granular customization card text, got %q", cards.lastText())
@@ -502,8 +502,8 @@ func TestComfyFineGrainedCustomizationToggles(t *testing.T) {
 	if cb := cards.buttonContaining("Qwen图·无审查"); cb != scope+"comfy:toggle:qwen_image_unc" {
 		t.Fatalf("unexpected Qwen图·无审查 toggle callback: %q", cb)
 	}
-	if cb := cards.buttonContaining("Wan2.2 FP8"); cb != scope+"comfy:toggle:wan22_fp8" {
-		t.Fatalf("unexpected Wan2.2 FP8 toggle callback: %q", cb)
+	if cb := cards.buttonContaining("LTX2.5 音视频"); cb != scope+"comfy:toggle:ltx25_unc" {
+		t.Fatalf("unexpected LTX2.5 toggle callback: %q", cb)
 	}
 
 	// Clearing all keeps ComfyUI enabled as empty shell with packs=none.
@@ -548,7 +548,7 @@ func TestPlanBAdultComboAndPacksValidation(t *testing.T) {
 	// Verify NormalizeComfyUIPacks accepts active packs & migrates legacy names cleanly.
 	for _, tc := range []struct{ in, want string }{
 		{"adult", "adult"},
-		{"adult_fp8", "adult_fp8"},
+		{"adult_fp8", "adult"},
 		{"adult_img", "omni_img"},
 		{"omni_img", "omni_img"},
 		{"adult_omni", "adult_omni"},
@@ -558,7 +558,9 @@ func TestPlanBAdultComboAndPacksValidation(t *testing.T) {
 		{"qwen_image", "qwen_image"},
 		{"qwen_image_unc", "qwen_image_unc"},
 		{"wan22_hq", "wan22_hq"},
-		{"wan22_fp8", "wan22_fp8"},
+		{"wan22_fp8", "wan22_hq"},
+		{"ltx25", "ltx25_unc"},
+		{"ltx25_unc", "ltx25_unc"},
 		{"chroma,illustrious", "omni_img"},
 		{"krea2", "qwen_image"},
 		{"anima", "noobai"},

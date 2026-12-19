@@ -215,11 +215,11 @@ func NormalizeAudioPacks(raw string) (string, bool) {
 }
 
 var comfyMetaPacks = map[string][]string{
-	"all":        {"qwen_image", "ltx25"},
+	"all":        {"qwen_image", "ltx25_unc"},
 	"adult_omni": {"qwen_image_unc", "ltx25_unc"},
 	"omni_img":   {"qwen_image_unc", "noobai"},
 	"adult":      {"qwen_image_unc", "noobai", "wan22_hq"},
-	"adult_fp8":  {"qwen_image_unc", "noobai", "wan22_fp8"},
+	"adult_fp8":  {"qwen_image_unc", "noobai", "wan22_hq"},
 	"adult_img":  {"qwen_image_unc", "noobai"},
 	"anime":      {"noobai", "wan22_hq"},
 	"photo":      {"qwen_image_unc", "wan22_hq"},
@@ -231,6 +231,8 @@ var comfyLegacyPackMap = map[string]string{
 	"chroma":      "qwen_image_unc",
 	"illustrious": "noobai",
 	"anima":       "noobai",
+	"ltx25":       "ltx25_unc",
+	"wan22_fp8":   "wan22_hq",
 }
 
 var comfyValidBasePacks = map[string]bool{
@@ -238,9 +240,7 @@ var comfyValidBasePacks = map[string]bool{
 	"qwen_image":     true,
 	"noobai":         true,
 	"wan22_hq":       true,
-	"wan22_fp8":      true,
 	"ltx25_unc":      true,
-	"ltx25":          true,
 }
 
 var comfyImagePackSet = map[string]bool{
@@ -298,6 +298,9 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 	if norm == "adult_img" {
 		return "omni_img", true
 	}
+	if norm == "adult_fp8" {
+		return "adult", true
+	}
 	if _, ok := comfyMetaPacks[norm]; ok {
 		return norm, true
 	}
@@ -327,6 +330,9 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 		if p == "adult_img" {
 			p = "omni_img"
 		}
+		if p == "adult_fp8" {
+			p = "adult"
+		}
 		if mapped, ok := comfyLegacyPackMap[p]; ok {
 			p = mapped
 		}
@@ -351,7 +357,7 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 	for _, t := range expanded {
 		expSet[t] = true
 	}
-	for _, metaID := range []string{"all", "adult_omni", "omni_img", "adult", "adult_fp8", "anime", "photo"} {
+	for _, metaID := range []string{"all", "adult_omni", "omni_img", "adult", "anime", "photo"} {
 		want := comfyMetaPacks[metaID]
 		if len(expSet) == len(want) {
 			match := true
@@ -379,7 +385,7 @@ func ComfyUIPacksIsWan720(raw string) bool {
 		switch t {
 		case "wan22_hq":
 			hasWanHQ = true
-		case "wan22_fp8", "ltx25", "ltx25_unc":
+		case "ltx25_unc":
 			return false
 		default:
 			if comfyImagePackSet[t] {
@@ -390,10 +396,10 @@ func ComfyUIPacksIsWan720(raw string) bool {
 	return hasWanHQ && imgCount <= 1
 }
 
-// ComfyUIPacksHasHeavyVideo reports whether active ComfyUI packs include Wan 2.2 14B (`adult`, `adult_fp8`, `wan22_hq`, `wan22_fp8`, `anime`, `photo`).
+// ComfyUIPacksHasHeavyVideo reports whether active ComfyUI packs include Wan 2.2 14B (`adult`, `wan22_hq`, `anime`, `photo`).
 func ComfyUIPacksHasHeavyVideo(raw string) bool {
 	for _, t := range ExpandComfyUIPacks(raw) {
-		if t == "wan22_hq" || t == "wan22_fp8" {
+		if t == "wan22_hq" {
 			return true
 		}
 	}
@@ -401,10 +407,12 @@ func ComfyUIPacksHasHeavyVideo(raw string) bool {
 }
 
 // ComfyUIPacksIsAdult reports whether any selected ComfyUI pack belongs to the uncensored suite.
+// Note: `ltx25_unc` is the sole LTX-2.5 video pack shared by both `all` (normal) and `adult_omni`,
+// so `all` / `qwen_image` / `ltx25_unc` alone do not force an official LLM preset onto unbound weights.
 func ComfyUIPacksIsAdult(raw string) bool {
 	for _, t := range ExpandComfyUIPacks(raw) {
 		switch t {
-		case "qwen_image_unc", "noobai", "wan22_hq", "wan22_fp8", "ltx25_unc":
+		case "qwen_image_unc", "noobai", "wan22_hq":
 			return true
 		}
 	}

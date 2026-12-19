@@ -1834,32 +1834,30 @@ func audioResidentBudgetConflict(snap colab.Snapshot, st config.BotStateData, pa
 }
 
 var comfyPackMeta = map[string][]string{
-	"all":        {"qwen_image", "ltx25"},
+	"all":        {"qwen_image", "ltx25_unc"},
 	"adult_omni": {"qwen_image_unc", "ltx25_unc"},
 	"omni_img":   {"qwen_image_unc", "noobai"},
 	"adult":      {"qwen_image_unc", "noobai", "wan22_hq"},
-	"adult_fp8":  {"qwen_image_unc", "noobai", "wan22_fp8"},
+	"adult_fp8":  {"qwen_image_unc", "noobai", "wan22_hq"},
 	"adult_img":  {"qwen_image_unc", "noobai"},
 	"anime":      {"noobai", "wan22_hq"},
 	"photo":      {"qwen_image_unc", "wan22_hq"},
 }
 
 var comfyImagePackOrder = []string{"qwen_image_unc", "qwen_image", "noobai"}
-var comfyVideoPackOrder = []string{"wan22_hq", "wan22_fp8", "ltx25_unc", "ltx25"}
-var comfyMetaCanonicalOrder = []string{"all", "adult_omni", "omni_img", "adult", "adult_fp8", "anime", "photo"}
+var comfyVideoPackOrder = []string{"wan22_hq", "ltx25_unc"}
+var comfyMetaCanonicalOrder = []string{"all", "adult_omni", "omni_img", "adult", "anime", "photo"}
 
 // Approximate download size in decimal GB for each individual ComfyUI pack (mirrors boot_g4.COMFYUI_PACK_SPECS).
 var comfyPackDiskGB = map[string]float64{
 	"qwen_image":     24.3,
 	"qwen_image_unc": 24.9,
 	"noobai":         7.1,
-	"ltx25":          40.0,
 	"ltx25_unc":      37.7,
 	"wan22_hq":       66.6,
-	"wan22_fp8":      69.0,
 }
 
-// comfyPackSharedEncoderDeductionGB subtracts shared text encoders/VAEs/upscalers when packs are co-selected.
+// comfyPackSharedEncoderDeductionGB subtracts shared text encoders/VAEs when packs are co-selected.
 func comfyPackDiskGiB(packs string) float64 {
 	tokens := comfyPackTokens(packs)
 	has := map[string]bool{}
@@ -1871,14 +1869,6 @@ func comfyPackDiskGiB(packs string) float64 {
 	// Qwen-Image 2.1 SFW & Uncensored share Qwen3-VL-8B INT8 (9.35G) + VAE (0.68G) = ~10.0G.
 	if has["qwen_image"] && has["qwen_image_unc"] {
 		total -= 10.0
-	}
-	// Wan2.2 FP16 & FP8 share UMT5 (6.73G) + VAE (0.25G) + I2V LoRAs (2.45G) = ~9.4G.
-	if has["wan22_hq"] && has["wan22_fp8"] {
-		total -= 9.4
-	}
-	// LTX-2.5 Official & Uncensored share spatial/temporal upscalers (~1.26G).
-	if has["ltx25"] && has["ltx25_unc"] {
-		total -= 1.26
 	}
 	if total < 0 {
 		return 0
@@ -2036,13 +2026,9 @@ func comfyTokenFeatureDesc(id string) string {
 	case "noobai":
 		return "<b>NoobAI 二次元</b> (7G·V-Pred·免HF)｜强角色/画师标签遵循，高质量二次元主力，支持 UNet+CLIP LoRA（禁商用）"
 	case "wan22_hq":
-		return "<b>Wan2.2 FP16</b> (67G·无声·免HF)｜开源画质天花板，图生视频/两段式文生视频，支持4步草稿"
-	case "wan22_fp8":
-		return "<b>Wan2.2 FP8</b> (69G·无声·免HF)｜内置原生 T2V+I2V 双模型，省一步生图但占盘略大"
+		return "<b>Wan2.2 FP16</b> (67G·无声·免HF)｜开源画质天花板，图生视频/两段式文生视频，支持 LoRA 与 4步草稿"
 	case "ltx25_unc":
-		return "<b>LTX2.5 无审查</b> (38G·带同步音频·免HF)｜Eros10+DMD 4-8步极速出片，原生人声/音效同步"
-	case "ltx25":
-		return "<b>LTX2.5 官方</b> (40G·带同步音频·需HF)｜官方22B音视频同步最长20s，需登录 HF 授权"
+		return "<b>LTX2.5 音视频</b> (38G·带同步音频·免HF)｜22B v1.1 FP8，4-8步极速出片最长20s，原生人声/音效同步"
 	default:
 		return id
 	}
@@ -2151,12 +2137,8 @@ func comfyTokenShortLabel(id string) string {
 		return "NoobAI 二次元"
 	case "wan22_hq":
 		return "Wan2.2 FP16"
-	case "wan22_fp8":
-		return "Wan2.2 FP8"
 	case "ltx25_unc":
-		return "LTX2.5 无审查"
-	case "ltx25":
-		return "LTX2.5 官方"
+		return "LTX2.5 音视频"
 	default:
 		return id
 	}
@@ -2176,10 +2158,8 @@ func comfyCustomPacksLabel(packs string) string {
 
 func comfyPackShortLabel(packs string) string {
 	switch packs {
-	case "adult":
+	case "adult", "adult_fp8":
 		return "成人满血 (Qwen图无审查+NoobAI+Wan2.2 FP16)"
-	case "adult_fp8":
-		return "成人FP8双视频 (Qwen图无审查+NoobAI+Wan2.2 FP8)"
 	case "adult_img", "omni_img":
 		return "轻快无审查双图 (Qwen图无审查+NoobAI)"
 	case "anime":
@@ -2189,23 +2169,19 @@ func comfyPackShortLabel(packs string) string {
 	case "all":
 		return "正常全套 (Qwen图2.1+LTX-2.5音视频)"
 	case "adult_omni":
-		return "无审查全能带声 (Qwen图无审查+LTX2.5无审查)"
+		return "无审查全能带声 (Qwen图无审查+LTX2.5音视频)"
 	case "qwen_image":
 		return "Qwen-Image 2.1 (中文/改图 BF16)"
 	case "qwen_image_unc":
 		return "Qwen-Image 2.1 无审查 (4步全能)"
-	case "ltx25":
-		return "仅LTX-2.5音视频 (需HF)"
-	case "ltx25_unc":
-		return "LTX-2.5 无审查音视频 (免HF)"
+	case "ltx25", "ltx25_unc":
+		return "LTX-2.5 音视频 (免HF)"
 	case "none":
 		return "仅空壳 (不拉权重)"
 	case "noobai":
 		return "NoobAI-XL V-Pred (二次元生图)"
-	case "wan22_hq":
+	case "wan22_hq", "wan22_fp8":
 		return "Wan2.2 14B FP16 (720p 视频)"
-	case "wan22_fp8":
-		return "Wan2.2 14B FP8 (快速视频)"
 	default:
 		return comfyCustomPacksLabel(packs)
 	}
@@ -2213,10 +2189,8 @@ func comfyPackShortLabel(packs string) string {
 
 func comfyPackDisplayLabel(packs string) string {
 	switch packs {
-	case "adult":
+	case "adult", "adult_fp8":
 		return "成人满血 (Qwen图无审查 + NoobAI + Wan2.2 14B FP16 480p · 99G · 免HF)"
-	case "adult_fp8":
-		return "成人 FP8 双视频 (Qwen图无审查 + NoobAI + Wan2.2 T2V/I2V FP8 · 101G · 免HF)"
 	case "adult_img", "omni_img":
 		return "轻快无审查双图 (Qwen-Image 2.1 无审查 + NoobAI 二次元 · 32G · 免HF)"
 	case "anime":
@@ -2224,25 +2198,21 @@ func comfyPackDisplayLabel(packs string) string {
 	case "photo":
 		return "方案D 写实 (Qwen-Image 2.1 无审查 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
 	case "all":
-		return "正常全套 (Qwen-Image 2.1 + LTX-2.5 音视频 · 64G · LTX 需HF)"
+		return "正常全套 (Qwen-Image 2.1 + LTX-2.5 音视频 · 62G · 免HF)"
 	case "adult_omni":
-		return "无审查全能带声 (Qwen-Image 2.1 无审查 4步 + LTX-2.5 无审查音视频 · 63G · 免HF)"
+		return "无审查全能带声 (Qwen-Image 2.1 无审查 4步 + LTX-2.5 音视频 · 63G · 免HF)"
 	case "qwen_image":
 		return "Qwen-Image 2.1 Turbo BF16 (~24G · 中文排版/改图 · 免HF)"
 	case "qwen_image_unc":
 		return "Qwen-Image 2.1 无审查 Omni BF16 (~25G · 4步生图+改图 · 免HF)"
-	case "ltx25":
-		return "仅官方视频 (LTX-2.5 INT8 音视频 · 40G · 需HF)"
-	case "ltx25_unc":
-		return "LTX-2.5 无审查 v1.1 音视频 (FP8 · 38G · 免HF)"
+	case "ltx25", "ltx25_unc":
+		return "LTX-2.5 v1.1 音视频 (FP8 · 38G · 免HF)"
 	case "none":
 		return "仅空壳 (仅启 ComfyUI 服务，不自动拉模型)"
 	case "noobai":
 		return "NoobAI-XL V-Pred 二次元生图 (~7G · 免HF)"
-	case "wan22_hq":
+	case "wan22_hq", "wan22_fp8":
 		return "Wan2.2 14B FP16 视频 (~66.6G · 免HF)"
-	case "wan22_fp8":
-		return "Wan2.2 14B FP8 视频 (~69G · 免HF)"
 	default:
 		return "自定义组合 (" + comfyCustomPacksLabel(packs) + ")"
 	}
@@ -3089,14 +3059,8 @@ func RenderModelsVideoCard(snap colab.Snapshot, st config.BotStateData) (string,
 		"🎬 视频已选: " + tgapi.Escape(vidSelText),
 		"🖼 生图已选: " + tgapi.Escape(imgSelText),
 	}
-	if comfyOn && selected["ltx25"] && !snap.Env.HasHFToken {
-		infoLines = append(infoLines, "⚠️ 已选官方 LTX-2.5 但未登录 HF，可改选免授权的「LTX2.5 无审查」或先授权 HF")
-	}
-	if comfyOn && (selected["ltx25"] || selected["ltx25_unc"]) && (selected["wan22_hq"] || selected["wan22_fp8"]) {
+	if comfyOn && selected["ltx25_unc"] && selected["wan22_hq"] {
 		infoLines = append(infoLines, "⚠️ 同时选 LTX-2.5 与 Wan2.2 会保留两套视频（总磁盘 &gt;100G），建议单选")
-	}
-	if comfyOn && selected["wan22_hq"] && selected["wan22_fp8"] {
-		infoLines = append(infoLines, "⚠️ 同时选 Wan2.2 FP16 与 FP8 会双份下载（~126G），建议二选一")
 	}
 	if comfyOn && selected["wan22_hq"] && !config.ComfyUIPacksIsWan720(comfyPacks) {
 		infoLines = append(infoLines, "ℹ️ Wan2.2 FP16 搭配多款生图或混选视频时默认 480p（预留 42G）；仅配单款生图时自动启用 720p（预留 52G）")
@@ -3210,16 +3174,10 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		"🎬 视频已选: " + tgapi.Escape(vidSelText),
 		"预算估算: " + tgapi.Escape(budgetLine),
 		fmt.Sprintf("其他组件: %s", tgapi.Escape(modelOtherComponentsLine(snap, st, "comfy"))),
-		"HF 授权: " + tgapi.Escape(hfNote) + "<i>（仅官方 LTX-2.5 需要，成人/二次元/写实免授权）</i>",
+		"HF 授权: " + tgapi.Escape(hfNote) + "<i>（当前全部媒体权重均公开免授权）</i>",
 	}
-	if selected["ltx25"] && !snap.Env.HasHFToken {
-		infoLines = append(infoLines, "⚠️ 已选官方 LTX-2.5 但未登录 HF，可改选免授权的「LTX2.5 无审查」或先点「🤗 HF 授权管理」")
-	}
-	if (selected["ltx25"] || selected["ltx25_unc"]) && (selected["wan22_hq"] || selected["wan22_fp8"]) {
+	if selected["ltx25_unc"] && selected["wan22_hq"] {
 		infoLines = append(infoLines, "⚠️ 同时选择 LTX-2.5 与 Wan2.2 会保留两套视频模型（总磁盘 &gt;100G）")
-	}
-	if selected["wan22_hq"] && selected["wan22_fp8"] {
-		infoLines = append(infoLines, "⚠️ 同时选择 Wan2.2 FP16 与 FP8 会双份下载（~126G），建议二选一")
 	}
 	if len(tokens) == 0 {
 		infoLines = append(infoLines, "ℹ️ 未选任何模型：仅启用 ComfyUI 空壳，不拉取权重")
@@ -3265,7 +3223,7 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 
 	comfyOffBtn := tgapi.InlineKeyboardButton{Text: "⚪ 关闭生图视频", CallbackData: "comfy:set:off"}
 	comfyAdultBtn := tgapi.InlineKeyboardButton{Text: "🔞 成人满血", CallbackData: "comfy:set:adult"}
-	comfyAdultFP8Btn := tgapi.InlineKeyboardButton{Text: "🔞 成人 FP8", CallbackData: "comfy:set:adult_fp8"}
+	comfyAdultOmniBtn := tgapi.InlineKeyboardButton{Text: "🔥 无审查带声", CallbackData: "comfy:set:adult_omni"}
 	comfyOmniImgBtn := tgapi.InlineKeyboardButton{Text: "🎨 无审查双图", CallbackData: "comfy:set:omni_img"}
 	comfyAnimeBtn := tgapi.InlineKeyboardButton{Text: "🌸 方案C 二次元", CallbackData: "comfy:set:anime"}
 	comfyPhotoBtn := tgapi.InlineKeyboardButton{Text: "📷 方案D 写实", CallbackData: "comfy:set:photo"}
@@ -3276,12 +3234,12 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		comfyOffBtn.Style = "success"
 	} else {
 		switch comfyPacks {
-		case "adult":
+		case "adult", "adult_fp8":
 			comfyAdultBtn.Text = "✅ 成人满血"
 			comfyAdultBtn.Style = "success"
-		case "adult_fp8":
-			comfyAdultFP8Btn.Text = "✅ 成人 FP8"
-			comfyAdultFP8Btn.Style = "success"
+		case "adult_omni":
+			comfyAdultOmniBtn.Text = "✅ 无审查带声"
+			comfyAdultOmniBtn.Style = "success"
 		case "omni_img", "adult_img":
 			comfyOmniImgBtn.Text = "✅ 无审查双图"
 			comfyOmniImgBtn.Style = "success"
@@ -3307,7 +3265,7 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		rows = append(rows, row)
 	}
 	rows = append(rows,
-		[]tgapi.InlineKeyboardButton{comfyAdultBtn, comfyAdultFP8Btn},
+		[]tgapi.InlineKeyboardButton{comfyAdultBtn, comfyAdultOmniBtn},
 		[]tgapi.InlineKeyboardButton{comfyAnimeBtn, comfyPhotoBtn},
 		[]tgapi.InlineKeyboardButton{comfyOmniImgBtn, comfyAllBtn},
 		[]tgapi.InlineKeyboardButton{comfyOffBtn, comfyHFBtn},

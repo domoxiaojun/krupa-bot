@@ -386,12 +386,12 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 	if IsUnboundModel("official-nvfp4", "Qwen4-35B-A3B-NVFP4.basalt", "jesdga/Qwen4-35B-A3B-Basalt") {
 		t.Fatal("expected IsUnboundModel false for official jesdga weights")
 	}
-	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "adult_omni", "omni_img", "anime", "photo", "qwen_image_unc", "noobai", "wan22_hq", "wan22_fp8", "ltx25_unc", "chroma", "illustrious", "qwen_image,qwen_image_unc"} {
+	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "adult_omni", "omni_img", "anime", "photo", "qwen_image_unc", "noobai", "wan22_hq", "wan22_fp8", "chroma", "illustrious", "qwen_image,qwen_image_unc"} {
 		if !ComfyUIPacksIsAdult(adultPack) {
 			t.Fatalf("expected ComfyUIPacksIsAdult(%q)=true", adultPack)
 		}
 	}
-	for _, officialPack := range []string{"all", "qwen_image", "krea2", "zimage", "ltx25", "none", ""} {
+	for _, officialPack := range []string{"all", "qwen_image", "krea2", "zimage", "ltx25", "ltx25_unc", "none", ""} {
 		if ComfyUIPacksIsAdult(officialPack) {
 			t.Fatalf("expected ComfyUIPacksIsAdult(%q)=false", officialPack)
 		}
@@ -407,13 +407,16 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 		want string
 	}{
 		{"all", "all"},
+		{"qwen_image,ltx25_unc", "all"},
 		{"qwen_image,ltx25", "all"},
 		{"krea2,ltx25", "all"},
 		{"krea2", "qwen_image"},
 		{"chroma", "qwen_image_unc"},
 		{"illustrious", "noobai"},
 		{"chroma,illustrious", "omni_img"},
-		{"ltx25", "ltx25"},
+		{"ltx25", "ltx25_unc"},
+		{"wan22_fp8", "wan22_hq"},
+		{"adult_fp8", "adult"},
 		{"none", "none"},
 	} {
 		got, ok := NormalizeComfyUIPacks(tc.in)
@@ -463,7 +466,7 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 		t.Fatalf("LoadState Plan A: %v", err)
 	}
 	snap := st.Snapshot()
-	if snap.ModelPreset != "unbound-nvfp4-q8ple" || snap.KVDtype != "nvfp4" || snap.ComfyUIEnabled != "1" || snap.ComfyUIPacks != "ltx25" {
+	if snap.ModelPreset != "unbound-nvfp4-q8ple" || snap.KVDtype != "nvfp4" || snap.ComfyUIEnabled != "1" || snap.ComfyUIPacks != "ltx25_unc" {
 		t.Fatalf("unexpected loaded Plan A state: %+v", snap)
 	}
 

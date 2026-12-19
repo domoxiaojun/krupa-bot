@@ -1293,7 +1293,7 @@ func TestPlanAComfyUICardsAndCallbacks(t *testing.T) {
 		"comfy:toggle:qwen_image_unc":   false,
 		"comfy:toggle:noobai":           false,
 		"comfy:toggle:ltx25_unc":        false,
-		"comfy:toggle:ltx25":            false,
+		"comfy:toggle:wan22_hq":         false,
 		"comfy:set:adult":               false,
 		"tab:models":                    false,
 	}
