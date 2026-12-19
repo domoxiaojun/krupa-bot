@@ -11,6 +11,7 @@ import argparse
 import base64
 import concurrent.futures
 import contextlib
+import contextvars
 import importlib
 import io
 import json
@@ -18,6 +19,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.request
 from pathlib import Path
@@ -26,6 +28,7 @@ from unittest import mock
 
 _DEFAULT_HTTP_TIMEOUT_SEC = 15.0
 _FUTURE_RESULT_TIMEOUT_SEC = 20.0
+_CRED_LOAD_LOCK = threading.Lock()
 
 _BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s\"']+")
 _QUERY_TOKEN_RE = re.compile(
@@ -215,15 +218,16 @@ def _probe_via_sdk(
     buf_out = io.StringIO()
     buf_err = io.StringIO()
     try:
-        with open(os.devnull, "r", encoding="utf-8") as devnull, contextlib.redirect_stdout(
-            buf_out
-        ), contextlib.redirect_stderr(buf_err):
-            old_stdin = sys.stdin
-            sys.stdin = devnull
-            try:
-                auth_sess = get_credentials(oauth_cfg, provider=provider)
-            finally:
-                sys.stdin = old_stdin
+        with _CRED_LOAD_LOCK:
+            with open(os.devnull, "r", encoding="utf-8") as devnull, contextlib.redirect_stdout(
+                buf_out
+            ), contextlib.redirect_stderr(buf_err):
+                old_stdin = sys.stdin
+                sys.stdin = devnull
+                try:
+                    auth_sess = get_credentials(oauth_cfg, provider=provider)
+                finally:
+                    sys.stdin = old_stdin
     except (EOFError, SystemExit) as exc:
         return {
             "auth_state": "unauthenticated",
@@ -310,8 +314,10 @@ def _probe_via_sdk(
         assign_err: Exception | None = None
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         try:
-            fut_ccu = pool.submit(_call_ccu)
-            fut_assign = pool.submit(_call_assignments)
+            ctx_ccu = contextvars.copy_context()
+            ctx_assign = contextvars.copy_context()
+            fut_ccu = pool.submit(ctx_ccu.run, _call_ccu)
+            fut_assign = pool.submit(ctx_assign.run, _call_assignments)
             try:
                 ccu_val = fut_ccu.result(timeout=_FUTURE_RESULT_TIMEOUT_SEC)
             except Exception as exc:  # noqa: BLE001
@@ -471,7 +477,7 @@ def probe_accounts(
         if isinstance(reg, dict) and isinstance(reg.get("accounts"), dict):
             reg_accounts = reg["accounts"]
 
-    for acc in accounts_list:
+    def _probe_one_account(acc: str) -> dict[str, Any]:
         meta = reg_accounts.get(acc) if isinstance(reg_accounts, dict) else None
         registered = isinstance(meta, dict)
         email = str(meta.get("email") or "") if registered else ""
@@ -541,7 +547,42 @@ def probe_accounts(
                 entry["auth_state"] = "error"
                 entry["auth_note"] = _redact(str(exc))[:36]
             entry["usage_raw"] = _redact(f"{type(exc).__name__}: {exc}")
-        results.append(entry)
+        return entry
+
+    if len(accounts_list) <= 1:
+        results = [_probe_one_account(acc) for acc in accounts_list]
+    else:
+        max_workers = min(4, len(accounts_list))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            futs = [pool.submit(_probe_one_account, acc) for acc in accounts_list]
+            for acc, fut in zip(accounts_list, futs):
+                try:
+                    results.append(fut.result(timeout=_FUTURE_RESULT_TIMEOUT_SEC + 5.0))
+                except Exception as exc:  # noqa: BLE001
+                    results.append(
+                        {
+                            "account": acc,
+                            "email": "",
+                            "registered": False,
+                            "auth_provider": "oauth2",
+                            "auth_storage": "",
+                            "drive_label": "",
+                            "sessions": [],
+                            "auth_state": "error",
+                            "auth_note": "查询超时",
+                            "balance": 0.0,
+                            "has_balance": False,
+                            "rate_per_hr": 0.0,
+                            "has_rate": False,
+                            "active_g4": False,
+                            "active_hw": "",
+                            "usage_raw": _redact(f"{type(exc).__name__}: {exc}"),
+                            "sessions_raw": "",
+                        }
+                    )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     return {"has_ext": True, "accounts": results}
 
@@ -767,6 +808,53 @@ def run_self_test() -> int:
                     )
                     for leak in ("short_tok", "tok1", "k2", "ya29.a0AfH6SMBx123", "eyJhbGciOiJub25lIn0"):
                         self.assertNotIn(leak, red)
+
+                    # 7) Concurrent multi-account probe preserves ContextVar isolation & ordering.
+                    import contextvars, time as _time
+                    active_var: contextvars.ContextVar[str] = contextvars.ContextVar("test_acct", default="")
+
+                    @contextlib.contextmanager
+                    def _iso_ctx(acct, **_k):
+                        tok = active_var.set(acct)
+                        try:
+                            yield
+                        finally:
+                            active_var.reset(tok)
+
+                    ext_accts.account_context = _iso_ctx
+                    ext_accts.load_registry = lambda: {
+                        "active": "acc1",
+                        "accounts": {
+                            "acc1": {"email": "a1@example.com", "auth_provider": "oauth2"},
+                            "acc2": {"email": "a2@example.com", "auth_provider": "oauth2"},
+                            "acc3": {"email": "a3@example.com", "auth_provider": "oauth2"},
+                        },
+                    }
+                    auth_mod.get_credentials = lambda cfg, **_k: types.SimpleNamespace(
+                        _acct=active_var.get(),
+                        credentials=types.SimpleNamespace(valid=True, token="", id_token=None),
+                    )
+
+                    def _iso_client(_env, sess):
+                        owner = sess._acct
+                        def _ccu():
+                            _time.sleep(0.02)
+                            self.assertEqual(active_var.get(), owner)
+                            bal = {"acc1": 101.0, "acc2": 202.0, "acc3": 303.0}[owner]
+                            return types.SimpleNamespace(
+                                paid_compute_units_balance=bal,
+                                consumption_rate_hourly=0.0,
+                                assignments_count=0,
+                            )
+                        return types.SimpleNamespace(
+                            get_consumption_user_info=_ccu,
+                            list_assignments=lambda: [],
+                        )
+
+                    with mock.patch.object(client_mod, "Client", _iso_client):
+                        iso = probe_accounts(["acc1", "acc2", "acc3"], "g4_unbound")["accounts"]
+                    self.assertEqual([a["account"] for a in iso], ["acc1", "acc2", "acc3"])
+                    self.assertEqual([a["balance"] for a in iso], [101.0, 202.0, 303.0])
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_KeepTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

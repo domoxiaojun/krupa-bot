@@ -313,3 +313,69 @@ func TestStreamUpdaterFinalizeCancelsStuckPush(t *testing.T) {
 	}
 	<-pushDone
 }
+
+func TestClientLong429CooldownFailFastAndRecovery(t *testing.T) {
+	var sendCalls atomic.Int32
+	var return429 atomic.Bool
+	return429.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sendMessage") || strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			sendCalls.Add(1)
+			if return429.Load() {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 24000","parameters":{"retry_after":24000}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":99}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer srv.Close()
+
+	cl := NewClient(srv.URL, "token")
+	scoped := cl.Scoped("main")
+	ctx := context.Background()
+
+	// First call hits Telegram 429 (retry_after=24000s): must return immediately without sleeping 15s x 2.
+	t0 := time.Now()
+	_, err := cl.SendMessage(ctx, SendMessageReq{ChatID: 777, Text: "hello"})
+	if elapsed := time.Since(t0); elapsed > 1*time.Second {
+		t.Fatalf("long 429 slept unexpectedly (%v); expected immediate fail-fast", elapsed)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != 429 || apiErr.RetryAfter != 24000 {
+		t.Fatalf("expected 429 APIError(retry_after=24000), got %v", err)
+	}
+	if got := sendCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream HTTP call on long 429, got %d", got)
+	}
+
+	// Second call during active long cooldown must fail locally with 0 upstream HTTP calls.
+	t1 := time.Now()
+	err2 := scoped.EditMessageText(ctx, EditMessageTextReq{ChatID: 777, MessageID: 1, Text: "edit"})
+	if elapsed := time.Since(t1); elapsed > 100*time.Millisecond {
+		t.Fatalf("cooldown pre-check blocked unexpectedly (%v)", elapsed)
+	}
+	if !errors.As(err2, &apiErr) || apiErr.Code != 429 || apiErr.RetryAfter <= 0 {
+		t.Fatalf("expected local 429 cooldown APIError, got %v", err2)
+	}
+	if got := sendCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 extra upstream calls during active cooldown, got %d total", got)
+	}
+
+	// Different chat_id must NOT be blocked by chat 777's cooldown.
+	return429.Store(false)
+	if _, err := cl.SendMessage(ctx, SendMessageReq{ChatID: 888, Text: "other-chat"}); err != nil {
+		t.Fatalf("other chat should not be affected by 777 cooldown: %v", err)
+	}
+
+	// Once cooldown expires, chat 777 recovers normally.
+	cl.rateMu.Lock()
+	cl.chatCooldown[777] = time.Now().Add(-time.Second)
+	cl.rateMu.Unlock()
+	if _, err := scoped.SendMessage(ctx, SendMessageReq{ChatID: 777, Text: "recovered"}); err != nil {
+		t.Fatalf("expected chat 777 to recover after cooldown expiry: %v", err)
+	}
+}

@@ -2,9 +2,12 @@ package colab
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,5 +73,90 @@ func TestFetchLogsSWRAndForceCacheAndSingleflight(t *testing.T) {
 	}
 	if calls() != 3 {
 		t.Fatalf("FetchLogsForce should bypass cache, calls=%d", calls())
+	}
+}
+
+func TestGatewaySysFastPathAnd404FallbackCaching(t *testing.T) {
+	tmp := t.TempDir()
+	scripts := filepath.Join(tmp, "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctlCalls := filepath.Join(tmp, "ctl_calls.txt")
+	ctlScript := "#!/bin/sh\n" +
+		"echo x >> " + ctlCalls + "\n" +
+		"if [ \"$1\" = \"hw\" ]; then echo '{\"ok\":true,\"status\":\"online\",\"gpu\":{\"name\":\"CLI-GPU\",\"mem_used_mib\":1,\"mem_total_mib\":2}}'; else echo \"cli-log $2\"; fi\n"
+	if err := os.WriteFile(filepath.Join(scripts, "ctl_g4.sh"), []byte(ctlScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var hwHits, logHits atomic.Int32
+	var return404 atomic.Bool
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-secret-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if return404.Load() {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/sys/hw":
+			hwHits.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true,"status":"online","gpu":{"name":"GW-RTX-6000","mem_used_mib":100,"mem_total_mib":97887}}`))
+		case "/v1/sys/logs":
+			logHits.Add(1)
+			_, _ = w.Write([]byte("gw-log target=" + r.URL.Query().Get("target") + " lines=" + r.URL.Query().Get("lines")))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	cfg := &config.Config{
+		WorkDir:     tmp,
+		SkillDir:    tmp,
+		ColabPython: "python3",
+		Location:    time.UTC,
+		Overrides: map[string]string{
+			"TUNNEL_MODE":    "ssh",
+			"SSH_TUNNEL_URL": gw.URL,
+			"BASALT_KEY":     "test-secret-key",
+		},
+	}
+	st, err := config.LoadState(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, st)
+
+	// 1. Gateway fast-path returns HW & logs directly without spawning ctl_g4.sh.
+	hw := mgr.FetchHardwareFast(context.Background(), "acc1", "g4_test", true)
+	if hw == nil || !hw.OK || hw.GPU == nil || hw.GPU.Name != "GW-RTX-6000" {
+		t.Fatalf("expected gateway fast-path HW, got %+v", hw)
+	}
+	logTxt, err := mgr.FetchLogs(context.Background(), "basalt", 30)
+	if err != nil || !strings.Contains(logTxt, "gw-log target=basalt lines=30") {
+		t.Fatalf("expected gateway fast-path logs, got text=%q err=%v", logTxt, err)
+	}
+	if _, statErr := os.Stat(ctlCalls); !os.IsNotExist(statErr) {
+		t.Fatalf("expected ctl_g4.sh not called when gateway fast-path succeeds")
+	}
+
+	// 2. Old gateway returning 404 falls back to ctl_g4.sh and caches capability suppression.
+	return404.Store(true)
+	hw2 := mgr.FetchHardwareFast(context.Background(), "acc1", "g4_test", true)
+	if hw2 == nil || !hw2.OK || hw2.GPU == nil || hw2.GPU.Name != "CLI-GPU" {
+		t.Fatalf("expected CLI fallback on 404, got %+v", hw2)
+	}
+	hwHitsBefore := hwHits.Load()
+	// Second call while suppressed should NOT hit /v1/sys/hw again.
+	hw3 := mgr.FetchHardwareFast(context.Background(), "acc1", "g4_test", true)
+	if hw3 == nil || hw3.GPU == nil || hw3.GPU.Name != "CLI-GPU" {
+		t.Fatalf("expected cached fallback to CLI, got %+v", hw3)
+	}
+	if hwHits.Load() != hwHitsBefore {
+		t.Fatalf("expected /v1/sys/hw suppression to avoid redundant 404 probe")
 	}
 }

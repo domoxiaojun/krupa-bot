@@ -13,7 +13,8 @@ tmp4=""
 tmp5=""
 tmp6=""
 tmp7=""
-trap 'rm -rf "${tmp1:-}" "${tmp2:-}" "${tmp3:-}" "${tmp4:-}" "${tmp5:-}" "${tmp6:-}" "${tmp7:-}"' EXIT
+tmp8=""
+trap 'rm -rf "${tmp1:-}" "${tmp2:-}" "${tmp3:-}" "${tmp4:-}" "${tmp5:-}" "${tmp6:-}" "${tmp7:-}" "${tmp8:-}"' EXIT
 
 setup_case() {
   local tmp="$1"
@@ -336,5 +337,51 @@ rc8=$?
 set -e
 if [[ $rc8 -ne 4 ]]; then echo "FAIL scenario8 expected rc=4 got rc=$rc8"; cat "$tmp7/out.log"; exit 1; fi
 grep -q "disappeared during boot" "$tmp7/out.log" || { echo "FAIL scenario8 missing fast-fail log"; cat "$tmp7/out.log"; exit 1; }
+
+# Scenario 9: `colab new` returns HTTP 503 (rc=1) even though server-side assignment succeeded;
+# reconcile_session MUST detect the live G4 session, proceed without issuing a second `new`,
+# and keep the session on boot fail (COLAB_KEEP_G4_ON_BOOT_FAIL=1).
+tmp8="$(mktemp -d)"
+setup_case "$tmp8"
+cat > "$tmp8/bin/colab" <<COLAB
+#!/bin/sh
+printf '%s\n' "\$*" >> "\$STUB_CALLS"
+case "\$*" in
+  *" usage"*) echo "Current balance: 1300 compute units"; exit 0;;
+  *" sessions"*)
+    if [ -f "$tmp8/allocated_after_503" ]; then
+      echo "[g4_unbound] m-s-503-live | Hardware: G4 | Shape: Standard | Variant: GPU"
+    else
+      echo "[colab] No active sessions found on server."
+    fi
+    exit 0;;
+  *" new"*)
+    touch "$tmp8/allocated_after_503"
+    echo "[colab] Backend returned HTTP 503 while allocating G4."
+    exit 1;;
+  *" exec"*) echo "dirs ok"; exit 0;;
+  *" upload"*) echo "simulated upload failure" >&2; exit 1;;
+  *" stop"*) echo "UNEXPECTED stop" >&2; exit 98;;
+  *) exit 0;;
+esac
+COLAB
+chmod +x "$tmp8/bin/colab"
+set +e
+base_env "$tmp8" COLAB_KEEP_G4_ON_BOOT_FAIL=1 bash "$tmp8/skill/scripts/start_g4.sh" > "$tmp8/out.log" 2>&1
+rc9=$?
+set -e
+if [[ $rc9 -eq 0 || $rc9 -eq 6 || $rc9 -eq 98 ]]; then
+  echo "FAIL scenario9 unexpected rc=$rc9"; cat "$tmp8/out.log"; cat "$tmp8/calls.log"; exit 1
+fi
+new9=$(grep -c " new " "$tmp8/calls.log" || true)
+if [[ "$new9" -ne 1 ]]; then
+  echo "FAIL scenario9 expected exactly 1 new call, got $new9"; cat "$tmp8/calls.log"; exit 1
+fi
+grep -q "G4 session g4_unbound detected live after timeout/non-zero rc" "$tmp8/out.log" || {
+  echo "FAIL scenario9 missing reconcile-live recovery log"; cat "$tmp8/out.log"; exit 1
+}
+grep -q "KEEPING G4 session acc1/g4_unbound" "$tmp8/out.log" || {
+  echo "FAIL scenario9 expected G4 kept after upload failure"; cat "$tmp8/out.log"; exit 1
+}
 
 echo "[start_g4_retry] OK"

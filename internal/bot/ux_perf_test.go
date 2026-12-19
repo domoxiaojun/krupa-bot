@@ -288,3 +288,74 @@ func TestMobileFriendlyButtonLayoutAndCallbackCompatibility(t *testing.T) {
 		t.Fatalf("fleet online instance row has %d buttons (>2): %+v", len(fleetKB.InlineKeyboard[0]), fleetKB.InlineKeyboard[0])
 	}
 }
+
+func TestCallbackDuringLong429CooldownAlertsImmediately(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1")
+	t.Setenv("COLAB_ACCOUNT", "acc1")
+	t.Setenv("G4BOT_SSH_RECEIVER", "0")
+
+	var (
+		mu         sync.Mutex
+		editCalls  int
+		alertTexts []string
+		alertFlags []bool
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "answerCallbackQuery"):
+			var req struct {
+				Text      string `json:"text"`
+				ShowAlert bool   `json:"show_alert"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			alertTexts = append(alertTexts, req.Text)
+			alertFlags = append(alertFlags, req.ShowAlert)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case strings.HasSuffix(r.URL.Path, "editMessageText"), strings.HasSuffix(r.URL.Path, "sendMessage"):
+			mu.Lock()
+			editCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 12000","parameters":{"retry_after":12000}}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer api.Close()
+
+	cfg := &config.Config{WorkDir: dir, AllowedUsers: map[int64]bool{10: true}, Location: time.UTC, TZ: "UTC"}
+	st, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := tgapi.NewClient(api.URL, "token")
+	b := New(cfg, st, client, colab.NewManager(cfg, st))
+	ctx := context.Background()
+
+	// Prime long cooldown via one 429 response.
+	_, _ = client.SendMessage(ctx, tgapi.SendMessageReq{ChatID: 10, Text: "prime"})
+
+	t0 := time.Now()
+	b.handleCallback(ctx, &tgapi.CallbackQuery{
+		ID:      "cq-429-alert",
+		From:    tgapi.User{ID: 10},
+		Data:    "tab:home",
+		Message: &tgapi.Message{MessageID: 42, Chat: tgapi.Chat{ID: 10, Type: "private"}},
+	})
+	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+		t.Fatalf("callback during 429 cooldown blocked for %v", elapsed)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if editCalls != 1 {
+		t.Fatalf("expected 0 extra editMessageText calls during active cooldown (only 1 priming send), got %d", editCalls)
+	}
+	if len(alertTexts) != 1 || !alertFlags[0] || !strings.Contains(alertTexts[0], "限流冷却中") {
+		t.Fatalf("expected single show_alert cooldown notice, got texts=%v flags=%v", alertTexts, alertFlags)
+	}
+}

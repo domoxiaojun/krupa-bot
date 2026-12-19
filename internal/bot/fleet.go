@@ -1079,7 +1079,12 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		ackEarly := func(toast string) {
 			if !answered {
 				answered = true
-				_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
+				if cd := f.root.tg.ChatCooldownRemaining(chatID); cd > 0 {
+					alert := fmt.Sprintf("Telegram 接口限流冷却中（剩余约 %s），冷却结束后卡片刷新自动恢复。", formatCooldownRemaining(cd))
+					_ = f.root.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, alert, true)
+					return
+				}
+				_ = f.root.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, toast, false)
 			}
 		}
 

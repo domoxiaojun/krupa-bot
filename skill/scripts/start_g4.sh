@@ -918,13 +918,21 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       ALLOC_IN_FLIGHT=0
       set -e
       if [[ -s "$ALLOC_OUT_FILE" ]]; then
-        cat "$ALLOC_OUT_FILE" || true
+        if (( NEW_RC != 0 )) && (( TRANSIENT_503_STREAK >= 1 )) && grep -qiE 'Backend returned HTTP 503 while allocating G4' "$ALLOC_OUT_FILE" 2>/dev/null; then
+          # First 503 prints full CLI message; subsequent consecutive 503s emit concise single-line summary.
+          printf '[colab] HTTP 503 allocating G4 (%s)\n' "$(date +%H:%M:%S)"
+        else
+          cat "$ALLOC_OUT_FILE" || true
+        fi
       fi
       ALLOC_REASON="$(last_file_reason "$ALLOC_OUT_FILE")"
       if [[ -z "$ALLOC_REASON" && $NEW_RC -eq 124 ]]; then
         ALLOC_REASON="timed out after ${ATTEMPT_TIMEOUT_USED}s"
       fi
       [[ -n "$ALLOC_REASON" ]] || ALLOC_REASON="rc=${NEW_RC}, no output"
+      if (( TRANSIENT_503_STREAK >= 1 )) && grep -qiE 'Backend returned HTTP 503 while allocating G4' "$ALLOC_OUT_FILE" 2>/dev/null; then
+        ALLOC_REASON="[colab] Backend returned HTTP 503 while allocating G4."
+      fi
       ALLOC_ERR_CLASS="retryable"
       if (( NEW_RC != 0 )); then
         LAST_ALLOC_REASON="$ALLOC_REASON"
@@ -1030,6 +1038,10 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
             fi
             if (( b503 > backoff_503_max )); then
               b503=$backoff_503_max
+            fi
+            if (( b503 > 0 )); then
+              # Add 0-3s jitter to avoid lockstep collisions across concurrent multi-instance grabs.
+              b503=$(( b503 + (RANDOM % 4) ))
             fi
             if (( b503 > delay )); then
               delay=$b503

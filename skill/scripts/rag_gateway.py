@@ -396,6 +396,10 @@ def resolve_route(
 
     if clean in ("/health", "/v1/health"):
         return ("health", "/health")
+    if clean == "/v1/sys/hw" and m in ("GET", "HEAD"):
+        return ("sys_hw", "/v1/sys/hw")
+    if clean == "/v1/sys/logs" and m in ("GET", "HEAD"):
+        return ("sys_logs", "/v1/sys/logs")
     if clean in ("/v1/models", "/v1/models/") and m in ("GET", "HEAD"):
         return ("models", "/v1/models")
     if clean.startswith("/v1/models/") and len(clean) > len("/v1/models/") and m in ("GET", "HEAD"):
@@ -2489,6 +2493,370 @@ def _read_api_key(path_str: str) -> str:
     if not key:
         raise SystemExit(f"[rag_gateway] FATAL: empty api-key file: {p}")
     return key
+
+
+_SYS_SECRET_BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s\"']+")
+_SYS_SECRET_QUERY_RE = re.compile(
+    r"(?i)(\b(?:access_token|id_token|refresh_token|api_key|token|key)=)[^&\s\"'#]+"
+)
+_SYS_SECRET_TOKEN_RE = re.compile(
+    r"(?:eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*|ya29\.[A-Za-z0-9_.-]{12,}|[A-Za-z0-9_=-]{36,})"
+)
+
+
+def _redact_sys_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    out = text or ""
+    for sec in extra_secrets:
+        if sec and len(sec) >= 6:
+            out = out.replace(sec, "<redacted>")
+    out = _SYS_SECRET_BEARER_RE.sub(r"\1<redacted>", out)
+    out = _SYS_SECRET_QUERY_RE.sub(r"\1<redacted>", out)
+    # Preserve .basalt filenames and repos while masking long secret-like tokens.
+    parts: list[str] = []
+    last = 0
+    for m in _SYS_SECRET_TOKEN_RE.finditer(out):
+        s, e = m.span()
+        seg_low = out[s:e].lower()
+        if out[e:].lower().startswith(".basalt") or seg_low.endswith(("-basalt", "_basalt")):
+            continue
+        parts.append(out[last:s])
+        parts.append("<redacted>")
+        last = e
+    parts.append(out[last:])
+    return "".join(parts)
+
+
+def _tail_file_bounded(path: Path, max_lines: int, max_bytes: int = 256 * 1024) -> str:
+    """Read up to max_lines from the end of path without scanning whole multi-MB logs."""
+    if not path.is_file():
+        return f"missing: {path}"
+    want = max(1, min(int(max_lines), 300))
+    cap = max(4096, min(int(max_bytes), 512 * 1024))
+    chunk_size = 32 * 1024
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            buf = b""
+            while pos > 0 and buf.count(b"\n") <= want and len(buf) < cap:
+                step = min(chunk_size, pos, cap - len(buf))
+                pos -= step
+                fh.seek(pos)
+                buf = fh.read(step) + buf
+        text = buf.decode("utf-8", errors="replace").rstrip("\n")
+        if not text:
+            return ""
+        lines = text.splitlines()
+        if len(lines) > want:
+            lines = lines[-want:]
+        return "\n".join(lines)
+    except OSError as exc:
+        return f"read error ({path.name}): {exc}"
+
+
+def _resolve_sys_log_paths(target: str, log_dir: Path, tunnel_mode: str = "cf") -> Optional[list[Path]]:
+    t = (target or "").strip().lower()
+    mapping: dict[str, list[str]] = {
+        "basalt": ["basalt_server.log"],
+        "rag": ["rag_gateway.log", "llama_embed.log", "llama_rerank.log"],
+        "video": ["video_jobs.log"],
+        "all": ["boot_g4.log", "audio_server.log", "comfyui.log", "rag_gateway.log", "video_jobs.log"],
+        "comfyui": ["comfyui.log"],
+        "audio": ["audio_server.log"],
+        "rag-gateway": ["rag_gateway.log"],
+        "llama-embed": ["llama_embed.log"],
+        "llama-rerank": ["llama_rerank.log"],
+        "cf-tunnel": ["cloudflared.log"],
+        "ssh-tunnel": ["ssh_tunnel.log"],
+        "boot": ["boot_g4.log"],
+    }
+    if t == "tunnel":
+        tm = (tunnel_mode or "cf").strip().lower()
+        if tm == "ssh":
+            names = ["ssh_tunnel.log"]
+        elif tm == "both":
+            names = ["cloudflared.log", "ssh_tunnel.log"]
+        else:
+            names = ["cloudflared.log"]
+    elif t in mapping:
+        names = mapping[t]
+    else:
+        return None
+    return [log_dir / name for name in names]
+
+
+def collect_sys_logs(
+    target: str,
+    lines: int,
+    *,
+    log_dir: Optional[Path] = None,
+    tunnel_mode: str = "cf",
+    extra_secrets: tuple[str, ...] = (),
+) -> Optional[str]:
+    base_dir = log_dir or Path("/content/colab-g4-basalt/logs")
+    paths = _resolve_sys_log_paths(target, base_dir, tunnel_mode=tunnel_mode)
+    if paths is None:
+        return None
+    max_lines = max(1, min(int(lines), 300))
+    per_file_cap = max(8192, (256 * 1024) // max(1, len(paths)))
+    chunks: list[str] = []
+    for idx, p in enumerate(paths):
+        body = _tail_file_bounded(p, max_lines, max_bytes=per_file_cap)
+        if len(paths) > 1:
+            prefix = "\n" if idx > 0 else ""
+            chunks.append(f"{prefix}=== {p} ===\n{body}")
+        else:
+            chunks.append(body)
+    return _redact_sys_text("\n".join(chunks), extra_secrets=extra_secrets)
+
+
+def collect_sys_hw(
+    *,
+    work_dir: Optional[Path] = None,
+    default_port: int = 18060,
+) -> dict[str, Any]:
+    """Collect local GPU/host/service telemetry matching `ctl_g4.sh hw --json` schema."""
+    import socket
+    import subprocess
+
+    def to_int(v: Any) -> int:
+        try:
+            return int(round(float(str(v).strip())))
+        except Exception:
+            return 0
+
+    def to_float(v: Any) -> float:
+        try:
+            return float(str(v).strip())
+        except Exception:
+            return 0.0
+
+    wdir = work_dir or Path("/content/work")
+    gpu: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        q = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,driver_version,memory.used,memory.total,memory.free,temperature.gpu,pstate,utilization.gpu,utilization.memory,power.draw,power.limit,clocks.current.sm,clocks.current.memory",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if q.returncode == 0 and q.stdout.strip():
+            parts = [p.strip() for p in q.stdout.strip().splitlines()[0].split(",")]
+            while len(parts) < 13:
+                parts.append("")
+            gpu = {
+                "name": parts[0],
+                "driver_version": parts[1],
+                "mem_used_mib": to_int(parts[2]),
+                "mem_total_mib": to_int(parts[3]),
+                "mem_free_mib": to_int(parts[4]),
+                "temp_c": to_int(parts[5]),
+                "pstate": parts[6],
+                "util_gpu_pct": to_int(parts[7]),
+                "util_mem_pct": to_int(parts[8]),
+                "power_w": round(to_float(parts[9]), 2),
+                "power_limit_w": round(to_float(parts[10]), 2),
+                "clock_sm_mhz": to_int(parts[11]),
+                "clock_mem_mhz": to_int(parts[12]),
+            }
+            cuda_ver = ""
+            ver_json = Path("/usr/local/cuda/version.json")
+            ver_txt = Path("/usr/local/cuda/version.txt")
+            if ver_json.is_file():
+                with contextlib.suppress(Exception):
+                    cuda_ver = str((json.loads(ver_json.read_text(encoding="utf-8")).get("cuda") or {}).get("version") or "").strip()
+            if not cuda_ver and ver_txt.is_file():
+                with contextlib.suppress(Exception):
+                    m = re.search(r"CUDA Version\s+([0-9.]+)", ver_txt.read_text(encoding="utf-8"))
+                    if m:
+                        cuda_ver = m.group(1)
+            if cuda_ver:
+                gpu["cuda_version"] = cuda_ver
+
+    meminfo: dict[str, int] = {}
+    with contextlib.suppress(Exception):
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ":" in line:
+                k, rest = line.split(":", 1)
+                toks = rest.strip().split()
+                if toks:
+                    meminfo[k] = int(toks[0]) * 1024
+    mem_total = meminfo.get("MemTotal", 0)
+    mem_free = meminfo.get("MemFree", 0)
+    mem_cache = meminfo.get("Buffers", 0) + meminfo.get("Cached", 0) + meminfo.get("SReclaimable", 0)
+    mem_avail = meminfo.get("MemAvailable", mem_free + mem_cache)
+    mem_used = max(0, mem_total - mem_free - mem_cache)
+
+    disk_mount = "/content" if Path("/content").is_dir() else "/"
+    disk_total = disk_free = disk_used = 0
+    disk_pct = 0.0
+    with contextlib.suppress(Exception):
+        stv = os.statvfs(disk_mount)
+        disk_total = stv.f_blocks * stv.f_frsize
+        disk_free = stv.f_bavail * stv.f_frsize
+        disk_used = max(0, (stv.f_blocks - stv.f_bfree) * stv.f_frsize)
+        disk_pct = round(disk_used * 100.0 / disk_total, 1) if disk_total > 0 else 0.0
+
+    model_bytes = rag_model_bytes = comfy_model_bytes = 0
+    model_files: list[dict[str, Any]] = []
+    if wdir.is_dir():
+        for p in wdir.glob("*.basalt"):
+            if p.is_file():
+                with contextlib.suppress(OSError):
+                    sz = p.stat().st_size
+                    model_bytes += sz
+                    model_files.append({"name": p.name, "bytes": sz})
+        for p in wdir.glob("*.gguf"):
+            if p.is_file():
+                with contextlib.suppress(OSError):
+                    rag_model_bytes += p.stat().st_size
+        comfy_models = wdir / "ComfyUI" / "models"
+        if comfy_models.is_dir():
+            for p in comfy_models.rglob("*.safetensors"):
+                if p.is_file():
+                    with contextlib.suppress(OSError):
+                        comfy_model_bytes += p.stat().st_size
+    model_files.sort(key=lambda item: (-item["bytes"], item["name"]))
+
+    load1 = load5 = load15 = 0.0
+    with contextlib.suppress(Exception):
+        load1, load5, load15 = os.getloadavg()
+    uptime_sec = 0.0
+    with contextlib.suppress(Exception):
+        uptime_sec = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+
+    host = {
+        "cpu_cores": os.cpu_count() or 0,
+        "load_1m": round(load1, 2),
+        "load_5m": round(load5, 2),
+        "load_15m": round(load15, 2),
+        "uptime_sec": round(uptime_sec, 1),
+        "mem_total_bytes": mem_total,
+        "mem_used_bytes": mem_used,
+        "mem_cache_bytes": mem_cache,
+        "mem_avail_bytes": mem_avail,
+        "disk_mount": disk_mount,
+        "disk_total_bytes": disk_total,
+        "disk_used_bytes": disk_used,
+        "disk_free_bytes": disk_free,
+        "disk_used_pct": disk_pct,
+        "model_bytes": model_bytes,
+        "rag_model_bytes": rag_model_bytes,
+        "comfy_model_bytes": comfy_model_bytes,
+        "model_files": model_files,
+    }
+
+    tmux_sessions: list[str] = []
+    with contextlib.suppress(Exception):
+        tmux_out = subprocess.run(["tmux", "ls", "-F", "#S"], capture_output=True, text=True, timeout=3)
+        if tmux_out.returncode == 0:
+            tmux_sessions = [x.strip() for x in tmux_out.stdout.splitlines() if x.strip()]
+
+    boot_ready = None
+    basalt_port = 0
+    br_path = wdir / ".boot_ready"
+    if br_path.is_file():
+        with contextlib.suppress(Exception):
+            br = json.loads(br_path.read_text(encoding="utf-8"))
+            basalt_port = to_int(br.get("port", 0))
+            boot_ready = {
+                "alias": br.get("alias", ""),
+                "model": br.get("model", ""),
+                "hf_repo": br.get("hf_repo", ""),
+                "kv_dtype": br.get("kv_dtype", ""),
+                "kv_pool": br.get("kv_pool", ""),
+                "tunnel_mode": br.get("tunnel_mode", ""),
+                "rag_enabled": bool(br.get("rag_enabled", False)),
+                "rag_profile": br.get("rag_profile", ""),
+                "embed_alias": br.get("embed_alias", ""),
+                "rerank_alias": br.get("rerank_alias", ""),
+                "comfyui_enabled": bool(br.get("comfyui_enabled", False)),
+                "comfyui_packs": br.get("comfyui_packs", ""),
+                "audio_enabled": bool(br.get("audio_enabled", False)),
+                "audio_packs": br.get("audio_packs", ""),
+                "audio_residency": br.get("audio_residency", ""),
+                "ts": br.get("ts", ""),
+                "nonce": br.get("nonce", ""),
+            }
+    if basalt_port <= 0:
+        basalt_port = int(default_port) or 18060
+    port_open = False
+    with contextlib.suppress(OSError):
+        with socket.create_connection(("127.0.0.1", basalt_port), timeout=1.0):
+            port_open = True
+
+    procs: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        ps_res = subprocess.run(["ps", "-eo", "pid,pcpu,rss,etime,args"], capture_output=True, text=True, timeout=3)
+        for line in (ps_res.stdout or "").splitlines()[1:]:
+            toks = line.strip().split(None, 4)
+            if len(toks) < 5:
+                continue
+            pid_s, cpu_s, rss_s, etime_s, cmd_s = toks
+            low = cmd_s.lower()
+            if "ps -eo pid" in low or "ctl_g4" in low or "grep" in low:
+                continue
+            name = ""
+            if "bin/basalt" in cmd_s or "basalt-server" in low:
+                name = "basalt"
+            elif "serve.server" in low:
+                name = "serve.server"
+            elif "llama-server" in low and "--reranking" in low:
+                name = "llama-rerank"
+            elif "llama-server" in low:
+                name = "llama-embed"
+            elif "rag_gateway" in low:
+                name = "rag-gateway"
+            elif "comfyui/main.py" in low or ("main.py" in low and "--reserve-vram" in low):
+                name = "comfyui"
+            elif "audio_server.py" in low:
+                name = "audio-server"
+            elif "cloudflared" in low:
+                name = "cloudflared"
+            elif "run_ssh_tunnel" in low or "ssh-tunnel.key" in low:
+                name = "ssh-tunnel"
+            elif "boot_g4.py" in low:
+                name = "boot_g4"
+            if not name:
+                continue
+            procs.append({
+                "pid": to_int(pid_s),
+                "name": name,
+                "cpu_pct": round(to_float(cpu_s), 1),
+                "rss_mib": round(to_int(rss_s) / 1024.0, 1),
+                "etime": etime_s,
+            })
+    procs.sort(key=lambda x: x["rss_mib"], reverse=True)
+    return {
+        "ok": True,
+        "status": "online",
+        "gpu": gpu,
+        "host": host,
+        "services": {
+            "tmux_sessions": tmux_sessions,
+            "port_18060_open": port_open,
+            "port": basalt_port,
+            "port_open": port_open,
+            "boot_ready": boot_ready,
+            "processes": procs[:10],
+        },
+    }
+
+
+def is_local_sys_request(headers: Mapping[str, str]) -> bool:
+    """Restrict /v1/sys/* endpoints to direct loopback/SSH-tunnel requests (never public CF/proxy edges)."""
+    if _header_get_ci(headers, "cf-connecting-ip").strip():
+        return False
+    if _header_get_ci(headers, "x-forwarded-for").strip():
+        return False
+    if _header_get_ci(headers, "x-forwarded-host").strip():
+        return False
+    host = normalize_host(_header_get_ci(headers, "host"))
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 def build_web_app(args: argparse.Namespace) -> Any:
@@ -5113,10 +5481,40 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 log_access(method, path, "health", status_code, t0)
             return web.json_response(payload, status=status_code)
 
-        if route in ("models", "model_retrieve", "loras_list", "embed", "rerank", "audio", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
+        if route in ("models", "model_retrieve", "sys_hw", "sys_logs", "loras_list", "embed", "rerank", "audio", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
             if not check_auth(request.headers, expected_key):
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
+
+        if route in ("sys_hw", "sys_logs"):
+            if not is_local_sys_request(request.headers):
+                log_access(method, path, route, 403, t0)
+                return web.json_response({"error": {"message": "forbidden: local loopback tunnel only"}}, status=403)
+
+        if route == "sys_hw":
+            payload = await asyncio.to_thread(collect_sys_hw, default_port=args.port)
+            return web.json_response(payload, status=200)
+
+        if route == "sys_logs":
+            target = (request.query.get("target") or "basalt").strip().lower()
+            try:
+                lines_n = int(request.query.get("lines") or "50")
+            except ValueError:
+                return web.json_response({"error": {"message": "invalid lines parameter"}}, status=400)
+            t_mode = os.environ.get("TUNNEL_MODE", "cf")
+            secrets_to_mask = tuple(
+                s for s in (expected_key, comfy_key, os.environ.get("HF_TOKEN", "")) if s
+            )
+            text = await asyncio.to_thread(
+                collect_sys_logs,
+                target,
+                lines_n,
+                tunnel_mode=t_mode,
+                extra_secrets=secrets_to_mask,
+            )
+            if text is None:
+                return web.json_response({"error": {"message": f"unknown log target: {target}"}}, status=400)
+            return web.Response(text=text, content_type="text/plain", charset="utf-8", status=200)
 
         if route == "loras_list":
             return await handle_loras_list(request, session, t0)
@@ -5635,8 +6033,33 @@ def run_self_test() -> int:
     # Classic RAG-only routing (comfy_enabled=False)
     assert resolve_route("GET", "/health") == ("health", "/health")
     assert resolve_route("GET", "/v1/health", rag_enabled=True, comfy_enabled=True) == ("health", "/health")
+    assert resolve_route("GET", "/v1/sys/hw", rag_enabled=True, comfy_enabled=True) == ("sys_hw", "/v1/sys/hw")
+    assert resolve_route("GET", "/v1/sys/logs?target=basalt&lines=20", rag_enabled=False, comfy_enabled=True) == ("sys_logs", "/v1/sys/logs")
+    assert resolve_route("POST", "/v1/sys/hw", rag_enabled=True, comfy_enabled=True) == ("basalt", "/v1/sys/hw")
     assert resolve_route("GET", "/v1/models") == ("models", "/v1/models")
     assert resolve_route("POST", "/v1/models") == ("basalt", "/v1/models")
+
+    # Bounded tail & log collection + secret redaction self-test
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _td:
+        _ld = Path(_td)
+        (_ld / "basalt_server.log").write_text(
+            "line1 Bearer supersecret123\nline2 token=my_secret_tok\nline3 Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt\n",
+            encoding="utf-8",
+        )
+        _logs = collect_sys_logs("basalt", 2, log_dir=_ld, extra_secrets=("my_secret_tok",))
+        assert _logs is not None
+        assert "line1" not in _logs
+        assert "my_secret_tok" not in _logs
+        assert "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt" in _logs
+        assert collect_sys_logs("../etc/passwd", 10, log_dir=_ld) is None
+        _hw = collect_sys_hw(work_dir=_ld, default_port=18060)
+        assert _hw["ok"] is True and _hw["status"] == "online" and "host" in _hw and "services" in _hw
+    assert is_local_sys_request({"Host": "127.0.0.1:18095"})
+    assert is_local_sys_request({"Host": "localhost:18060"})
+    assert not is_local_sys_request({"Host": "gpu.example.com"})
+    assert not is_local_sys_request({"Host": "127.0.0.1:18095", "CF-Connecting-IP": "1.2.3.4"})
+    assert not is_local_sys_request({"Host": "127.0.0.1:18095", "X-Forwarded-For": "1.2.3.4"})
     assert resolve_route("POST", "/v1/embeddings") == ("embed", "/v1/embeddings")
     assert resolve_route("POST", "/embeddings") == ("embed", "/v1/embeddings")
     assert resolve_route("GET", "/embeddings", rag_enabled=True, comfy_enabled=False) == ("embed", "/v1/embeddings")

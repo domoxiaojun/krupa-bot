@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1247,17 +1248,170 @@ func (m *Manager) FetchHardware(ctx context.Context, account, session string) *H
 	return m.FetchHardwareFast(ctx, account, session, false)
 }
 
-// FetchHardwareFast queries remote hardware telemetry and optionally skips CLI session preflight checks.
-func (m *Manager) FetchHardwareFast(ctx context.Context, account, session string, skipPreflight bool) *HardwareTelemetry {
-	ctlPath := filepath.Join(m.cfg.SkillDir, "scripts", "ctl_g4.sh")
-	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+const sysUnsupportedTTL = 5 * time.Minute
+
+func (m *Manager) sysEndpointBase() (base, key string) {
+	if m == nil || m.cfg == nil {
+		return "", ""
+	}
+	eff := m.cfg.EffectiveDeployment()
+	if eff.BasaltKey == "" {
+		return "", ""
+	}
+	// Prefer local SSH reverse tunnel (loopback, ~100ms, never traverses public internet).
+	if (eff.TunnelMode == "ssh" || eff.TunnelMode == "both") && eff.SSHTunnelURL != "" {
+		u, err := url.Parse(eff.SSHTunnelURL)
+		if err == nil {
+			h := strings.ToLower(u.Hostname())
+			if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+				return strings.TrimRight(eff.SSHTunnelURL, "/"), eff.BasaltKey
+			}
+		}
+	}
+	return "", ""
+}
+
+func (m *Manager) isSysRouteSuppressed(key string) bool {
+	m.sysCapMu.Lock()
+	defer m.sysCapMu.Unlock()
+	if m.sysUnsupportedUntil == nil {
+		return false
+	}
+	until, ok := m.sysUnsupportedUntil[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(m.sysUnsupportedUntil, key)
+		return false
+	}
+	return true
+}
+
+func (m *Manager) suppressSysRoute(key string) {
+	m.sysCapMu.Lock()
+	if m.sysUnsupportedUntil == nil {
+		m.sysUnsupportedUntil = make(map[string]time.Time)
+	}
+	m.sysUnsupportedUntil[key] = time.Now().Add(sysUnsupportedTTL)
+	m.sysCapMu.Unlock()
+}
+
+func (m *Manager) fetchHardwareViaGateway(ctx context.Context, account, session string) *HardwareTelemetry {
+	base, key := m.sysEndpointBase()
+	if base == "" || key == "" {
+		return nil
+	}
+	capKey := base + "|hw"
+	if m.isSysRouteSuppressed(capKey) {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/v1/sys/hw", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		m.suppressSysRoute(capKey)
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return nil
+	}
+	parsed := ParseHardwareTelemetry(m.redact(string(body)))
+	if parsed == nil || !parsed.OK {
+		return nil
+	}
+	if parsed.Account == "" {
+		parsed.Account = account
+	}
+	if parsed.Session == "" {
+		parsed.Session = session
+	}
+	if parsed.Host != nil && len(parsed.Host.ModelFiles) > 1 {
+		sort.Slice(parsed.Host.ModelFiles, func(i, j int) bool {
+			return parsed.Host.ModelFiles[i].Bytes > parsed.Host.ModelFiles[j].Bytes
+		})
+	}
+	return parsed
+}
+
+func (m *Manager) fetchLogsViaGateway(ctx context.Context, target string, lines int) (string, bool) {
+	if target == "keepalive" || target == "task" {
+		return "", false
+	}
+	base, key := m.sysEndpointBase()
+	if base == "" || key == "" {
+		return "", false
+	}
+	// Restrict log fast-path to local loopback SSH tunnels so internal logs never traverse public edges.
+	u, parseErr := url.Parse(base)
+	if parseErr != nil {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return "", false
+	}
+	capKey := base + "|logs"
+	if m.isSysRouteSuppressed(capKey) {
+		return "", false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	q := url.Values{}
+	q.Set("target", target)
+	q.Set("lines", strconv.Itoa(lines))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/v1/sys/logs?"+q.Encode(), nil)
+	if err != nil {
+		return "", false
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		m.suppressSysRoute(capKey)
+		return "", false
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return "", false
+	}
+	return m.redact(string(body)), true
+}
+
+// FetchHardwareFast queries remote hardware telemetry, preferring the live gateway fast-path (~150ms)
+// before falling back to `ctl_g4.sh hw --json` over Colab kernel execution.
+func (m *Manager) FetchHardwareFast(ctx context.Context, account, session string, skipPreflight bool) *HardwareTelemetry {
+	totalCtx, totalCancel := context.WithTimeout(ctx, 25*time.Second)
+	defer totalCancel()
+	if gw := m.fetchHardwareViaGateway(totalCtx, account, session); gw != nil {
+		return gw
+	}
+	ctlPath := filepath.Join(m.cfg.SkillDir, "scripts", "ctl_g4.sh")
 	args := []string{"hw", "--json"}
 	if skipPreflight {
 		args = append(args, "--skip-preflight")
 	}
 	args = append(args, account, session)
-	cmd := exec.CommandContext(runCtx, ctlPath, args...)
+	cmd := exec.CommandContext(totalCtx, ctlPath, args...)
 	cmd.Stdin = nil
 	cmd.Dir = m.cfg.WorkDir
 	cmd.Env = m.buildSubprocessEnv(true, nil)
@@ -1318,10 +1472,13 @@ func (m *Manager) FetchLogs(ctx context.Context, target string, lines int) (stri
 }
 
 func (m *Manager) fetchLogsUncached(ctx context.Context, target string, lines int) (string, error) {
-	st := m.state.Snapshot()
-	ctlPath := filepath.Join(m.cfg.SkillDir, "scripts", "ctl_g4.sh")
 	runCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
+	if text, ok := m.fetchLogsViaGateway(runCtx, target, lines); ok {
+		return text, nil
+	}
+	st := m.state.Snapshot()
+	ctlPath := filepath.Join(m.cfg.SkillDir, "scripts", "ctl_g4.sh")
 	cmd := exec.CommandContext(runCtx, ctlPath, "logs", target, strconv.Itoa(lines), st.ActiveAccount, st.SessionName)
 	cmd.Dir = m.cfg.WorkDir
 	cmd.Env = m.buildSubprocessEnv(true, nil)

@@ -875,17 +875,13 @@ cmd_hw() {
   local sess="${2:-$DEFAULT_SESSION}"
   local py_bin="${COLAB_CLI_PYTHON:-python3}"
 
-  local has_ext=0 sess_out rc=0
+  local has_ext=1 sess_out rc=0
   if (( skip_preflight == 0 )); then
-    if env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy -u COLAB_ACCOUNT colab account --help </dev/null >/dev/null 2>&1; then
-      has_ext=1
-    fi
-
     set +e
-    if (( has_ext == 1 )); then
-      sess_out="$(noproxy_colab_timeout 15 -a "$acc" sessions </dev/null 2>&1)"
-      rc=$?
-    else
+    sess_out="$(noproxy_colab_timeout 15 -a "$acc" sessions </dev/null 2>&1)"
+    rc=$?
+    if (( rc != 0 )) && [[ "$sess_out" == *"No such option: -a"* ]]; then
+      has_ext=0
       sess_out="$(noproxy_colab_timeout 15 sessions </dev/null 2>&1)"
       rc=$?
     fi
@@ -899,8 +895,6 @@ cmd_hw() {
       fi
       return 0
     fi
-  else
-    has_ext=1
   fi
 
   local remote_py

@@ -260,6 +260,23 @@ func (c *Client) doJSON(ctx context.Context, method string, payload any, out any
 	}
 
 	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
+	chatID := extractChatIDFromJSON(raw)
+	if chatID != 0 {
+		if rem := c.ChatCooldownRemaining(chatID); rem > 0 {
+			if isNo429Retry(ctx) || rem > 15*time.Second {
+				retrySec := int(rem.Seconds())
+				if retrySec < 1 {
+					retrySec = 1
+				}
+				return &APIError{
+					Method:      method,
+					Code:        429,
+					Description: fmt.Sprintf("Too Many Requests: local flood-wait cooldown active (retry after %d)", retrySec),
+					RetryAfter:  retrySec,
+				}
+			}
+		}
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		var body io.Reader
 		if raw != nil {
@@ -299,13 +316,12 @@ func (c *Client) doJSON(ctx context.Context, method string, payload any, out any
 			retryAfter = envelope.Parameters.RetryAfter
 		}
 		if envelope.ErrorCode == 429 && retryAfter > 0 {
-			c.recordChatCooldown(extractChatIDFromJSON(raw), time.Duration(retryAfter)*time.Second)
-			if !isNo429Retry(ctx) && attempt < 2 {
-				waitSec := retryAfter
-				if waitSec > 15 {
-					waitSec = 15
-				}
-				waitDur := time.Duration(waitSec) * time.Second
+			c.recordChatCooldown(chatID, time.Duration(retryAfter)*time.Second)
+			// Only sleep-and-retry short transient flood-waits (<= 15s).
+			// For longer bans (e.g. multi-minute or 24h chat quotas), sleeping 15s and retrying
+			// is guaranteed to fail, blocks UX for 30s, and aggravates Telegram rate limits.
+			if !isNo429Retry(ctx) && attempt < 2 && retryAfter <= 15 {
+				waitDur := time.Duration(retryAfter) * time.Second
 				// If sleeping would outlive ctx's deadline, surface the real 429 APIError
 				// immediately instead of burning the deadline into an opaque context.DeadlineExceeded.
 				if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > waitDur+time.Second {
@@ -433,7 +449,7 @@ func (c *Client) SetReaction(ctx context.Context, chatID int64, messageID int, e
 		MsgID:    messageID,
 		Reaction: []ReactionTypeEmoji{{Type: "emoji", Emoji: emoji}},
 	}
-	_ = c.doJSON(ctx, "setMessageReaction", req, nil)
+	_ = c.doJSON(WithNo429Retry(ctx), "setMessageReaction", req, nil)
 }
 
 // SendMessage sends an HTML message, downgrading unsupported button fields if needed.
@@ -628,7 +644,9 @@ func (s *StreamUpdater) MarkCancelling(ctx context.Context, htmlText string) boo
 		s.flushTimer = nil
 	}
 	if s.msgID != 0 {
-		_ = s.client.EditMessageText(ctx, EditMessageTextReq{
+		reqCtx, cancel := context.WithTimeout(WithNo429Retry(ctx), 5*time.Second)
+		defer cancel()
+		_ = s.client.EditMessageText(reqCtx, EditMessageTextReq{
 			ChatID:    s.chatID,
 			MessageID: s.msgID,
 			Text:      htmlText,
@@ -701,10 +719,19 @@ func (s *StreamUpdater) Push(ctx context.Context, htmlText string, kb *InlineKey
 
 	minGap := s.minGapEdit
 	if minGap <= 0 {
-		if s.editCount == 0 {
+		// Progressive edit backoff prevents multi-hour tasks from exhausting Telegram's
+		// 24-hour per-chat edit quota (which causes multi-hour 429 bans).
+		switch {
+		case s.editCount == 0:
 			minGap = 1200 * time.Millisecond
-		} else {
-			minGap = 3000 * time.Millisecond
+		case s.editCount < 10:
+			minGap = 3 * time.Second
+		case s.editCount < 30:
+			minGap = 10 * time.Second
+		case s.editCount < 60:
+			minGap = 30 * time.Second
+		default:
+			minGap = 60 * time.Second
 		}
 	}
 	if s.useDraft {

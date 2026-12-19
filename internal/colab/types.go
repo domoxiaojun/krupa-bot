@@ -509,6 +509,9 @@ type Manager struct {
 	hwTTL      time.Duration
 	hwFlight   *hwCall
 
+	sysCapMu            sync.Mutex
+	sysUnsupportedUntil map[string]time.Time
+
 	logMu      sync.Mutex
 	logCache   map[string]logCacheEntry
 	logFlights map[string]*logFlight
@@ -578,6 +581,9 @@ func (m *Manager) InvalidateHardwareCache() {
 func (m *Manager) InvalidateAllCaches() {
 	m.InvalidateSnapshotCache()
 	m.InvalidateHardwareCache()
+	m.sysCapMu.Lock()
+	m.sysUnsupportedUntil = nil
+	m.sysCapMu.Unlock()
 	if m.acctCache != nil {
 		m.acctCache.Invalidate()
 	}

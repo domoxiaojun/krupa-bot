@@ -394,7 +394,11 @@ func (b *Bot) clearBroadcastUnreached(uid int64) {
 // Broadcast sends an HTML notification to all whitelisted users.
 func (b *Bot) Broadcast(ctx context.Context, htmlText string, kb *tgapi.InlineKeyboardMarkup) {
 	for _, uid := range b.cfg.AllowedUsersSlice {
-		_, err := b.tg.SendMessage(ctx, tgapi.SendMessageReq{
+		if cd := b.tg.ChatCooldownRemaining(uid); cd > 15*time.Second {
+			log.Printf("[bot] broadcast to %d skipped (Telegram 429 cooldown %s remaining)", uid, formatCooldownRemaining(cd))
+			continue
+		}
+		_, err := b.tg.SendMessage(tgapi.WithNo429Retry(ctx), tgapi.SendMessageReq{
 			ChatID:      uid,
 			Text:        htmlText,
 			ReplyMarkup: kb,
@@ -1187,11 +1191,37 @@ func (b *Bot) bgContext(parent context.Context) context.Context {
 	return parent
 }
 
+func formatCooldownRemaining(d time.Duration) string {
+	if d < time.Second {
+		return "1 秒"
+	}
+	sec := int(d.Seconds())
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d 小时 %d 分钟", h, m)
+	}
+	if m > 0 {
+		return fmt.Sprintf("%d 分钟 %d 秒", m, s)
+	}
+	return fmt.Sprintf("%d 秒", s)
+}
+
 func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alreadyAnswered bool, toast, body string, kb *tgapi.InlineKeyboardMarkup) {
 	chatID := cq.Message.Chat.ID
 	msgID := cq.Message.MessageID
+	if !alreadyAnswered {
+		if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
+			alert := fmt.Sprintf("Telegram 接口限流冷却中（剩余约 %s），冷却结束后卡片刷新自动恢复。", formatCooldownRemaining(cd))
+			_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, alert, true)
+			return
+		}
+	}
+	editCtx, editCancel := context.WithTimeout(tgapi.WithNo429Retry(ctx), 10*time.Second)
+	defer editCancel()
 	if alreadyAnswered {
-		_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
+		_ = b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
 			ChatID:      chatID,
 			MessageID:   msgID,
 			Text:        body,
@@ -1203,11 +1233,11 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
+		_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, toast, false)
 	}()
 	go func() {
 		defer wg.Done()
-		_ = b.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
+		_ = b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
 			ChatID:      chatID,
 			MessageID:   msgID,
 			Text:        body,
@@ -1233,6 +1263,9 @@ func (b *Bot) scheduleSWRUpdate(
 	if baseCtx.Err() != nil {
 		return
 	}
+	if b.tg.ChatCooldownRemaining(chatID) > 0 {
+		return
+	}
 	oldFP := cardFingerprint(oldBody, oldKB)
 	go func() {
 		bgCtx, cancel := context.WithTimeout(baseCtx, 40*time.Second)
@@ -1244,7 +1277,9 @@ func (b *Bot) scheduleSWRUpdate(
 		if cardFingerprint(newBody, newKB) == oldFP {
 			return
 		}
-		_ = b.tg.EditMessageText(bgCtx, tgapi.EditMessageTextReq{
+		editCtx, editCancel := context.WithTimeout(tgapi.WithNo429Retry(bgCtx), 10*time.Second)
+		defer editCancel()
+		_ = b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
 			ChatID:      chatID,
 			MessageID:   msgID,
 			Text:        newBody,
@@ -1278,7 +1313,12 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	ackEarly := func(toast string) {
 		if !answered {
 			answered = true
-			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
+			if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
+				alert := fmt.Sprintf("Telegram 接口限流冷却中（剩余约 %s），冷却结束后卡片刷新自动恢复。", formatCooldownRemaining(cd))
+				_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, alert, true)
+				return
+			}
+			_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, toast, false)
 		}
 	}
 	editCard := func(toast, body string, kb *tgapi.InlineKeyboardMarkup) {
@@ -1298,18 +1338,22 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		if !hasCache {
 			body += "\n<i>⏳ 正在同步在线状态…</i>"
 		}
-		editCard("", body, kb)
 		if hasCache && snap.Hardware == nil {
 			b.mgr.PrefetchHardwareAsync(b.bgContext(ctx))
 		}
+		var swrFetch func(context.Context) (string, *tgapi.InlineKeyboardMarkup)
 		if !hasCache || stale {
-			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+			swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 				fresh := b.mgr.CollectSnapshot(bgCtx)
 				if fresh.Hardware == nil {
 					b.mgr.PrefetchHardwareAsync(bgCtx)
 				}
 				return b.renderHomeCard(fresh)
-			})
+			}
+		}
+		editCard("", body, kb)
+		if swrFetch != nil {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, swrFetch)
 		}
 
 	case data == "refresh:home":
@@ -1320,11 +1364,10 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		if hasCache {
 			body, kb = b.renderHomeCard(snap)
 			body += "\n<i>🔄 正在同步最新状态…</i>"
-			editCard("", body, kb)
 		} else {
 			body, kb = RenderLoadingCard("🖥 实例总览", "正在同步实例与账号状态…", "refresh:home", "fleet:list", "‹ 实例控制台")
-			editCard("", body, kb)
 		}
+		editCard("", body, kb)
 		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 			fresh := b.mgr.CollectSnapshot(bgCtx)
 			if fresh.Hardware == nil {
@@ -1520,8 +1563,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "refresh:schedule":
 		ackEarly("正在刷新值班与保活...")
-		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
+		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderScheduleCard(snap, b.state.Snapshot(), b.cfg.TZ)
+		body += "\n<i>🔄 正在同步最新状态…</i>"
 		editCard("", body, kb)
 		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 			return RenderScheduleCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot(), b.cfg.TZ)
@@ -1534,8 +1578,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "refresh:bench":
 		ackEarly("正在刷新基准状态...")
-		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
+		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderBenchCard(snap)
+		body += "\n<i>🔄 正在同步最新状态…</i>"
 		editCard("", body, kb)
 		b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 			return RenderBenchCard(b.mgr.CollectSnapshot(bgCtx))
@@ -2096,7 +2141,10 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "Agent 快速基准测试", "bench_agent.py", benchArgs)
 
 	case data == "fleet:accounts":
-		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
+		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
+		if !hasCache && len(snap.Accounts) == 0 {
+			snap.Accounts = b.mgr.LocalAccountsSnapshot()
+		}
 		entries := make([]GlobalAccountEntry, 0, len(snap.Accounts))
 		st := b.state.Snapshot()
 		for _, a := range snap.Accounts {
@@ -2112,12 +2160,33 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			loc = time.UTC
 		}
 		body, kb := RenderGlobalAccountsCard(entries, 0, time.Now().In(loc))
+		if !hasCache {
+			body += "\n<i>⏳ 正在同步算力余额与登录状态…</i>"
+		}
 		editCard("", body, kb)
-		_ = stale
+		if !hasCache || stale {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				fresh := b.mgr.CollectSnapshot(bgCtx)
+				stNow := b.state.Snapshot()
+				freshEntries := make([]GlobalAccountEntry, 0, len(fresh.Accounts))
+				for _, a := range fresh.Accounts {
+					e := GlobalAccountEntry{Usage: a}
+					if strings.EqualFold(a.Account, stNow.ActiveAccount) {
+						e.BoundInstance = "main"
+						e.SessionName = stNow.SessionName
+					}
+					freshEntries = append(freshEntries, e)
+				}
+				return RenderGlobalAccountsCard(freshEntries, 0, time.Now().In(loc))
+			})
+		}
 
 	case strings.HasPrefix(data, "fleet:acc:"):
 		acc := strings.TrimPrefix(data, "fleet:acc:")
-		snap, _ := b.mgr.CollectSnapshotSWR(ctx)
+		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
+		if !hasCache && len(snap.Accounts) == 0 {
+			snap.Accounts = b.mgr.LocalAccountsSnapshot()
+		}
 		st := b.state.Snapshot()
 		entry := GlobalAccountEntry{Usage: colab.AccountUsage{Account: acc, AuthState: "unauthenticated", AuthNote: "未登录"}}
 		if au, ok := findAccountInSnapshot(snap, acc); ok {
@@ -2132,13 +2201,34 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			loc = time.UTC
 		}
 		body, kb := RenderAccountDetailCard(entry, time.Now().In(loc))
+		if !hasCache {
+			body += "\n<i>⏳ 正在同步算力余额与登录状态…</i>"
+		}
 		editCard("", body, kb)
+		if !hasCache || stale {
+			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+				fresh := b.mgr.CollectSnapshot(bgCtx)
+				stNow := b.state.Snapshot()
+				fe := GlobalAccountEntry{Usage: colab.AccountUsage{Account: acc, AuthState: "unauthenticated", AuthNote: "未登录"}}
+				if au, ok := findAccountInSnapshot(fresh, acc); ok {
+					fe.Usage = au
+				}
+				if strings.EqualFold(acc, stNow.ActiveAccount) {
+					fe.BoundInstance = "main"
+					fe.SessionName = stNow.SessionName
+				}
+				return RenderAccountDetailCard(fe, time.Now().In(loc))
+			})
+		}
 
 	case data == "fleet:list":
-		snap, stale := b.mgr.CollectSnapshotSWR(ctx)
+		snap, hasCache, stale := b.mgr.CachedSnapshotStatus()
 		body, kb := RenderHomeCard(snap, b.state.Snapshot())
+		if !hasCache {
+			body += "\n<i>⏳ 正在同步在线状态…</i>"
+		}
 		editCard("", body, kb)
-		if stale {
+		if !hasCache || stale {
 			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 				return RenderHomeCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot())
 			})
@@ -2160,6 +2250,22 @@ func formatElapsed(d time.Duration) string {
 		return fmt.Sprintf("%02d:%02d:%02d", m/60, m%60, s)
 	}
 	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+// formatCoarseElapsed formats duration to whole-minute precision once past 1 minute
+// so long-running live task cards do not defeat text deduplication every second.
+func formatCoarseElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	mins := int(d.Minutes())
+	if mins < 1 {
+		return "&lt;1 分钟"
+	}
+	if mins >= 60 {
+		return fmt.Sprintf("%d 小时 %d 分钟", mins/60, mins%60)
+	}
+	return fmt.Sprintf("%d 分钟", mins)
 }
 
 func (b *Bot) launchStreamTask(
@@ -2240,7 +2346,7 @@ func (b *Bot) launchStreamTaskWithEnv(
 			curMarkup := cancelMarkup
 			if scriptRel == "start_g4.sh" {
 				ts := b.mgr.TaskState()
-				elapsed := formatElapsed(time.Since(startedAt))
+				elapsed := formatCoarseElapsed(time.Since(startedAt))
 				if ts.G4Allocated {
 					gpuTag := "G4 (Blackwell)"
 					if ts.G4GPUName != "" {
@@ -2256,7 +2362,7 @@ func (b *Bot) launchStreamTaskWithEnv(
 						resLabel = "复用已有"
 					}
 					txt = fmt.Sprintf(
-						"🔄 <b>%s</b> · %s\n🟢 <b>G4 资源：%s</b> (<code>%s</code> · 失败也保留)\n✅ 1. 抢占 G4 机器资源\n%s 2. 引擎与权重 · %s\n%s 3. 服务就绪与公网验收",
+						"🔄 <b>%s</b> · 已耗时 %s\n🟢 <b>G4 资源：%s</b> (<code>%s</code> · 失败也保留)\n✅ 1. 抢占 G4 机器资源\n%s 2. 引擎与权重 · %s\n%s 3. 服务就绪与公网验收",
 						tgapi.Escape(title), elapsed, resLabel, tgapi.Escape(gpuTag), step2Icon, tgapi.Escape(stage), step3Icon,
 					)
 					if !ts.StartedAt.IsZero() {
@@ -2282,12 +2388,12 @@ func (b *Bot) launchStreamTaskWithEnv(
 						roundInfo = fmt.Sprintf(" (第 %d 轮)", ts.AllocAttempts)
 					}
 					txt = fmt.Sprintf(
-						"🔄 <b>%s</b> · %s\n🟠 <b>G4 资源：抢占排队中%s</b>\n🔄 当前阶段 · %s",
+						"🔄 <b>%s</b> · 已耗时 %s\n🟠 <b>G4 资源：抢占排队中%s</b>\n🔄 当前阶段 · %s",
 						tgapi.Escape(title), elapsed, tgapi.Escape(roundInfo), tgapi.Escape(stage),
 					)
 				}
 			} else {
-				txt = fmt.Sprintf("🔄 <b>%s</b> · %s\n%s", tgapi.Escape(title), formatElapsed(time.Since(startedAt)), tgapi.Escape(stage))
+				txt = fmt.Sprintf("🔄 <b>%s</b> · 已耗时 %s\n%s", tgapi.Escape(title), formatCoarseElapsed(time.Since(startedAt)), tgapi.Escape(stage))
 			}
 			updater.Push(context.Background(), txt, curMarkup)
 		},
@@ -2407,12 +2513,8 @@ func (b *Bot) launchStreamTaskWithEnv(
 			// Always send a fresh bottom message for start_g4.sh so Telegram triggers a push
 			// notification even when the progress card is already the latest message in the chat.
 			relocate := scriptRel == "start_g4.sh" || b.panels.isBuried(chatID, threadID, updater.MessageID())
-			if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
-				wait := cd + 500*time.Millisecond
-				if wait > 65*time.Second {
-					wait = 65 * time.Second
-				}
-				time.Sleep(wait)
+			if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 && cd <= 15*time.Second {
+				time.Sleep(cd + 500*time.Millisecond)
 			}
 			finalCtx, finalCancel := context.WithTimeout(context.Background(), 25*time.Second)
 			finErr := updater.FinalizeAtBottom(finalCtx, txt, finalKB, relocate)
@@ -2420,38 +2522,40 @@ func (b *Bot) launchStreamTaskWithEnv(
 			if finErr != nil {
 				var apiErr *tgapi.APIError
 				if errors.As(finErr, &apiErr) && apiErr.Code == 429 && apiErr.RetryAfter > 0 {
-					wait := time.Duration(apiErr.RetryAfter)*time.Second + 500*time.Millisecond
-					if wait > 65*time.Second {
-						wait = 65 * time.Second
+					if apiErr.RetryAfter <= 15 {
+						wait := time.Duration(apiErr.RetryAfter)*time.Second + 500*time.Millisecond
+						log.Printf("[task] finalize rate-limited task=%q chat=%d retry_after=%ds; waiting %s before retry", title, chatID, apiErr.RetryAfter, wait)
+						time.Sleep(wait)
+						retryCtx, retryCancel := context.WithTimeout(context.Background(), 25*time.Second)
+						finErr = updater.FinalizeAtBottom(retryCtx, txt, finalKB, relocate)
+						retryCancel()
+					} else {
+						log.Printf("[task] finalize skipped retry on long Telegram 429 cooldown task=%q chat=%d retry_after=%ds", title, chatID, apiErr.RetryAfter)
 					}
-					log.Printf("[task] finalize rate-limited task=%q chat=%d retry_after=%ds; waiting %s before retry", title, chatID, apiErr.RetryAfter, wait)
-					time.Sleep(wait)
-					retryCtx, retryCancel := context.WithTimeout(context.Background(), 25*time.Second)
-					finErr = updater.FinalizeAtBottom(retryCtx, txt, finalKB, relocate)
-					retryCancel()
 				}
 			}
 			if finErr != nil {
-				log.Printf("[task] finalize failed task=%q chat=%d thread=%d relocate=%v: %v; sending fallback alert", title, chatID, threadID, relocate, finErr)
-				if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
-					wait := cd + 500*time.Millisecond
-					if wait > 65*time.Second {
-						wait = 65 * time.Second
+				var apiErr *tgapi.APIError
+				if errors.As(finErr, &apiErr) && apiErr.Code == 429 && apiErr.RetryAfter > 15 {
+					log.Printf("[task] finalize skipped fallback alert during long 429 cooldown task=%q chat=%d retry_after=%ds", title, chatID, apiErr.RetryAfter)
+				} else {
+					log.Printf("[task] finalize failed task=%q chat=%d thread=%d relocate=%v: %v; sending fallback alert", title, chatID, threadID, relocate, finErr)
+					if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 && cd <= 15*time.Second {
+						time.Sleep(cd + 500*time.Millisecond)
 					}
-					time.Sleep(wait)
-				}
-				fbCtx, fbCancel := context.WithTimeout(context.Background(), 25*time.Second)
-				msg, fbErr := b.tg.SendMessage(fbCtx, tgapi.SendMessageReq{
-					ChatID:          chatID,
-					MessageThreadID: threadID,
-					Text:            hdr,
-					ReplyMarkup:     finalKB,
-				})
-				fbCancel()
-				if fbErr != nil {
-					log.Printf("[task] fallback alert failed task=%q: %v", title, fbErr)
-				} else if msg != nil {
-					b.panels.noteLatest(chatID, threadID, msg.MessageID)
+					fbCtx, fbCancel := context.WithTimeout(context.Background(), 25*time.Second)
+					msg, fbErr := b.tg.SendMessage(fbCtx, tgapi.SendMessageReq{
+						ChatID:          chatID,
+						MessageThreadID: threadID,
+						Text:            hdr,
+						ReplyMarkup:     finalKB,
+					})
+					fbCancel()
+					if fbErr != nil {
+						log.Printf("[task] fallback alert failed task=%q: %v", title, fbErr)
+					} else if msg != nil {
+						b.panels.noteLatest(chatID, threadID, msg.MessageID)
+					}
 				}
 			}
 			b.panels.noteLatest(chatID, threadID, updater.MessageID())
