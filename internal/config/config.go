@@ -220,6 +220,10 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 	switch norm {
 	case "all", "qwen_image,ltx25", "ltx25,qwen_image", "krea2,ltx25", "ltx25,krea2":
 		return "all", true
+	case "adult_omni", "qwen_image_unc,ltx25_unc", "ltx25_unc,qwen_image_unc":
+		return "adult_omni", true
+	case "omni_img", "qwen_image_unc,noobai", "noobai,qwen_image_unc":
+		return "omni_img", true
 	case "adult", "adult_fp8", "adult_img", "anime", "photo",
 		"krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc",
 		"chroma", "illustrious", "anima", "zimage", "noobai", "wan22_hq", "wan22_fp8", "none":
@@ -229,7 +233,8 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 		return "", false
 	}
 	allowed := map[string]bool{
-		"all": true, "adult": true, "adult_fp8": true, "adult_img": true,
+		"all": true, "adult_omni": true, "omni_img": true,
+		"adult": true, "adult_fp8": true, "adult_img": true,
 		"anime": true, "photo": true,
 		"krea2": true, "qwen_image": true, "qwen_image_unc": true,
 		"ltx25": true, "ltx25_unc": true,
@@ -280,7 +285,7 @@ func ComfyUIPacksIsWan720(raw string) bool {
 			hasWan = true
 		case "chroma":
 			hasChroma = true
-		case "illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc", "adult", "adult_fp8", "all":
+		case "illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc", "adult", "adult_fp8", "adult_omni", "omni_img", "all":
 			blocked = true
 		}
 	}
@@ -305,7 +310,7 @@ func ComfyUIPacksHasHeavyVideo(raw string) bool {
 func ComfyUIPacksIsAdult(raw string) bool {
 	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
 		switch strings.TrimSpace(p) {
-		case "adult", "adult_fp8", "adult_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "noobai", "qwen_image_unc", "wan22_hq", "wan22_fp8", "ltx25_unc":
+		case "adult", "adult_fp8", "adult_img", "adult_omni", "omni_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "noobai", "qwen_image_unc", "wan22_hq", "wan22_fp8", "ltx25_unc":
 			return true
 		}
 	}

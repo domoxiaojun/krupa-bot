@@ -510,6 +510,8 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
 
 COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
     "all": ("qwen_image", "ltx25"),
+    "adult_omni": ("qwen_image_unc", "ltx25_unc"),
+    "omni_img": ("qwen_image_unc", "noobai"),
     "adult": ("chroma", "illustrious", "wan22_hq"),
     "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
     "adult_img": ("chroma", "illustrious"),

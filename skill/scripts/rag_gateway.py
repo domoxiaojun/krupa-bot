@@ -1816,6 +1816,8 @@ def find_model_entry(models_payload: Mapping[str, Any], raw_model_id: str) -> Op
 
 _COMFY_META_PACKS: dict[str, tuple[str, ...]] = {
     "all": ("qwen_image", "ltx25"),
+    "adult_omni": ("qwen_image_unc", "ltx25_unc"),
+    "omni_img": ("qwen_image_unc", "noobai"),
     "adult": ("chroma", "illustrious", "wan22_hq"),
     "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
     "adult_img": ("chroma", "illustrious"),

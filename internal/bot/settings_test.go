@@ -779,7 +779,7 @@ func TestUIHierarchyAllLayersExactCombosAndUTF16Budget(t *testing.T) {
 	bHF, kHF := RenderHFStatusCard(&config.Config{WorkDir: t.TempDir()}, nil)
 	checks := []cardCheck{
 		makeCheck("L2-Home", bHome, kHome, 5),
-		makeCheck("L3-Models", bModels, kModels, 6),
+		makeCheck("L3-Models", bModels, kModels, 7),
 		makeCheck("L4-LLM", bLLM, kLLM, 5),
 		makeCheck("L4-Comfy", bComfy, kComfy, 9),
 		makeCheck("L4-RAG", bRAG, kRAG, 4),

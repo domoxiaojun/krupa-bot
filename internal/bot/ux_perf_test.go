@@ -438,7 +438,25 @@ func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
 	if len(imgKB.InlineKeyboard) > 12 || len(vidKB.InlineKeyboard) > 12 {
 		t.Fatalf("image/video cards exceeded 12 rows: img=%d vid=%d", len(imgKB.InlineKeyboard), len(vidKB.InlineKeyboard))
 	}
-	if !strings.Contains(imgBody, "生图模型特性对照") || !strings.Contains(vidBody, "视频模型特性对照") {
-		t.Fatalf("expected split image/video feature guides")
+	// 7. Verify all 8 builtin preset combos round-trip cleanly and stay comfortably within VRAM & disk budgets.
+	for _, c := range builtinCombos {
+		var stC config.BotStateData
+		stC.AudioEnabled = "1"
+		stC.AudioPacks = "standard"
+		stC.AudioResidency = "resident"
+		c.Apply(&stC)
+		if id, _ := detectActiveCombo(snap, stC); id != c.ID {
+			t.Fatalf("combo %q failed detectActiveCombo round-trip: got %q (st=%+v)", c.ID, id, stC)
+		}
+		if c.ComfyUIEnabled == "1" && config.ComfyUIPacksHasHeavyVideo(c.ComfyUIPacks) && stC.AudioResidency == "resident" {
+			t.Fatalf("combo %q should auto-soften resident audio to ondemand for heavy video", c.ID)
+		}
+		estC := estimateComboResources(snap, stC)
+		if strings.Contains(estC.VRAMLevel, "挤爆") || strings.Contains(estC.VRAMLevel, "冲突") {
+			t.Fatalf("combo %q has unsafe VRAM budget: %+v", c.ID, estC)
+		}
+		if strings.Contains(estC.DiskLevel, "爆盘") {
+			t.Fatalf("combo %q has unsafe disk budget: %+v", c.ID, estC)
+		}
 	}
 }

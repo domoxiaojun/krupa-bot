@@ -1834,17 +1834,19 @@ func audioResidentBudgetConflict(snap colab.Snapshot, st config.BotStateData, pa
 }
 
 var comfyPackMeta = map[string][]string{
-	"all":       {"qwen_image", "ltx25"},
-	"adult":     {"chroma", "illustrious", "wan22_hq"},
-	"adult_fp8": {"chroma", "illustrious", "wan22_fp8"},
-	"adult_img": {"chroma", "illustrious"},
-	"anime":     {"noobai", "wan22_hq"},
-	"photo":     {"chroma", "wan22_hq"},
+	"all":        {"qwen_image", "ltx25"},
+	"adult_omni": {"qwen_image_unc", "ltx25_unc"},
+	"omni_img":   {"qwen_image_unc", "noobai"},
+	"adult":      {"chroma", "illustrious", "wan22_hq"},
+	"adult_fp8":  {"chroma", "illustrious", "wan22_fp8"},
+	"adult_img":  {"chroma", "illustrious"},
+	"anime":      {"noobai", "wan22_hq"},
+	"photo":      {"chroma", "wan22_hq"},
 }
 
 var comfyImagePackOrder = []string{"qwen_image_unc", "qwen_image", "chroma", "illustrious", "noobai", "anima", "zimage", "krea2"}
 var comfyVideoPackOrder = []string{"wan22_hq", "wan22_fp8", "ltx25_unc", "ltx25"}
-var comfyMetaCanonicalOrder = []string{"all", "adult", "adult_fp8", "adult_img", "anime", "photo"}
+var comfyMetaCanonicalOrder = []string{"all", "adult_omni", "omni_img", "adult", "adult_fp8", "adult_img", "anime", "photo"}
 
 // Approximate download size in decimal GB for each individual ComfyUI pack (mirrors boot_g4.COMFYUI_PACK_SPECS).
 var comfyPackDiskGB = map[string]float64{
@@ -2237,6 +2239,10 @@ func comfyPackShortLabel(packs string) string {
 		return "方案D 写实 (Chroma1-HD + Wan 720p)"
 	case "all":
 		return "正常全套 (Qwen图2.1+LTX-2.5音视频)"
+	case "adult_omni":
+		return "无审查全能带声 (Qwen图无审查+LTX2.5无审查)"
+	case "omni_img":
+		return "轻快无审查双图 (Qwen图无审查+NoobAI)"
 	case "qwen_image":
 		return "Qwen-Image 2.1 (中文/改图 BF16)"
 	case "qwen_image_unc":
@@ -2282,6 +2288,10 @@ func comfyPackDisplayLabel(packs string) string {
 		return "方案D 写实 (Chroma1-HD BF16 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
 	case "all":
 		return "正常全套 (Qwen-Image 2.1 + LTX-2.5 音视频 · 64G · LTX 需HF)"
+	case "adult_omni":
+		return "无审查全能带声 (Qwen-Image 2.1 无审查 4步 + LTX-2.5 无审查音视频 · 63G · 免HF)"
+	case "omni_img":
+		return "轻快无审查双图 (Qwen-Image 2.1 无审查 + NoobAI 二次元 · 32G · 免HF)"
 	case "qwen_image":
 		return "Qwen-Image 2.1 Turbo BF16 (~24G · 中文排版/改图 · 免HF)"
 	case "qwen_image_unc":
@@ -2399,6 +2409,10 @@ func (c comboSpec) Apply(st *config.BotStateData) {
 	st.ComfyUIEnabled = c.ComfyUIEnabled
 	if c.ComfyUIEnabled == "1" {
 		st.ComfyUIPacks = c.ComfyUIPacks
+		// Prevent VRAM overflow when switching into a heavy Wan2.2 preset while resident audio was active.
+		if config.ComfyUIPacksHasHeavyVideo(c.ComfyUIPacks) && strings.EqualFold(strings.TrimSpace(st.AudioResidency), "resident") {
+			st.AudioResidency = "ondemand"
+		}
 	}
 }
 
@@ -2416,74 +2430,98 @@ func (c comboSpec) Matches(presetID, kv string, ragOn, comfyOn bool, comfyPacks 
 
 var builtinCombos = []comboSpec{
 	{
-		ID:             "plan_b_adult",
-		Label:          "🔥 方案B · 成人全套",
-		ButtonText:     "🔥 方案B · 成人全套",
-		SelectedText:   "✅ 方案B · 成人全套",
+		ID:             "plan_omni_unc",
+		Label:          "🔥 无审查 · 全能带声",
+		ButtonText:     "🔥 无审查 · 全能带声",
+		SelectedText:   "✅ 无审查 · 全能带声",
 		ModelPreset:    "unbound-nvfp4-q8ple",
 		KVDtype:        "nvfp4",
-		RAGEnabled:     "0",
+		RAGEnabled:     "1",
 		ComfyUIEnabled: "1",
-		ComfyUIPacks:   "adult",
-		Toast:          "已选方案B（成人全套），点「应用配置」生效",
-	},
-	{
-		ID:             "plan_c_anime",
-		Label:          "🌸 方案C · 二次元",
-		ButtonText:     "🌸 方案C · 二次元",
-		SelectedText:   "✅ 方案C · 二次元",
-		ModelPreset:    "unbound-nvfp4-q8ple",
-		KVDtype:        "nvfp4",
-		RAGEnabled:     "0",
-		ComfyUIEnabled: "1",
-		ComfyUIPacks:   "anime",
-		Toast:          "已选方案C（二次元），点「应用配置」生效",
-	},
-	{
-		ID:             "plan_d_photo",
-		Label:          "📷 方案D · 写实",
-		ButtonText:     "📷 方案D · 写实",
-		SelectedText:   "✅ 方案D · 写实",
-		ModelPreset:    "unbound-nvfp4-q8ple",
-		KVDtype:        "nvfp4",
-		RAGEnabled:     "0",
-		ComfyUIEnabled: "1",
-		ComfyUIPacks:   "photo",
-		Toast:          "已选方案D（写实），点「应用配置」生效",
+		ComfyUIPacks:   "adult_omni",
+		Toast:          "已选无审查全能带声（Qwen图无审查+LTX2.5无审查+RAG，免HF），点「应用配置」生效",
 	},
 	{
 		ID:             "plan_a",
-		Label:          "🏛 方案A · 官方全套",
-		ButtonText:     "🏛 方案A · 官方全套",
-		SelectedText:   "✅ 方案A · 官方全套",
+		Label:          "⚡ 正常 · 全能带声",
+		ButtonText:     "⚡ 正常 · 全能带声",
+		SelectedText:   "✅ 正常 · 全能带声",
 		ModelPreset:    "official-nvfp4",
 		KVDtype:        "nvfp4",
 		RAGEnabled:     "1",
 		ComfyUIEnabled: "1",
 		ComfyUIPacks:   "all",
-		Toast:          "已选方案A（官方全套），点「应用配置」生效",
+		Toast:          "已选正常全能带声（Swift+Qwen图2.1+LTX2.5+RAG），点「应用配置」生效",
+	},
+	{
+		ID:             "plan_c_anime",
+		Label:          "🌸 二次元 · 720p顶配",
+		ButtonText:     "🌸 二次元 · 720p顶配",
+		SelectedText:   "✅ 二次元 · 720p顶配",
+		ModelPreset:    "unbound-nvfp4-q8ple",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "0",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "anime",
+		Toast:          "已选二次元 720p 顶配（NoobAI+Wan2.2 FP16），点「应用配置」生效",
+	},
+	{
+		ID:             "plan_d_photo",
+		Label:          "📷 写实 · 720p顶配",
+		ButtonText:     "📷 写实 · 720p顶配",
+		SelectedText:   "✅ 写实 · 720p顶配",
+		ModelPreset:    "unbound-nvfp4-q8ple",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "0",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "photo",
+		Toast:          "已选写实 720p 顶配（Chroma1-HD+Wan2.2 FP16），点「应用配置」生效",
+	},
+	{
+		ID:             "plan_b_adult",
+		Label:          "🔞 成人经典 · 双图+Wan",
+		ButtonText:     "🔞 成人经典 · 双图+Wan",
+		SelectedText:   "✅ 成人经典 · 双图+Wan",
+		ModelPreset:    "unbound-nvfp4-q8ple",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "0",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "adult",
+		Toast:          "已选成人经典（Chroma+二次元v17+Wan2.2 FP16），点「应用配置」生效",
+	},
+	{
+		ID:             "plan_img_rag",
+		Label:          "🎨 轻快纯生图 + RAG",
+		ButtonText:     "🎨 轻快纯生图 + RAG",
+		SelectedText:   "✅ 轻快纯生图 + RAG",
+		ModelPreset:    "unbound-nvfp4-q8ple",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "1",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "omni_img",
+		Toast:          "已选轻快纯生图+RAG（Qwen图无审查+NoobAI，无视频省盘），点「应用配置」生效",
 	},
 	{
 		ID:             "pure_unbound",
-		Label:          "🔓 纯对话 · 无审查",
-		ButtonText:     "🔓 纯对话 · 无审查",
-		SelectedText:   "✅ 纯对话 · 无审查",
+		Label:          "🔓 纯对话 · 无审查62G",
+		ButtonText:     "🔓 纯对话 · 无审查62G",
+		SelectedText:   "✅ 纯对话 · 无审查62G",
 		ModelPreset:    "unbound-mxfp8",
 		KVDtype:        "int8",
 		RAGEnabled:     "1",
 		ComfyUIEnabled: "0",
-		Toast:          "已选纯对话（无审查 62G），点「应用配置」生效",
+		Toast:          "已选纯对话无审查 62G 满血 + RAG，点「应用配置」生效",
 	},
 	{
 		ID:             "pure_mxfp8",
-		Label:          "🏛 纯对话 · 官方",
-		ButtonText:     "🏛 纯对话 · 官方",
-		SelectedText:   "✅ 纯对话 · 官方",
+		Label:          "⚡ 纯对话 · 正常62G",
+		ButtonText:     "⚡ 纯对话 · 正常62G",
+		SelectedText:   "✅ 纯对话 · 正常62G",
 		ModelPreset:    "official-mxfp8",
 		KVDtype:        "int8",
 		RAGEnabled:     "1",
 		ComfyUIEnabled: "0",
-		Toast:          "已选纯对话（官方 62G），点「应用配置」生效",
+		Toast:          "已选纯对话正常 62G 满血 + RAG，点「应用配置」生效",
 	},
 }
 
@@ -2871,12 +2909,12 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	b.WriteString(tgapi.QuoteBlock(strings.Join(statusLines, "\n")) + "\n\n")
 
 	guideLines := []string{
-		"<b>📚 一键整套方案（选好后点「应用配置」生效）</b>",
-		"• <b>🔥 方案B 成人全套</b>：无审查对话 + Chroma/二次元生图 + Wan2.2 视频，免 HF",
-		"• <b>🌸 方案C 二次元</b>：NoobAI 二次元生图 + Wan2.2 720p 视频，免 HF",
-		"• <b>📷 方案D 写实</b>：Chroma 写实生图 + Wan2.2 720p 视频，免 HF",
-		"• <b>🏛 方案A 正常全套</b>：Swift 正常对话 + RAG + Qwen-Image 2.1 + LTX-2.5 音视频",
-		"• <b>🔓/🏛 纯对话满血</b>：62G MXFP8 独享显存 + RAG，关闭生图",
+		"<b>📚 一键整套方案（均已校准显存/磁盘，选好点「应用配置」生效）</b>",
+		"• <b>🔥 无审查·全能带声</b>（推荐）：Swift-Heretic + Qwen图无审查(4步改图) + LTX2.5无审查(带声) + RAG，免HF｜KV ~38G · 盘 ~114G",
+		"• <b>⚡ 正常·全能带声</b>：Swift正常 + Qwen图2.1(中文排版/改图) + LTX2.5官方(带声) + RAG（LTX需HF）｜KV ~38G · 盘 ~106G",
+		"• <b>🌸 二次元 720p / 📷 写实 720p</b>：NoobAI 或 Chroma + Wan2.2 FP16 720p 电影级无声视频，免HF｜KV ~22G",
+		"• <b>🔞 成人经典</b>：Chroma + 二次元v17 + Wan2.2 FP16 · <b>🎨 轻快纯生图+RAG</b>：Qwen图无审查 + NoobAI（无视频，盘仅 ~83G）",
+		"• <b>🔓/⚡ 纯对话 62G</b>：MXFP8 最高精度独享显存 + 完整 Q8 RAG（关闭生图视频）｜KV ~44G",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
 
@@ -2896,8 +2934,9 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	}
 
 	rows := [][]tgapi.InlineKeyboardButton{
-		{comboBtn("plan_b_adult", "primary"), comboBtn("plan_c_anime", "")},
-		{comboBtn("plan_d_photo", ""), comboBtn("plan_a", "")},
+		{comboBtn("plan_omni_unc", "primary"), comboBtn("plan_a", "")},
+		{comboBtn("plan_c_anime", ""), comboBtn("plan_d_photo", "")},
+		{comboBtn("plan_b_adult", ""), comboBtn("plan_img_rag", "")},
 		{comboBtn("pure_unbound", ""), comboBtn("pure_mxfp8", "")},
 		{
 			{Text: "🧠 对话模型 / KV", CallbackData: "tab:models:llm"},
