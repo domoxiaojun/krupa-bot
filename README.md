@@ -185,7 +185,7 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 | `GET /api/v1/status` | `Authorization: Bearer <BOT_API_KEY>`（未设置时返回 503） | 用 `?instance=beta` 查询指定实例的账号、算力与压测快照；加 `refresh=1` 强制重采 |
 | `POST /telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + `update_id` 去重 | 仅在 `TG_MODE=webhook` 时挂载接收 Telegram 推送 |
 | `GET /panel/` & `/panel/api/*` | Telegram Mini App (`initData` HMAC + `TG_ALLOWED_USERS`) 或 Web 登录 (`PANEL_ADMIN_KEY` / `BOT_API_KEY`) | 网关用量与虚拟 API Key 控制台（Web UI + TG Mini App 同源合一） |
-| `ANY /v1/*` | 虚拟 Key (`sk-g4-...`) 或原有主密钥 (`BASALT_KEY`) | 多实例 Fleet 计量反代：校验权限/模型白名单、记录 Token 与媒体调用统计、注入真实 `BASALT_KEY` 转发到绑定实例 |
+| `ANY /v1/*` | 虚拟 Key (`sk-g4-...`) 或原有主密钥 (`BASALT_KEY`) | 多实例 Fleet 计量反代：校验权限/模型白名单、记录 Token 与媒体调用统计、注入真实 `BASALT_KEY` 转发到绑定实例。虚拟 Key 默认绑定**全部实例**（可单选/多选实例；多实例或全部时自动路由到可连通实例，也可用请求头 `X-G4-Instance: <实例名>` 指定），多个实例共用同一主密钥时同样优先选择可连通实例 |
 
 ### 切换方式
 - **默认 Polling 模式**（零域名零配置）：`TG_MODE=polling`，启动时会自动 `deleteWebhook`。

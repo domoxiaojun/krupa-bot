@@ -210,9 +210,13 @@
     $("log-key").innerHTML = keyOpts;
     $("log-key").value = prevLogKey;
 
-    const modalInst = $("kf-instance");
+    const instBox = $("kf-instances");
     const list = state.instances.length ? state.instances : [{ name: "main" }];
-    modalInst.innerHTML = list.map((i) => `<option value="${esc(i.name)}">${esc(i.name)}</option>`).join("");
+    const prevChecked = new Set(Array.from(instBox.querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value));
+    instBox.innerHTML = list.map((i) => `<label><input type="checkbox" value="${esc(i.name)}" /> ${esc(i.name)}${i.online ? " (在线)" : ""}</label>`).join("");
+    instBox.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      if (prevChecked.has(cb.value)) cb.checked = true;
+    });
   }
 
   async function loadOverview() {
@@ -353,7 +357,7 @@
       return `<tr>
         <td><div><strong>${esc(k.name)}</strong></div><div class="mono muted">${esc(k.prefix)}</div></td>
         <td>${statusBadge}${k.expires_at ? `<div class="muted">${esc(fmtTime(k.expires_at))} 止</div>` : ""}</td>
-        <td><span class="badge badge-info">${esc(k.instance || "main")}</span></td>
+        <td><span class="badge badge-info">${esc((k.instances && k.instances.length) ? k.instances.join(", ") : "全部实例")}</span></td>
         <td><div class="muted">${esc(caps)}</div><div class="mono muted">${esc(models)}</div></td>
         <td class="num">${fmtExact(st.requests)}</td>
         <td class="num">${fmtNum(st.total_tokens)}</td>
@@ -416,7 +420,10 @@
     $("kf-id").value = existing ? existing.id : "";
     $("modal-title").textContent = existing ? "编辑 API Key" : "新建 API Key";
     $("kf-name").value = existing ? existing.name : "";
-    $("kf-instance").value = existing ? (existing.instance || "main") : (state.instances[0]?.name || "main");
+    const selectedInstances = new Set(existing ? (existing.instances || []) : []);
+    $("kf-instances").querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      cb.checked = selectedInstances.has(cb.value);
+    });
     $("kf-models").value = existing ? (existing.allowed_models || []).join(", ") : "";
     $("kf-note").value = existing ? (existing.note || "") : "";
     if (existing && existing.expires_at) {
@@ -586,7 +593,7 @@
     e.preventDefault();
     const id = $("kf-id").value;
     const name = $("kf-name").value.trim();
-    const instance = $("kf-instance").value || "main";
+    const instances = Array.from($("kf-instances").querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value);
     const caps = Array.from($("kf-caps").querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value);
     const models = $("kf-models").value.split(",").map((s) => s.trim()).filter(Boolean);
     const expRaw = $("kf-expires").value;
@@ -594,7 +601,7 @@
 
     const payload = {
       name,
-      instance,
+      instances,
       allowed_capabilities: caps,
       allowed_models: models,
       note,

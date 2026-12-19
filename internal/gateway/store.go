@@ -50,7 +50,8 @@ type APIKey struct {
 	Name                string     `json:"name"`
 	KeyHash             string     `json:"key_hash"`
 	Prefix              string     `json:"prefix"`
-	Instance            string     `json:"instance"` // "" or "main" => default instance
+	Instance            string     `json:"instance,omitempty"`  // legacy single-instance binding; migrated into Instances
+	Instances           []string   `json:"instances,omitempty"` // empty => all instances
 	AllowedModels       []string   `json:"allowed_models,omitempty"`
 	AllowedCapabilities []string   `json:"allowed_capabilities,omitempty"`
 	Enabled             bool       `json:"enabled"`
@@ -66,7 +67,7 @@ type PublicAPIKey struct {
 	ID                  string     `json:"id"`
 	Name                string     `json:"name"`
 	Prefix              string     `json:"prefix"`
-	Instance            string     `json:"instance"`
+	Instances           []string   `json:"instances"`
 	AllowedModels       []string   `json:"allowed_models"`
 	AllowedCapabilities []string   `json:"allowed_capabilities"`
 	Enabled             bool       `json:"enabled"`
@@ -93,7 +94,8 @@ type KeyStats struct {
 // CreateKeyInput specifies fields for creating a virtual API key.
 type CreateKeyInput struct {
 	Name                string     `json:"name"`
-	Instance            string     `json:"instance"`
+	Instance            string     `json:"instance,omitempty"` // legacy single binding
+	Instances           []string   `json:"instances"`          // empty => all instances
 	AllowedModels       []string   `json:"allowed_models"`
 	AllowedCapabilities []string   `json:"allowed_capabilities"`
 	ExpiresAt           *time.Time `json:"expires_at"`
@@ -103,7 +105,8 @@ type CreateKeyInput struct {
 // UpdateKeyInput specifies mutable fields for patching an existing key.
 type UpdateKeyInput struct {
 	Name                *string    `json:"name,omitempty"`
-	Instance            *string    `json:"instance,omitempty"`
+	Instance            *string    `json:"instance,omitempty"`  // legacy single binding
+	Instances           *[]string  `json:"instances,omitempty"` // nil = unchanged; empty slice = all instances
 	AllowedModels       *[]string  `json:"allowed_models,omitempty"`
 	AllowedCapabilities *[]string  `json:"allowed_capabilities,omitempty"`
 	Enabled             *bool      `json:"enabled,omitempty"`
@@ -305,6 +308,10 @@ func (s *Store) loadKeys() error {
 			continue
 		}
 		cp := cloneKey(k)
+		if len(cp.Instances) == 0 && strings.TrimSpace(cp.Instance) != "" {
+			cp.Instances = []string{strings.TrimSpace(cp.Instance)}
+		}
+		cp.Instance = ""
 		s.keys[cp.ID] = cp
 		s.hashIndex[cp.KeyHash] = cp.ID
 	}
@@ -513,6 +520,21 @@ func sanitizeStringSlice(in []string) []string {
 	return out
 }
 
+// NormalizeKeyInstances applies legacy single-instance input and normalizes the
+// multi-instance binding. An empty/nil result means "all instances".
+func NormalizeKeyInstances(list []string, legacySingle string) []string {
+	if len(list) == 0 && strings.TrimSpace(legacySingle) != "" {
+		list = []string{legacySingle}
+	}
+	out := sanitizeStringSlice(list)
+	for _, v := range out {
+		if v == "*" {
+			return nil
+		}
+	}
+	return out
+}
+
 func sanitizeCapabilities(in []string) ([]string, error) {
 	var out []string
 	seen := make(map[string]bool)
@@ -560,16 +582,13 @@ func (s *Store) CreateKey(in CreateKeyInput) (*APIKey, string, error) {
 		t := in.ExpiresAt.UTC()
 		exp = &t
 	}
-	inst := strings.TrimSpace(in.Instance)
-	if inst == "" {
-		inst = "main"
-	}
+	instances := NormalizeKeyInstances(in.Instances, in.Instance)
 	k := &APIKey{
 		ID:                  "k_" + idHex,
 		Name:                name,
 		KeyHash:             HashKey(plaintext),
 		Prefix:              maskKey(plaintext),
-		Instance:            inst,
+		Instances:           instances,
 		AllowedModels:       sanitizeStringSlice(in.AllowedModels),
 		AllowedCapabilities: caps,
 		Enabled:             true,
@@ -610,12 +629,12 @@ func (s *Store) UpdateKey(id string, in UpdateKeyInput) (*APIKey, error) {
 		}
 		next.Name = name
 	}
-	if in.Instance != nil {
-		inst := strings.TrimSpace(*in.Instance)
-		if inst == "" {
-			inst = "main"
-		}
-		next.Instance = inst
+	if in.Instances != nil {
+		next.Instances = NormalizeKeyInstances(*in.Instances, "")
+		next.Instance = ""
+	} else if in.Instance != nil {
+		next.Instances = NormalizeKeyInstances(nil, *in.Instance)
+		next.Instance = ""
 	}
 	if in.AllowedModels != nil {
 		next.AllowedModels = sanitizeStringSlice(*in.AllowedModels)
@@ -733,6 +752,10 @@ func (s *Store) ListPublicKeys(now time.Time) []PublicAPIKey {
 
 	out := make([]PublicAPIKey, 0, len(s.keys))
 	for _, k := range s.keys {
+		instances := k.Instances
+		if instances == nil {
+			instances = []string{}
+		}
 		models := k.AllowedModels
 		if models == nil {
 			models = []string{}
@@ -746,7 +769,7 @@ func (s *Store) ListPublicKeys(now time.Time) []PublicAPIKey {
 			ID:                  k.ID,
 			Name:                k.Name,
 			Prefix:              k.Prefix,
-			Instance:            k.Instance,
+			Instances:           instances,
 			AllowedModels:       models,
 			AllowedCapabilities: caps,
 			Enabled:             k.Enabled,
@@ -1161,6 +1184,9 @@ func cloneKey(k *APIKey) *APIKey {
 		return nil
 	}
 	cp := *k
+	if k.Instances != nil {
+		cp.Instances = append([]string(nil), k.Instances...)
+	}
 	if k.AllowedModels != nil {
 		cp.AllowedModels = append([]string(nil), k.AllowedModels...)
 	}

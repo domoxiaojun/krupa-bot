@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,6 +168,78 @@ func writeJSONError(w http.ResponseWriter, status int, errType, msg string) {
 	})
 }
 
+func orderMainFirst(list []InstanceTarget) []InstanceTarget {
+	out := make([]InstanceTarget, 0, len(list))
+	rest := make([]InstanceTarget, 0, len(list))
+	for _, t := range list {
+		if strings.EqualFold(t.Name, "main") {
+			out = append(out, t)
+		} else {
+			rest = append(rest, t)
+		}
+	}
+	return append(out, rest...)
+}
+
+func (p *Proxy) virtualKeyCandidates(k *APIKey) []InstanceTarget {
+	if k == nil {
+		return nil
+	}
+	if len(k.Instances) == 0 {
+		return orderMainFirst(p.resolver.ListInstances())
+	}
+	out := make([]InstanceTarget, 0, len(k.Instances))
+	for _, name := range k.Instances {
+		if t, ok := p.resolver.ResolveInstance(name); ok {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (p *Proxy) masterKeyCandidates(token string) []InstanceTarget {
+	var out []InstanceTarget
+	for _, t := range p.resolver.ListInstances() {
+		if t.BasaltKey != "" && subtle.ConstantTimeCompare([]byte(token), []byte(t.BasaltKey)) == 1 {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		if mt, ok := p.resolver.MatchMasterKey(token); ok {
+			out = append(out, mt)
+		}
+	}
+	return orderMainFirst(out)
+}
+
+func upstreamReachable(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func pickReachableTarget(candidates []InstanceTarget) InstanceTarget {
+	if len(candidates) == 0 {
+		return InstanceTarget{}
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	for _, t := range candidates {
+		if upstreamReachable(t.UpstreamURL) {
+			return t
+		}
+	}
+	return candidates[0]
+}
+
 // ServeHTTP handles all /v1/* traffic.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Lift per-request read/write deadlines only on the proxy route so long SSE streams
@@ -201,11 +274,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		vKey     *APIKey
-		keyID    string
-		keyName  string
-		target   InstanceTarget
-		resolved bool
+		vKey       *APIKey
+		keyID      string
+		keyName    string
+		candidates []InstanceTarget
 	)
 
 	now := time.Now().UTC()
@@ -221,25 +293,50 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			vKey = k
 			keyID = k.ID
 			keyName = k.Name
-			instName := k.Instance
-			if instName == "" {
-				instName = "main"
-			}
-			target, resolved = p.resolver.ResolveInstance(instName)
-			if !resolved {
-				writeJSONError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("bound instance %q not found", instName))
+			candidates = p.virtualKeyCandidates(k)
+			if len(candidates) == 0 {
+				bound := "all instances"
+				if len(k.Instances) > 0 {
+					bound = strings.Join(k.Instances, ", ")
+				}
+				writeJSONError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("bound instance(s) not found: %s", bound))
 				return
 			}
 		}
-	} else if mt, ok := p.resolver.MatchMasterKey(rawKey); ok {
-		// Backward-compatible master BASALT_KEY: strictly bound to the owning instance.
-		target = mt
-		resolved = true
-		keyID = "master:" + mt.Name
-		keyName = "主密钥 (" + mt.Name + ")"
+	} else if mc := p.masterKeyCandidates(rawKey); len(mc) > 0 {
+		// Backward-compatible master BASALT_KEY: matches the owning instance; duplicate
+		// keys across instances prefer the reachable one (main first when reachable).
+		candidates = mc
 	} else {
 		writeJSONError(w, http.StatusUnauthorized, "authentication_error", "invalid API key")
 		return
+	}
+
+	hint := strings.TrimSpace(r.Header.Get("X-G4-Instance"))
+	var target InstanceTarget
+	if hint != "" {
+		found := false
+		for _, t := range candidates {
+			if strings.EqualFold(t.Name, hint) {
+				target = t
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeJSONError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("API key is not allowed to use instance %q", hint))
+			return
+		}
+	} else {
+		target = pickReachableTarget(candidates)
+	}
+	if target.Name == "" {
+		writeJSONError(w, http.StatusBadGateway, "upstream_error", "no reachable instance found")
+		return
+	}
+	if vKey == nil {
+		keyID = "master:" + target.Name
+		keyName = "主密钥 (" + target.Name + ")"
 	}
 
 	if target.UpstreamURL == "" {
@@ -282,6 +379,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("X-Api-Key")
 			pr.Out.Header.Del("X-Comfy-Key")
+			pr.Out.Header.Del("X-G4-Instance")
 			pr.Out.Header.Del("Cookie")
 			if target.BasaltKey != "" {
 				pr.Out.Header.Set("Authorization", "Bearer "+target.BasaltKey)

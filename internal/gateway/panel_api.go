@@ -242,11 +242,11 @@ func (h *PanelHandler) handleTGLogin(w http.ResponseWriter, r *http.Request) {
 	SetSessionCookie(w, r, token)
 	h.store.RecordAudit(claims.Actor, "login", "", "tg_miniapp")
 	writePanelJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"token":    token,
-		"actor":    claims.Actor,
-		"method":   claims.Method,
-		"tg_user":  user,
+		"ok":      true,
+		"token":   token,
+		"actor":   claims.Actor,
+		"method":  claims.Method,
+		"tg_user": user,
 	})
 }
 
@@ -275,9 +275,9 @@ func (h *PanelHandler) handleMe(w http.ResponseWriter, r *http.Request) {
 	claims, ok := h.auth.AuthenticateRequest(r)
 	if !ok {
 		writePanelJSON(w, http.StatusOK, map[string]any{
-			"ok":               true,
-			"authenticated":    false,
-			"web_login_ready":  h.auth.EffectiveAdminKey() != "",
+			"ok":              true,
+			"authenticated":   false,
+			"web_login_ready": h.auth.EffectiveAdminKey() != "",
 		})
 		return
 	}
@@ -331,8 +331,9 @@ func (h *PanelHandler) handleCreateKey(w http.ResponseWriter, r *http.Request, c
 		writePanelJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效: " + err.Error()})
 		return
 	}
-	inst := strings.TrimSpace(in.Instance)
-	if inst != "" {
+	in.Instances = NormalizeKeyInstances(in.Instances, in.Instance)
+	in.Instance = ""
+	for _, inst := range in.Instances {
 		if _, ok := h.resolver.ResolveInstance(inst); !ok {
 			writePanelJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未知实例: " + inst})
 			return
@@ -343,14 +344,22 @@ func (h *PanelHandler) handleCreateKey(w http.ResponseWriter, r *http.Request, c
 		writePanelJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	h.store.RecordAudit(claims.Actor, "key.create", k.ID, "name="+k.Name+" instance="+k.Instance)
+	instLabel := strings.Join(k.Instances, ",")
+	if instLabel == "" {
+		instLabel = "all"
+	}
+	h.store.RecordAudit(claims.Actor, "key.create", k.ID, "name="+k.Name+" instances="+instLabel)
+	outInstances := k.Instances
+	if outInstances == nil {
+		outInstances = []string{}
+	}
 	writePanelJSON(w, http.StatusCreated, map[string]any{
 		"ok":        true,
 		"key":       plaintext, // one-time plaintext secret
 		"id":        k.ID,
 		"prefix":    k.Prefix,
 		"name":      k.Name,
-		"instance":  k.Instance,
+		"instances": outInstances,
 	})
 }
 
@@ -360,14 +369,21 @@ func (h *PanelHandler) handleUpdateKey(w http.ResponseWriter, r *http.Request, c
 		writePanelJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效: " + err.Error()})
 		return
 	}
-	if in.Instance != nil {
-		inst := strings.TrimSpace(*in.Instance)
-		if inst != "" {
+	var requestedInstances []string
+	if in.Instances != nil {
+		requestedInstances = NormalizeKeyInstances(*in.Instances, "")
+	} else if in.Instance != nil {
+		requestedInstances = NormalizeKeyInstances(nil, *in.Instance)
+	}
+	if in.Instances != nil || in.Instance != nil {
+		for _, inst := range requestedInstances {
 			if _, ok := h.resolver.ResolveInstance(inst); !ok {
 				writePanelJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未知实例: " + inst})
 				return
 			}
 		}
+		in.Instances = &requestedInstances
+		in.Instance = nil
 	}
 	k, err := h.store.UpdateKey(id, in)
 	if err != nil {

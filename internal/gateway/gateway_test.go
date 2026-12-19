@@ -444,6 +444,158 @@ func TestProxyMultiInstanceMeteringAndHardening(t *testing.T) {
 	}
 }
 
+func TestStoreLegacyInstanceKeyMigration(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{
+  "version": 1,
+  "keys": [{
+    "id": "k_legacy",
+    "name": "Legacy",
+    "key_hash": "HASH_PLACEHOLDER",
+    "prefix": "sk-g4-legacy",
+    "instance": "main",
+    "enabled": true,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }]
+}`
+	legacy = strings.ReplaceAll(legacy, "HASH_PLACEHOLDER", HashKey("sk-g4-legacysecret"))
+	if err := os.WriteFile(filepath.Join(dir, "keys.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write legacy keys.json: %v", err)
+	}
+	st, err := NewStore(dir, 30)
+	if err != nil {
+		t.Fatalf("NewStore legacy: %v", err)
+	}
+	k, stt := st.AuthenticateKey("sk-g4-legacysecret", time.Now().UTC())
+	if stt != AuthOK || k.ID != "k_legacy" {
+		t.Fatalf("legacy auth failed: %v %+v", stt, k)
+	}
+	if len(k.Instances) != 1 || k.Instances[0] != "main" || k.Instance != "" {
+		t.Fatalf("legacy instance not migrated: %+v", k)
+	}
+	pub := st.ListPublicKeys(time.Now().UTC())
+	if len(pub) != 1 || len(pub[0].Instances) != 1 || pub[0].Instances[0] != "main" {
+		t.Fatalf("legacy public key mismatch: %+v", pub)
+	}
+}
+
+func TestGatewayMultiInstanceDefaultAllAndReachableRouting(t *testing.T) {
+	var mu sync.Mutex
+	var betaSawAuth, betaSawPath string
+	betaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		betaSawAuth = r.Header.Get("Authorization")
+		betaSawPath = r.URL.Path
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"beta-model"}]}`))
+	}))
+	defer betaUpstream.Close()
+
+	store, err := NewStore(t.TempDir(), 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	res := &stubResolver{
+		order: []string{"main", "beta"},
+		instances: map[string]InstanceTarget{
+			// Main tunnel is down (connection refused); beta is alive.
+			"main": {Name: "main", UpstreamURL: "http://127.0.0.1:1", BasaltKey: "shared-master-key", Online: true},
+			"beta": {Name: "beta", UpstreamURL: betaUpstream.URL, BasaltKey: "shared-master-key", Online: false},
+		},
+	}
+	proxy := NewProxy(store, res)
+	srv := httptest.NewServer(proxy)
+	defer srv.Close()
+
+	// 1. Default key binds all instances and routes to the reachable one.
+	kAll, rawAll, err := store.CreateKey(CreateKeyInput{Name: "All Instances"})
+	if err != nil {
+		t.Fatalf("CreateKey all: %v", err)
+	}
+	if len(kAll.Instances) != 0 {
+		t.Fatalf("expected empty instances (all), got %v", kAll.Instances)
+	}
+	doGet := func(key, instanceHint string) *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models", nil)
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		if instanceHint != "" {
+			req.Header.Set("X-G4-Instance", instanceHint)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /v1/models: %v", err)
+		}
+		_, _ = io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		return r
+	}
+	if r := doGet(rawAll, ""); r.StatusCode != 200 {
+		t.Fatalf("default-all key should route to reachable beta, got %d", r.StatusCode)
+	}
+	mu.Lock()
+	if betaSawAuth != "Bearer shared-master-key" || betaSawPath != "/v1/models" {
+		t.Fatalf("unexpected beta upstream request: auth=%q path=%q", betaSawAuth, betaSawPath)
+	}
+	mu.Unlock()
+
+	// 2. Shared duplicate master BASALT_KEY also skips the dead main tunnel.
+	if r := doGet("shared-master-key", ""); r.StatusCode != 200 {
+		t.Fatalf("duplicate master key should route to reachable beta, got %d", r.StatusCode)
+	}
+
+	// 3. Multi-select key: allowed instances can be explicitly chosen; disallowed rejected.
+	kMulti, rawMulti, err := store.CreateKey(CreateKeyInput{Name: "Multi", Instances: []string{"main", "beta"}})
+	if err != nil {
+		t.Fatalf("CreateKey multi: %v", err)
+	}
+	if len(kMulti.Instances) != 2 {
+		t.Fatalf("expected 2 bound instances, got %v", kMulti.Instances)
+	}
+	if r := doGet(rawMulti, "beta"); r.StatusCode != 200 {
+		t.Fatalf("explicit allowed instance beta failed: %d", r.StatusCode)
+	}
+	if r := doGet(rawMulti, "gamma"); r.StatusCode != 403 {
+		t.Fatalf("expected 403 for disallowed instance hint, got %d", r.StatusCode)
+	}
+	// Explicitly selecting the dead main tunnel returns 502 (no silent reroute when pinned).
+	if r := doGet(rawMulti, "main"); r.StatusCode != 502 {
+		t.Fatalf("expected 502 for pinned dead main instance, got %d", r.StatusCode)
+	}
+
+	// 4. Single-select key remains pinned to its one instance.
+	_, rawSingle, err := store.CreateKey(CreateKeyInput{Name: "Single", Instances: []string{"beta"}})
+	if err != nil {
+		t.Fatalf("CreateKey single: %v", err)
+	}
+	if r := doGet(rawSingle, ""); r.StatusCode != 200 {
+		t.Fatalf("single-bound beta key failed: %d", r.StatusCode)
+	}
+	if r := doGet(rawSingle, "main"); r.StatusCode != 403 {
+		t.Fatalf("single-bound key should reject main hint, got %d", r.StatusCode)
+	}
+
+	// 5. Persistence round-trip keeps multi-instance binding (and empty means all).
+	reloaded, err := NewStore(store.Dir(), 30)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	pub := reloaded.ListPublicKeys(time.Now().UTC())
+	byName := map[string]PublicAPIKey{}
+	for _, k := range pub {
+		byName[k.Name] = k
+	}
+	if len(byName["All Instances"].Instances) != 0 {
+		t.Fatalf("all-instance key lost default-all after reload: %v", byName["All Instances"].Instances)
+	}
+	if got := byName["Multi"].Instances; len(got) != 2 || got[0] != "main" || got[1] != "beta" {
+		t.Fatalf("multi binding lost after reload: %v", got)
+	}
+}
+
 func TestPanelAuthTGInitDataWebLoginAndAPI(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewStore(dir, 30)
@@ -529,6 +681,26 @@ func TestPanelAuthTGInitDataWebLoginAndAPI(t *testing.T) {
 	}
 
 	// 3. Create key via Panel API, list, delete, then logout & verify token revoked.
+	// Unknown instance is rejected.
+	if bad := postJSON("/panel/api/keys", loginData.Token, map[string]any{"name": "Bad", "instances": []string{"ghost"}}, true); bad.StatusCode != 400 {
+		_ = bad.Body.Close()
+		t.Fatalf("expected 400 for unknown instance, got %d", bad.StatusCode)
+	} else {
+		_ = bad.Body.Close()
+	}
+	// Default (no instances) binds all instances.
+	allResp := postJSON("/panel/api/keys", loginData.Token, map[string]any{"name": "All Key"}, true)
+	if allResp.StatusCode != 201 {
+		t.Fatalf("create all key status: %d", allResp.StatusCode)
+	}
+	var allCreated struct {
+		Instances []string `json:"instances"`
+	}
+	_ = json.NewDecoder(allResp.Body).Decode(&allCreated)
+	_ = allResp.Body.Close()
+	if len(allCreated.Instances) != 0 {
+		t.Fatalf("expected default-all key, got instances=%v", allCreated.Instances)
+	}
 	cr := postJSON("/panel/api/keys", loginData.Token, map[string]any{"name": "Panel Key", "instance": "main"}, true)
 	if cr.StatusCode != 201 {
 		t.Fatalf("create key status: %d", cr.StatusCode)

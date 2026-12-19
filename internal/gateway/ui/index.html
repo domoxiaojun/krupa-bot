@@ -164,8 +164,9 @@
           <input id="kf-name" type="text" maxlength="80" placeholder="例如：OpenWebUI / 朋友测试 / Codex" required />
         </div>
         <div>
-          <label class="field-label" for="kf-instance">绑定实例</label>
-          <select id="kf-instance"></select>
+          <label class="field-label">绑定实例（不选 = 全部实例，可单选/多选）</label>
+          <div class="check-row" id="kf-instances"></div>
+          <div class="muted" style="font-size:12px;margin-top:4px">留空表示该 Key 可访问所有实例并自动路由到在线实例；也可用请求头 <code>X-G4-Instance</code> 指定实例。</div>
         </div>
         <div>
           <label class="field-label">允许的能力（不选表示全部放行）</label>
