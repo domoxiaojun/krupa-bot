@@ -1221,8 +1221,12 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 			MessageID:   msgID,
 			Text:        body,
 			ReplyMarkup: kb,
-		}); editErr != nil && isTG429(editErr) {
-			_, _ = b.sendSingletonPanel(editCtx, chatID, threadID, body, kb)
+		}); editErr != nil {
+			if isTG429(editErr) {
+				_, _ = b.sendSingletonPanel(editCtx, chatID, threadID, body, kb)
+			} else if !strings.Contains(editErr.Error(), "message is not modified") {
+				log.Printf("[bot] editCard failed chat=%d msg=%d: %v", chatID, msgID, editErr)
+			}
 		}
 		return
 	}
@@ -1243,8 +1247,12 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 		})
 	}()
 	wg.Wait()
-	if editErr != nil && isTG429(editErr) {
-		_, _ = b.sendSingletonPanel(editCtx, chatID, threadID, body, kb)
+	if editErr != nil {
+		if isTG429(editErr) {
+			_, _ = b.sendSingletonPanel(editCtx, chatID, threadID, body, kb)
+		} else if !strings.Contains(editErr.Error(), "message is not modified") {
+			log.Printf("[bot] editCard failed chat=%d msg=%d: %v", chatID, msgID, editErr)
+		}
 	}
 }
 
@@ -1482,7 +1490,17 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	case data == "tab:models:comfy":
 		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsComfyCard(snap, b.state.Snapshot())
-		editCard("已加载生图与视频包", body, kb)
+		editCard("已加载媒体预设与自定义", body, kb)
+
+	case data == "tab:models:image":
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsImageCard(snap, b.state.Snapshot())
+		editCard("已加载生图模型", body, kb)
+
+	case data == "tab:models:video":
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsVideoCard(snap, b.state.Snapshot())
+		editCard("已加载视频模型", body, kb)
 
 	case data == "tab:models:rag":
 		snap := b.mgr.QuickSnapshot()
@@ -1741,8 +1759,21 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		body, kb := RenderModelsAudioCard(snap, stAfter)
 		editCard(toast, body, kb)
 
-	case strings.HasPrefix(data, "comfy:toggle:"):
-		pack := strings.TrimSpace(strings.ToLower(strings.TrimPrefix(data, "comfy:toggle:")))
+	case strings.HasPrefix(data, "comfy:toggle:"),
+		strings.HasPrefix(data, "comfy:toggle_img:"),
+		strings.HasPrefix(data, "comfy:toggle_vid:"):
+		renderView := "comfy"
+		pack := ""
+		switch {
+		case strings.HasPrefix(data, "comfy:toggle_img:"):
+			renderView = "image"
+			pack = strings.TrimSpace(strings.ToLower(strings.TrimPrefix(data, "comfy:toggle_img:")))
+		case strings.HasPrefix(data, "comfy:toggle_vid:"):
+			renderView = "video"
+			pack = strings.TrimSpace(strings.ToLower(strings.TrimPrefix(data, "comfy:toggle_vid:")))
+		default:
+			pack = strings.TrimSpace(strings.ToLower(strings.TrimPrefix(data, "comfy:toggle:")))
+		}
 		if !isComfyPackToken(pack) {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的 ComfyUI 模型: "+pack, true)
 			return
@@ -1773,8 +1804,70 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		default:
 			toast = "已更新自定义组合 (" + label + ")，热重启后生效"
 		}
-		body, kb := RenderModelsComfyCard(b.mgr.QuickSnapshot(), b.state.Snapshot())
+		snapNow := b.mgr.QuickSnapshot()
+		stNow := b.state.Snapshot()
+		var body string
+		var kb *tgapi.InlineKeyboardMarkup
+		switch renderView {
+		case "image":
+			body, kb = RenderModelsImageCard(snapNow, stNow)
+		case "video":
+			body, kb = RenderModelsVideoCard(snapNow, stNow)
+		default:
+			body, kb = RenderModelsComfyCard(snapNow, stNow)
+		}
 		editCard(toast, body, kb)
+
+	case data == "comfy:clear:image", data == "comfy:clear:video":
+		clearKind := strings.TrimPrefix(data, "comfy:clear:")
+		snapBefore := b.mgr.QuickSnapshot()
+		stBefore := b.state.Snapshot()
+		curTokens := comfyPackTokens(activeComfyUIPacks(snapBefore, stBefore))
+		dropSet := map[string]bool{}
+		if clearKind == "image" {
+			for _, id := range comfyImagePackOrder {
+				dropSet[id] = true
+			}
+		} else {
+			for _, id := range comfyVideoPackOrder {
+				dropSet[id] = true
+			}
+		}
+		kept := map[string]bool{}
+		for _, t := range curTokens {
+			if !dropSet[t] {
+				kept[t] = true
+			}
+		}
+		newPacks := canonicalComfySelection(kept)
+		newEnabled := "1"
+		if newPacks == "none" {
+			newEnabled = "0"
+		}
+		if err := b.updateSettings(func(st *config.BotStateData) {
+			st.ComfyUIEnabled = newEnabled
+			st.ComfyUIPacks = newPacks
+		}); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "更新媒体配置失败: "+err.Error(), true)
+			return
+		}
+		snapNow := b.mgr.QuickSnapshot()
+		stNow := b.state.Snapshot()
+		if clearKind == "image" {
+			body, kb := RenderModelsImageCard(snapNow, stNow)
+			toast := "已关闭全部生图模型，热重启生效"
+			if newEnabled == "0" {
+				toast = "已关闭生图并停用 ComfyUI，热重启生效"
+			}
+			editCard(toast, body, kb)
+		} else {
+			body, kb := RenderModelsVideoCard(snapNow, stNow)
+			toast := "已关闭全部视频模型，热重启生效"
+			if newEnabled == "0" {
+				toast = "已关闭视频并停用 ComfyUI，热重启生效"
+			}
+			editCard(toast, body, kb)
+		}
 
 	case strings.HasPrefix(data, "comfy:set:"):
 		val := strings.TrimPrefix(data, "comfy:set:")

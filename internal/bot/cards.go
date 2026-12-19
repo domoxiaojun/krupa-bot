@@ -1829,7 +1829,7 @@ func audioResidentBudgetConflict(snap colab.Snapshot, st config.BotStateData, pa
 	if comfyOn {
 		tag += fmt.Sprintf(" ComfyUI预留%.0fG", reserveGiB)
 	}
-	return fmt.Sprintf("%s显存预算不足：模型%.1fG + RAG%.1fG + 常驻语音%.1fG(%d模型) 仅剩%.1fG < 16G 工作区%s",
+	return fmt.Sprintf("%s显存预算不足：模型%.1fG + RAG%.1fG + 常驻语音%.1fG(%d模型) 仅剩%.1fG &lt; 16G 工作区%s",
 		tag, basaltGiB, ragGiB, audioGiB, models, remaining, "")
 }
 
@@ -1977,7 +1977,7 @@ func estimateComboResources(snap colab.Snapshot, st config.BotStateData) resourc
 		est.Warnings = append(est.Warnings, "🔴 MXFP8 (41G VRAM) 不能与生图/视频共卡，应用时会自动回切 NVFP4")
 	case est.KVFreeGiB < 8.0:
 		est.VRAMLevel = "🔴 显存会挤爆"
-		est.Warnings = append(est.Warnings, fmt.Sprintf("🔴 剩余 KV 仅 %.1fG（<8G），极易 OOM；请关闭 RAG、改语音为按需加载或减少重视频组合", est.KVFreeGiB))
+		est.Warnings = append(est.Warnings, fmt.Sprintf("🔴 剩余 KV 仅 %.1fG（&lt;8G），极易 OOM；请关闭 RAG、改语音为按需加载或减少重视频组合", est.KVFreeGiB))
 	case est.KVFreeGiB < 14.0:
 		est.VRAMLevel = "🟡 显存偏紧"
 		est.Warnings = append(est.Warnings, fmt.Sprintf("🟡 剩余 KV 约 %.1fG，建议 KV 用 nvfp4；若跑 Wan2.2 720p 建议关 RAG", est.KVFreeGiB))
@@ -2033,29 +2033,29 @@ func formatResourceBudgetBlock(est resourceEstimate) []string {
 func comfyTokenFeatureDesc(id string) string {
 	switch id {
 	case "qwen_image_unc":
-		return "<b>Qwen-Img 无审查</b> (25G·BF16·免HF)：全能生图+原生指令改图，中文排版极强，内置4步加速，无审查"
+		return "<b>Qwen图·无审查</b> (25G·BF16·免HF)｜全能生图+原生指令改图，中文排版极强，4步加速，无审查"
 	case "qwen_image":
-		return "<b>Qwen-Img 2.1</b> (24G·BF16·免HF)：正常版全能生图+原生改图，中英文文字渲染天花板，8步出图"
+		return "<b>Qwen图 2.1</b> (24G·BF16·免HF)｜正常版全能生图+原生改图，中英文文字渲染天花板，8步出图"
 	case "chroma":
-		return "<b>Chroma 写实</b> (23G·BF16·免HF)：无审查长提示词写实主力，光影质感真实，支持 LoRA"
+		return "<b>Chroma 写实</b> (23G·BF16·免HF)｜无审查长提示词写实主力，光影质感真实，支持 LoRA"
 	case "illustrious":
-		return "<b>二次元 v17</b> (7G·FP16·免HF)：WAI-NSFW-Illustrious，轻快二次元/半写实全能"
+		return "<b>二次元 v17</b> (7G·FP16·免HF)｜WAI-NSFW-Illustrious，轻快二次元/半写实全能"
 	case "noobai":
-		return "<b>NoobAI 二次元</b> (7G·V-Pred·免HF)：强角色/画师标签遵循，显性二次元主力（禁商用）"
+		return "<b>NoobAI 二次元</b> (7G·V-Pred·免HF)｜强角色/画师标签遵循，显性二次元主力（禁商用）"
 	case "anima":
-		return "<b>Anima v1.2b</b> (6G·2B·免HF)：超轻极速日系插画（8步），仅 5.6G 盘"
+		return "<b>Anima v1.2b</b> (6G·2B·免HF)｜超轻极速日系插画（8步），仅 5.6G 盘"
 	case "zimage":
-		return "<b>Z-Image 写实</b> (21G·BF16·免HF)：Apache 2.0 商用写实，自然光影与人像构图强"
+		return "<b>Z-Image 写实</b> (21G·BF16·免HF)｜Apache 2.0 商用写实，自然光影与人像构图强"
 	case "krea2":
-		return "<b>Krea2 官方</b> (35G·BF16·免HF)：旧版官方极速生图（现推荐用 Qwen-Img 2.1）"
+		return "<b>Krea2 官方</b> (35G·BF16·免HF)｜旧版官方极速生图（推荐优先用 Qwen图 2.1）"
 	case "wan22_hq":
-		return "<b>Wan2.2 FP16</b> (67G·无声·免HF)：开源画质天花板，默认图生视频/两段式文生视频，支持4步草稿"
+		return "<b>Wan2.2 FP16</b> (67G·无声·免HF)｜开源画质天花板，图生视频/两段式文生视频，支持4步草稿"
 	case "wan22_fp8":
-		return "<b>Wan2.2 FP8</b> (69G·无声·免HF)：内置原生 T2V+I2V 双模型，省一步生图但占盘略大"
+		return "<b>Wan2.2 FP8</b> (69G·无声·免HF)｜内置原生 T2V+I2V 双模型，省一步生图但占盘略大"
 	case "ltx25_unc":
-		return "<b>LTX-2.5 无审查</b> (38G·带同步音频·免HF)：Eros10+DMD 4-8步极速出片，原生人声/音效同步"
+		return "<b>LTX2.5 无审查</b> (38G·带同步音频·免HF)｜Eros10+DMD 4-8步极速出片，原生人声/音效同步"
 	case "ltx25":
-		return "<b>LTX-2.5 官方</b> (40G·带同步音频·需HF)：官方22B音视频同步最长20s，需登录 HF 授权"
+		return "<b>LTX2.5 官方</b> (40G·带同步音频·需HF)｜官方22B音视频同步最长20s，需登录 HF 授权"
 	default:
 		return id
 	}
@@ -2901,11 +2901,15 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		{comboBtn("pure_unbound", ""), comboBtn("pure_mxfp8", "")},
 		{
 			{Text: "🧠 对话模型 / KV", CallbackData: "tab:models:llm"},
-			{Text: "🎨 生图与视频", CallbackData: "tab:models:comfy"},
+			{Text: "🔎 知识库检索 (RAG)", CallbackData: "tab:models:rag"},
+		},
+		{
+			{Text: "🖼 生图模型", CallbackData: "tab:models:image"},
+			{Text: "🎬 视频模型", CallbackData: "tab:models:video"},
 		},
 		{
 			{Text: "🎙 语音合成 / 识别", CallbackData: "tab:models:audio"},
-			{Text: "🔎 知识库检索 (RAG)", CallbackData: "tab:models:rag"},
+			{Text: "🎨 生图与视频预设", CallbackData: "tab:models:comfy"},
 		},
 		{
 			{Text: hfBtnLabel, CallbackData: "hf:panel"},
@@ -2993,6 +2997,191 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 	return b.String(), appendModelSubNav(rows)
 }
 
+// RenderModelsImageCard builds a dedicated Layer-4 sub-page for selecting image models with full per-model feature descriptions.
+func RenderModelsImageCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	_, comboLabel := detectActiveCombo(snap, st)
+	applyStatus, _ := configApplyStatus(snap, st)
+	comfyOn := activeComfyUIEnabled(snap, st)
+	comfyPacks := activeComfyUIPacks(snap, st)
+	tokens := comfyPackTokens(comfyPacks)
+	selected := make(map[string]bool, len(tokens))
+	for _, t := range tokens {
+		selected[t] = true
+	}
+
+	var imgSel, vidSel []string
+	for _, id := range comfyImagePackOrder {
+		if selected[id] {
+			imgSel = append(imgSel, comfyTokenShortLabel(id))
+		}
+	}
+	for _, id := range comfyVideoPackOrder {
+		if selected[id] {
+			vidSel = append(vidSel, comfyTokenShortLabel(id))
+		}
+	}
+	imgSelText := "（已关闭 / 未选）"
+	if comfyOn && len(imgSel) > 0 {
+		imgSelText = strings.Join(imgSel, "、")
+	}
+	vidSelText := "（未选）"
+	if comfyOn && len(vidSel) > 0 {
+		vidSelText = strings.Join(vidSel, "、")
+	}
+
+	var b strings.Builder
+	b.WriteString("<b>🖼 生图模型自定义</b>\n\n")
+	infoLines := []string{
+		"<b>📋 当前配置</b>",
+		fmt.Sprintf("总方案: <b>%s</b> · %s", tgapi.Escape(comboLabel), tgapi.Escape(applyStatus)),
+		"🖼 生图已选: " + tgapi.Escape(imgSelText),
+		"🎬 视频已选: " + tgapi.Escape(vidSelText),
+	}
+	infoLines = append(infoLines, "")
+	infoLines = append(infoLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)
+	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
+
+	featLines := []string{"<b>📖 生图模型特性对照（点下方按钮可多选 / 取消）</b>"}
+	for _, id := range comfyImagePackOrder {
+		mark := "⬜"
+		if comfyOn && selected[id] {
+			mark = "✅"
+		}
+		featLines = append(featLines, fmt.Sprintf("%s %s", mark, comfyTokenFeatureDesc(id)))
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(featLines, "\n")))
+
+	var rows [][]tgapi.InlineKeyboardButton
+	for i := 0; i < len(comfyImagePackOrder); i += 2 {
+		var row []tgapi.InlineKeyboardButton
+		for j := i; j < min(i+2, len(comfyImagePackOrder)); j++ {
+			id := comfyImagePackOrder[j]
+			btn := tgapi.InlineKeyboardButton{Text: "⬜ " + comfyTokenShortLabel(id), CallbackData: "comfy:toggle_img:" + id}
+			if comfyOn && selected[id] {
+				btn.Text = "✅ " + comfyTokenShortLabel(id)
+				btn.Style = "success"
+			}
+			row = append(row, btn)
+		}
+		rows = append(rows, row)
+	}
+	clearImgBtn := tgapi.InlineKeyboardButton{Text: "⚪ 关闭全部生图", CallbackData: "comfy:clear:image"}
+	if !comfyOn || len(imgSel) == 0 {
+		clearImgBtn.Text = "✅ 生图已关闭"
+		clearImgBtn.Style = "success"
+	}
+	offAllBtn := tgapi.InlineKeyboardButton{Text: "🛑 关闭生图+视频", CallbackData: "comfy:set:off"}
+	if !comfyOn {
+		offAllBtn.Text = "✅ 媒体已全关"
+		offAllBtn.Style = "success"
+	}
+	rows = append(rows,
+		[]tgapi.InlineKeyboardButton{clearImgBtn, offAllBtn},
+		[]tgapi.InlineKeyboardButton{
+			{Text: "🎬 去选视频模型", CallbackData: "tab:models:video"},
+			{Text: "🧩 快捷预设", CallbackData: "tab:models:comfy"},
+		},
+	)
+	return b.String(), appendModelSubNav(rows)
+}
+
+// RenderModelsVideoCard builds a dedicated Layer-4 sub-page for selecting video models with full per-model feature descriptions.
+func RenderModelsVideoCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
+	_, comboLabel := detectActiveCombo(snap, st)
+	applyStatus, _ := configApplyStatus(snap, st)
+	comfyOn := activeComfyUIEnabled(snap, st)
+	comfyPacks := activeComfyUIPacks(snap, st)
+	tokens := comfyPackTokens(comfyPacks)
+	selected := make(map[string]bool, len(tokens))
+	for _, t := range tokens {
+		selected[t] = true
+	}
+
+	var imgSel, vidSel []string
+	for _, id := range comfyImagePackOrder {
+		if selected[id] {
+			imgSel = append(imgSel, comfyTokenShortLabel(id))
+		}
+	}
+	for _, id := range comfyVideoPackOrder {
+		if selected[id] {
+			vidSel = append(vidSel, comfyTokenShortLabel(id))
+		}
+	}
+	imgSelText := "（未选）"
+	if comfyOn && len(imgSel) > 0 {
+		imgSelText = strings.Join(imgSel, "、")
+	}
+	vidSelText := "（已关闭 / 未选）"
+	if comfyOn && len(vidSel) > 0 {
+		vidSelText = strings.Join(vidSel, "、")
+	}
+
+	var b strings.Builder
+	b.WriteString("<b>🎬 视频模型自定义</b>\n\n")
+	infoLines := []string{
+		"<b>📋 当前配置</b>",
+		fmt.Sprintf("总方案: <b>%s</b> · %s", tgapi.Escape(comboLabel), tgapi.Escape(applyStatus)),
+		"🎬 视频已选: " + tgapi.Escape(vidSelText),
+		"🖼 生图已选: " + tgapi.Escape(imgSelText),
+	}
+	if comfyOn && selected["ltx25"] && !snap.Env.HasHFToken {
+		infoLines = append(infoLines, "⚠️ 已选官方 LTX-2.5 但未登录 HF，可改选免授权的「LTX2.5 无审查」或先授权 HF")
+	}
+	if comfyOn && (selected["ltx25"] || selected["ltx25_unc"]) && (selected["wan22_hq"] || selected["wan22_fp8"]) {
+		infoLines = append(infoLines, "⚠️ 同时选 LTX-2.5 与 Wan2.2 会保留两套视频（总磁盘 &gt;100G），建议单选")
+	}
+	if comfyOn && selected["wan22_hq"] && selected["wan22_fp8"] {
+		infoLines = append(infoLines, "⚠️ 同时选 Wan2.2 FP16 与 FP8 会双份下载（~126G），建议二选一")
+	}
+	infoLines = append(infoLines, "")
+	infoLines = append(infoLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)
+	b.WriteString(tgapi.QuoteBlock(strings.Join(infoLines, "\n")) + "\n\n")
+
+	featLines := []string{"<b>📖 视频模型特性对照（点下方按钮切换，建议单选省盘）</b>"}
+	for _, id := range comfyVideoPackOrder {
+		mark := "⬜"
+		if comfyOn && selected[id] {
+			mark = "✅"
+		}
+		featLines = append(featLines, fmt.Sprintf("%s %s", mark, comfyTokenFeatureDesc(id)))
+	}
+	b.WriteString(tgapi.QuoteBlock(strings.Join(featLines, "\n")))
+
+	var rows [][]tgapi.InlineKeyboardButton
+	for i := 0; i < len(comfyVideoPackOrder); i += 2 {
+		var row []tgapi.InlineKeyboardButton
+		for j := i; j < min(i+2, len(comfyVideoPackOrder)); j++ {
+			id := comfyVideoPackOrder[j]
+			btn := tgapi.InlineKeyboardButton{Text: "⬜ " + comfyTokenShortLabel(id), CallbackData: "comfy:toggle_vid:" + id}
+			if comfyOn && selected[id] {
+				btn.Text = "✅ " + comfyTokenShortLabel(id)
+				btn.Style = "success"
+			}
+			row = append(row, btn)
+		}
+		rows = append(rows, row)
+	}
+	clearVidBtn := tgapi.InlineKeyboardButton{Text: "⚪ 关闭全部视频", CallbackData: "comfy:clear:video"}
+	if !comfyOn || len(vidSel) == 0 {
+		clearVidBtn.Text = "✅ 视频已关闭"
+		clearVidBtn.Style = "success"
+	}
+	offAllBtn := tgapi.InlineKeyboardButton{Text: "🛑 关闭生图+视频", CallbackData: "comfy:set:off"}
+	if !comfyOn {
+		offAllBtn.Text = "✅ 媒体已全关"
+		offAllBtn.Style = "success"
+	}
+	rows = append(rows,
+		[]tgapi.InlineKeyboardButton{clearVidBtn, offAllBtn},
+		[]tgapi.InlineKeyboardButton{
+			{Text: "🖼 去选生图模型", CallbackData: "tab:models:image"},
+			{Text: "🤗 HF 授权管理", CallbackData: "hf:panel"},
+		},
+	)
+	return b.String(), appendModelSubNav(rows)
+}
+
 // RenderModelsComfyCard builds Layer-4 sub-page for selecting ComfyUI image/video model packs
 // as fine-grained independent toggles, plus one-click presets for convenience.
 func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
@@ -3060,7 +3249,7 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 		infoLines = append(infoLines, "⚠️ 已选官方 LTX-2.5 但未登录 HF，可改选免授权的「LTX2.5 无审查」或先点「🤗 HF 授权管理」")
 	}
 	if (selected["ltx25"] || selected["ltx25_unc"]) && (selected["wan22_hq"] || selected["wan22_fp8"]) {
-		infoLines = append(infoLines, "⚠️ 同时选择 LTX-2.5 与 Wan2.2 会保留两套视频模型（总磁盘 >100G）")
+		infoLines = append(infoLines, "⚠️ 同时选择 LTX-2.5 与 Wan2.2 会保留两套视频模型（总磁盘 &gt;100G）")
 	}
 	if selected["wan22_hq"] && selected["wan22_fp8"] {
 		infoLines = append(infoLines, "⚠️ 同时选择 Wan2.2 FP16 与 FP8 会双份下载（~126G），建议二选一")

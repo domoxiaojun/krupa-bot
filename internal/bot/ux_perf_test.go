@@ -408,14 +408,37 @@ func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
 		t.Fatalf("expected shared Qwen-Image encoder/VAE deduplication, singleSum=%.1f combined=%.1f", singleSum, combined)
 	}
 
-	// 5. RenderModelsComfyCard includes feature guide and resource estimate block.
+	// 5. RenderModelsComfyCard, RenderModelsImageCard, RenderModelsVideoCard include feature guide, resource estimate & valid Telegram HTML.
 	body, kb := RenderModelsComfyCard(snap, stOK)
 	if len(kb.InlineKeyboard) > 12 {
 		t.Fatalf("RenderModelsComfyCard exceeded 12 rows: %d", len(kb.InlineKeyboard))
 	}
-	for _, want := range []string{"资源预估", "Qwen-Img 无审查", "LTX-2.5 无审查", "Anima v1.2b"} {
+	for _, want := range []string{"资源预估", "Qwen图·无审查", "LTX2.5 无审查", "Anima v1.2b"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected %q in RenderModelsComfyCard, got:\n%s", want, body)
 		}
+	}
+
+	// 6. Verify separate Image & Video cards + strict Telegram HTML escaping (no raw "<8G" / "< 16G" tags) under overflow states.
+	imgBody, imgKB := RenderModelsImageCard(snap, stVRAMOver)
+	vidBody, vidKB := RenderModelsVideoCard(snap, stDiskOver)
+	hubBody, _ := RenderModelsCard(snap, stVRAMOver)
+	for name, htmlBody := range map[string]string{
+		"ModelsHub(VRAMOver)":   hubBody,
+		"ModelsImage(VRAMOver)": imgBody,
+		"ModelsVideo(DiskOver)": vidBody,
+	} {
+		if strings.Contains(htmlBody, "<8G") || strings.Contains(htmlBody, "< 16G") || strings.Contains(htmlBody, ">100G") {
+			t.Fatalf("%s contains unescaped HTML comparison operator that Telegram rejects:\n%s", name, htmlBody)
+		}
+		if tgapi.UTF16Len(htmlBody) > tgapi.MaxMessageUTF16 {
+			t.Fatalf("%s exceeds Telegram UTF-16 limit: %d", name, tgapi.UTF16Len(htmlBody))
+		}
+	}
+	if len(imgKB.InlineKeyboard) > 12 || len(vidKB.InlineKeyboard) > 12 {
+		t.Fatalf("image/video cards exceeded 12 rows: img=%d vid=%d", len(imgKB.InlineKeyboard), len(vidKB.InlineKeyboard))
+	}
+	if !strings.Contains(imgBody, "生图模型特性对照") || !strings.Contains(vidBody, "视频模型特性对照") {
+		t.Fatalf("expected split image/video feature guides")
 	}
 }
