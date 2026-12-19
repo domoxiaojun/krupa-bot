@@ -1,35 +1,23 @@
 ---
 name: comfy-media
 description: >-
-  通过同域统一网关为任意 Agent（Pi、Claude Code、Codex、Cursor、OpenCode 等）提供多模型高质量图像生成、图像编辑/重绘、视频生成、多段尾帧长视频无缝续写与自定义 ComfyUI 工作流能力。每个新任务先查实时模型列表。支持方案 C（NoobAI-XL V-Pred）、D（Chroma1-HD 720p）、方案 B 成人无审查满血套件（Chroma1-HD BF16 写实生图 + WAI-NSFW-Illustrious v17 FP16 二次元生图 + Wan 2.2 14B 满血 FP16 视频 + 自定义 LoRA）以及方案 A 官方套件（Krea-2 Turbo BF16 + LTX-2.5 INT8 带音频视频）。内置零依赖 CLI 与标准 MCP stdio Server。当用户要求生成图片、修改/重绘图片、生成视频或长视频续写时使用。
+  通过同域统一网关为任意 Agent（Pi、Claude Code、Codex、Cursor、OpenCode 等）提供多模型高质量图像生成、图像编辑/重绘、视频生成（含同步音频与无声高画质）、多段尾帧长视频无缝续写与自定义 ComfyUI 工作流能力。模型清单、特性描述与默认参数全部通过实时 `/v1/models`（MCP `comfy_status` / CLI `status`）动态发现，服务端切换或新增任何模型均无需修改本 Skill 或 MCP。内置零依赖 CLI 与标准 MCP stdio Server。当用户要求生成图片、修改/重绘图片、生成视频或长视频续写时使用。
 ---
 
-# ComfyUI 跨 Agent 多模态生成 Skill（方案 A/B/C/D 与自定义组合）
+# ComfyUI 跨 Agent 多模态生成 Skill（动态模型发现，全方案自适应）
 
 本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)（v2.2.0），直接对接同域 G4 统一网关（`/v1/models`、`/v1/models/{id}`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/loras` 与原生 ComfyUI `/prompt` + `/view`）。
 
-## 每个新任务先查实时模型，再选参数
+## 每个新任务先查实时模型（唯一真源，不硬编码模型表）
 
-1. 生图、编辑、视频、续写或自定义工作流前，调用一次 MCP `comfy_status({})`（不传 model_id），或 CLI `python3 "$SCRIPT" status`；直接调用 API 用 `GET /v1/models`。不要沿用上次对话的方案。切换实例、热重启或模型报错后重新查；同一任务的轮询、下载、取消无需查。
-2. 在 `model_details`（HTTP 为 `data`）按 `task`、`endpoints`、`capabilities` 过滤，编辑须有 `/v1/images/edits`。排除 `comfyui.assets_ready=false`；缺字段为未知，按需用 `model_id` 详查，仍无法确认时说明，不盲交。无合适模型或指定模型不可用时说明原因、列备选，不擅自换模型、降画质或切套餐。
-3. 未指定时优先匹配需求的 `default_for`（image/video），按 `parameters` 选参。`auto` 是服务端默认，不识别提示词风格。Wan HQ 无图时确认 `capabilities.t2i_to_i2v_chain` 和可用首帧模型；需音频先查 audio。仅使用 LoRA 时查询 `comfy_list_loras`；自定义工作流另核对节点和权重。
-
-## 模型能力矩阵（仅作参考，以实时列表为准）
-
-| 模型 ID | 适用方案 / 强项 | 关键参数与特性 |
-| :--- | :--- | :--- |
-| **`qwen-image-2.1`** | **方案 A · 正常全能生图/原生改图**（BF16 8 步） | 14.2G BF16 + Qwen3-VL-8B INT8，中英文文字排版与原生指令编辑极强，免 HF 授权 |
-| **`qwen-image-2.1-uncensored`** | **自定义 · 无审查全能生图/原生改图**（BF16 + 4 步 Turbo LoRA） | 4 步 CFG 1.0 极速出图与原生指令改图，免 HF 授权 |
-| **`chroma1-hd`** | **方案 B / D · 无审查写实**（满血 BF16） | 26 步 `euler/beta` CFG 3.5（真实负向提示词生效），自然语言长 Prompt 遵循度极强，支持 `--lora` 与蒙版重绘。方案 D 与 Wan 720p 同开 |
-| **`wai-illustrious`** | **方案 B · 无审查二次元 / 动漫写实**（满血 FP16 SDXL） | 28 步 `euler_ancestral` CFG 5.5 + `CLIPSetLastLayer -2`，支持 Danbooru 标签 + 全功能 `LoraLoader`（同时 patch UNet+CLIP），默认 `896x1152` 竖图 |
-| **`noobai-xl`** | **方案 C · 露骨二次元**（NoobAI-XL V-Pred 1.0） | Euler、`v_prediction` + ZSNR、CFG 4.5、30 步、CLIP skip -2，默认 `832x1216`。Fair AI 许可，不可售图。视频默认 `720x1280` |
-| **`anima-turbo`** | **可选二次元**（Anima Turbo v1.2b，非方案 C 默认） | 8 步 `euler/simple` CFG 1，AuraFlow shift 3，默认 `1024x1280`。不要加 `masterpiece` |
-| **`z-image`** | **可选写实**（Z-Image Base BF16，非方案 D 默认） | 30 步 `res_multistep/simple` CFG 4，CLIP 类型 `lumina2`，负面词生效，默认 `1024x1536` |
-| **`wan2.2-hq`** | **方案 B/C/D 共用 · 视频**（Wan 2.2 14B 满血 FP16 MoE） | 默认 20 步 CFG 3.5 最高画质（`--fast` 可切 4 步 LightX2V LoRA `cfg=1.0` 极速预览），16fps `4k+1` 帧，内置 `VAEDecodeTiled`；无输入图时网关自动两段式 **T2I(当前可用首帧模型 ~1MP) → 卸载显存 → Wan 2.2 FP16 I2V** |
-| **`wan2.2-fp8`** | **方案 B 可选 · 原生 T2V + I2V 双全 FP8_scaled** | 原生支持文生视频与图生视频 + 4 步 LightX2V LoRA |
-| **`ltx-2.5-uncensored`** | **自定义 · 无审查音视频同步**（FP8_scaled + Eros10/DMD，免 HF 授权） | 内置无审查 Gemma4-12B 文本编码器，4–8 步极速生成带原生人声/音效视频（最高 20 秒） |
-| **`krea2-turbo`** | **可选 · 官方极速写实生图/改图**（BF16 8 步） | 5–6 秒极速出图，适合常规 SFW 摄影/平面设计 |
-| **`ltx-2.5`** | **方案 A · 官方音视频同步**（INT8，最高 20 秒 / 481 帧，需 HF） | 同步生成 H.264 视频 + 48kHz 音频，适合常规 SFW 有声短视频 |
+1. 生图、编辑、视频、续写或自定义工作流前，先调用一次 MCP `comfy_status({})`（不传 `model_id`），或 CLI `python3 "$SCRIPT" status`；直接调用 HTTP API 用 `GET /v1/models`。**不要凭记忆假设服务端当前装了哪些模型或套餐**；切换实例、热重启或报错后重新查询（同一任务的轮询、下载、取消无需重复查）。
+2. 从实时返回的 `model_details`（HTTP 为 `data`）读取每个模型的自描述元数据：
+   - **`id` / `aliases` / `description`**：模型 ID、别名与能力定位（如写实/二次元/中文文字/原生指令改图/无审查/带同步音频等，由服务端动态提供，换模型无需更新 Skill 或 MCP）；
+   - **`task` & `endpoints`**：过滤 `image_generation` / `video_generation`，改图必须包含 `/v1/images/edits`；
+   - **`capabilities`**：检查 `audio`（是否原生带声）、`t2i_to_i2v_chain`（无图时是否自动两段式生首帧→图生视频）、`loras`、`negative_prompt_requires_cfg_gt_1`；
+   - **`parameters`**：读取默认分辨率、对齐步长、默认步数/CFG/FPS/时长上限，未显式要求时直接省略让服务端用模型最优默认值；
+   - **`comfyui.assets_ready`**：排除 `false`（缺字段为未知，可按需传 `model_id` 详查）。
+3. 未指定模型时优先选匹配需求的 `default_for`（`image` / `video`）或按 `description` 选最贴合场景的已就绪模型；`auto` 是服务端默认，不识别提示词风格。无合适模型或指定模型未安装时说明原因并列出当前实时可用备选，不擅自降画质或切套餐。仅使用 LoRA 时查询 `comfy_list_loras`。
 
 ---
 

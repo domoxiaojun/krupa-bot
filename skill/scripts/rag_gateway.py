@@ -750,6 +750,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "chroma":
         return {
             "id": "chroma1-hd",
+            "description": "Uncensored photorealistic BF16 T2I/edit with strong natural-language long-prompt adherence and LoRA support.",
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
@@ -790,6 +791,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "illustrious":
         return {
             "id": "wai-illustrious",
+            "description": "Uncensored anime/semi-realistic FP16 SDXL (Danbooru tags, full UNet+CLIP LoRA support, default 896x1152).",
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
@@ -829,6 +831,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "noobai":
         return {
             "id": "noobai-xl",
+            "description": "Uncensored anime V-Pred SDXL with strong character/artist tag fidelity (non-commercial Fair AI license, default 832x1216).",
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
@@ -868,6 +871,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "qwen_image":
         return {
             "id": "qwen-image-2.1",
+            "description": "SFW Qwen-Image 2.1 Turbo BF16 (8-step): top-tier Chinese/English typography + native instruction-based image editing.",
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
@@ -909,6 +913,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "qwen_image_unc":
         return {
             "id": "qwen-image-2.1-uncensored",
+            "description": "Uncensored Qwen-Image 2.1 Omni BF16 (4-step Turbo LoRA): fast T2I + native instruction image editing + strong Chinese/English text.",
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
@@ -951,6 +956,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "krea2":
         return {
             "id": "krea2-turbo",
+            "description": "SFW Krea-2 Turbo BF16 (8-step): fast general photography & graphic design T2I/edit.",
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
@@ -992,6 +998,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "anima":
         return {
             "id": "anima-turbo",
+            "description": "Ultra-light 2B anime illustration DiT (Anima Turbo v1.2b, 8-step, omit 'masterpiece' quality prefix, default 1024x1280).",
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
@@ -1034,6 +1041,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "zimage":
         return {
             "id": "z-image",
+            "description": "Apache 2.0 commercial photorealistic BF16 T2I/edit (30-step, natural lighting & portrait framing, default 1024x1536).",
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
@@ -1100,6 +1108,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             params["default_height"] = 1280
         return {
             "id": "wan2.2-hq",
+            "description": "Uncensored Wan 2.2 14B full FP16 MoE video (silent, highest open-source visual fidelity, 20-step default / 4-step fast draft, auto T2I->I2V when no image provided).",
             "task": "video_generation",
             "architecture": {
                 "input_modalities": ["text", "image"] if has_t2i else ["image"],
@@ -1135,6 +1144,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "wan22_fp8":
         return {
             "id": "wan2.2-fp8",
+            "description": "Uncensored Wan 2.2 14B FP8_scaled video (silent, native T2V + I2V dual weights, 20-step default / 4-step fast).",
             "task": "video_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video"]},
             "endpoints": ["/v1/videos/generations"],
@@ -1192,6 +1202,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     if pack == "ltx25_unc":
         return {
             "id": "ltx-2.5-uncensored",
+            "description": "Uncensored LTX-2.5 v1.1 FP8_scaled video + synced 48kHz audio (up to 20s, 4-8 step DMD + Eros10 baked-in, supports [VISUAL]/[SPEECH]/[SOUNDS] tags).",
             "task": "video_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video", "audio"]},
             "endpoints": ["/v1/videos/generations"],
@@ -1233,6 +1244,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
         }
     return {
         "id": "ltx-2.5",
+        "description": "SFW LTX-2.5 22B INT8 video + synced 48kHz audio (up to 20s / 481 frames, T2V & I2V).",
         "task": "video_generation",
         "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["video", "audio"]},
         "endpoints": ["/v1/videos/generations"],
@@ -1735,6 +1747,8 @@ def build_comfy_model_entry(
         "parameters": spec["parameters"],
         "weights": weights_map,
     }
+    if spec.get("description"):
+        entry["description"] = spec["description"]
     if spec.get("default_for"):
         entry["default_for"] = spec["default_for"]
 
