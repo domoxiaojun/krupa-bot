@@ -754,7 +754,7 @@ func TestPlanAComfyUIComboEnvAndQuickSnapshot(t *testing.T) {
 		s.KVDtype = "nvfp4"
 		s.RAGEnabled = "1"
 		s.ComfyUIEnabled = "1"
-		s.ComfyUIPacks = "krea2"
+		s.ComfyUIPacks = "qwen_image"
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -768,18 +768,18 @@ func TestPlanAComfyUIComboEnvAndQuickSnapshot(t *testing.T) {
 	if envMap["COMFYUI_ENABLED"] != "1" || envMap["COLAB_BOT_COMFYUI_ENABLED"] != "1" {
 		t.Fatalf("expected ComfyUI enabled env override, got %q / %q", envMap["COMFYUI_ENABLED"], envMap["COLAB_BOT_COMFYUI_ENABLED"])
 	}
-	if envMap["COMFYUI_PACKS"] != "krea2" || envMap["COLAB_BOT_COMFYUI_PACKS"] != "krea2" {
-		t.Fatalf("expected COMFYUI_PACKS=krea2, got %q / %q", envMap["COMFYUI_PACKS"], envMap["COLAB_BOT_COMFYUI_PACKS"])
+	if envMap["COMFYUI_PACKS"] != "qwen_image" || envMap["COLAB_BOT_COMFYUI_PACKS"] != "qwen_image" {
+		t.Fatalf("expected COMFYUI_PACKS=qwen_image, got %q / %q", envMap["COMFYUI_PACKS"], envMap["COLAB_BOT_COMFYUI_PACKS"])
 	}
 	if envMap["BASALT_KV_DTYPE"] != "nvfp4" || envMap["MODEL_NAME"] != "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt" {
 		t.Fatalf("unexpected model/kv env: kv=%q model=%q", envMap["BASALT_KV_DTYPE"], envMap["MODEL_NAME"])
 	}
 
 	q := mgr.QuickSnapshot()
-	if !q.ComfyUIEnabled || q.ComfyUIPacks != "krea2" {
-		t.Fatalf("expected QuickSnapshot ComfyUI(krea2), got enabled=%v packs=%q", q.ComfyUIEnabled, q.ComfyUIPacks)
+	if !q.ComfyUIEnabled || q.ComfyUIPacks != "qwen_image" {
+		t.Fatalf("expected QuickSnapshot ComfyUI(qwen_image), got enabled=%v packs=%q", q.ComfyUIEnabled, q.ComfyUIPacks)
 	}
-	for _, want := range []string{"nvfp4 KV", "max-running 4", "--vision dynamic", "28G VRAM预留", "RAG 精简Q6", "ComfyUI(krea2)"} {
+	for _, want := range []string{"nvfp4 KV", "max-running 4", "--vision dynamic", "28G VRAM预留", "RAG 精简Q6", "ComfyUI(qwen_image)"} {
 		if !strings.Contains(q.EngineFeatures, want) {
 			t.Fatalf("expected %q in Plan A EngineFeatures, got %q", want, q.EngineFeatures)
 		}

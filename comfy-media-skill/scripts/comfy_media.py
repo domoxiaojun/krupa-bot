@@ -4,9 +4,9 @@
 Talks to the unified G4 gateway (`rag_gateway.py`) over your shared CF or SSH tunnel domain:
   - GET  /v1/models & /v1/models/{id}  (Live enriched Basalt LLM, RAG & ComfyUI model metadata)
   - GET  /v1/loras                     (Installed .safetensors LoRAs in ComfyUI/models/loras)
-  - POST /v1/images/generations        (Plan B: chroma1-hd BF16, wai-illustrious FP16; Plan A: krea2-turbo BF16)
-  - POST /v1/images/edits              (Img2Img / Masked Inpainting across chroma1-hd, wai-illustrious, krea2-turbo)
-  - POST /v1/videos/generations        (Plan B: wan2.2-hq 14B FP16 / wan2.2-fp8; Plan A: ltx-2.5 INT8 w/ audio; async polling)
+  - POST /v1/images/generations        (qwen-image-2.1-uncensored BF16, qwen-image-2.1 BF16, noobai-xl FP16)
+  - POST /v1/images/edits              (Native Edit / Img2Img / Masked Inpainting across active image models)
+  - POST /v1/videos/generations        (wan2.2-hq 14B FP16 / wan2.2-fp8 / ltx-2.5 / ltx-2.5-uncensored; async polling)
   - Multi-segment last-frame chaining  (CLI `extend` / MCP `comfy_extend_video` for 15s–30s+ seamless videos)
   - Native ComfyUI /upload/image + /prompt + /history + /view (arbitrary custom API workflows)
 

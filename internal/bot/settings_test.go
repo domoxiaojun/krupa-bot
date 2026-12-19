@@ -391,11 +391,11 @@ func TestComboAndComfyUICallbackAutoSwitchGuards(t *testing.T) {
 	b := f.get("main")
 	const scope = "i:main:"
 
-	// 1. Clicking comfy:set:krea2 while on default official MXFP8 must auto-switch preset to official-nvfp4.
-	cards.click(10, 7, scope+"comfy:set:krea2")
+	// 1. Clicking comfy:set:qwen_image while on default official MXFP8 must auto-switch preset to official-nvfp4.
+	cards.click(10, 7, scope+"comfy:set:qwen_image")
 	st := b.state.Snapshot()
-	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "krea2" || st.ModelPreset != "official-nvfp4" {
-		t.Fatalf("expected auto-switch to official-nvfp4+ComfyUI(krea2), got %+v", st)
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "qwen_image" || st.ModelPreset != "official-nvfp4" {
+		t.Fatalf("expected auto-switch to official-nvfp4+ComfyUI(qwen_image), got %+v", st)
 	}
 
 	// 2. Switching model back to official-mxfp8 must auto-disable ComfyUI.
@@ -412,15 +412,15 @@ func TestComboAndComfyUICallbackAutoSwitchGuards(t *testing.T) {
 		t.Fatalf("expected adult pack from official-mxfp8 to auto-switch to unbound-nvfp4-q8ple, got %+v", st)
 	}
 
-	// 2c. Starting from unbound-mxfp8 and enabling an official pack (krea2) must preserve Unbound preference -> unbound-nvfp4-q8ple.
+	// 2c. Starting from unbound-mxfp8 and enabling an official pack (qwen_image) must preserve Unbound preference -> unbound-nvfp4-q8ple.
 	cards.click(10, 7, scope+"model:set:unbound-mxfp8")
 	if b.state.Snapshot().ComfyUIEnabled != "0" {
 		t.Fatalf("expected unbound-mxfp8 switch to disable ComfyUI")
 	}
-	cards.click(10, 7, scope+"comfy:set:krea2")
+	cards.click(10, 7, scope+"comfy:set:qwen_image")
 	st = b.state.Snapshot()
-	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "krea2" || st.ModelPreset != "unbound-nvfp4-q8ple" {
-		t.Fatalf("expected unbound-mxfp8 + krea2 to preserve uncensored unbound-nvfp4-q8ple, got %+v", st)
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "qwen_image" || st.ModelPreset != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected unbound-mxfp8 + qwen_image to preserve uncensored unbound-nvfp4-q8ple, got %+v", st)
 	}
 
 	// 2d. Stale Telegram button callback for removed unbound-nvfp4 must transparently migrate to unbound-nvfp4-q8ple.
@@ -475,32 +475,32 @@ func TestComfyFineGrainedCustomizationToggles(t *testing.T) {
 	_, cards := settingsFixture(t, dir)
 	const scope = "i:main:"
 
-	// Start from Plan B preset (chroma + illustrious + wan22_hq), then turn off video only.
+	// Start from Plan B preset (qwen_image_unc + noobai + wan22_hq), then turn off video only.
 	cards.click(10, 7, scope+"combo:plan_b_adult")
 	cards.click(10, 7, scope+"comfy:toggle:wan22_hq")
 	st := cards.root.state.Snapshot()
-	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "adult_img" {
-		t.Fatalf("expected video-off custom combo canonicalized to adult_img, got %+v", st)
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "omni_img" {
+		t.Fatalf("expected video-off custom combo canonicalized to omni_img, got %+v", st)
 	}
 
-	// Add FP8 video back: chroma+illustrious+wan22_fp8 canonicalizes to adult_fp8.
+	// Add FP8 video back: qwen_image_unc+noobai+wan22_fp8 canonicalizes to adult_fp8.
 	cards.click(10, 7, scope+"comfy:toggle:wan22_fp8")
 	st = cards.root.state.Snapshot()
 	if st.ComfyUIPacks != "adult_fp8" {
 		t.Fatalf("expected adding FP8 video to canonicalize to adult_fp8, got %q", st.ComfyUIPacks)
 	}
 
-	// Remove illustrious -> custom comma list chroma,wan22_fp8 (no meta preset match).
-	cards.click(10, 7, scope+"comfy:toggle:illustrious")
+	// Remove noobai -> custom comma list qwen_image_unc,wan22_fp8 (no meta preset match).
+	cards.click(10, 7, scope+"comfy:toggle:noobai")
 	st = cards.root.state.Snapshot()
-	if st.ComfyUIPacks != "chroma,wan22_fp8" {
-		t.Fatalf("expected custom comma selection chroma,wan22_fp8, got %q", st.ComfyUIPacks)
+	if st.ComfyUIPacks != "qwen_image_unc,wan22_fp8" {
+		t.Fatalf("expected custom comma selection qwen_image_unc,wan22_fp8, got %q", st.ComfyUIPacks)
 	}
-	if !strings.Contains(cards.lastText(), "细选自定义") || !strings.Contains(cards.lastText(), "Chroma 写实") {
+	if !strings.Contains(cards.lastText(), "细选自定义") || !strings.Contains(cards.lastText(), "Qwen图·无审查") {
 		t.Fatalf("expected granular customization card text, got %q", cards.lastText())
 	}
-	if cb := cards.buttonContaining("Chroma 写实"); cb != scope+"comfy:toggle:chroma" {
-		t.Fatalf("unexpected Chroma toggle callback: %q", cb)
+	if cb := cards.buttonContaining("Qwen图·无审查"); cb != scope+"comfy:toggle:qwen_image_unc" {
+		t.Fatalf("unexpected Qwen图·无审查 toggle callback: %q", cb)
 	}
 	if cb := cards.buttonContaining("Wan2.2 FP8"); cb != scope+"comfy:toggle:wan22_fp8" {
 		t.Fatalf("unexpected Wan2.2 FP8 toggle callback: %q", cb)
@@ -518,18 +518,18 @@ func TestComfyFineGrainedCustomizationToggles(t *testing.T) {
 	if cards.root.state.Snapshot().ComfyUIEnabled != "0" {
 		t.Fatalf("expected MXFP8 model switch to disable ComfyUI")
 	}
-	cards.click(10, 7, scope+"comfy:toggle:chroma")
+	cards.click(10, 7, scope+"comfy:toggle:qwen_image_unc")
 	st = cards.root.state.Snapshot()
-	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "chroma" || st.ModelPreset != "unbound-nvfp4-q8ple" {
-		t.Fatalf("expected toggle chroma from MXFP8 to auto-switch unbound-nvfp4-q8ple, got %+v", st)
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "qwen_image_unc" || st.ModelPreset != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected toggle qwen_image_unc from MXFP8 to auto-switch unbound-nvfp4-q8ple, got %+v", st)
 	}
 
 	// Toggling an official pack from unbound-mxfp8 preserves Unbound preference.
 	cards.click(10, 7, scope+"model:set:unbound-mxfp8")
-	cards.click(10, 7, scope+"comfy:toggle:krea2")
+	cards.click(10, 7, scope+"comfy:toggle:qwen_image")
 	st = cards.root.state.Snapshot()
-	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "chroma,krea2" || st.ModelPreset != "unbound-nvfp4-q8ple" {
-		t.Fatalf("expected toggle krea2 on unbound-mxfp8 to keep unbound-nvfp4-q8ple, got %+v", st)
+	if st.ComfyUIEnabled != "1" || st.ComfyUIPacks != "qwen_image_unc,qwen_image" || st.ModelPreset != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected toggle qwen_image on unbound-mxfp8 to keep unbound-nvfp4-q8ple, got %+v", st)
 	}
 }
 
@@ -545,10 +545,27 @@ func TestPlanBAdultComboAndPacksValidation(t *testing.T) {
 	}
 	b := New(cfg, st, nil, colab.NewManager(cfg, st))
 
-	// Verify NormalizeComfyUIPacks accepts Plan B packs & combinations and rejects garbage.
-	for _, valid := range []string{"adult", "adult_fp8", "adult_img", "anime", "photo", "anima", "zimage", "noobai", "chroma", "illustrious", "wan22_hq", "wan22_fp8", "chroma,illustrious"} {
-		if got, ok := config.NormalizeComfyUIPacks(valid); !ok || got != valid {
-			t.Fatalf("NormalizeComfyUIPacks(%q) = (%q, %v), want (%q, true)", valid, got, ok, valid)
+	// Verify NormalizeComfyUIPacks accepts active packs & migrates legacy names cleanly.
+	for _, tc := range []struct{ in, want string }{
+		{"adult", "adult"},
+		{"adult_fp8", "adult_fp8"},
+		{"adult_img", "omni_img"},
+		{"omni_img", "omni_img"},
+		{"adult_omni", "adult_omni"},
+		{"anime", "anime"},
+		{"photo", "photo"},
+		{"noobai", "noobai"},
+		{"qwen_image", "qwen_image"},
+		{"qwen_image_unc", "qwen_image_unc"},
+		{"wan22_hq", "wan22_hq"},
+		{"wan22_fp8", "wan22_fp8"},
+		{"chroma,illustrious", "omni_img"},
+		{"krea2", "qwen_image"},
+		{"anima", "noobai"},
+		{"zimage", "qwen_image"},
+	} {
+		if got, ok := config.NormalizeComfyUIPacks(tc.in); !ok || got != tc.want {
+			t.Fatalf("NormalizeComfyUIPacks(%q) = (%q, %v), want (%q, true)", tc.in, got, ok, tc.want)
 		}
 	}
 	if _, ok := config.NormalizeComfyUIPacks("not_a_real_pack"); ok {

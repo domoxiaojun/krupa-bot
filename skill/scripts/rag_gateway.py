@@ -741,93 +741,12 @@ def load_instance_meta(meta_path: str) -> dict[str, Any]:
 
 def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     """Return canonical real-parameter specification for a ComfyUI media pack (derived from comfy_workflows)."""
-    has_t2i = any(p in active_packs for p in ("chroma", "illustrious", "krea2", "qwen_image", "qwen_image_unc", "anima", "zimage", "noobai"))
+    has_t2i = any(p in active_packs for p in ("qwen_image_unc", "qwen_image", "noobai"))
     def_img_fam, def_img_id = resolve_image_backend("auto", active_packs) if has_t2i else ("", "")
     has_vid = any(p in active_packs for p in ("wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc"))
     def_vid_fam, def_vid_id = resolve_video_backend("auto", active_packs) if has_vid else ("", "")
     _ = (def_img_fam, def_vid_fam)
 
-    if pack == "chroma":
-        return {
-            "id": "chroma1-hd",
-            "description": "Uncensored photorealistic BF16 T2I/edit with strong natural-language long-prompt adherence and LoRA support.",
-            "task": "image_generation",
-            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
-            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
-            "aliases": ["chroma", "chroma1", "chroma-hd", "realistic"],
-            "default_for": ["image"] if def_img_id == "chroma1-hd" else [],
-            "capabilities": {
-                "text_to_image": True,
-                "image_to_image": True,
-                "inpainting": True,
-                "negative_prompt": True,
-                "loras": True,
-                "lora_targets": ["model"],
-            },
-            "parameters": {
-                "precision": "BF16",
-                "sampler": "euler",
-                "scheduler": "beta",
-                "default_size": "1024x1024",
-                "default_width": 1024,
-                "default_height": 1024,
-                "size_step": 16,
-                "min_size": 256,
-                "max_size": 2048,
-                "default_steps": 26,
-                "default_cfg": 3.5,
-                "default_denoise": 0.6,
-                "default_inpaint_denoise": 0.75,
-                "max_loras": 6,
-            },
-            "weights": {
-                "backbone": comfy_workflows.DEFAULT_CHROMA_UNET,
-                "text_encoder": comfy_workflows.DEFAULT_CHROMA_CLIP,
-                "vae": comfy_workflows.DEFAULT_CHROMA_VAE,
-            },
-            "_primary_asset_kind": "diffusion_models",
-            "_primary_assets": [comfy_workflows.DEFAULT_CHROMA_UNET],
-        }
-    if pack == "illustrious":
-        return {
-            "id": "wai-illustrious",
-            "description": "Uncensored anime/semi-realistic FP16 SDXL (Danbooru tags, full UNet+CLIP LoRA support, default 896x1152).",
-            "task": "image_generation",
-            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
-            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
-            "aliases": ["illustrious", "wai", "anime", "sdxl"],
-            "default_for": ["image"] if def_img_id == "wai-illustrious" else [],
-            "capabilities": {
-                "text_to_image": True,
-                "image_to_image": True,
-                "inpainting": True,
-                "negative_prompt": True,
-                "loras": True,
-                "lora_targets": ["model", "clip"],
-            },
-            "parameters": {
-                "precision": "FP16",
-                "sampler": "euler_ancestral",
-                "scheduler": "normal",
-                "clip_skip": -2,
-                "default_size": "896x1152",
-                "default_width": 896,
-                "default_height": 1152,
-                "size_step": 8,
-                "min_size": 512,
-                "max_size": 2048,
-                "default_steps": 28,
-                "default_cfg": 5.5,
-                "default_denoise": 0.6,
-                "default_inpaint_denoise": 0.75,
-                "max_loras": 6,
-            },
-            "weights": {
-                "checkpoint": comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT,
-            },
-            "_primary_asset_kind": "checkpoints",
-            "_primary_assets": [comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT],
-        }
     if pack == "noobai":
         return {
             "id": "noobai-xl",
@@ -835,7 +754,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             "task": "image_generation",
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
             "endpoints": ["/v1/images/generations", "/v1/images/edits"],
-            "aliases": ["noobai", "noobai-vpred", "noobai-xl-vpred"],
+            "aliases": ["noobai", "noobai-vpred", "noobai-xl-vpred", "anime"],
             "default_for": ["image"] if def_img_id == "noobai-xl" else [],
             "capabilities": {
                 "text_to_image": True,
@@ -952,133 +871,6 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
             },
             "_primary_asset_kind": "diffusion_models",
             "_primary_assets": [comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET],
-        }
-    if pack == "krea2":
-        return {
-            "id": "krea2-turbo",
-            "description": "SFW Krea-2 Turbo BF16 (8-step): fast general photography & graphic design T2I/edit.",
-            "task": "image_generation",
-            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
-            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
-            "aliases": ["krea2", "krea"],
-            "default_for": ["image"] if def_img_id == "krea2-turbo" else [],
-            "capabilities": {
-                "text_to_image": True,
-                "image_to_image": True,
-                "inpainting": True,
-                "negative_prompt": True,
-                "negative_prompt_requires_cfg_gt_1": True,
-                "loras": True,
-                "lora_targets": ["model"],
-            },
-            "parameters": {
-                "precision": "BF16",
-                "sampler": "euler",
-                "scheduler": "simple",
-                "default_size": "1024x1024",
-                "default_width": 1024,
-                "default_height": 1024,
-                "size_step": 16,
-                "min_size": 256,
-                "max_size": 2048,
-                "default_steps": 8,
-                "default_cfg": 1.0,
-                "default_denoise": 0.6,
-                "default_inpaint_denoise": 0.75,
-                "max_loras": 6,
-            },
-            "weights": {
-                "backbone": comfy_workflows.DEFAULT_KREA2_UNET,
-                "text_encoder": comfy_workflows.DEFAULT_KREA2_CLIP,
-                "vae": comfy_workflows.DEFAULT_KREA2_VAE,
-            },
-            "_primary_asset_kind": "diffusion_models",
-            "_primary_assets": [comfy_workflows.DEFAULT_KREA2_UNET],
-        }
-    if pack == "anima":
-        return {
-            "id": "anima-turbo",
-            "description": "Ultra-light 2B anime illustration DiT (Anima Turbo v1.2b, 8-step, omit 'masterpiece' quality prefix, default 1024x1280).",
-            "task": "image_generation",
-            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
-            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
-            "aliases": ["anima", "anima-v1.2", "anima-turbo-v1.2"],
-            "default_for": ["image"] if def_img_id == "anima-turbo" else [],
-            "capabilities": {
-                "text_to_image": True,
-                "image_to_image": True,
-                "inpainting": True,
-                "negative_prompt": True,
-                "negative_prompt_requires_cfg_gt_1": True,
-                "loras": True,
-                "lora_targets": ["model"],
-            },
-            "parameters": {
-                "precision": "BF16",
-                "sampler": "euler",
-                "scheduler": "simple",
-                "shift": 3.0,
-                "default_size": "1024x1280",
-                "default_width": 1024,
-                "default_height": 1280,
-                "size_step": 16,
-                "min_size": 512,
-                "max_size": 1536,
-                "default_steps": 8,
-                "default_cfg": 1.0,
-                "default_denoise": 0.6,
-                "default_inpaint_denoise": 0.75,
-                "max_loras": 6,
-            },
-            "weights": {
-                "backbone": comfy_workflows.DEFAULT_ANIMA_UNET,
-                "text_encoder": comfy_workflows.DEFAULT_ANIMA_CLIP,
-                "vae": comfy_workflows.DEFAULT_ANIMA_VAE,
-            },
-            "_primary_asset_kind": "diffusion_models",
-            "_primary_assets": [comfy_workflows.DEFAULT_ANIMA_UNET],
-        }
-    if pack == "zimage":
-        return {
-            "id": "z-image",
-            "description": "Apache 2.0 commercial photorealistic BF16 T2I/edit (30-step, natural lighting & portrait framing, default 1024x1536).",
-            "task": "image_generation",
-            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
-            "endpoints": ["/v1/images/generations", "/v1/images/edits"],
-            "aliases": ["zimage", "z-image-base", "zimage-base"],
-            "default_for": ["image"] if def_img_id == "z-image" else [],
-            "capabilities": {
-                "text_to_image": True,
-                "image_to_image": True,
-                "inpainting": True,
-                "negative_prompt": True,
-                "loras": True,
-                "lora_targets": ["model"],
-            },
-            "parameters": {
-                "precision": "BF16",
-                "sampler": "res_multistep",
-                "scheduler": "simple",
-                "shift": 3.0,
-                "default_size": "1024x1536",
-                "default_width": 1024,
-                "default_height": 1536,
-                "size_step": 16,
-                "min_size": 512,
-                "max_size": 2048,
-                "default_steps": 30,
-                "default_cfg": 4.0,
-                "default_denoise": 0.6,
-                "default_inpaint_denoise": 0.75,
-                "max_loras": 6,
-            },
-            "weights": {
-                "backbone": comfy_workflows.DEFAULT_ZIMAGE_UNET,
-                "text_encoder": comfy_workflows.DEFAULT_ZIMAGE_CLIP,
-                "vae": comfy_workflows.DEFAULT_ZIMAGE_VAE,
-            },
-            "_primary_asset_kind": "diffusion_models",
-            "_primary_assets": [comfy_workflows.DEFAULT_ZIMAGE_UNET],
         }
     if pack == "wan22_hq":
         params: dict[str, Any] = {
@@ -1730,9 +1522,7 @@ def build_comfy_model_entry(
 
     weights_map = dict(spec["weights"])
     aliases = list(spec["aliases"])
-    if pack == "noobai" and "illustrious" not in active_packs and "anime" not in aliases:
-        aliases.append("anime")
-    elif pack == "anima" and "noobai" not in active_packs and "illustrious" not in active_packs and "anime" not in aliases:
+    if pack == "noobai" and "anime" not in aliases:
         aliases.append("anime")
 
     entry: dict[str, Any] = {
@@ -1832,26 +1622,29 @@ _COMFY_META_PACKS: dict[str, tuple[str, ...]] = {
     "all": ("qwen_image", "ltx25"),
     "adult_omni": ("qwen_image_unc", "ltx25_unc"),
     "omni_img": ("qwen_image_unc", "noobai"),
-    "adult": ("chroma", "illustrious", "wan22_hq"),
-    "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
-    "adult_img": ("chroma", "illustrious"),
+    "adult": ("qwen_image_unc", "noobai", "wan22_hq"),
+    "adult_fp8": ("qwen_image_unc", "noobai", "wan22_fp8"),
+    "adult_img": ("qwen_image_unc", "noobai"),
     "anime": ("noobai", "wan22_hq"),
-    "photo": ("chroma", "wan22_hq"),
+    "photo": ("qwen_image_unc", "wan22_hq"),
+}
+
+_COMFY_LEGACY_PACK_MAP: dict[str, str] = {
+    "krea2": "qwen_image",
+    "zimage": "qwen_image",
+    "chroma": "qwen_image_unc",
+    "illustrious": "noobai",
+    "anima": "noobai",
 }
 
 _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
-    "chroma": "chroma1-hd",
-    "illustrious": "wai-illustrious",
+    "qwen_image_unc": "qwen-image-2.1-uncensored",
+    "qwen_image": "qwen-image-2.1",
+    "noobai": "noobai-xl",
     "wan22_hq": "wan2.2-hq",
     "wan22_fp8": "wan2.2-fp8",
-    "krea2": "krea2-turbo",
-    "qwen_image": "qwen-image-2.1",
-    "qwen_image_unc": "qwen-image-2.1-uncensored",
     "ltx25": "ltx-2.5",
     "ltx25_unc": "ltx-2.5-uncensored",
-    "anima": "anima-turbo",
-    "zimage": "z-image",
-    "noobai": "noobai-xl",
 }
 
 
@@ -1864,6 +1657,7 @@ def _expand_comfy_packs(comfy_packs: str) -> list[str]:
         p = part.strip()
         if not p or p == "none":
             continue
+        p = _COMFY_LEGACY_PACK_MAP.get(p, p)
         expanded = _COMFY_META_PACKS.get(p, (p,))
         for sub in expanded:
             if sub in _COMFY_PACK_TO_MODEL_ID and sub not in out:
@@ -1876,68 +1670,45 @@ def _comfy_model_ids_for_packs(comfy_packs: str) -> list[str]:
 
 
 def _wan_portrait_720(active_packs: list[str]) -> bool:
-    """Plan C/D default Wan canvas is 720x1280. Plan B (Illustrious present) keeps 832x480."""
+    """Plan C/D default Wan canvas is 720x1280: wan22_hq with no other video pack and <=1 image pack.
+
+    Dual-image + Wan (`adult` = qwen_image_unc + noobai + wan22_hq) keeps 832x480.
+    """
     if "wan22_hq" not in active_packs:
         return False
-    if any(p in active_packs for p in ("illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc")):
+    if any(p in active_packs for p in ("wan22_fp8", "ltx25", "ltx25_unc")):
         return False
-    if any(p in active_packs for p in ("noobai", "anima", "zimage")):
-        return True
-    return "chroma" in active_packs
+    img_count = sum(1 for p in active_packs if p in _COMFY_IMAGE_FAMILIES)
+    return img_count <= 1
 
 
 def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tuple[str, str]:
     """Resolve requested image model string to (family, canonical_model_id)."""
     m = (requested_model or "").strip().lower()
-    if m in ("chroma", "chroma1", "chroma1-hd", "chroma-hd"):
-        return ("chroma", "chroma1-hd")
     if m in ("realistic", "photo"):
-        if "chroma" in active_packs:
-            return ("chroma", "chroma1-hd")
         if "qwen_image_unc" in active_packs:
             return ("qwen_image_unc", "qwen-image-2.1-uncensored")
-        if "zimage" in active_packs:
-            return ("zimage", "z-image")
         if "qwen_image" in active_packs:
             return ("qwen_image", "qwen-image-2.1")
-        if "krea2" in active_packs:
-            return ("krea2", "krea2-turbo")
-        return ("chroma", "chroma1-hd")
+        return ("qwen_image_unc", "qwen-image-2.1-uncensored")
     if m in ("qwen_image_unc", "qwen-image-unc", "qwen-image-2.1-uncensored", "qwen-image-omni", "qwen-image-2.1-omni"):
         return ("qwen_image_unc", "qwen-image-2.1-uncensored")
     if m in ("qwen_image", "qwen-image", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen21"):
         return ("qwen_image", "qwen-image-2.1")
-    if m in ("anima", "anima-turbo", "anima-v1.2", "anima-turbo-v1.2", "anima-v1.2b", "anima-turbo-v1.2b"):
-        return ("anima", "anima-turbo")
-    if m in ("zimage", "z-image", "z-image-base", "zimage-base"):
-        return ("zimage", "z-image")
-    if m in ("noobai", "noobai-xl", "noobai-vpred", "noobai-xl-vpred"):
+    if m in ("noobai", "noobai-xl", "noobai-vpred", "noobai-xl-vpred", "anime"):
         return ("noobai", "noobai-xl")
-    if m in ("illustrious", "wai-illustrious", "wai", "sdxl"):
-        return ("illustrious", "wai-illustrious")
-    if m == "anime":
-        if "noobai" in active_packs:
-            return ("noobai", "noobai-xl")
-        if "anima" in active_packs:
-            return ("anima", "anima-turbo")
-        return ("illustrious", "wai-illustrious")
-    if m in ("krea2", "krea2-turbo", "krea"):
-        return ("krea2", "krea2-turbo")
     if m in ("", "auto", "default", "dall-e-3", "dall-e-2", "gpt-image-1", "gpt-image"):
         for pack, fam, cid in (
-            ("chroma", "chroma", "chroma1-hd"),
             ("qwen_image_unc", "qwen_image_unc", "qwen-image-2.1-uncensored"),
             ("qwen_image", "qwen_image", "qwen-image-2.1"),
-            ("zimage", "zimage", "z-image"),
-            ("anima", "anima", "anima-turbo"),
             ("noobai", "noobai", "noobai-xl"),
-            ("illustrious", "illustrious", "wai-illustrious"),
-            ("krea2", "krea2", "krea2-turbo"),
         ):
             if pack in active_packs:
                 return (fam, cid)
         return ("qwen_image", "qwen-image-2.1")
-    raise ValueError(f"unsupported or unknown image model {requested_model!r}")
+    avail = [_COMFY_PACK_TO_MODEL_ID[p] for p in active_packs if p in _COMFY_IMAGE_FAMILIES]
+    hint = f" (active image models: {', '.join(avail)})" if avail else ""
+    raise ValueError(f"unsupported or unknown image model {requested_model!r}{hint}")
 
 
 def resolve_video_backend(requested_model: str, active_packs: list[str]) -> tuple[str, str]:
@@ -1969,7 +1740,7 @@ def resolve_video_backend(requested_model: str, active_packs: list[str]) -> tupl
     raise ValueError(f"unsupported or unknown video model {requested_model!r}")
 
 
-_COMFY_IMAGE_FAMILIES = ("chroma", "illustrious", "krea2", "qwen_image", "qwen_image_unc", "anima", "zimage", "noobai")
+_COMFY_IMAGE_FAMILIES = ("qwen_image_unc", "qwen_image", "noobai")
 _COMFY_VIDEO_FAMILIES = ("wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc")
 
 
@@ -4157,18 +3928,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
             family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
             validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="image")
-            if family == "illustrious":
-                default_size, step_align, size_min, size_max = (896, 1152), 8, 512, 2048
-            elif family == "anima":
-                default_size, step_align, size_min, size_max = (1024, 1280), 16, 512, 1536
-            elif family == "zimage":
-                default_size, step_align, size_min, size_max = (1024, 1536), 16, 512, 2048
-            elif family == "noobai":
+            if family == "noobai":
                 default_size, step_align, size_min, size_max = (832, 1216), 8, 512, 1536
-            elif family in ("qwen_image", "qwen_image_unc"):
-                default_size, step_align, size_min, size_max = (1024, 1024), 32, 256, 2048
             else:
-                default_size, step_align, size_min, size_max = (1024, 1024), 16, 256, 2048
+                default_size, step_align, size_min, size_max = (1024, 1024), 32, 256, 2048
             w, h = comfy_workflows.parse_size(
                 fields.get("size"),
                 width=_opt_int(fields, "width"),
@@ -4187,42 +3950,14 @@ def build_web_app(args: argparse.Namespace) -> Any:
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", False)
 
-            if family == "chroma":
-                steps = _opt_int(fields, "steps", 26) or 26
-                cfg_val = _opt_float(fields, "cfg", 3.5)
-                wf, used_seed = comfy_workflows.build_chroma_t2i_workflow(
-                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
-                    seed=seed, negative_prompt=neg, loras=loras,
-                )
-            elif family == "anima":
-                steps = _opt_int(fields, "steps", 8) or 8
-                cfg_val = _opt_float(fields, "cfg", 1.0)
-                wf, used_seed = comfy_workflows.build_anima_t2i_workflow(
-                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
-                    seed=seed, negative_prompt=neg, loras=loras,
-                )
-            elif family == "zimage":
-                steps = _opt_int(fields, "steps", 30) or 30
-                cfg_val = _opt_float(fields, "cfg", 4.0)
-                wf, used_seed = comfy_workflows.build_zimage_t2i_workflow(
-                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
-                    seed=seed, negative_prompt=neg, loras=loras,
-                )
-            elif family == "noobai":
+            if family == "noobai":
                 steps = _opt_int(fields, "steps", 30) or 30
                 cfg_val = _opt_float(fields, "cfg", 4.5)
                 wf, used_seed = comfy_workflows.build_noobai_t2i_workflow(
                     prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
                     seed=seed, negative_prompt=neg, loras=loras,
                 )
-            elif family == "illustrious":
-                steps = _opt_int(fields, "steps", 28) or 28
-                cfg_val = _opt_float(fields, "cfg", 5.5)
-                wf, used_seed = comfy_workflows.build_illustrious_t2i_workflow(
-                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
-                    seed=seed, negative_prompt=neg, loras=loras,
-                )
-            elif family in ("qwen_image", "qwen_image_unc"):
+            else:
                 is_unc = family == "qwen_image_unc"
                 def_steps = 4 if is_unc else 8
                 steps = _opt_int(fields, "steps", def_steps) or def_steps
@@ -4230,13 +3965,6 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 wf, used_seed = comfy_workflows.build_qwen_image_t2i_workflow(
                     prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
                     seed=seed, negative_prompt=neg, loras=loras, uncensored=is_unc,
-                )
-            else:
-                steps = _opt_int(fields, "steps", 8) or 8
-                cfg_val = _opt_float(fields, "cfg", 1.0)
-                wf, used_seed = comfy_workflows.build_krea2_t2i_workflow(
-                    prompt, width=w, height=h, batch_size=n, steps=steps, cfg=cfg_val,
-                    seed=seed, negative_prompt=neg, loras=loras,
                 )
 
             outputs = await comfy_execute_workflow(
@@ -4334,42 +4062,14 @@ def build_web_app(args: argparse.Namespace) -> Any:
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", False)
 
-            if family == "chroma":
-                steps = _opt_int(fields, "steps", 26) or 26
-                cfg_val = _opt_float(fields, "cfg", 3.5)
-                wf, used_seed = comfy_workflows.build_chroma_edit_workflow(
-                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
-                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
-                )
-            elif family == "anima":
-                steps = _opt_int(fields, "steps", 8) or 8
-                cfg_val = _opt_float(fields, "cfg", 1.0)
-                wf, used_seed = comfy_workflows.build_anima_edit_workflow(
-                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
-                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
-                )
-            elif family == "zimage":
-                steps = _opt_int(fields, "steps", 30) or 30
-                cfg_val = _opt_float(fields, "cfg", 4.0)
-                wf, used_seed = comfy_workflows.build_zimage_edit_workflow(
-                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
-                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
-                )
-            elif family == "noobai":
+            if family == "noobai":
                 steps = _opt_int(fields, "steps", 30) or 30
                 cfg_val = _opt_float(fields, "cfg", 4.5)
                 wf, used_seed = comfy_workflows.build_noobai_edit_workflow(
                     prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
                     denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
                 )
-            elif family == "illustrious":
-                steps = _opt_int(fields, "steps", 28) or 28
-                cfg_val = _opt_float(fields, "cfg", 5.5)
-                wf, used_seed = comfy_workflows.build_illustrious_edit_workflow(
-                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
-                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
-                )
-            elif family in ("qwen_image", "qwen_image_unc"):
+            else:
                 is_unc = family == "qwen_image_unc"
                 def_steps = 4 if is_unc else 8
                 steps = _opt_int(fields, "steps", def_steps) or def_steps
@@ -4378,13 +4078,6 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
                     denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg,
                     loras=loras, uncensored=is_unc,
-                )
-            else:
-                steps = _opt_int(fields, "steps", 8) or 8
-                cfg_val = _opt_float(fields, "cfg", 1.0)
-                wf, used_seed = comfy_workflows.build_krea2_edit_workflow(
-                    prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
-                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
                 )
 
             outputs = await comfy_execute_workflow(
@@ -4454,34 +4147,14 @@ def build_web_app(args: argparse.Namespace) -> Any:
         """Two-stage T2I (~1MP keyframe) -> /free unload -> Wan 2.2 14B I2V under a single semaphore hold."""
         kw, kh = comfy_workflows.keyframe_size_for_video(w, h)
         kf_prompt = first_frame_prompt.strip() or prompt
-        if ff_family == "illustrious":
-            kf_wf, kf_seed = comfy_workflows.build_illustrious_t2i_workflow(
-                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
-            )
-        elif ff_family == "anima":
-            kf_wf, kf_seed = comfy_workflows.build_anima_t2i_workflow(
-                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
-            )
-        elif ff_family == "zimage":
-            kf_wf, kf_seed = comfy_workflows.build_zimage_t2i_workflow(
-                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
-            )
-        elif ff_family == "noobai":
+        if ff_family == "noobai":
             kf_wf, kf_seed = comfy_workflows.build_noobai_t2i_workflow(
                 kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
             )
-        elif ff_family in ("qwen_image", "qwen_image_unc"):
+        else:
             is_unc = ff_family == "qwen_image_unc"
             kf_wf, kf_seed = comfy_workflows.build_qwen_image_t2i_workflow(
                 kf_prompt, width=kw, height=kh, steps=(4 if is_unc else 8), seed=seed, uncensored=is_unc
-            )
-        elif ff_family == "krea2":
-            kf_wf, kf_seed = comfy_workflows.build_krea2_t2i_workflow(
-                kf_prompt, width=kw, height=kh, seed=seed
-            )
-        else:
-            kf_wf, kf_seed = comfy_workflows.build_chroma_t2i_workflow(
-                kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
             )
 
         tmp_name: Optional[str] = None
@@ -4835,7 +4508,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
             # Wan 2.2 HQ (full FP16 I2V) without an input image automatically runs 2-stage T2I -> I2V!
             if family == "wan22_hq" and not img_bytes:
-                if not any(p in active_comfy_packs for p in ("chroma", "illustrious", "krea2", "qwen_image", "qwen_image_unc", "anima", "zimage", "noobai")):
+                if not any(p in active_comfy_packs for p in _COMFY_IMAGE_FAMILIES):
                     return web.json_response(
                         {
                             "error": {
@@ -4869,7 +4542,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 elif style == "anime":
                     ff_default = "anime"
                 elif style in ("realistic", "photo") and any(
-                    p in active_comfy_packs for p in ("chroma", "qwen_image_unc", "zimage", "qwen_image", "krea2")
+                    p in active_comfy_packs for p in ("qwen_image_unc", "qwen_image")
                 ):
                     ff_default = style
                 else:
@@ -6370,16 +6043,19 @@ def run_self_test() -> int:
         "qwen-image-2.1",
         "ltx-2.5",
     ]
-    merged_krea_only = merge_models_payload(
+    merged_qwen_only = merge_models_payload(
         {"object": "list", "data": [{"id": "qwen4"}]},
         False,
         "qwen3-embed",
         False,
         "qwen3-rerank",
         comfy_ok=True,
-        comfy_packs="krea2",
+        comfy_packs="qwen_image",
     )
-    assert [m["id"] for m in merged_krea_only["data"]] == ["qwen4", "krea2-turbo"]
+    assert [m["id"] for m in merged_qwen_only["data"]] == ["qwen4", "qwen-image-2.1"]
+    # Legacy pack migration: krea2 -> qwen_image, chroma -> qwen_image_unc, illustrious -> noobai
+    assert _expand_comfy_packs("krea2") == ["qwen_image"]
+    assert _expand_comfy_packs("chroma,illustrious") == ["qwen_image_unc", "noobai"]
 
     dedup_models = merge_models_payload(
         {"object": "list", "data": [{"id": "qwen4"}, {"id": "qwen3-embed"}]},
@@ -6426,11 +6102,11 @@ def run_self_test() -> int:
         rag_enabled=False,
         comfy_enabled=True,
         comfy_ok=True,
-        comfy_packs="krea2",
+        comfy_packs="qwen_image",
     )
     assert h_status2 == 200
     assert h_payload2["rag"] == {"enabled": False}
-    assert h_payload2["comfyui"] == {"enabled": True, "ok": True, "packs": "krea2"}
+    assert h_payload2["comfyui"] == {"enabled": True, "ok": True, "packs": "qwen_image"}
 
     h_status3, h_payload3 = merge_health_payload(
         200,
@@ -6447,24 +6123,23 @@ def run_self_test() -> int:
     assert h_payload3["comfyui"] == {"enabled": False, "ok": False}
     assert "packs" not in h_payload3["comfyui"]
 
-    # Plan B/C/D pack expansion & backend routing checks
+    # Pack expansion & backend routing checks
     assert resolve_route("GET", "/v1/loras", rag_enabled=False, comfy_enabled=True) == ("loras_list", "/v1/loras")
-    assert _comfy_model_ids_for_packs("adult") == ["chroma1-hd", "wai-illustrious", "wan2.2-hq"]
-    assert _comfy_model_ids_for_packs("adult_fp8") == ["chroma1-hd", "wai-illustrious", "wan2.2-fp8"]
-    assert _comfy_model_ids_for_packs("adult_img") == ["chroma1-hd", "wai-illustrious"]
-    assert resolve_image_backend("auto", _expand_comfy_packs("adult")) == ("chroma", "chroma1-hd")
-    assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("illustrious", "wai-illustrious")
+    assert _comfy_model_ids_for_packs("adult") == ["qwen-image-2.1-uncensored", "noobai-xl", "wan2.2-hq"]
+    assert _comfy_model_ids_for_packs("adult_fp8") == ["qwen-image-2.1-uncensored", "noobai-xl", "wan2.2-fp8"]
+    assert _comfy_model_ids_for_packs("adult_img") == ["qwen-image-2.1-uncensored", "noobai-xl"]
+    assert resolve_image_backend("auto", _expand_comfy_packs("adult")) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
+    assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("noobai", "noobai-xl")
     assert resolve_image_backend("anime", ["noobai", "wan22_hq"]) == ("noobai", "noobai-xl")
-    assert resolve_image_backend("anime", ["anima", "wan22_hq"]) == ("anima", "anima-turbo")
-    assert resolve_image_backend("realistic", ["zimage", "wan22_hq"]) == ("zimage", "z-image")
-    assert resolve_image_backend("photo", ["krea2", "ltx25"]) == ("krea2", "krea2-turbo")
+    assert resolve_image_backend("realistic", ["qwen_image_unc", "wan22_hq"]) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
+    assert resolve_image_backend("photo", ["qwen_image", "ltx25"]) == ("qwen_image", "qwen-image-2.1")
     assert resolve_image_backend("auto", _expand_comfy_packs("all")) == ("qwen_image", "qwen-image-2.1")
     assert resolve_image_backend("auto", ["qwen_image_unc", "ltx25_unc"]) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
     assert resolve_video_backend("auto", _expand_comfy_packs("adult")) == ("wan22_hq", "wan2.2-hq")
     assert resolve_video_backend("auto", _expand_comfy_packs("adult_fp8")) == ("wan22_fp8", "wan2.2-fp8")
     assert resolve_video_backend("auto", _expand_comfy_packs("all")) == ("ltx25", "ltx-2.5")
     assert resolve_video_backend("auto", ["qwen_image_unc", "ltx25_unc"]) == ("ltx25_unc", "ltx-2.5-uncensored")
-    for bad_img_model in ("flux-dev", "midjourney-v7", "unknown-model"):
+    for bad_img_model in ("flux-dev", "midjourney-v7", "unknown-model", "krea2", "chroma", "illustrious", "anima", "zimage"):
         try:
             resolve_image_backend(bad_img_model, _expand_comfy_packs("adult"))
             raise AssertionError(f"expected ValueError for unknown image model {bad_img_model}")
@@ -6507,36 +6182,38 @@ def run_self_test() -> int:
     assert set(prune_map.keys()) == {"vid_run_old", "vid_queue_old", "vid_done_4"}
 
     # Secondary VAE/CLIP weight readiness check (fail-closed when secondary folder probed and missing a weight)
-    ch_missing_vae = build_comfy_model_entry(
-        "chroma",
-        ["chroma"],
+    qi_missing_vae = build_comfy_model_entry(
+        "qwen_image_unc",
+        ["qwen_image_unc"],
         comfy_probe={
-            "diffusion_models": [comfy_workflows.DEFAULT_CHROMA_UNET],
-            "text_encoders": [comfy_workflows.DEFAULT_CHROMA_CLIP],
+            "diffusion_models": [comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET],
+            "text_encoders": [comfy_workflows.DEFAULT_QWEN_IMAGE_CLIP],
             "vae": [],
         },
     )
-    assert ch_missing_vae["comfyui"]["assets_ready"] is False
+    assert qi_missing_vae["comfyui"]["assets_ready"] is False
     assert _comfy_model_ids_for_packs("anime") == ["noobai-xl", "wan2.2-hq"]
-    assert _comfy_model_ids_for_packs("photo") == ["chroma1-hd", "wan2.2-hq"]
+    assert _comfy_model_ids_for_packs("photo") == ["qwen-image-2.1-uncensored", "wan2.2-hq"]
     assert resolve_image_backend("auto", _expand_comfy_packs("anime")) == ("noobai", "noobai-xl")
-    assert resolve_image_backend("auto", _expand_comfy_packs("photo")) == ("chroma", "chroma1-hd")
-    assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("illustrious", "wai-illustrious")
+    assert resolve_image_backend("auto", _expand_comfy_packs("photo")) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
+    assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("noobai", "noobai-xl")
     assert resolve_image_backend("noobai", _expand_comfy_packs("anime")) == ("noobai", "noobai-xl")
     wan_c = build_comfy_model_entry("wan22_hq", ["noobai", "wan22_hq"])
     assert wan_c["parameters"]["default_width"] == 720 and wan_c["parameters"]["default_height"] == 1280
     assert wan_c["parameters"]["default_first_frame_model"] == "noobai-xl"
-    wan_d = build_comfy_model_entry("wan22_hq", ["chroma", "wan22_hq"])
+    wan_d = build_comfy_model_entry("wan22_hq", ["qwen_image_unc", "wan22_hq"])
     assert wan_d["parameters"]["default_width"] == 720 and wan_d["parameters"]["default_height"] == 1280
-    assert wan_d["parameters"]["default_first_frame_model"] == "chroma1-hd"
-    wan_b = build_comfy_model_entry("wan22_hq", ["chroma", "illustrious", "wan22_hq"])
+    assert wan_d["parameters"]["default_first_frame_model"] == "qwen-image-2.1-uncensored"
+    wan_b = build_comfy_model_entry("wan22_hq", ["qwen_image_unc", "noobai", "wan22_hq"])
     assert wan_b["parameters"]["default_width"] == 832 and wan_b["parameters"]["default_height"] == 480
-    assert _wan_portrait_720(["noobai", "wan22_hq"]) and _wan_portrait_720(["chroma", "wan22_hq"])
-    assert not _wan_portrait_720(["chroma", "illustrious", "wan22_hq"])
+    assert _wan_portrait_720(["wan22_hq"])
+    assert _wan_portrait_720(["noobai", "wan22_hq"]) and _wan_portrait_720(["qwen_image_unc", "wan22_hq"])
+    assert not _wan_portrait_720(["qwen_image_unc", "noobai", "wan22_hq"])
+    assert not _wan_portrait_720(["wan22_hq", "ltx25_unc"])
 
     # Installed-pack validation checks (prevents broken LTX-2.5 workflows on Plan B instances)
     validate_requested_comfy_pack("wan22_hq", "wan2.2-hq", _expand_comfy_packs("adult"), media_kind="video")
-    validate_requested_comfy_pack("chroma", "chroma1-hd", _expand_comfy_packs("adult"), media_kind="image")
+    validate_requested_comfy_pack("qwen_image_unc", "qwen-image-2.1-uncensored", _expand_comfy_packs("adult"), media_kind="image")
     validate_requested_comfy_pack("ltx25", "ltx-2.5", [], media_kind="video")  # standalone graceful degrade
     try:
         validate_requested_comfy_pack("ltx25", "ltx-2.5", _expand_comfy_packs("adult"), media_kind="video")
@@ -6544,10 +6221,10 @@ def run_self_test() -> int:
     except ValueError as exc:
         assert "wan2.2-hq" in str(exc) and "ltx-2.5" in str(exc)
     try:
-        validate_requested_comfy_pack("krea2", "krea2-turbo", _expand_comfy_packs("adult"), media_kind="image")
-        raise AssertionError("expected ValueError for uninstalled krea2 on Plan B")
+        validate_requested_comfy_pack("qwen_image", "qwen-image-2.1", _expand_comfy_packs("adult"), media_kind="image")
+        raise AssertionError("expected ValueError for uninstalled qwen_image on Plan B")
     except ValueError as exc:
-        assert "chroma1-hd" in str(exc) and "krea2-turbo" in str(exc)
+        assert "qwen-image-2.1-uncensored" in str(exc) and "qwen-image-2.1" in str(exc)
 
     # Idle-VRAM reaper state machine & /system_stats parser checks
     assert _extract_comfy_torch_vram_bytes({"devices": [{"torch_vram_total": 28_000_000_000}]}) == 28_000_000_000
@@ -6700,7 +6377,7 @@ def run_self_test() -> int:
         "comfyui": {
             "enabled": True,
             "packs": "adult",
-            "active_packs": ["chroma", "illustrious", "wan22_hq"],
+            "active_packs": ["qwen_image_unc", "noobai", "wan22_hq"],
             "reserve_vram_gib": 4.0,
             "idle_unload_sec": 60,
         },
@@ -6803,11 +6480,11 @@ def run_self_test() -> int:
         comfy_probe={
             "system_stats": {"system": {"comfyui_version": "0.3.99"}},
             "diffusion_models": [
-                comfy_workflows.DEFAULT_CHROMA_UNET,
+                comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET,
                 comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP16,
                 comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP16,
             ],
-            "checkpoints": [comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT],
+            "checkpoints": [comfy_workflows.DEFAULT_NOOBAI_CKPT],
             "loras": ["style_a.safetensors", "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"],
         },
         instance_meta=sample_inst_meta,
@@ -6844,14 +6521,14 @@ def run_self_test() -> int:
     assert rr["task"] == "rerank" and "dimensions" not in rr and rr["context_length"] == 4096
     assert rr["llamacpp"]["pooling"] == "rank"
 
-    ch = by_id["chroma1-hd"]
-    assert ch["default_for"] == ["image"] and ch["comfyui"]["assets_ready"] is True and ch["comfyui"]["loras_available"] == 2
-    assert ch["parameters"]["default_steps"] == 26 and ch["parameters"]["default_cfg"] == 3.5
+    qu = by_id["qwen-image-2.1-uncensored"]
+    assert qu["default_for"] == ["image"] and qu["comfyui"]["assets_ready"] is True and qu["comfyui"]["loras_available"] == 2
+    assert qu["parameters"]["default_steps"] == 4 and qu["parameters"]["default_cfg"] == 1.0
 
     wan = by_id["wan2.2-hq"]
     assert wan["default_for"] == ["video"] and wan["capabilities"]["t2i_to_i2v_chain"] is True
     assert wan["architecture"]["input_modalities"] == ["text", "image"]
-    assert wan["parameters"]["default_first_frame_model"] == "chroma1-hd"
+    assert wan["parameters"]["default_first_frame_model"] == "qwen-image-2.1-uncensored"
     assert wan["comfyui"]["assets_ready"] is True
 
     # Wan 2.2 HQ without any T2I pack must report image-only input modality (no false text_to_video claim)
@@ -6860,12 +6537,12 @@ def run_self_test() -> int:
     assert wan_only["capabilities"]["text_to_video"] is False
     assert wan_only["capabilities"]["t2i_to_i2v_chain"] is False
 
-    # Regression checks: Illustrious min_size=512, Krea2 sampler/scheduler, Wan2.2 FP8 4-weight readiness, bool reserve guard
-    il_entry = build_comfy_model_entry("illustrious", ["illustrious"], instance_meta={"comfyui": {"reserve_vram_gib": True}})
-    assert il_entry["parameters"]["min_size"] == 512
-    assert "reserve_vram_gib" not in il_entry["comfyui"]
-    kr_entry = build_comfy_model_entry("krea2", ["krea2"])
-    assert kr_entry["parameters"]["sampler"] == "euler" and kr_entry["parameters"]["scheduler"] == "simple"
+    # Regression checks: NoobAI min_size=512, Qwen-Image sampler/scheduler, Wan2.2 FP8 4-weight readiness, bool reserve guard
+    nb_entry = build_comfy_model_entry("noobai", ["noobai"], instance_meta={"comfyui": {"reserve_vram_gib": True}})
+    assert nb_entry["parameters"]["min_size"] == 512
+    assert "reserve_vram_gib" not in nb_entry["comfyui"]
+    qi_entry = build_comfy_model_entry("qwen_image", ["qwen_image"])
+    assert qi_entry["parameters"]["sampler"] == "euler" and qi_entry["parameters"]["scheduler"] == "simple"
     wan_fp8_partial = build_comfy_model_entry(
         "wan22_fp8",
         ["wan22_fp8"],
@@ -6906,7 +6583,7 @@ def run_self_test() -> int:
 
     # Model retrieval lookup by canonical ID, alias, weight file, and URL-encoded slash ID
     assert find_model_entry(enriched, "qwen4")["id"] == "qwen4"  # type: ignore[index]
-    assert find_model_entry(enriched, "chroma")["id"] == "chroma1-hd"  # type: ignore[index]
+    assert find_model_entry(enriched, "qwen_image_unc")["id"] == "qwen-image-2.1-uncensored"  # type: ignore[index]
     assert find_model_entry(enriched, "Qwen4-35B-A3B-Unbound-NVFP4-PLE-Q8_0.basalt")["id"] == "qwen4"  # type: ignore[index]
     assert find_model_entry(enriched, "does-not-exist") is None
     slash_payload = {"object": "list", "data": [{"id": "org/model", "object": "model"}]}
@@ -6936,11 +6613,11 @@ def run_self_test() -> int:
         now=103,
     )
     assert ps_ev == {"node": "85", "step": 3, "max_steps": 10, "percent": 30.0, "updated_at": 103}
-    assert set(_COMFY_IMAGE_FAMILIES) == {"chroma", "illustrious", "krea2", "qwen_image", "qwen_image_unc", "anima", "zimage", "noobai"}
+    assert set(_COMFY_IMAGE_FAMILIES) == {"qwen_image_unc", "qwen_image", "noobai"}
     assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "wan22_fp8", "ltx25", "ltx25_unc"}
     assert resolve_route("GET", "/v1/videos/generations", comfy_enabled=True) == ("videos_list", "/v1/videos/generations")
-    assert build_comfy_model_entry("krea2", ["krea2"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
-    assert build_comfy_model_entry("anima", ["anima"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
+    assert build_comfy_model_entry("qwen_image", ["qwen_image"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
+    assert build_comfy_model_entry("qwen_image_unc", ["qwen_image_unc"])["capabilities"]["negative_prompt_requires_cfg_gt_1"] is True
 
     # Video deduplication fingerprint & active-job lookup checks
     fp1 = _video_request_fingerprint(

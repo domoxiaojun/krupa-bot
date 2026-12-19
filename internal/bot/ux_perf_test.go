@@ -222,7 +222,7 @@ func TestMobileFriendlyButtonLayoutAndCallbackCompatibility(t *testing.T) {
 		{
 			"ModelsComfy",
 			func() (string, *tgapi.InlineKeyboardMarkup) { return RenderModelsComfyCard(snap, st) },
-			[]string{"comfy:toggle:qwen_image_unc", "comfy:toggle:qwen_image", "comfy:toggle:ltx25_unc", "comfy:toggle:ltx25", "comfy:set:adult", "comfy:set:adult_fp8", "comfy:set:anime", "comfy:set:photo", "comfy:set:adult_img", "comfy:set:off", "comfy:set:all", "hf:panel", "act:restart_basalt", "tab:models", "tab:home"},
+			[]string{"comfy:toggle:qwen_image_unc", "comfy:toggle:qwen_image", "comfy:toggle:noobai", "comfy:toggle:ltx25_unc", "comfy:toggle:ltx25", "comfy:set:adult", "comfy:set:adult_fp8", "comfy:set:anime", "comfy:set:photo", "comfy:set:omni_img", "comfy:set:off", "comfy:set:all", "hf:panel", "act:restart_basalt", "tab:models", "tab:home"},
 		},
 		{
 			"ModelsRAG",
@@ -413,7 +413,7 @@ func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
 	if len(kb.InlineKeyboard) > 12 {
 		t.Fatalf("RenderModelsComfyCard exceeded 12 rows: %d", len(kb.InlineKeyboard))
 	}
-	for _, want := range []string{"资源预估", "Qwen图·无审查", "LTX2.5 无审查", "Anima v1.2b"} {
+	for _, want := range []string{"资源预估", "Qwen图·无审查", "LTX2.5 无审查", "NoobAI 二次元"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected %q in RenderModelsComfyCard, got:\n%s", want, body)
 		}

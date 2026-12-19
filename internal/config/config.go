@@ -214,33 +214,101 @@ func NormalizeAudioPacks(raw string) (string, bool) {
 	return strings.Join(parts, ","), true
 }
 
-// NormalizeComfyUIPacks validates supported ComfyUI model pack selectors (Plan A + Plan B Adult + Qwen-Image 2.1 + LTX-2.5 Uncensored).
+var comfyMetaPacks = map[string][]string{
+	"all":        {"qwen_image", "ltx25"},
+	"adult_omni": {"qwen_image_unc", "ltx25_unc"},
+	"omni_img":   {"qwen_image_unc", "noobai"},
+	"adult":      {"qwen_image_unc", "noobai", "wan22_hq"},
+	"adult_fp8":  {"qwen_image_unc", "noobai", "wan22_fp8"},
+	"adult_img":  {"qwen_image_unc", "noobai"},
+	"anime":      {"noobai", "wan22_hq"},
+	"photo":      {"qwen_image_unc", "wan22_hq"},
+}
+
+var comfyLegacyPackMap = map[string]string{
+	"krea2":       "qwen_image",
+	"zimage":      "qwen_image",
+	"chroma":      "qwen_image_unc",
+	"illustrious": "noobai",
+	"anima":       "noobai",
+}
+
+var comfyValidBasePacks = map[string]bool{
+	"qwen_image_unc": true,
+	"qwen_image":     true,
+	"noobai":         true,
+	"wan22_hq":       true,
+	"wan22_fp8":      true,
+	"ltx25_unc":      true,
+	"ltx25":          true,
+}
+
+var comfyImagePackSet = map[string]bool{
+	"qwen_image_unc": true,
+	"qwen_image":     true,
+	"noobai":         true,
+}
+
+// ExpandComfyUIPacks expands meta-pack names and migrates legacy removed pack tokens into
+// deduplicated canonical base pack tokens (empty slice for "none" or invalid input).
+func ExpandComfyUIPacks(raw string) []string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" || norm == "none" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(tok string) {
+		if !comfyValidBasePacks[tok] || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+	for _, p := range strings.Split(norm, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "none" {
+			continue
+		}
+		if mapped, ok := comfyLegacyPackMap[p]; ok {
+			p = mapped
+		}
+		if subs, ok := comfyMetaPacks[p]; ok {
+			for _, s := range subs {
+				add(s)
+			}
+			continue
+		}
+		add(p)
+	}
+	return out
+}
+
+// NormalizeComfyUIPacks validates and canonicalizes ComfyUI model pack selectors
+// (active image packs: qwen_image_unc, qwen_image, noobai; video packs: wan22_hq, wan22_fp8, ltx25_unc, ltx25).
+// Legacy removed pack names are migrated cleanly so existing saved state / .env keeps working.
 func NormalizeComfyUIPacks(raw string) (string, bool) {
 	norm := strings.ToLower(strings.TrimSpace(raw))
-	switch norm {
-	case "all", "qwen_image,ltx25", "ltx25,qwen_image", "krea2,ltx25", "ltx25,krea2":
-		return "all", true
-	case "adult_omni", "qwen_image_unc,ltx25_unc", "ltx25_unc,qwen_image_unc":
-		return "adult_omni", true
-	case "omni_img", "qwen_image_unc,noobai", "noobai,qwen_image_unc":
+	if norm == "" {
+		return "", false
+	}
+	if norm == "none" {
+		return "none", true
+	}
+	if norm == "adult_img" {
 		return "omni_img", true
-	case "adult", "adult_fp8", "adult_img", "anime", "photo",
-		"krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc",
-		"chroma", "illustrious", "anima", "zimage", "noobai", "wan22_hq", "wan22_fp8", "none":
+	}
+	if _, ok := comfyMetaPacks[norm]; ok {
+		return norm, true
+	}
+	if mapped, ok := comfyLegacyPackMap[norm]; ok {
+		return mapped, true
+	}
+	if comfyValidBasePacks[norm] {
 		return norm, true
 	}
 	if !strings.Contains(norm, ",") {
 		return "", false
-	}
-	allowed := map[string]bool{
-		"all": true, "adult_omni": true, "omni_img": true,
-		"adult": true, "adult_fp8": true, "adult_img": true,
-		"anime": true, "photo": true,
-		"krea2": true, "qwen_image": true, "qwen_image_unc": true,
-		"ltx25": true, "ltx25_unc": true,
-		"chroma": true, "illustrious": true,
-		"anima": true, "zimage": true, "noobai": true,
-		"wan22_hq": true, "wan22_fp8": true, "none": true,
 	}
 	var parts []string
 	seen := map[string]bool{}
@@ -249,7 +317,21 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 		if p == "" {
 			continue
 		}
-		if !allowed[p] {
+		if p == "none" {
+			if !seen["none"] {
+				seen["none"] = true
+				parts = append(parts, "none")
+			}
+			continue
+		}
+		if p == "adult_img" {
+			p = "omni_img"
+		}
+		if mapped, ok := comfyLegacyPackMap[p]; ok {
+			p = mapped
+		}
+		_, isMeta := comfyMetaPacks[p]
+		if !isMeta && !comfyValidBasePacks[p] {
 			return "", false
 		}
 		if !seen[p] {
@@ -260,57 +342,69 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 	if len(parts) == 0 {
 		return "", false
 	}
+	if len(parts) == 1 {
+		return parts[0], true
+	}
+	// Canonicalize exact meta-pack sets (mirrors cards.canonicalComfySelection).
+	expanded := ExpandComfyUIPacks(strings.Join(parts, ","))
+	expSet := map[string]bool{}
+	for _, t := range expanded {
+		expSet[t] = true
+	}
+	for _, metaID := range []string{"all", "adult_omni", "omni_img", "adult", "adult_fp8", "anime", "photo"} {
+		want := comfyMetaPacks[metaID]
+		if len(expSet) == len(want) {
+			match := true
+			for _, w := range want {
+				if !expSet[w] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return metaID, true
+			}
+		}
+	}
 	return strings.Join(parts, ","), true
 }
 
-// ComfyUIPacksIsWan720 reports Plan C/D packs, which raise the Comfy VRAM slice for 720p Wan.
-// anime/photo are the stored meta names. Expanded chroma+wan22_hq is Plan D (720p);
-// chroma+illustrious+wan22_hq is Plan B and stays at 480p.
+// ComfyUIPacksIsWan720 reports Plan C/D packs, which raise the Comfy VRAM slice for 720p Wan:
+// wan22_hq with no other video pack and <= 1 image pack. Dual-image + Wan (`adult`) stays at 480p.
 func ComfyUIPacksIsWan720(raw string) bool {
-	hasImage := false
-	hasWan := false
-	hasChroma := false
-	blocked := false
-	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
-		switch strings.TrimSpace(p) {
-		case "anime":
-			hasImage = true
-			hasWan = true
-		case "photo":
-			hasChroma = true
-			hasWan = true
-		case "anima", "zimage", "noobai":
-			hasImage = true
+	tokens := ExpandComfyUIPacks(raw)
+	hasWanHQ := false
+	imgCount := 0
+	for _, t := range tokens {
+		switch t {
 		case "wan22_hq":
-			hasWan = true
-		case "chroma":
-			hasChroma = true
-		case "illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc", "adult", "adult_fp8", "adult_omni", "omni_img", "all":
-			blocked = true
+			hasWanHQ = true
+		case "wan22_fp8", "ltx25", "ltx25_unc":
+			return false
+		default:
+			if comfyImagePackSet[t] {
+				imgCount++
+			}
 		}
 	}
-	if !hasWan || blocked {
-		return false
-	}
-	return hasImage || hasChroma
+	return hasWanHQ && imgCount <= 1
 }
 
 // ComfyUIPacksHasHeavyVideo reports whether active ComfyUI packs include Wan 2.2 14B (`adult`, `adult_fp8`, `wan22_hq`, `wan22_fp8`, `anime`, `photo`).
 func ComfyUIPacksHasHeavyVideo(raw string) bool {
-	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
-		p = strings.TrimSpace(p)
-		if p == "adult" || p == "adult_fp8" || p == "wan22_hq" || p == "wan22_fp8" || p == "anime" || p == "photo" {
+	for _, t := range ExpandComfyUIPacks(raw) {
+		if t == "wan22_hq" || t == "wan22_fp8" {
 			return true
 		}
 	}
 	return false
 }
 
-// ComfyUIPacksIsAdult reports whether any selected ComfyUI pack belongs to the uncensored Plan B adult suite.
+// ComfyUIPacksIsAdult reports whether any selected ComfyUI pack belongs to the uncensored suite.
 func ComfyUIPacksIsAdult(raw string) bool {
-	for _, p := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
-		switch strings.TrimSpace(p) {
-		case "adult", "adult_fp8", "adult_img", "adult_omni", "omni_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "noobai", "qwen_image_unc", "wan22_hq", "wan22_fp8", "ltx25_unc":
+	for _, t := range ExpandComfyUIPacks(raw) {
+		switch t {
+		case "qwen_image_unc", "noobai", "wan22_hq", "wan22_fp8", "ltx25_unc":
 			return true
 		}
 	}

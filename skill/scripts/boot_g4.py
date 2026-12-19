@@ -175,29 +175,9 @@ KV_DTYPE = _RAW_KV_DTYPE.lower() or "int8"
 VISION_MODE = os.environ.get("BASALT_VISION", "").strip() or ("dynamic" if COMFYUI_ENABLED else "0")
 PORT = _parse_positive_int("BASALT_PORT", 18060, max_val=65535)
 
-# Plan A & Plan B (Adult Max-Quality) ComfyUI model packs:
+# Active ComfyUI model packs (3 image packs: qwen_image, qwen_image_unc, noobai; 4 video packs):
 # (hf_repo, hf_path, relative_target_under_ComfyUI, approx_bytes)
 COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
-    "krea2": (
-        (
-            "Comfy-Org/Krea-2",
-            "diffusion_models/krea2_turbo_bf16.safetensors",
-            "models/diffusion_models/krea2_turbo_bf16.safetensors",
-            26_280_000_000,
-        ),
-        (
-            "Comfy-Org/Krea-2",
-            "text_encoders/qwen3vl_4b_bf16.safetensors",
-            "models/text_encoders/qwen3vl_4b_bf16.safetensors",
-            8_880_000_000,
-        ),
-        (
-            "Comfy-Org/Krea-2",
-            "vae/qwen_image_vae.safetensors",
-            "models/vae/qwen_image_vae.safetensors",
-            250_000_000,
-        ),
-    ),
     "ltx25": (
         (
             "Lightricks/LTX-2.5",
@@ -236,37 +216,7 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             260_000_000,
         ),
     ),
-    # Plan B — Photorealistic & long-prompt uncensored image flagship (full BF16 backbone + scaled FP8 T5-XXL)
-    "chroma": (
-        (
-            "Comfy-Org/Chroma1-HD",
-            "split_files/diffusion_models/Chroma1-HD.safetensors",
-            "models/diffusion_models/Chroma1-HD.safetensors",
-            17_800_000_000,
-        ),
-        (
-            "comfyanonymous/flux_text_encoders",
-            "t5xxl_fp8_e4m3fn_scaled.safetensors",
-            "models/text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors",
-            5_150_000_000,
-        ),
-        (
-            "Comfy-Org/Lumina_Image_2.0_Repackaged",
-            "split_files/vae/ae.safetensors",
-            "models/vae/ae.safetensors",
-            335_304_388,
-        ),
-    ),
-    # Plan B — Anime / semi-realistic SDXL/Illustrious flagship (full FP16 checkpoint w/ CLIP+VAE)
-    "illustrious": (
-        (
-            "LyliaEngine/waiIllustriousSDXL_v170",
-            "waiIllustriousSDXL_v170.safetensors",
-            "models/checkpoints/waiIllustriousSDXL_v170.safetensors",
-            6_938_040_682,
-        ),
-    ),
-    # Plan B — Max-quality Wan 2.2 14B MoE I2V full FP16 (+ scaled FP8 UMT5 + official LightX2V 4-step LoRAs)
+    # Max-quality Wan 2.2 14B MoE I2V full FP16 (+ scaled FP8 UMT5 + official LightX2V 4-step LoRAs)
     "wan22_hq": (
         (
             "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
@@ -305,7 +255,7 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             1_225_000_000,
         ),
     ),
-    # Plan B (Optional Dual T2V+I2V) — Wan 2.2 14B FP8_scaled (both I2V & native T2V pairs)
+    # Optional Dual T2V+I2V — Wan 2.2 14B FP8_scaled (both I2V & native T2V pairs)
     "wan22_fp8": (
         (
             "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
@@ -368,34 +318,13 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             1_225_000_000,
         ),
     ),
-    # Plan C — NoobAI-XL V-Pred 1.0 (explicit anime; Euler + v-prediction only)
+    # NoobAI-XL V-Pred 1.0 (anime flagship; Euler + v-prediction + ZSNR, full SDXL/Illustrious LoRA support)
     "noobai": (
         (
             "Laxhar/noobai-XL-Vpred-1.0",
             "NoobAI-XL-Vpred-v1.0.safetensors",
             "models/checkpoints/NoobAI-XL-Vpred-v1.0.safetensors",
             7_105_350_110,
-        ),
-    ),
-    # Optional — Anima Turbo v1.2b (not the Plan C default)
-    "anima": (
-        (
-            "circlestone-labs/Anima",
-            "split_files/diffusion_models/anima-turbo-v1.2b.safetensors",
-            "models/diffusion_models/anima-turbo-v1.2b.safetensors",
-            4_182_230_656,
-        ),
-        (
-            "circlestone-labs/Anima",
-            "split_files/text_encoders/qwen_3_06b_base.safetensors",
-            "models/text_encoders/qwen_3_06b_base.safetensors",
-            1_192_135_096,
-        ),
-        (
-            "circlestone-labs/Anima",
-            "split_files/vae/qwen_image_vae.safetensors",
-            "models/vae/qwen_image_vae.safetensors",
-            253_806_246,
         ),
     ),
     # Qwen-Image 2.1 Turbo BF16 (SFW flagship: crisp Chinese/English text rendering, T2I + native Edit)
@@ -485,40 +414,30 @@ COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
             261_944_000,
         ),
     ),
-    # Optional — Z-Image Base BF16 (Apache 2.0 photoreal; same ae.safetensors as Chroma)
-    "zimage": (
-        (
-            "Comfy-Org/Z-Image",
-            "split_files/diffusion_models/z_image_bf16.safetensors",
-            "models/diffusion_models/z_image_bf16.safetensors",
-            12_309_866_400,
-        ),
-        (
-            "Comfy-Org/Z-Image",
-            "split_files/text_encoders/qwen_3_4b.safetensors",
-            "models/text_encoders/qwen_3_4b.safetensors",
-            8_044_982_048,
-        ),
-        (
-            "Comfy-Org/Z-Image",
-            "split_files/vae/ae.safetensors",
-            "models/vae/ae.safetensors",
-            335_304_388,
-        ),
-    ),
 }
 
 COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
     "all": ("qwen_image", "ltx25"),
     "adult_omni": ("qwen_image_unc", "ltx25_unc"),
     "omni_img": ("qwen_image_unc", "noobai"),
-    "adult": ("chroma", "illustrious", "wan22_hq"),
-    "adult_fp8": ("chroma", "illustrious", "wan22_fp8"),
-    "adult_img": ("chroma", "illustrious"),
+    "adult": ("qwen_image_unc", "noobai", "wan22_hq"),
+    "adult_fp8": ("qwen_image_unc", "noobai", "wan22_fp8"),
+    "adult_img": ("qwen_image_unc", "noobai"),
     # Plan C / D share Wan 2.2 FP16 with Plan B. They do not download a second video stack.
     "anime": ("noobai", "wan22_hq"),
-    "photo": ("chroma", "wan22_hq"),
+    "photo": ("qwen_image_unc", "wan22_hq"),
 }
+
+# Legacy removed image packs mapped to their current replacements for backward-compatible .env / state migration.
+COMFYUI_LEGACY_PACK_MAP: dict[str, str] = {
+    "krea2": "qwen_image",
+    "zimage": "qwen_image",
+    "chroma": "qwen_image_unc",
+    "illustrious": "noobai",
+    "anima": "noobai",
+}
+
+_COMFYUI_IMAGE_PACKS = ("qwen_image_unc", "qwen_image", "noobai")
 
 # Optional comma-separated HuggingFace LoRAs to stage into ComfyUI/models/loras/
 # Strict format: "owner/repo:path/to/lora.safetensors"
@@ -537,6 +456,7 @@ def resolve_comfyui_packs(raw: str = COMFYUI_PACKS) -> tuple[str, ...]:
         p = part.strip()
         if not p or p == "none":
             continue
+        p = COMFYUI_LEGACY_PACK_MAP.get(p, p)
         if p in COMFYUI_META_PACKS:
             for sub in COMFYUI_META_PACKS[p]:
                 if sub not in chosen:
@@ -563,12 +483,9 @@ def _is_heavy_video_pack(raw: str = COMFYUI_PACKS) -> bool:
 
 
 def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
-    """Plan C/D Wan canvas is 720p. Plan B (chroma + illustrious) stays at 480p.
+    """Plan C/D Wan canvas is 720p (52 GiB reserve): wan22_hq with no other video pack and <=1 image pack.
 
-    Plan C is NoobAI + Wan. Plan D is Chroma + Wan without Illustrious.
-    The LLM weights stay resident (~34 GiB NVFP4). A dedicated 80 GiB no-offload
-    Wan process does not fit beside them, so this profile raises the Comfy slice
-    to 52 GiB and defaults video to 720x1280 instead.
+    Dual-image + Wan (`adult` = qwen_image_unc + noobai + wan22_hq) stays at 480p (42 GiB reserve).
     """
     if not COMFYUI_ENABLED:
         return False
@@ -578,11 +495,10 @@ def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
         return False
     if "wan22_hq" not in packs:
         return False
-    if any(p in packs for p in ("illustrious", "krea2", "qwen_image", "qwen_image_unc", "ltx25", "ltx25_unc")):
+    if any(p in packs for p in ("wan22_fp8", "ltx25", "ltx25_unc")):
         return False
-    if "noobai" in packs or "anima" in packs or "zimage" in packs:
-        return True
-    return "chroma" in packs
+    img_count = sum(1 for p in packs if p in _COMFYUI_IMAGE_PACKS)
+    return img_count <= 1
 
 
 COMFYUI_HEAVY_VIDEO = _is_heavy_video_pack(COMFYUI_PACKS)
@@ -2634,7 +2550,7 @@ def _download_from_hf(
                 )
                 raise SystemExit(
                     f"[boot_g4] FATAL: failed to download gated model {repo}/{effective_name} "
-                    f"(exit={last_rc}; {hint}). You can also switch COMFYUI_PACKS=krea2 for image-only."
+                    f"(exit={last_rc}; {hint}). You can also switch COMFYUI_PACKS=qwen_image for image-only."
                 )
             reason = f"stalled after {HF_DOWNLOAD_RETRIES} attempts" if stalled else f"exit={last_rc}"
             raise SystemExit(
@@ -2885,7 +2801,7 @@ def ensure_disk_headroom_for_models(comfy_dir: Path) -> None:
             f"[boot_g4] FATAL: insufficient disk space in {WORK}: "
             f"free={free_after / (1024**3):.1f} GiB < required≈{required / (1024**3):.1f} GiB "
             f"(missing models≈{missing_bytes / (1024**3):.1f} GiB + 10 GiB margin). "
-            "Prune unused weights or switch COMFYUI_PACKS=krea2|ltx25|none."
+            "Prune unused weights or switch COMFYUI_PACKS=qwen_image|noobai|ltx25|none."
         )
     log(f"[boot_g4] disk headroom recovered: free={free_after / (1024**3):.1f} GiB")
 
@@ -5299,15 +5215,12 @@ def run_dry_run() -> int:
             import comfy_workflows as _cw
             all_targets = {rel for files in COMFYUI_PACK_SPECS.values() for _, _, rel, _ in files}
             for expected_rel in (
-                f"models/diffusion_models/{_cw.DEFAULT_KREA2_UNET}",
-                f"models/text_encoders/{_cw.DEFAULT_KREA2_CLIP}",
-                f"models/vae/{_cw.DEFAULT_KREA2_VAE}",
                 f"models/diffusion_models/{_cw.DEFAULT_QWEN_IMAGE_UNET}",
                 f"models/diffusion_models/{_cw.DEFAULT_QWEN_IMAGE_UNC_UNET}",
                 f"models/loras/{_cw.DEFAULT_QWEN_IMAGE_UNC_LORA}",
                 f"models/text_encoders/{_cw.DEFAULT_QWEN_IMAGE_CLIP}",
                 f"models/vae/{_cw.DEFAULT_QWEN_IMAGE_VAE}",
-                f"models/diffusion_models/{_cw.DEFAULT_ANIMA_UNET}",
+                f"models/checkpoints/{_cw.DEFAULT_NOOBAI_CKPT}",
                 f"models/diffusion_models/{_cw.DEFAULT_LTX25_UNET}",
                 f"models/text_encoders/{_cw.DEFAULT_LTX25_CLIP}",
                 f"models/vae/{_cw.DEFAULT_LTX25_VIDEO_VAE}",
@@ -5317,10 +5230,6 @@ def run_dry_run() -> int:
                 f"models/text_encoders/{_cw.DEFAULT_LTX25_UNC_CLIP}",
                 f"models/vae/{_cw.DEFAULT_LTX25_UNC_VIDEO_VAE}",
                 f"models/vae/{_cw.DEFAULT_LTX25_UNC_AUDIO_VAE}",
-                f"models/diffusion_models/{_cw.DEFAULT_CHROMA_UNET}",
-                f"models/text_encoders/{_cw.DEFAULT_CHROMA_CLIP}",
-                f"models/vae/{_cw.DEFAULT_CHROMA_VAE}",
-                f"models/checkpoints/{_cw.DEFAULT_ILLUSTRIOUS_CKPT}",
                 f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_HIGH_FP16}",
                 f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_LOW_FP16}",
                 f"models/diffusion_models/{_cw.DEFAULT_WAN22_I2V_HIGH_FP8}",

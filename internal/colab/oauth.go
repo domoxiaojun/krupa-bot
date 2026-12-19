@@ -343,7 +343,7 @@ func (m *Manager) resolveComfyUIPacks(st config.BotStateData, eff config.Effecti
 	return "all"
 }
 
-// ComfyUIPacks returns the effective ComfyUI model bundle selection ('all'|'krea2'|'ltx25'|'none').
+// ComfyUIPacks returns the effective ComfyUI model bundle selection ('all'|'adult_omni'|'omni_img'|'adult'|'anime'|'photo'|'qwen_image'|'qwen_image_unc'|'noobai'|'none'...).
 func (m *Manager) ComfyUIPacks() string {
 	return m.resolveComfyUIPacks(m.state.Snapshot(), m.cfg.EffectiveDeployment())
 }

@@ -272,29 +272,35 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
         async def c_diff(_req: web.Request) -> web.Response:
             return web.json_response(
                 [
-                    comfy_workflows.DEFAULT_CHROMA_UNET,
+                    comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET,
                     comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP16,
                     comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP16,
                 ]
             )
 
         async def c_ckpts(_req: web.Request) -> web.Response:
-            return web.json_response([comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT])
+            return web.json_response([comfy_workflows.DEFAULT_NOOBAI_CKPT])
 
         async def c_loras(_req: web.Request) -> web.Response:
             self.state["counts"]["comfy_loras"] += 1
             if self.state["comfy_loras_delay"] > 0:
                 await asyncio.sleep(self.state["comfy_loras_delay"])
-            return web.json_response(["style_a.safetensors", "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"])
+            return web.json_response(
+                [
+                    "style_a.safetensors",
+                    comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_LORA,
+                    "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+                ]
+            )
 
         async def c_text_encoders(_req: web.Request) -> web.Response:
             return web.json_response([
-                "t5xxl_fp8_e4m3fn_scaled.safetensors",
-                "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+                comfy_workflows.DEFAULT_QWEN_IMAGE_CLIP,
+                comfy_workflows.DEFAULT_WAN22_CLIP,
             ])
 
         async def c_vae(_req: web.Request) -> web.Response:
-            return web.json_response(["ae.safetensors", "wan_2.1_vae.safetensors"])
+            return web.json_response([comfy_workflows.DEFAULT_QWEN_IMAGE_VAE, comfy_workflows.DEFAULT_WAN22_VAE])
 
         async def c_upscale(_req: web.Request) -> web.Response:
             return web.json_response([])
@@ -424,7 +430,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             by_id = {m["id"]: m for m in payload["data"]}
             self.assertEqual(
                 list(by_id.keys()),
-                ["qwen4", "qwen3-embed", "qwen3-rerank", "chroma1-hd", "wai-illustrious", "wan2.2-hq"],
+                ["qwen4", "qwen3-embed", "qwen3-rerank", "qwen-image-2.1-uncensored", "noobai-xl", "wan2.2-hq"],
             )
             q = by_id["qwen4"]
             self.assertEqual(q["max_model_len"], 1048576)
@@ -440,7 +446,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(q["basalt"]["gpu_vram_total_mib"], 97887)
             self.assertEqual(q["basalt"]["vram_reserve_mib"], 43008)
             self.assertEqual(by_id["qwen3-embed"]["dimensions"], 2560)
-            self.assertTrue(by_id["chroma1-hd"]["comfyui"]["assets_ready"])
+            self.assertTrue(by_id["qwen-image-2.1-uncensored"]["comfyui"]["assets_ready"])
             self.assertEqual(by_id["wan2.2-hq"]["default_for"], ["video"])
 
             # 3. HEAD /v1/models + GET /v1/models/{id} (canonical, alias, weight file, x-api-key, 404)
@@ -450,9 +456,9 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             async with client.get(f"{self.gw_url}/v1/models/qwen4", headers={"x-api-key": self.api_key}) as r:
                 self.assertEqual(r.status, 200)
                 self.assertEqual(await r.json(), q)
-            async with client.get(f"{self.gw_url}/v1/models/chroma", headers=hdrs) as r:
+            async with client.get(f"{self.gw_url}/v1/models/qwen_image_unc", headers=hdrs) as r:
                 self.assertEqual(r.status, 200)
-                self.assertEqual((await r.json())["id"], "chroma1-hd")
+                self.assertEqual((await r.json())["id"], "qwen-image-2.1-uncensored")
             async with client.get(f"{self.gw_url}/v1/models/{self.weight_name}", headers=hdrs) as r:
                 self.assertEqual(r.status, 200)
                 self.assertEqual((await r.json())["id"], "qwen4")
@@ -529,11 +535,11 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await r.json())["id"], "foo%20bar")
             # 9. Missing secondary VAE weight must report assets_ready=False
             missing_vae = gw.build_comfy_model_entry(
-                "chroma",
-                ["chroma"],
+                "qwen_image_unc",
+                ["qwen_image_unc"],
                 comfy_probe={
-                    "diffusion_models": [comfy_workflows.DEFAULT_CHROMA_UNET],
-                    "text_encoders": [comfy_workflows.DEFAULT_CHROMA_CLIP],
+                    "diffusion_models": [comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET],
+                    "text_encoders": [comfy_workflows.DEFAULT_QWEN_IMAGE_CLIP],
                     "vae": [],
                 },
             )

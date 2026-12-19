@@ -54,7 +54,7 @@ colab-g4-tgbot/
 │   ├── scheduler/scheduler.go    # 三层保活协程、20h 自动重抢、每日定时启停、CCU 低水位告警
 │   └── bot/                      # 白名单鉴权、6 大交互卡片、命令与回调路由
 ├── skill/                        # 自包含内置 G4 部署/运维 Skill（与 ../colab-g4-basalt-skill 同步）
-├── comfy-media-skill/            # 跨 Agent 通用多模态 Skill + 零依赖 MCP stdio Server（方案 B Chroma1-HD/WAI-Illustrious/Wan 2.2 FP16 + 方案 A Krea-2/LTX-2.5）
+├── comfy-media-skill/            # 跨 Agent 通用多模态 Skill + 零依赖 MCP stdio Server（Qwen-Image 2.1 正常/无审查 + NoobAI-XL + Wan 2.2 / LTX-2.5）
 ├── deploy/                       # 生产 Nginx 反代模板（含 ComfyUI WebSocket 与 /v1/ 900s 超时）与 SSH 接收端脚本
 ├── Dockerfile                    # 多阶段构建（Go 静态编译 + Debian + uv + colab-ext）
 ├── docker-compose.yml            # 一键持久化部署配置
@@ -141,24 +141,25 @@ docker compose logs -f g4bot
 
 1. **🔥 方案 B · 成人全套（无审查对话 + 满血写实 / 二次元 / 视频，免 HF 授权）**
    - `qwen4`（`nokeepai` **Unbound v1.3 无审查** NVFP4 + `Q8_0` RAM PLE 44.6G + `nvfp4` KV，显存占用与 34.4G 相同，100% 10,240 专家常驻 GPU + 1.5M+ 上下文）让步至 `vram-reserve-mib: 43008`（42 GiB 保底）+ `max-running 2` + `RAG 关`（可按需手动重开）；
-   - ComfyUI 全部生成主干采用 **100% 原生 16-bit 零量化损失满血权重**（`COMFYUI_PACKS=adult`，~90.2 GiB，整盘留 ~27.5 GiB 余量）：
-     - **`chroma1-hd`**：`Comfy-Org/Chroma1-HD` 满血 BF16（写实摄影与长自然语言遵循度旗舰）；
-     - **`wai-illustrious`**：`waiIllustriousSDXL_v170` 满血 FP16（二次元 / 动漫写实旗舰 + 全功能 `LoraLoader`）；
-     - **`wan2.2-hq`**：`Wan 2.2 14B MoE` 满血 FP16 High/Low 双专家 I2V（默认 20 步 CFG 3.5 满血画质，`fast=true` 切 4 步 LightX2V 极速；无输入图时网关自动两段式 `Chroma/Illustrious 1MP 首帧 → 卸载显存 → Wan 2.2 FP16 I2V`）；可选 `adult_fp8` 含原生 T2V+I2V 双全 FP8；
+   - ComfyUI 主力生图已精简为 3 款（`qwen-image-2.1-uncensored`、`qwen-image-2.1`、`noobai-xl`），均原生支持 LoRA 叠加（`COMFYUI_EXTRA_LORAS` + `GET /v1/loras`）：
+     - **`qwen-image-2.1-uncensored`**（`qwen_image_unc`，BF16 + 4 步 Turbo LoRA）：无审查全能生图 + 原生指令改图 + 中英文排版，支持模型 LoRA；
+     - **`qwen-image-2.1`**（`qwen_image`，BF16，8 步）：正常版全能生图 + 原生改图 + 文字渲染，支持模型 LoRA；
+     - **`noobai-xl`**（`noobai`，NoobAI-XL V-Pred 1.0 FP16）：二次元顶配，Euler + v-prediction + ZSNR，支持全功能 UNet+CLIP `LoraLoader`（Fair AI 非商用协议）；
+     - **`wan2.2-hq`**（`wan22_hq`）：`Wan 2.2 14B MoE` 满血 FP16 High/Low 双专家 I2V（默认 20 步 CFG 3.5 满血画质，`fast=true` 切 4 步 LightX2V 极速；无输入图时网关自动两段式 `Qwen/NoobAI 1MP 首帧 → 卸载显存 → Wan 2.2 FP16 I2V`）；可选 `adult_fp8` 含原生 T2V+I2V 双全 FP8；
      - 支持通过 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"` 预拉取自定义社区 LoRA，以及 `GET /v1/loras` 动态发现。
 2. **方案 C · 二次元**（`COMFYUI_PACKS=anime`，免 HF）
    - 生图 `noobai-xl`：`Laxhar/noobai-XL-Vpred-1.0`，Euler、v-prediction、ZSNR、30 步、CFG 4.5、CLIP skip -2，默认 `832x1216`。许可证是 Fair AI Public License 1.0-SD：不要出售生成图，也不要做付费生图。
-   - 视频与方案 B 共用 `wan2.2-hq`。默认画布 `720x1280`。RAG 关时显存预留升到 `53248` MiB（52 GiB），`max-running 1`。LLM 的约 34 GiB 权重仍常驻，独卡 80 GiB 无卸载放不下。`anima` 仍可单独指定，不再是默认。
-3. **方案 D · 三次元写实**（`COMFYUI_PACKS=photo`，免 HF）
-   - 生图 `chroma1-hd`：与方案 B 同一套 Chroma1-HD BF16，专做不加 LoRA 的露骨写实，不带 Illustrious。
-   - 视频同样是 `wan2.2-hq` / `720x1280`，配额与方案 C 相同。`zimage` 仍可单独指定，不再是默认。
-4. **🏛 方案 A · 官方全套**
-   - `jesdga` 官方 NVFP4 (34.4G，官方唯一共卡权重) + `nvfp4` KV + `vram-reserve-mib: 28672`（100% 10,240 专家 + 4M KV 池）+ 精简 Q6_K RAG 常驻 + ComfyUI（`krea2-turbo` BF16 + `ltx-2.5` INT8 音视频同步，最高 20 秒 / 481 帧；`Lightricks/LTX-2.5` 需 `/hf` 登录授权）。
+   - 视频与方案 B 共用 `wan2.2-hq`。默认画布 `720x1280`。RAG 关时显存预留升到 `53248` MiB（52 GiB），`max-running 1`。
+3. **方案 D · 写实 720p**（`COMFYUI_PACKS=photo`，免 HF）
+   - 生图 `qwen-image-2.1-uncensored`：无审查 Qwen-Image 2.1 Omni BF16，单图配 `wan2.2-hq` 触发 720p。
+   - 视频同样是 `wan2.2-hq` / `720x1280`，配额与方案 C 相同。
+4. **🏛 方案 A · 正常全套**
+   - `Swift` 正常 NVFP4 (34.4G) + `nvfp4` KV + `vram-reserve-mib: 28672`（100% 10,240 专家 + 4M KV 池）+ 精简 Q6_K RAG 常驻 + ComfyUI（`qwen-image-2.1` BF16 + `ltx-2.5` INT8 音视频同步，最高 20 秒 / 481 帧；`Lightricks/LTX-2.5` 需 `/hf` 登录授权）。
 5. **🔓 纯推理 · 无审查 / 🏛 纯推理 · 官方**
-   - 分别为 `Unbound v1.2` MXFP8 (61.9G) 与 `jesdga` 官方 MXFP8 (61.9G) + `int8` KV + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）。
+   - 分别为 `Unbound` MXFP8 (61.9G) 与 `Swift` 官方 MXFP8 (61.9G) + `int8` KV + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）。
 - **显存与安全硬隔离**：ComfyUI 视频跑完立刻 `/free unload_models=true` 释放显存，图片空闲 60 秒自动卸载回 177 GiB 主机内存；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。
 - **同域 OpenAI 兼容媒体接口**（严格 `Bearer` / `x-api-key` 鉴权，自动合并当前方案模型至 `/v1/models`）：
-  - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `chroma1-hd` / `wai-illustrious` / `noobai-xl` / `anima-turbo` / `z-image` / `krea2-turbo`，支持 `loras`、`size` 比例预设）
+  - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `qwen-image-2.1-uncensored` / `qwen-image-2.1` / `noobai-xl` / 语义别名 `realistic` / `anime`，支持 `loras`、`size` 比例预设）
   - `POST https://<域名>/v1/images/edits`（支持 `multipart/form-data` 与 JSON `image_b64`，透明 Alpha / 灰度蒙版自动识别）
   - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `wan2.2-fp8` / `ltx-2.5`，支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
   - `GET https://<域名>/v1/models`、`GET https://<域名>/v1/models/{id}`（全模式自动补全真实上下文/量化/显存/默认参数与 ComfyUI 权重就绪状态）、`GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`

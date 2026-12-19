@@ -12,13 +12,19 @@ func TestComfyUIPacksIsWan720CommaCombos(t *testing.T) {
 	if !ComfyUIPacksIsWan720("photo") {
 		t.Fatal("photo alone must be 720p")
 	}
-	if ComfyUIPacksIsWan720("anime,illustrious") {
-		t.Fatal("anime,illustrious includes Plan B illustrious and must not be 720p")
+	if !ComfyUIPacksIsWan720("wan22_hq") {
+		t.Fatal("wan22_hq alone must be 720p")
 	}
-	if ComfyUIPacksIsWan720("photo,krea2") {
-		t.Fatal("photo,krea2 includes official krea2 and must not be 720p")
+	if ComfyUIPacksIsWan720("anime,qwen_image_unc") {
+		t.Fatal("dual image (noobai+qwen_image_unc) + wan22_hq must stay 480p")
 	}
-	if !ComfyUIPacksIsWan720("noobai,wan22_hq") || !ComfyUIPacksIsWan720("chroma,wan22_hq") {
+	if ComfyUIPacksIsWan720("photo,noobai") {
+		t.Fatal("dual image (qwen_image_unc+noobai) + wan22_hq must stay 480p")
+	}
+	if ComfyUIPacksIsWan720("photo,ltx25_unc") {
+		t.Fatal("mixed video (wan22_hq+ltx25_unc) must not be 720p")
+	}
+	if !ComfyUIPacksIsWan720("noobai,wan22_hq") || !ComfyUIPacksIsWan720("qwen_image_unc,wan22_hq") {
 		t.Fatal("expanded Plan C/D packs must stay 720p")
 	}
 }

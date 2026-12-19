@@ -386,12 +386,12 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 	if IsUnboundModel("official-nvfp4", "Qwen4-35B-A3B-NVFP4.basalt", "jesdga/Qwen4-35B-A3B-Basalt") {
 		t.Fatal("expected IsUnboundModel false for official jesdga weights")
 	}
-	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "anime", "photo", "chroma", "illustrious", "anima", "zimage", "noobai", "wan22_hq", "wan22_fp8", "krea2,chroma"} {
+	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "adult_omni", "omni_img", "anime", "photo", "qwen_image_unc", "noobai", "wan22_hq", "wan22_fp8", "ltx25_unc", "chroma", "illustrious", "qwen_image,qwen_image_unc"} {
 		if !ComfyUIPacksIsAdult(adultPack) {
 			t.Fatalf("expected ComfyUIPacksIsAdult(%q)=true", adultPack)
 		}
 	}
-	for _, officialPack := range []string{"all", "krea2", "ltx25", "none", ""} {
+	for _, officialPack := range []string{"all", "qwen_image", "krea2", "zimage", "ltx25", "none", ""} {
 		if ComfyUIPacksIsAdult(officialPack) {
 			t.Fatalf("expected ComfyUIPacksIsAdult(%q)=false", officialPack)
 		}
@@ -407,8 +407,12 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 		want string
 	}{
 		{"all", "all"},
+		{"qwen_image,ltx25", "all"},
 		{"krea2,ltx25", "all"},
-		{"krea2", "krea2"},
+		{"krea2", "qwen_image"},
+		{"chroma", "qwen_image_unc"},
+		{"illustrious", "noobai"},
+		{"chroma,illustrious", "omni_img"},
 		{"ltx25", "ltx25"},
 		{"none", "none"},
 	} {
@@ -423,7 +427,7 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 	if got, ok := NormalizeComfyUIPacks("noobai"); !ok || got != "noobai" {
 		t.Fatalf("NormalizeComfyUIPacks(noobai)=%q,%v", got, ok)
 	}
-	for _, pack := range []string{"anime", "photo", "noobai,wan22_hq", "chroma,wan22_hq", "anima,wan22_hq"} {
+	for _, pack := range []string{"anime", "photo", "wan22_hq", "noobai,wan22_hq", "qwen_image_unc,wan22_hq", "qwen_image,wan22_hq", "chroma,wan22_hq"} {
 		if !ComfyUIPacksIsWan720(pack) {
 			t.Fatalf("expected ComfyUIPacksIsWan720(%q)=true", pack)
 		}
@@ -433,12 +437,12 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 			t.Fatalf("expected ComfyUIPacksHasHeavyVideo(%q)=true", pack)
 		}
 	}
-	for _, pack := range []string{"adult_img", "krea2", "ltx25", "all", "none"} {
+	for _, pack := range []string{"omni_img", "adult_img", "qwen_image", "ltx25", "all", "none"} {
 		if ComfyUIPacksHasHeavyVideo(pack) {
 			t.Fatalf("expected ComfyUIPacksHasHeavyVideo(%q)=false", pack)
 		}
 	}
-	for _, pack := range []string{"adult", "chroma,illustrious,wan22_hq", "chroma", "illustrious,wan22_hq", "all"} {
+	for _, pack := range []string{"adult", "qwen_image_unc,noobai,wan22_hq", "chroma,illustrious,wan22_hq", "qwen_image_unc", "wan22_hq,ltx25_unc", "all"} {
 		if ComfyUIPacksIsWan720(pack) {
 			t.Fatalf("expected ComfyUIPacksIsWan720(%q)=false", pack)
 		}
