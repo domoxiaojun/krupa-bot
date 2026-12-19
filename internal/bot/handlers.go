@@ -1264,9 +1264,6 @@ func (b *Bot) scheduleSWRUpdate(
 	if baseCtx.Err() != nil {
 		return
 	}
-	if b.tg.ChatCooldownRemaining(chatID) > 0 {
-		return
-	}
 	oldFP := cardFingerprint(oldBody, oldKB)
 	go func() {
 		bgCtx, cancel := context.WithTimeout(baseCtx, 40*time.Second)
@@ -2531,27 +2528,22 @@ func (b *Bot) launchStreamTaskWithEnv(
 				}
 			}
 			if finErr != nil {
-				var apiErr *tgapi.APIError
-				if errors.As(finErr, &apiErr) && apiErr.Code == 429 && apiErr.RetryAfter > 15 {
-					log.Printf("[task] finalize skipped fallback alert during long 429 cooldown task=%q chat=%d retry_after=%ds", title, chatID, apiErr.RetryAfter)
-				} else {
-					log.Printf("[task] finalize failed task=%q chat=%d thread=%d relocate=%v: %v; sending fallback alert", title, chatID, threadID, relocate, finErr)
-					if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 && cd <= 15*time.Second {
-						time.Sleep(cd + 500*time.Millisecond)
-					}
-					fbCtx, fbCancel := context.WithTimeout(context.Background(), 25*time.Second)
-					msg, fbErr := b.tg.SendMessage(fbCtx, tgapi.SendMessageReq{
-						ChatID:          chatID,
-						MessageThreadID: threadID,
-						Text:            hdr,
-						ReplyMarkup:     finalKB,
-					})
-					fbCancel()
-					if fbErr != nil {
-						log.Printf("[task] fallback alert failed task=%q: %v", title, fbErr)
-					} else if msg != nil {
-						b.panels.noteLatest(chatID, threadID, msg.MessageID)
-					}
+				log.Printf("[task] finalize failed task=%q chat=%d thread=%d relocate=%v: %v; sending fallback alert", title, chatID, threadID, relocate, finErr)
+				if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 && cd <= 15*time.Second {
+					time.Sleep(cd + 500*time.Millisecond)
+				}
+				fbCtx, fbCancel := context.WithTimeout(tgapi.WithNo429Retry(context.Background()), 25*time.Second)
+				msg, fbErr := b.tg.SendMessage(fbCtx, tgapi.SendMessageReq{
+					ChatID:          chatID,
+					MessageThreadID: threadID,
+					Text:            hdr,
+					ReplyMarkup:     finalKB,
+				})
+				fbCancel()
+				if fbErr != nil {
+					log.Printf("[task] fallback alert failed task=%q: %v", title, fbErr)
+				} else if msg != nil {
+					b.panels.noteLatest(chatID, threadID, msg.MessageID)
 				}
 			}
 			b.panels.noteLatest(chatID, threadID, updater.MessageID())
