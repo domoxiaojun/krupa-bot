@@ -261,25 +261,6 @@ func (c *Client) doJSON(ctx context.Context, method string, payload any, out any
 
 	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
 	chatID := extractChatIDFromJSON(raw)
-	// Telegram rate-limits editMessageText separately from sendMessage/deleteMessage.
-	// Short-circuit editMessageText locally during active cooldown, while still allowing
-	// sendMessage (e.g. /start, /panel, or singleton fallback) to succeed cleanly.
-	if chatID != 0 && method == "editMessageText" {
-		if rem := c.ChatCooldownRemaining(chatID); rem > 0 {
-			if isNo429Retry(ctx) || rem > 15*time.Second {
-				retrySec := int(rem.Seconds())
-				if retrySec < 1 {
-					retrySec = 1
-				}
-				return &APIError{
-					Method:      method,
-					Code:        429,
-					Description: fmt.Sprintf("Too Many Requests: local flood-wait cooldown active (retry after %d)", retrySec),
-					RetryAfter:  retrySec,
-				}
-			}
-		}
-	}
 	for attempt := 0; attempt < 3; attempt++ {
 		var body io.Reader
 		if raw != nil {

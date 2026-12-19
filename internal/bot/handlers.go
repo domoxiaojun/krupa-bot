@@ -394,10 +394,6 @@ func (b *Bot) clearBroadcastUnreached(uid int64) {
 // Broadcast sends an HTML notification to all whitelisted users.
 func (b *Bot) Broadcast(ctx context.Context, htmlText string, kb *tgapi.InlineKeyboardMarkup) {
 	for _, uid := range b.cfg.AllowedUsersSlice {
-		if cd := b.tg.ChatCooldownRemaining(uid); cd > 15*time.Second {
-			log.Printf("[bot] broadcast to %d skipped (Telegram 429 cooldown %s remaining)", uid, formatCooldownRemaining(cd))
-			continue
-		}
 		_, err := b.tg.SendMessage(tgapi.WithNo429Retry(ctx), tgapi.SendMessageReq{
 			ChatID:      uid,
 			Text:        htmlText,
@@ -1217,19 +1213,6 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 	chatID := cq.Message.Chat.ID
 	msgID := cq.Message.MessageID
 	threadID := cq.Message.MessageThreadID
-	if !alreadyAnswered {
-		if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
-			// editMessageText is rate-limited by Telegram, but sendMessage/deleteMessage have a separate quota.
-			// Fall back to sending a fresh singleton card so buttons keep working during edit cooldown.
-			if _, sendErr := b.sendSingletonPanel(tgapi.WithNo429Retry(ctx), chatID, threadID, body, kb); sendErr == nil {
-				_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, toast, false)
-				return
-			}
-			alert := fmt.Sprintf("Telegram 接口限流冷却中（剩余约 %s），冷却结束后卡片刷新自动恢复。", formatCooldownRemaining(cd))
-			_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, alert, true)
-			return
-		}
-	}
 	editCtx, editCancel := context.WithTimeout(tgapi.WithNo429Retry(ctx), 10*time.Second)
 	defer editCancel()
 	if alreadyAnswered {
@@ -1331,11 +1314,6 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	ackEarly := func(toast string) {
 		if !answered {
 			answered = true
-			if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
-				alert := fmt.Sprintf("Telegram 接口限流冷却中（剩余约 %s），冷却结束后卡片刷新自动恢复。", formatCooldownRemaining(cd))
-				_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, alert, true)
-				return
-			}
 			_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, toast, false)
 		}
 	}

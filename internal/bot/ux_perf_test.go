@@ -352,11 +352,11 @@ func TestCallbackDuringLong429CooldownAlertsImmediately(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if editCalls > 2 {
-		t.Fatalf("expected at most 1 priming + 1 fallback sendMessage (no retry storm), got %d", editCalls)
+	if editCalls > 3 {
+		t.Fatalf("expected bounded direct calls (no 30s retry storm), got %d", editCalls)
 	}
-	if len(alertTexts) != 1 || !alertFlags[0] || !strings.Contains(alertTexts[0], "限流冷却中") {
-		t.Fatalf("expected single show_alert cooldown notice when both edit & send are 429, got texts=%v flags=%v", alertTexts, alertFlags)
+	if len(alertTexts) != 1 || alertFlags[0] {
+		t.Fatalf("expected single non-blocking callback ack without cooldown popup, got texts=%v flags=%v", alertTexts, alertFlags)
 	}
 }
 

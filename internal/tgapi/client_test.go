@@ -352,17 +352,17 @@ func TestClientLong429CooldownFailFastAndRecovery(t *testing.T) {
 		t.Fatalf("expected exactly 1 upstream HTTP call on long 429, got %d", got)
 	}
 
-	// Second call during active long cooldown must fail locally with 0 upstream HTTP calls.
+	// Second call on a long 429 must also fail fast directly without sleeping 15s x 2.
 	t1 := time.Now()
 	err2 := scoped.EditMessageText(ctx, EditMessageTextReq{ChatID: 777, MessageID: 1, Text: "edit"})
-	if elapsed := time.Since(t1); elapsed > 100*time.Millisecond {
-		t.Fatalf("cooldown pre-check blocked unexpectedly (%v)", elapsed)
+	if elapsed := time.Since(t1); elapsed > 200*time.Millisecond {
+		t.Fatalf("second long 429 blocked unexpectedly (%v)", elapsed)
 	}
-	if !errors.As(err2, &apiErr) || apiErr.Code != 429 || apiErr.RetryAfter <= 0 {
-		t.Fatalf("expected local 429 cooldown APIError, got %v", err2)
+	if !errors.As(err2, &apiErr) || apiErr.Code != 429 || apiErr.RetryAfter != 24000 {
+		t.Fatalf("expected 429 APIError(retry_after=24000), got %v", err2)
 	}
-	if got := sendCalls.Load(); got != 1 {
-		t.Fatalf("expected 0 extra upstream calls during active cooldown, got %d total", got)
+	if got := sendCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 direct upstream calls (no retry sleep), got %d", got)
 	}
 
 	// Different chat_id must NOT be blocked by chat 777's cooldown.
