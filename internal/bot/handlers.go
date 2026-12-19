@@ -1208,11 +1208,23 @@ func formatCooldownRemaining(d time.Duration) string {
 	return fmt.Sprintf("%d 秒", s)
 }
 
+func isTG429(err error) bool {
+	var apiErr *tgapi.APIError
+	return errors.As(err, &apiErr) && apiErr.Code == 429
+}
+
 func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alreadyAnswered bool, toast, body string, kb *tgapi.InlineKeyboardMarkup) {
 	chatID := cq.Message.Chat.ID
 	msgID := cq.Message.MessageID
+	threadID := cq.Message.MessageThreadID
 	if !alreadyAnswered {
 		if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 {
+			// editMessageText is rate-limited by Telegram, but sendMessage/deleteMessage have a separate quota.
+			// Fall back to sending a fresh singleton card so buttons keep working during edit cooldown.
+			if _, sendErr := b.sendSingletonPanel(tgapi.WithNo429Retry(ctx), chatID, threadID, body, kb); sendErr == nil {
+				_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, toast, false)
+				return
+			}
 			alert := fmt.Sprintf("Telegram 接口限流冷却中（剩余约 %s），冷却结束后卡片刷新自动恢复。", formatCooldownRemaining(cd))
 			_ = b.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, alert, true)
 			return
@@ -1221,15 +1233,18 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 	editCtx, editCancel := context.WithTimeout(tgapi.WithNo429Retry(ctx), 10*time.Second)
 	defer editCancel()
 	if alreadyAnswered {
-		_ = b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
+		if editErr := b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
 			ChatID:      chatID,
 			MessageID:   msgID,
 			Text:        body,
 			ReplyMarkup: kb,
-		})
+		}); editErr != nil && isTG429(editErr) {
+			_, _ = b.sendSingletonPanel(editCtx, chatID, threadID, body, kb)
+		}
 		return
 	}
 	var wg sync.WaitGroup
+	var editErr error
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -1237,7 +1252,7 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 	}()
 	go func() {
 		defer wg.Done()
-		_ = b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
+		editErr = b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
 			ChatID:      chatID,
 			MessageID:   msgID,
 			Text:        body,
@@ -1245,6 +1260,9 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 		})
 	}()
 	wg.Wait()
+	if editErr != nil && isTG429(editErr) {
+		_, _ = b.sendSingletonPanel(editCtx, chatID, threadID, body, kb)
+	}
 }
 
 func (b *Bot) scheduleSWRUpdate(
