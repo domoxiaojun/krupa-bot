@@ -3169,7 +3169,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
     except ValueError:
         video_stall_timeout_sec = 300.0
     comfy_auto_restart = os.environ.get("COMFYUI_AUTO_RESTART", "1").strip().lower() not in ("0", "false", "no", "off")
-    comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "60")))
+    comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "300")))
     comfy_restart_lock = asyncio.Lock()
     comfy_state: dict[str, Any] = {
         "last_family": "",
@@ -5196,7 +5196,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         {
                             "id": prompt_id,
                             "status": "queued" if (in_pending and not in_running) else "running",
-                            "model": job_meta.get("model", "ltx-2.5"),
+                            "model": job_meta.get("model", "ltx-2.5-uncensored"),
                             "seed": job_meta.get("seed"),
                             **(job_meta.get("meta") or {}),
                         },
@@ -5247,7 +5247,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "id": prompt_id,
                     "status": "completed",
                     "created": job_meta.get("created", int(time.time())),
-                    "model": job_meta.get("model", "ltx-2.5"),
+                    "model": job_meta.get("model", "ltx-2.5-uncensored"),
                     "seed": job_meta.get("seed"),
                     **(job_meta.get("meta") or {}),
                     "data": data_items,

@@ -52,17 +52,19 @@ python3 "$SCRIPT" status
 python3 "$SCRIPT" status --model wan2.2-hq
 python3 "$SCRIPT" loras
 
-# 2) 写实生图（方案 B 默认自动用 chroma1-hd 满血 BF16；支持 3:4 / 9:16 / 16:9 等预设）
+# 2) 写实/全能生图（正常版 qwen-image-2.1 BF16；无审查用 qwen-image-2.1-uncensored，支持 3:4 / 9:16 / 16:9 等预设）
 python3 "$SCRIPT" t2i "photorealistic cinematic portrait in warm candlelit room, natural skin texture, shallow depth of field, 50mm lens" \
-  --model chroma1-hd --size 3:4 -o ./realistic.png
+  --model qwen-image-2.1 --size 3:4 -o ./realistic.png
+python3 "$SCRIPT" t2i "photorealistic cinematic portrait in warm candlelit room, natural skin texture, shallow depth of field, 50mm lens" \
+  --model qwen-image-2.1-uncensored --size 3:4 -o ./realistic_unc.png
 
-# 3) 二次元 / 动漫写实生图（wai-illustrious 满血 FP16，推荐 Danbooru 标签 + 英文描述）
+# 3) 二次元 / 动漫写实生图（noobai-xl V-Pred，推荐 Danbooru 标签 + 英文描述）
 python3 "$SCRIPT" t2i "1girl, solo, mature face, detailed eyes, moonlit bedroom, soft lighting, anime-realistic shading" \
-  --model wai-illustrious --size 3:4 -o ./anime.png
+  --model noobai-xl --size 3:4 -o ./anime.png
 
 # 4) 改图 / 蒙版局部重绘（可指定任意图片模型与 --lora）
 python3 "$SCRIPT" i2i ./realistic.png "same woman, now wearing a red silk evening gown, warm candlelight" \
-  --model chroma1-hd --denoise 0.55 -o ./realistic_v2.png
+  --model qwen-image-2.1 --denoise 0.55 -o ./realistic_v2.png
 
 # 5) 最高画质图生视频（Wan 2.2 14B 满血 FP16；20 步 CFG 3.5；加 --fast 可切 4 步极速预览）
 python3 "$SCRIPT" i2v ./realistic.png "slow cinematic camera push-in, gentle natural hair and fabric movement, warm breathing motion, smooth realistic physics" \
@@ -89,7 +91,7 @@ python3 "$SCRIPT" jobs
 python3 "$SCRIPT" watch vid_xxxxxxxx -o ./clip.mp4
 
 # 9) 挂载服务器上已放置的 LoRA（格式 name.safetensors:strength[:both|high|low]，可重复传多个）
-python3 "$SCRIPT" t2i "1girl, cinematic lighting" --model wai-illustrious --lora my_style.safetensors:0.8 -o ./lora.png
+python3 "$SCRIPT" t2i "1girl, cinematic lighting" --model noobai-xl --lora my_style.safetensors:0.8 -o ./lora.png
 
 # 10) 取消排队中或运行中的异步视频任务（立即向 ComfyUI 发中断释放 GPU）
 python3 "$SCRIPT" cancel vid_xxxxxxxx
@@ -163,9 +165,9 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
 1. **按开头的实时选模规则执行**；以下示例只适用于已确认可用的模型。
 2. **画幅务必显式匹配 Prompt**：生图 `3:4` 为 `896×1152`（最高单边 `2048` / Anima 与 NoobAI 为 `1536`，超限直接报 `400`，高清 16:9 推荐 `2048×1152` 或 `1536×864`）；视频 `3:4` 在 720p 方案自动走 `768×1024`（`9:16` 为 `720×1280`、`16:9` 为 `1280×720`），在 480p 方案走 `576×768` / `480×832` / `832×480`——切忌写着 `vertical` 却用横屏画布！
 3. **写实与二次元分别选对提示词风格**：
-   - `chroma1-hd` / `z-image` / `krea2-turbo`：使用完整自然的摄影描述（焦段、光位、材质、景深），无需堆砌 `4K/8K/masterpiece`；注意 `krea2-turbo` 和 `anima-turbo` 在默认 `cfg=1.0` 时负向提示词不生效（仅 `cfg > 1.0` 生效）。
-   - `wai-illustrious` / `noobai-xl`：采用精准 Danbooru 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。NoobAI 只用 `euler`，不要改成 `euler_ancestral`。
-4. **先图后视频永远画质最高**：先用 `chroma1-hd` 或 `wai-illustrious` 画出满意且经视觉自检通过的 ~1MP 首帧图，再调用 `i2v` / `extend` 用 `wan2.2-hq` 生成 5s–20s 流畅动作视频（不加 `--fast` 为满血 20 步最高画质，加 `--fast` 可 25 秒快速验构图与动作）。
+   - `qwen-image-2.1` / `qwen-image-2.1-uncensored`：使用完整自然的描述（焦段、光位、材质、景深、中英文文字），无需堆砌 `4K/8K/masterpiece`；原生支持指令改图与 4 步（无审查）/ 8 步（正常）出图。
+   - `noobai-xl`：采用精准 Danbooru 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。NoobAI 只用 `euler`，不要改成 `euler_ancestral`。
+4. **推荐先图后视频**（首帧可控、画质上限最高）：先用 `qwen-image-2.1-uncensored`（或 `noobai-xl`）画出满意且经视觉自检通过的 ~1MP 首帧图，再调用 `i2v` / `extend` 用 `wan2.2-hq`（无声 14B FP16，可选 LoRA）或 `ltx-2.5-uncensored`（原生同步音视频，4–8 步）生成 5s–20s 流畅视频（Wan 不加 `--fast` 为满血 20 步最高画质，加 `--fast` 可快速验构图与动作）。
 5. **自定义 LoRA**：可在部署 `.env` 中设置 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"`，热重启自动拉取到 `ComfyUI/models/loras/`，再通过 `loras` 查询并传给 `--lora`。
 
 ---

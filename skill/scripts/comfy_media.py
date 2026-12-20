@@ -6,7 +6,7 @@ Talks to the unified G4 gateway (`rag_gateway.py`) over your shared CF or SSH tu
   - GET  /v1/loras                     (Installed .safetensors LoRAs in ComfyUI/models/loras)
   - POST /v1/images/generations        (qwen-image-2.1-uncensored BF16, qwen-image-2.1 BF16, noobai-xl FP16)
   - POST /v1/images/edits              (Native Edit / Img2Img / Masked Inpainting across active image models)
-  - POST /v1/videos/generations        (wan2.2-hq 14B FP16 / wan2.2-fp8 / ltx-2.5 / ltx-2.5-uncensored; async polling)
+  - POST /v1/videos/generations        (wan2.2-hq 14B FP16 / ltx-2.5-uncensored; async polling)
   - Multi-segment last-frame chaining  (CLI `extend` / MCP `comfy_extend_video` for 15s–30s+ seamless videos)
   - Native ComfyUI /upload/image + /prompt + /history + /view (arbitrary custom API workflows)
 
@@ -2098,7 +2098,7 @@ def run_self_test() -> int:
                     }
                 return {
                     "base_url": "https://demo.example.com",
-                    "models": ["qwen4", "chroma1-hd", "wan2.2-hq"],
+                    "models": ["qwen4", "qwen-image-2.1", "wan2.2-hq"],
                     "model_details": [
                         _summarize_model_entry(
                             {
@@ -2125,7 +2125,7 @@ def run_self_test() -> int:
                 p = Path(td) / "out.png"
                 p.write_bytes(base64.b64decode(tiny_png))
                 return {
-                    "model": "chroma1-hd",
+                    "model": "qwen-image-2.1",
                     "width": kwargs.get("width") or 1024,
                     "height": kwargs.get("height") or 1024,
                     "seed": 42,
@@ -2138,7 +2138,7 @@ def run_self_test() -> int:
                 p = Path(td) / "edit.png"
                 p.write_bytes(base64.b64decode(tiny_png))
                 return {
-                    "model": "chroma1-hd",
+                    "model": "qwen-image-2.1",
                     "seed": 7,
                     "denoise": 0.6,
                     "prompt": prompt,
@@ -2214,7 +2214,7 @@ def run_self_test() -> int:
             client_factory=_FakeClient,
         )
         st_json = json.loads(st_resp["result"]["content"][0]["text"])
-        assert st_json["models"] == ["qwen4", "chroma1-hd", "wan2.2-hq"]
+        assert st_json["models"] == ["qwen4", "qwen-image-2.1", "wan2.2-hq"]
         assert st_json["model_details"][0]["weights"]["ple_quantization"] == "Q8_0"
         assert "ignored_internal" not in st_json["model_details"][0]
 
@@ -2265,7 +2265,7 @@ def run_self_test() -> int:
                         "prompt": "slow dolly shot",
                         "steps": 24,
                         "cfg": 4.0,
-                        "first_frame_model": "wai-illustrious",
+                        "first_frame_model": "noobai-xl",
                         "video_vae": "custom_vae.safetensors",
                     },
                 },
@@ -2275,7 +2275,7 @@ def run_self_test() -> int:
         assert not vid_resp["result"]["isError"]
         assert recorded_calls[-1][1]["steps"] == 24
         assert recorded_calls[-1][1]["cfg"] == 4.0
-        assert recorded_calls[-1][1]["first_frame_model"] == "wai-illustrious"
+        assert recorded_calls[-1][1]["first_frame_model"] == "noobai-xl"
         assert recorded_calls[-1][1]["video_vae"] == "custom_vae.safetensors"
 
         ext_resp = dispatch_mcp_request(
@@ -2289,7 +2289,7 @@ def run_self_test() -> int:
                         "prompts": ["part 1", "part 2"],
                         "fps": 16,
                         "negative_prompt": "blurry",
-                        "first_frame_model": "chroma1-hd",
+                        "first_frame_model": "qwen-image-2.1",
                         "width": 480,
                         "height": 832,
                     },
@@ -2300,7 +2300,7 @@ def run_self_test() -> int:
         assert not ext_resp["result"]["isError"]
         assert recorded_calls[-1][1]["fps"] == 16
         assert recorded_calls[-1][1]["negative_prompt"] == "blurry"
-        assert recorded_calls[-1][1]["first_frame_model"] == "chroma1-hd"
+        assert recorded_calls[-1][1]["first_frame_model"] == "qwen-image-2.1"
         assert recorded_calls[-1][1]["width"] == 480 and recorded_calls[-1][1]["height"] == 832
 
         cancel_resp = dispatch_mcp_request(

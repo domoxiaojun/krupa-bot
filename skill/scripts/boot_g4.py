@@ -3637,10 +3637,10 @@ def write_instance_meta(
     embed_file = embed_model_path.name if embed_model_path is not None else LLAMA_EMBED_MODEL
     rerank_file = rerank_model_path.name if rerank_model_path is not None else LLAMA_RERANK_MODEL
     active_packs = list(resolve_comfyui_packs(COMFYUI_PACKS)) if comfy_enabled else []
-    idle_unload_raw = os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "60").strip()
+    idle_unload_raw = os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "300").strip()
     idle_unload_sec = _to_int_or_none(idle_unload_raw)
     if idle_unload_sec is None or idle_unload_sec < 0:
-        idle_unload_sec = 60
+        idle_unload_sec = 300
     try:
         reserve_vram_gib = float(COMFYUI_RESERVE_VRAM)
     except ValueError:
