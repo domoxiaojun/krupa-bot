@@ -106,10 +106,10 @@ def adopt(*, account: str, session: str, endpoint: Optional[str], dry_run: bool)
         return 2, "empty session name"
     account = _validate_account(account)
     from colab_cli.client import Client, Prod
-    import requests
+    from google.auth.transport.requests import AuthorizedSession
 
     creds = _load_credentials(account)
-    client = Client(Prod(), requests.AuthorizedSession(creds))
+    client = Client(Prod(), AuthorizedSession(creds))
     assignments = client.list_assignments()
     live_endpoints = {str(a.endpoint) for a in assignments}
     sessions_file = _sessions_path(account)
@@ -169,7 +169,7 @@ def adopt(*, account: str, session: str, endpoint: Optional[str], dry_run: bool)
         "running": None,
     }
     if dry_run:
-        return 0, f"would adopt G4 endpoint {ep} as {session} (url={info.url})"
+        return 0, f"would adopt G4 endpoint {ep} as {session}"
     local[session] = record
     _save_sessions(sessions_file, local)
     return 0, f"adopted G4 endpoint {ep} as {session}"
