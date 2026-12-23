@@ -307,16 +307,65 @@ sessions_query() {
   return 1
 }
 
+# Path to the Colab CLI interpreter (used for small helpers that need colab_cli's packages).
+colab_python_bin() {
+  local colab_bin shebang py
+  colab_bin="$(command -v colab 2>/dev/null || true)"
+  [[ -n "$colab_bin" ]] || return 1
+  shebang="$(head -n 1 "$colab_bin" 2>/dev/null || true)"
+  case "$shebang" in
+    '#!'*)
+      shebang="${shebang#\#!}"
+      py="$(printf '%s' "$shebang" | awk '{print $1}')"
+      if [[ -n "$py" && -x "$py" ]]; then
+        printf '%s' "$py"
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
+# Try to adopt a browser-created G4 assignment into local CLI session state.
+# Such assignments appear as orphan `[?] <endpoint>` lines in `colab sessions`
+# (they have no local sessions.json record). Adopting instead of stopping them
+# reuses a manually grabbed G4 for the named instance.
+adopt_orphan_g4() {
+  local endpoint="$1" py helper out rc
+  [[ "${COLAB_ADOPT_ORPHAN_G4:-1}" == "1" ]] || return 1
+  helper="$SCRIPT_DIR/colab_adopt.py"
+  [[ -f "$helper" ]] || return 1
+  py="$(colab_python_bin 2>/dev/null || true)"
+  [[ -n "$py" ]] || return 1
+  set +e
+  out="$("$py" "$helper" --account "$ACCOUNT" --session "$SESSION" --endpoint "$endpoint" 2>&1)"
+  rc=$?
+  set -e
+  if (( rc == 0 )); then
+    log "已接管孤儿 G4 分配为 $ACCOUNT/$SESSION: $endpoint"
+    return 0
+  fi
+  if (( rc == 2 )); then
+    log "WARNING: 接管孤儿 G4 分配失败（rc=2）：$(printf '%s' "$out" | tail -n 1 | cut -c1-240)"
+  fi
+  return 1
+}
+
 # Release orphan server-side assignments printed as "[?] <endpoint> | ...".
-# They have no local session record, so they cannot belong to any named instance;
-# leaving them stacks billing and blocks new allocations with 412/precondition errors.
+# Managed mode first tries to adopt a G4 orphan (e.g. manually allocated in the
+# Colab web UI); non-G4 or adopter failure falls back to releasing it so billing
+# is not stacked and new allocations are not blocked by 412 precondition errors.
 release_orphan_assignments() {
-  local listing="$1" line endpoint released=0
+  local listing="$1" line endpoint released=0 adopted=0
   while IFS= read -r line; do
     case "$line" in
       "[?] "*)
         endpoint="$(printf '%s' "$line" | awk '{print $2}')"
         [[ -n "$endpoint" ]] || continue
+        if grep -qE 'Hardware: G4([ |]|$)' <<<"$line" && adopt_orphan_g4 "$endpoint"; then
+          adopted=$((adopted + 1))
+          continue
+        fi
         log "释放孤儿分配 (无本地会话记录): $endpoint"
         if ! run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$endpoint" >/dev/null 2>&1; then
           log "WARNING: 释放孤儿分配失败（将在下次对账重试）: $endpoint"
@@ -325,7 +374,7 @@ release_orphan_assignments() {
         ;;
     esac
   done <<<"$listing"
-  if (( released > 0 )); then
+  if (( released > 0 || adopted > 0 )); then
     sleep 2
   fi
   return 0
@@ -781,7 +830,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-0}}"
     attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-600}"
-    backoff_503_max="${COLAB_ALLOC_503_BACKOFF_MAX:-30}"
+    backoff_503_max="${COLAB_ALLOC_503_BACKOFF_MAX:-0}"
     TRANSIENT_503_STREAK=0
     if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ && "$backoff_503_max" =~ ^(0|[1-9][0-9]*)$ ]]; then
       log "ERROR: allocation time limits and retry delay must be valid integer seconds"; exit 2
