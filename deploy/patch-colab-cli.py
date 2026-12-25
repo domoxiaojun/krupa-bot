@@ -74,7 +74,9 @@ def patch_site_packages(site_dir: Path) -> None:
     wsclient_py = site_dir / "jupyter_kernel_client" / "wsclient.py"
     client_py = site_dir / "jupyter_kernel_client" / "client.py"
 
-    for p in (exec_py, common_py, wsclient_py, client_py):
+    http_py = site_dir / "colab_cli" / "client.py"
+    targets = (exec_py, common_py, wsclient_py, client_py, http_py)
+    for p in targets:
         if not p.is_file():
             raise FileNotFoundError(f"expected package file missing: {p}")
 
@@ -309,21 +311,42 @@ def setup_logging(log_to_stderr: bool):
         "common.py locked rotating file handler + quiet default level",
     )
 
+    # Only expose allocation metadata. Never print URLs, response bodies or raw headers.
+    anchor = '        self.logger.debug(f"Response: {response.status_code} {response.reason}")'
+    _replace_once(http_py, anchor, '''        if os.getenv("COLAB_ALLOC_TRACE") == "1" and urlparse(endpoint).path.endswith("/assign"):
+            import sys
+            from email.utils import parsedate_to_datetime
+
+            wait = 0
+            raw = response.headers.get("Retry-After", "").strip()
+            if raw and not response.ok:
+                try:
+                    if raw.isascii() and raw.isdecimal():
+                        wait = int(raw)
+                    else:
+                        wait = max(0, int(parsedate_to_datetime(raw).timestamp() - time.time() + 0.999))
+                except (ValueError, TypeError, OverflowError, OSError):
+                    pass
+            elapsed_ms = int(response.elapsed.total_seconds() * 1000)
+            hint_wait = f" Retry-After: {wait}" if wait else ""
+            print(f"[alloc-http] {method} HTTP {response.status_code} elapsed_ms={elapsed_ms}{hint_wait}", file=sys.stderr)
+''' + anchor, "safe assign timing and Retry-After")
+
     texts = _replace_once._texts
-    for p in (exec_py, common_py, wsclient_py, client_py):
+    for p in targets:
         compile(texts.get(str(p), p.read_text(encoding="utf-8")), str(p), "exec")
     lock_file = site_dir / ".patch-colab-cli.lock"
     with open(lock_file, "a+", encoding="utf-8") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
         try:
-            for p in (exec_py, common_py, wsclient_py, client_py):
+            for p in targets:
                 new_text = texts.get(str(p))
                 if new_text is not None and p.read_text(encoding="utf-8") != new_text:
                     _atomic_write(p, new_text)
         finally:
             fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
     _replace_once._texts = {}
-    for p in (exec_py, common_py, wsclient_py, client_py):
+    for p in targets:
         py_compile.compile(str(p), doraise=True)
 
 
@@ -332,6 +355,13 @@ def _run_self_test() -> int:
         def _make_fixture_tree(self, root: Path) -> None:
             (root / "colab_cli" / "commands").mkdir(parents=True)
             (root / "jupyter_kernel_client").mkdir(parents=True)
+            (root / "colab_cli" / "client.py").write_text(
+                '''import os, time
+from urllib.parse import urlparse
+class Client:
+    def trace(self, endpoint, method, response):
+        self.logger.debug(f"Response: {response.status_code} {response.reason}")
+''', encoding="utf-8")
             (root / "colab_cli" / "commands" / "execution.py").write_text(
                 '''def exec_command(timeout=None):
     try:
@@ -418,6 +448,27 @@ def setup_logging(log_to_stderr: bool):
 ''',
                 encoding="utf-8",
             )
+
+        def test_alloc_trace(self) -> None:
+            import contextlib, io
+            from unittest.mock import Mock, patch
+            from datetime import timedelta
+            with tempfile.TemporaryDirectory() as tmp:
+                sp = Path(tmp)
+                self._make_fixture_tree(sp)
+                patch_site_packages(sp)
+                ns = {}
+                exec((sp / "colab_cli" / "client.py").read_text(), ns)
+                client = ns["Client"]()
+                client.logger = Mock()
+                resp = Mock(status_code=503, ok=False, elapsed=timedelta(seconds=2))
+                for raw, expected in [("600", " Retry-After: 600"), ("Thu, 01 Jan 1970 00:01:00 GMT", " Retry-After: 60"), ("invalid", "")]:
+                    resp.headers = {"Retry-After": raw}
+                    out = io.StringIO()
+                    with contextlib.redirect_stderr(out), patch.dict(os.environ, COLAB_ALLOC_TRACE="1"), patch("time.time", return_value=0):
+                        client.trace("https://example.invalid/assign?secret", "POST", resp)
+                        client.trace("https://example.invalid/assignments", "GET", resp)
+                    self.assertEqual(out.getvalue().strip(), "[alloc-http] POST HTTP 503 elapsed_ms=2000" + expected)
 
         def test_patch_is_idempotent_and_fails_on_drift(self) -> None:
             with tempfile.TemporaryDirectory() as td:

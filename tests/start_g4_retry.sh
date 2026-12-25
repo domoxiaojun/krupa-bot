@@ -384,4 +384,41 @@ grep -q "KEEPING G4 session acc1/g4_unbound" "$tmp8/out.log" || {
   echo "FAIL scenario9 expected G4 kept after upload failure"; cat "$tmp8/out.log"; exit 1
 }
 
+# Scenario 10: deterministic error sequence, no real sleeps or cloud requests.
+cat > "$tmp5/bin/colab" <<'COLAB'
+#!/bin/sh
+case "$*" in
+  *" usage"*) echo "Current balance: 1300 compute units";;
+  *" sessions"*) echo "[colab] No active sessions found on server.";;
+  *" new"*)
+    echo new >> "$STUB_CALLS"
+    case $(wc -l < "$STUB_CALLS" | tr -d ' ') in
+      12) echo '[alloc-http] POST HTTP 503 elapsed_ms=20 Retry-After: 601';;
+      13|14|15) echo 'HTTP 429 Retry-After: 1';;
+      16) echo 'invalid_grant';;
+      *) echo 'HTTP 503';;
+    esac
+    exit 1;;
+  *) exit 2;;
+esac
+COLAB
+for cap in default 0 3; do
+  : > "$tmp5/calls.log"
+  opts=()
+  if [[ $cap != default ]]; then opts+=("COLAB_ALLOC_503_BACKOFF_MAX=$cap"); fi
+  rc=0
+  base_env "$tmp5" COLAB_ALLOC_MAX_WALL_SEC=0 COLAB_ALLOC_RETRY_SLEEP=0     ${opts[@]+"${opts[@]}"} bash "$tmp5/skill/scripts/start_g4.sh" > "$tmp5/backoff.log" 2>&1 || rc=$?
+  [[ $rc == 2 ]] || { cat "$tmp5/backoff.log"; exit 1; }
+  python3 - "$tmp5/backoff.log" "$cap" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+cap = 15 if sys.argv[2] == 'default' else int(sys.argv[2])
+delays = [int(n or 0) for n in re.findall(r'(?:sleeping |backing off )(\d+)s then retry|retrying immediately', s)]
+assert len(delays) == 15 and delays[11:] == [601,30,60,120], delays
+for base, actual in zip([2]*2 + [5]*3 + [10]*5 + [13], delays):
+    assert min(base,cap) <= actual <= min(base+2,cap), delays
+assert s.count('G4 timing attempt=') == 15
+PY
+done
+
 echo "[start_g4_retry] OK"

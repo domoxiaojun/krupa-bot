@@ -190,8 +190,8 @@ extract_retry_after_sec() {
   local f="$1" sec=""
   [[ -s "$f" ]] || return 0
   sec="$(grep -iEo 'retry-after[[:space:]:=]+[0-9]+' "$f" | head -n 1 | grep -Eo '[0-9]+' || true)"
-  if [[ -n "$sec" && "$sec" =~ ^[0-9]+$ ]] && (( sec >= 1 && sec <= 300 )); then
-    printf '%s' "$sec"
+  if [[ "$sec" =~ ^[0-9]{1,9}$ ]] && (( 10#$sec > 0 )); then
+    printf '%s' "$((10#$sec))"
   fi
 }
 
@@ -826,13 +826,18 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   ALLOC_OUT_FILE="$LOG_DIR/alloc_last.out"
   LAST_ALLOC_REASON=""
   ATTEMPT_TIMEOUT_USED=120
+  retry_delay=0
+  RATE_LIMIT_STREAK=0
+  TRANSIENT_503_STREAK=0
+  backoff_503_max="${COLAB_ALLOC_503_BACKOFF_MAX:-15}"
+  if ! [[ "$backoff_503_max" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+    log "ERROR: invalid COLAB_ALLOC_503_BACKOFF_MAX"; exit 2
+  fi
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-0}}"
     attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-600}"
-    backoff_503_max="${COLAB_ALLOC_503_BACKOFF_MAX:-0}"
-    TRANSIENT_503_STREAK=0
-    if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ && "$backoff_503_max" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    if ! [[ "$wall_limit" =~ ^(0|[1-9][0-9]*)$ && "$retry_delay" =~ ^(0|[1-9][0-9]*)$ && "$attempt_timeout" =~ ^[1-9][0-9]*$ ]]; then
       log "ERROR: allocation time limits and retry delay must be valid integer seconds"; exit 2
     fi
     if (( wall_limit == 0 )); then
@@ -948,6 +953,9 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       set +e
       OWNS_NEW_SESSION=1
       ALLOC_IN_FLIGHT=1
+      export COLAB_ALLOC_TRACE=1
+      call_start=$SECONDS
+      recon_sec=0
       if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
         call_timeout="$attempt_timeout"
         if (( wall_limit > 0 && remaining < call_timeout )); then
@@ -964,10 +972,13 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}" run_with_timeout 120 colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4 >"$ALLOC_OUT_FILE" 2>&1
       fi
       NEW_RC=$?
+      call_sec=$((SECONDS - call_start))
+      unset COLAB_ALLOC_TRACE
       ALLOC_IN_FLIGHT=0
       set -e
       if [[ -s "$ALLOC_OUT_FILE" ]]; then
         if (( NEW_RC != 0 )) && (( TRANSIENT_503_STREAK >= 1 )) && grep -qiE 'Backend returned HTTP 503 while allocating G4' "$ALLOC_OUT_FILE" 2>/dev/null; then
+          grep '^\[alloc-http\]' "$ALLOC_OUT_FILE" || true
           # First 503 prints full CLI message; subsequent consecutive 503s emit concise single-line summary.
           printf '[colab] HTTP 503 allocating G4 (%s)\n' "$(date +%H:%M:%S)"
         else
@@ -1015,7 +1026,9 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
           log "G4 allocate attempt $attempt timed out after ${call_timeout}s; reconciling sessions..."
         fi
         RECON_RC=0
+        recon_start=$SECONDS
         reconcile_session || RECON_RC=$?
+        recon_sec=$((SECONDS - recon_start))
         case "$RECON_RC" in
           0)
             NEW_RC=0
@@ -1044,62 +1057,52 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
             ;;
         esac
       elif [[ $NEW_RC -ne 0 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
+        recon_start=$SECONDS
         listing="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
+        recon_sec=$((SECONDS - recon_start))
         if grep -qE '^(\[colab\] )?No active sessions' <<<"$listing" || (( ALLOC_UNCERTAIN == 0 && G4_ALLOCATED == 0 )); then
           OWNS_NEW_SESSION=0
         fi
       fi
       unlock_account_alloc
+      log "G4 timing attempt=$attempt new=${call_sec}s reconcile=${recon_sec}s elapsed=$((SECONDS - retry_start))s"
     fi
     if [[ $NEW_RC -eq 0 ]]; then
       G4_ALLOCATED=1
       log "G4 allocated on attempt $attempt"
       break
     fi
-    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
+    if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 || $attempt -lt 5 ]]; then
       delay=$retry_delay
       if [[ "$ALLOC_ERR_CLASS" == "rate_limit" ]]; then
-        RATE_LIMIT_STREAK=$(( ${RATE_LIMIT_STREAK:-0} + 1 ))
+        RATE_LIMIT_STREAK=$((RATE_LIMIT_STREAK + 1))
         TRANSIENT_503_STREAK=0
-        rl_delay="$(extract_retry_after_sec "$ALLOC_OUT_FILE")"
-        if [[ -z "$rl_delay" ]]; then
-          case "$RATE_LIMIT_STREAK" in
-            1) rl_delay=30 ;;
-            2) rl_delay=60 ;;
-            *) rl_delay=120 ;;
-          esac
-        fi
-        if (( rl_delay > delay )); then
-          delay=$rl_delay
-        fi
+        case "$RATE_LIMIT_STREAK" in
+          1) floor=30 ;;
+          2) floor=60 ;;
+          *) floor=120 ;;
+        esac
       else
         RATE_LIMIT_STREAK=0
-        if grep -qiE 'HTTP 503|503 Service Unavailable|Service Unavailable' "$ALLOC_OUT_FILE" 2>/dev/null; then
-          TRANSIENT_503_STREAK=$(( ${TRANSIENT_503_STREAK:-0} + 1 ))
-          if (( backoff_503_max > 0 )); then
-            b503=0
-            if (( TRANSIENT_503_STREAK > 20 )); then
-              b503=30
-            elif (( TRANSIENT_503_STREAK > 10 )); then
-              b503=20
-            elif (( TRANSIENT_503_STREAK > 5 )); then
-              b503=10
-            fi
-            if (( b503 > backoff_503_max )); then
-              b503=$backoff_503_max
-            fi
-            if (( b503 > 0 )); then
-              # Add 0-3s jitter to avoid lockstep collisions across concurrent multi-instance grabs.
-              b503=$(( b503 + (RANDOM % 4) ))
-            fi
-            if (( b503 > delay )); then
-              delay=$b503
-            fi
-          fi
+        floor=0
+        if grep -qiE 'HTTP 503|503 Service Unavailable|Service Unavailable' "$ALLOC_OUT_FILE"; then
+          TRANSIENT_503_STREAK=$((TRANSIENT_503_STREAK + 1))
+          case "$TRANSIENT_503_STREAK" in
+            1|2) floor=2 ;;
+            3|4|5) floor=5 ;;
+            6|7|8|9|10) floor=10 ;;
+            *) floor=13 ;;
+          esac
+          floor=$((floor + RANDOM % 3))
+          if (( floor > backoff_503_max )); then floor=$backoff_503_max; fi
         else
           TRANSIENT_503_STREAK=0
         fi
       fi
+      if (( floor > delay )); then delay=$floor; fi
+      # Server guidance is a minimum, even when local 503 backoff is disabled.
+      retry_after="$(extract_retry_after_sec "$ALLOC_OUT_FILE")"
+      if (( ${retry_after:-0} > delay )); then delay=$retry_after; fi
       if (( wall_limit > 0 )); then
         remaining=$((wall_limit - (SECONDS - retry_start)))
         if (( remaining <= 0 )); then break; fi
@@ -1112,13 +1115,6 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
           log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); sleeping ${delay}s then retry"
         fi
         sleep "$delay"
-      else
-        log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); retrying immediately"
-      fi
-    elif [[ $attempt -lt 5 ]]; then
-      if [[ "$ALLOC_ERR_CLASS" == "rate_limit" ]]; then
-        log "G4 allocate rate-limited (rc=$NEW_RC, reason=${ALLOC_REASON}); backing off 30s then retry"
-        sleep 30
       else
         log "G4 allocate failed (rc=$NEW_RC, reason=${ALLOC_REASON}); retrying immediately"
       fi
