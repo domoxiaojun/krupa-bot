@@ -11,7 +11,10 @@ export COLAB_US_PROXY=0 MODEL_SOURCE=hf COLAB_MOUNT_DRIVE=0 SKIP_SMOKE=0
 # infinite recursion on clean Linux runners where uv scans PATH for python3.
 REAL_PYTHON="$(uv python find 2>/dev/null || command -v python3)"
 [[ -n "$REAL_PYTHON" && -x "$REAL_PYTHON" ]] || { echo "ERROR: python3 interpreter not found" >&2; exit 1; }
-ln -sf "$REAL_PYTHON" "$fixture/bin/python3"
+cat >"$fixture/bin/python3" <<SH
+#!/bin/sh
+exec "$REAL_PYTHON" "\$@"
+SH
 export PATH="$fixture/bin:$PATH"
 cat >"$fixture/bin/sleep" <<'SH'
 #!/bin/sh
