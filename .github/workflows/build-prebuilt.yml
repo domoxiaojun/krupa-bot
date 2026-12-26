@@ -136,7 +136,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /usr/local/cuda-13.0
-          key: cuda-linux-x64-${{ env.CUDA_VERSION }}-v1
+          key: cuda-linux-x64-${{ env.CUDA_VERSION }}-v2
       - name: Install CUDA ${{ env.CUDA_VERSION }} toolkit and build tools
         run: |
           set -euo pipefail
@@ -152,6 +152,7 @@ jobs:
               "cuda-nvdisasm-${CUDA_PKG_SUFFIX}" \
               "cuda-cudart-dev-${CUDA_PKG_SUFFIX}" \
               "cuda-driver-dev-${CUDA_PKG_SUFFIX}" \
+              "cuda-nvml-dev-${CUDA_PKG_SUFFIX}" \
               "cuda-crt-${CUDA_PKG_SUFFIX}" \
               "cuda-cccl-${CUDA_PKG_SUFFIX}" \
               "cuda-nvrtc-dev-${CUDA_PKG_SUFFIX}" \
@@ -245,7 +246,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /usr/local/cuda-13.0
-          key: cuda-linux-x64-${{ env.CUDA_VERSION }}-v1
+          key: cuda-linux-x64-${{ env.CUDA_VERSION }}-v2
       - name: Install CUDA ${{ env.CUDA_VERSION }} toolkit and build tools
         run: |
           set -euo pipefail
@@ -261,6 +262,7 @@ jobs:
               "cuda-nvdisasm-${CUDA_PKG_SUFFIX}" \
               "cuda-cudart-dev-${CUDA_PKG_SUFFIX}" \
               "cuda-driver-dev-${CUDA_PKG_SUFFIX}" \
+              "cuda-nvml-dev-${CUDA_PKG_SUFFIX}" \
               "cuda-crt-${CUDA_PKG_SUFFIX}" \
               "cuda-cccl-${CUDA_PKG_SUFFIX}" \
               "cuda-nvrtc-dev-${CUDA_PKG_SUFFIX}" \
@@ -298,6 +300,9 @@ jobs:
           if [[ -f "$stubs_dir/libcuda.so" && ! -e "$stubs_dir/libcuda.so.1" ]]; then
             ln -sf libcuda.so "$stubs_dir/libcuda.so.1"
           fi
+          if [[ -f "$stubs_dir/libnvidia-ml.so" && ! -e "$stubs_dir/libnvidia-ml.so.1" ]]; then
+            ln -sf libnvidia-ml.so "$stubs_dir/libnvidia-ml.so.1"
+          fi
           ccache --set-config=max_size=2G
           ccache --zero-stats
           cmake -S "$RUNNER_TEMP/llama-src" -B "$RUNNER_TEMP/llama-src/build" -G Ninja \
@@ -328,8 +333,8 @@ jobs:
           bdir="$RUNNER_TEMP/llama-src/build/bin"
           ls -lh "$bdir"
           LD_LIBRARY_PATH="$bdir:/usr/local/cuda-${CUDA_MINOR}/lib64" ldd "$bdir/llama-server"
-          # Only libcuda.so.1 is expected to be absent on a GPU-less GitHub runner.
-          if LD_LIBRARY_PATH="$bdir:/usr/local/cuda-${CUDA_MINOR}/lib64" ldd "$bdir/llama-server" | grep "not found" | grep -vq "libcuda\.so\.1"; then
+          # Only libcuda.so.1 / libnvidia-ml.so.1 (NVIDIA driver libs) are expected absent on a GPU-less runner.
+          if LD_LIBRARY_PATH="$bdir:/usr/local/cuda-${CUDA_MINOR}/lib64" ldd "$bdir/llama-server" | grep "not found" | grep -Evq "libcuda\.so\.1|libnvidia-ml\.so\.1"; then
             echo "ERROR: unexpected missing shared library in llama-server" >&2
             exit 1
           fi
