@@ -17,115 +17,8 @@ else
   WORKDIR="$SCRIPT_DIR"
 fi
 
-parse_dotenv_val() {
-  local rhs="$1"
-  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
-  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
-  while (( i < n )); do
-    ch="${rhs:i:1}"
-    if (( in_sq )); then
-      if [[ "$ch" == "'" ]]; then
-        in_sq=0; after_q=1
-      else
-        out+="$ch"
-      fi
-    elif (( in_dq )); then
-      if [[ "$ch" == '"' ]]; then
-        in_dq=0; after_q=1
-      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
-        next="${rhs:i+1:1}"
-        case "$next" in
-          '"'|'\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
-          *) out+="$ch" ;;
-        esac
-      else
-        out+="$ch"
-      fi
-    else
-      if [[ "$ch" == "'" ]]; then
-        in_sq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '"' ]]; then
-        in_dq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
-        out+="${rhs:i+1:1}"
-        ws_start=-1; after_q=0
-        i=$((i + 1))
-      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
-        if (( ws_start >= 0 )); then
-          out="${out:0:ws_start}"
-          ws_start=-1
-        fi
-        break
-      elif [[ "$ch" == ' ' || "$ch" == $'\t' ]]; then
-        (( ws_start < 0 )) && ws_start=${#out}
-        out+="$ch"
-        after_q=0
-      else
-        ws_start=-1; after_q=0
-        out+="$ch"
-      fi
-    fi
-    i=$((i + 1))
-  done
-  if (( ws_start >= 0 )); then
-    out="${out:0:ws_start}"
-  fi
-  REPLY="$out"
-}
-
-load_dotenv_defaults() {
-  local f="$1"
-  [[ -f "$f" ]] || return 0
-  local line key val REPLY
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* ]]; then
-      line="${line#export}"
-      line="${line#"${line%%[![:space:]]*}"}"
-    fi
-    [[ "$line" == *=* ]] || continue
-    key="${line%%=*}"
-    key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    parse_dotenv_val "${line#*=}"
-    val="$REPLY"
-    if [[ -z "${!key+x}" ]]; then
-      printf -v "$key" '%s' "$val"
-      # shellcheck disable=SC2163
-      export "$key"
-    fi
-  done < "$f"
-}
-
-run_with_timeout() {
-  local secs="$1"
-  shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout --foreground --kill-after=2s "$secs" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout --foreground --kill-after=2s "$secs" "$@"
-  else
-    python3 -B -c '
-import subprocess, sys
-try:
-    raise SystemExit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
-except subprocess.TimeoutExpired:
-    raise SystemExit(124)
-' "$secs" "$@"
-  fi
-}
-
-noproxy_colab() {
-  env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
-}
-
-noproxy_colab_timeout() {
-  local secs="$1"
-  shift
-  run_with_timeout "$secs" env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
-}
+# shellcheck source=_common.sh
+source "$SCRIPT_DIR/_common.sh"
 
 colab_try() {
   run_with_timeout 25 colab "$@" 2>/dev/null || noproxy_colab_timeout 25 "$@"
@@ -157,6 +50,7 @@ if [[ "${STOP_NO_MANUAL_MARK:-0}" != "1" ]]; then
   date -u '+%Y-%m-%dT%H:%M:%SZ' > "$WORKDIR/logs/manual_stop"
   rm -f "$WORKDIR/logs/online_state.json" 2>/dev/null || true
 fi
+rm -f "$WORKDIR/logs/keep_g4_deadline" 2>/dev/null || true
 
 # Serialize session inspection/stop against concurrent start_g4.sh allocations on the same account.
 STOP_LOCK_ACTIVE=0

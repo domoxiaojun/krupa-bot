@@ -28,87 +28,13 @@ else
   WORKDIR="$SCRIPT_DIR"
 fi
 
-parse_dotenv_val() {
-  local rhs="$1"
-  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
-  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
-  while (( i < n )); do
-    ch="${rhs:i:1}"
-    if (( in_sq )); then
-      if [[ "$ch" == "'" ]]; then
-        in_sq=0; after_q=1
-      else
-        out+="$ch"
-      fi
-    elif (( in_dq )); then
-      if [[ "$ch" == '"' ]]; then
-        in_dq=0; after_q=1
-      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
-        next="${rhs:i+1:1}"
-        case "$next" in
-          '"'|'\\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
-          *) out+="$ch" ;;
-        esac
-      else
-        out+="$ch"
-      fi
-    else
-      if [[ "$ch" == "'" ]]; then
-        in_sq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '"' ]]; then
-        in_dq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
-        out+="${rhs:i+1:1}"
-        ws_start=-1; after_q=0
-        i=$((i + 1))
-      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
-        if (( ws_start >= 0 )); then
-          out="${out:0:ws_start}"
-          ws_start=-1
-        fi
-        break
-      elif [[ "$ch" == ' ' || "$ch" == $'\\t' ]]; then
-        (( ws_start < 0 )) && ws_start=${#out}
-        out+="$ch"
-        after_q=0
-      else
-        ws_start=-1; after_q=0
-        out+="$ch"
-      fi
-    fi
-    i=$((i + 1))
-  done
-  if (( ws_start >= 0 )); then
-    out="${out:0:ws_start}"
-  fi
-  REPLY="$out"
-}
-
-load_dotenv_defaults() {
-  local f="$1"
-  [[ -f "$f" ]] || return 0
-  local line key val REPLY
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* || "$line" == export$'\t'* ]]; then
-      line="${line#export}"
-      line="${line#"${line%%[![:space:]]*}"}"
-    fi
-    [[ "$line" == *=* ]] || continue
-    key="${line%%=*}"
-    key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    parse_dotenv_val "${line#*=}"
-    val="$REPLY"
-    if [[ -z "${!key+x}" ]]; then
-      printf -v "$key" '%s' "$val"
-      # shellcheck disable=SC2163
-      export "$key"
-    fi
-  done < "$f"
-}
+if [[ -f "$SCRIPT_DIR/_common.sh" ]]; then
+  # shellcheck source=_common.sh
+  source "$SCRIPT_DIR/_common.sh"
+elif [[ -f "$PARENT_DIR/_common.sh" ]]; then
+  # shellcheck source=_common.sh
+  source "$PARENT_DIR/_common.sh"
+fi
 
 load_dotenv_defaults "$WORKDIR/.env"
 

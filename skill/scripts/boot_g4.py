@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -812,7 +814,12 @@ ALLOWED_HOSTS_RAW = (
 )
 
 _APT_LOCK = threading.Lock()
+_APT_UPDATED = False
 _HF_TOOL_LOCK = threading.Lock()
+_HF_TOOLING_CACHE: Optional[tuple[Optional[str], str]] = None
+_HF_PROBE_LOCK = threading.Lock()
+_HF_PROBE_CACHE: dict[tuple[str, str], tuple[Optional[int], int]] = {}
+_COMFY_REPO_LOCK = threading.Lock()
 _VENV_LOCK = threading.Lock()
 _ENV_INSTALL_LOCK = threading.RLock()
 _CHILD_PGIDS_LOCK = threading.Lock()
@@ -828,7 +835,11 @@ HF_DOWNLOAD_PROGRESS_SEC = _parse_positive_int("HF_DOWNLOAD_PROGRESS_SEC", 20)
 HF_DOWNLOAD_MIN_DELTA_BYTES = 1024 * 1024
 
 
-def _kill_pgid(pgid: int, grace_sec: float = 3.0) -> None:
+def _kill_pgid(
+    pgid: int,
+    grace_sec: float = 3.0,
+    proc: Optional[subprocess.Popen[object]] = None,
+) -> None:
     if pgid <= 0:
         return
     try:
@@ -837,17 +848,31 @@ def _kill_pgid(pgid: int, grace_sec: float = 3.0) -> None:
         return
     deadline = time.monotonic() + max(grace_sec, 0.1)
     while time.monotonic() < deadline:
+        # Reap zombie direct children so os.killpg(pgid, 0) observes immediate exit instead of spinning grace_sec.
+        if proc is not None:
+            proc.poll()
+        else:
+            with contextlib.suppress(ChildProcessError, OSError):
+                os.waitpid(pgid, os.WNOHANG)
+        with contextlib.suppress(ChildProcessError, OSError):
+            os.waitpid(-pgid, os.WNOHANG)
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
             return
         except (PermissionError, OSError):
             break
-        time.sleep(0.2)
+        time.sleep(0.05)
     try:
         os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
+    if proc is not None:
+        with contextlib.suppress(Exception):
+            proc.poll()
+    else:
+        with contextlib.suppress(ChildProcessError, OSError):
+            os.waitpid(pgid, os.WNOHANG)
 
 
 def _cleanup_active_children(*, from_signal: bool = False) -> None:
@@ -891,7 +916,7 @@ def _run_timed_pg(
     try:
         rc = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        _kill_pgid(proc.pid)
+        _kill_pgid(proc.pid, proc=proc)
         try:
             proc.wait(timeout=5)
         except Exception:  # noqa: BLE001
@@ -906,10 +931,16 @@ def _run_timed_pg(
 _RE_SSH_HOST = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 _RE_SSH_USER = re.compile(r"^[A-Za-z0-9._-]+$")
 _RE_SSH_BIND = re.compile(r"^[A-Za-z0-9._:\[\]*-]+$")
+_RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 BASALT_REPO = os.environ.get("BASALT_REPO", "https://github.com/jesdga95/basalt")
 BASALT_MIN_COMMIT = os.environ.get("BASALT_MIN_COMMIT", "1a30e60d3")
 BASALT_BUILD_MODE = os.environ.get("BASALT_BUILD_MODE", "auto")  # auto|source|drive-only
+BASALT_PREBUILT = os.environ.get("BASALT_PREBUILT", "auto").strip().lower() or "auto"  # auto|1|0
+BASALT_PREBUILT_URL = os.environ.get("BASALT_PREBUILT_URL", "").strip()
+BASALT_PREBUILT_SHA256 = os.environ.get("BASALT_PREBUILT_SHA256", "").strip().lower()
+LLAMA_PREBUILT_URL = os.environ.get("LLAMA_PREBUILT_URL", "").strip()
+LLAMA_PREBUILT_SHA256 = os.environ.get("LLAMA_PREBUILT_SHA256", "").strip().lower()
 BASALT_V071_TGZ = "basalt-v0.7.1-linux-x64.tar.gz"
 BASALT_PKG_ITEMS = ("bin", "serve", "tools", "data", "pyproject.toml", "uv.lock", "requirements.txt")
 CF_BIN_NAME = "cloudflared-linux-amd64"
@@ -1064,9 +1095,9 @@ def acquire_boot_lock() -> object:
     fh = open(lock_path, "a+", encoding="utf-8")
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    except BlockingIOError as exc:
         log("BOOT_ALREADY_IN_PROGRESS: another boot_g4.py holds .boot_g4.lock; exiting")
-        raise SystemExit(75)
+        raise SystemExit(75) from exc
     fh.seek(0)
     fh.truncate()
     fh.write(f"{os.getpid()}\n")
@@ -1273,6 +1304,7 @@ def _try_install_ninja_wheel() -> bool:
 
 
 def _ensure_apt_packages(packages: list[str]) -> bool:
+    global _APT_UPDATED
     with _APT_LOCK:
         _prepend_path_dir(Path("/opt/envs/basalt/bin"))
         missing = [p for p in packages if not _apt_pkg_installed(p)]
@@ -1291,15 +1323,17 @@ def _ensure_apt_packages(packages: list[str]) -> bool:
             "-o", "DPkg::Lock::Timeout=30",
         ]
         try:
-            try:
-                _run_timed_pg(
-                    ["apt-get", "update", "-qq", *apt_opts],
-                    timeout_sec=90,
-                    env=apt_env,
-                    check=True,
-                )
-            except Exception as exc:  # noqa: BLE001
-                log(f"[boot_g4] WARNING: apt-get update failed/timed out ({exc}); attempting install with cached lists")
+            if not _APT_UPDATED:
+                try:
+                    _run_timed_pg(
+                        ["apt-get", "update", "-qq", *apt_opts],
+                        timeout_sec=90,
+                        env=apt_env,
+                        check=True,
+                    )
+                    _APT_UPDATED = True
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[boot_g4] WARNING: apt-get update failed/timed out ({exc}); attempting install with cached lists")
             _run_timed_pg(
                 [
                     "apt-get", "install", "-y", "-qq", "--no-install-recommends",
@@ -1314,8 +1348,126 @@ def _ensure_apt_packages(packages: list[str]) -> bool:
             )
             return all(_apt_pkg_installed(p) for p in packages)
         except Exception as exc:  # noqa: BLE001
+            _APT_UPDATED = False
             log(f"[boot_g4] WARNING: apt install failed ({exc})")
             return all(_apt_pkg_installed(p) for p in packages)
+
+
+def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
+    """Safely extract a tar.gz archive, rejecting absolute paths, traversal, and escaping links."""
+    dest_res = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = tf.getmembers()
+        for m in members:
+            norm = m.name.lstrip("./")
+            if not norm or norm == ".":
+                continue
+            if m.name.startswith("/") or ".." in Path(m.name).parts:
+                raise ValueError(f"unsafe tar member path: {m.name!r}")
+            target = (dest_dir / m.name).resolve()
+            if target != dest_res and dest_res not in target.parents:
+                raise ValueError(f"tar member escapes destination: {m.name!r}")
+            if m.issym():
+                link_t = Path(m.linkname)
+                if link_t.is_absolute():
+                    raise ValueError(f"absolute symlink forbidden in archive: {m.name!r} -> {m.linkname!r}")
+                resolved_link = (target.parent / link_t).resolve()
+                if resolved_link != dest_res and dest_res not in resolved_link.parents:
+                    raise ValueError(f"escaping symlink in archive: {m.name!r} -> {m.linkname!r}")
+            elif m.islnk():
+                if m.linkname.startswith("/") or ".." in Path(m.linkname).parts:
+                    raise ValueError(f"unsafe hardlink in archive: {m.name!r} -> {m.linkname!r}")
+                resolved_link = (dest_dir / m.linkname).resolve()
+                if resolved_link != dest_res and dest_res not in resolved_link.parents:
+                    raise ValueError(f"escaping hardlink in archive: {m.name!r} -> {m.linkname!r}")
+            elif not (m.isfile() or m.isdir()):
+                raise ValueError(f"unsupported special tar member: {m.name!r}")
+        for m in members:
+            if m.name in (".", "./"):
+                continue
+            tf.extract(m, path=dest_dir, set_attrs=True)
+
+
+def _try_fetch_prebuilt_archive(
+    label: str,
+    url: str,
+    expected_sha256: str,
+    dest_dir: Path,
+    validate_fn: Callable[[Path], Optional[Path]],
+    *,
+    commit_marker_name: str,
+    mode: str = BASALT_PREBUILT,
+    allow_file_url: bool = False,
+) -> Optional[Path]:
+    """Download, SHA256-verify, safely extract, and validate an optional prebuilt sm_120 tar.gz archive.
+
+    Returns the validated executable path on success, or None (logging a clear warning) to fall back cleanly.
+    """
+    norm_mode = (mode or "auto").strip().lower()
+    if norm_mode == "0" or not url:
+        return None
+    if norm_mode not in ("auto", "1"):
+        log(f"[boot_g4] WARNING: ignoring unknown BASALT_PREBUILT={mode!r} for {label}")
+        return None
+    allowed_scheme = url.startswith("https://") or (allow_file_url and url.startswith("file://"))
+    if not allowed_scheme:
+        log(f"[boot_g4] WARNING: refusing non-HTTPS prebuilt URL for {label}: {url!r}; falling back to source build")
+        return None
+    sha_want = (expected_sha256 or "").strip().lower()
+    if not _RE_SHA256.fullmatch(sha_want):
+        log(f"[boot_g4] WARNING: prebuilt {label} requires a valid 64-hex SHA256; falling back to source build")
+        return None
+
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_archive: Optional[Path] = None
+    stage_dir: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".prebuilt_{label}_", suffix=".tar.gz", dir=str(dest_dir.parent))
+        os.close(fd)
+        tmp_archive = Path(tmp_name)
+        log(f"[boot_g4] fetching prebuilt {label} from {url} (sha256={sha_want[:12]}...)")
+        t0 = time.monotonic()
+        req = urllib.request.Request(url, headers={"User-Agent": "colab-g4-basalt/1.0"})
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_archive, "wb") as fh:  # noqa: S310
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                fh.write(chunk)
+                total_bytes += len(chunk)
+        got_sha = hasher.hexdigest()
+        if got_sha != sha_want:
+            raise ValueError(f"SHA256 mismatch: expected {sha_want}, got {got_sha}")
+
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".prebuilt_stage_{label}_", dir=str(dest_dir.parent)))
+        _safe_extract_tar_gz(tmp_archive, stage_dir)
+        exe_in_stage = validate_fn(stage_dir)
+        if exe_in_stage is None:
+            raise ValueError(f"prebuilt {label} failed binary/package verification")
+
+        rel_exe = exe_in_stage.resolve().relative_to(stage_dir.resolve())
+        (stage_dir / commit_marker_name).write_text(f"prebuilt-{sha_want[:12]}\n", encoding="utf-8")
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        os.replace(stage_dir, dest_dir)
+        stage_dir = None
+        final_exe = dest_dir / rel_exe
+        log(
+            f"[boot_g4] prebuilt {label} verified & staged in {time.monotonic() - t0:.1f}s "
+            f"({total_bytes / (1024 * 1024):.1f} MiB) -> {final_exe}"
+        )
+        return final_exe
+    except Exception as exc:  # noqa: BLE001
+        log(f"[boot_g4] WARNING: prebuilt {label} unavailable/rejected ({exc}); falling back cleanly")
+        return None
+    finally:
+        if tmp_archive is not None:
+            tmp_archive.unlink(missing_ok=True)
+        if stage_dir is not None and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _find_basalt_bin_in_pkg(pkg_dir: Path) -> Optional[Path]:
@@ -1543,6 +1695,30 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                 "(missing tools/ or uv.lock/pyproject.toml); discarding stale package"
             )
 
+    if not rebuild and BASALT_BUILD_MODE != "drive-only":
+        def _validate_basalt_prebuilt(stage_dir: Path) -> Optional[Path]:
+            b = _find_basalt_bin_in_pkg(stage_dir)
+            if not b:
+                return None
+            pkg_root = b.parent.parent
+            if not _basalt_pkg_complete(pkg_root):
+                return None
+            _chmod_basalt_bins(b)
+            if not _basalt_bin_supports_kv_pool_floor(b):
+                return None
+            return b
+
+        pb = _try_fetch_prebuilt_archive(
+            "basalt",
+            BASALT_PREBUILT_URL,
+            BASALT_PREBUILT_SHA256,
+            pkg,
+            _validate_basalt_prebuilt,
+            commit_marker_name=".basalt_commit",
+        )
+        if pb is not None:
+            return pb, pb.parent.parent
+
     if not rebuild:
         drive_main = locate_drive_file("basalt-main-*-sm120.tar.gz", required=False)
         if drive_main:
@@ -1616,6 +1792,38 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
         commit_val = commit_marker.read_text(encoding="utf-8").strip() or "cached"
         log(f"[boot_g4] reusing staged llama-server ({commit_val}): {llama_bin}")
         return llama_bin, llama_bin_dir
+
+    if not rebuild:
+        def _validate_llama_prebuilt(stage_dir: Path) -> Optional[Path]:
+            cand = stage_dir / "bin" / "llama-server"
+            if not cand.is_file():
+                return None
+            cand.chmod(0o755)
+            try:
+                rc = subprocess.call(
+                    [str(cand), "--version"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    env={**os.environ, "LD_LIBRARY_PATH": f"{cand.parent}:{os.environ.get('LD_LIBRARY_PATH', '')}"},
+                )
+                if rc != 0:
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+            return cand
+
+        pl = _try_fetch_prebuilt_archive(
+            "llama-server",
+            LLAMA_PREBUILT_URL,
+            LLAMA_PREBUILT_SHA256,
+            llama_pkg,
+            _validate_llama_prebuilt,
+            commit_marker_name=".llama_commit",
+        )
+        if pl is not None:
+            return pl, llama_bin_dir
 
     if not rebuild:
         drive_tgz = locate_drive_file("llama-server-main-*-sm120.tar.gz", required=False)
@@ -1844,8 +2052,20 @@ def ensure_gateway_python(preferred_python: str) -> str:
     return target
 
 
-def _hf_probe_file(repo: str, filename: str, token: str = "") -> tuple[Optional[int], int]:
+def _hf_probe_file(
+    repo: str,
+    filename: str,
+    token: str = "",
+    *,
+    use_cache: bool = True,
+) -> tuple[Optional[int], int]:
     """Query HuggingFace resolve HEAD (following same-host redirects). Returns (size_or_None, http_status_or_0)."""
+    cache_key = (repo, filename)
+    if use_cache:
+        with _HF_PROBE_LOCK:
+            cached = _HF_PROBE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
     url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
     headers = {"User-Agent": "colab-g4-basalt/1.0"}
     if token:
@@ -1855,13 +2075,19 @@ def _hf_probe_file(repo: str, filename: str, token: str = "") -> tuple[Optional[
         def redirect_request(self, req, fp, code, msg, hdrs, newurl):  # noqa: ARG002
             return None
 
+    def _store(size_val: Optional[int], status_val: int) -> tuple[Optional[int], int]:
+        if status_val in (200, 301, 302, 303, 307, 308, 401, 403, 404):
+            with _HF_PROBE_LOCK:
+                _HF_PROBE_CACHE[cache_key] = (size_val, status_val)
+        return size_val, status_val
+
     opener = urllib.request.build_opener(_NoRedirect)
     for _ in range(5):
         req = urllib.request.Request(url, headers=headers, method="HEAD")
         try:
             with opener.open(req, timeout=15) as resp:
                 val = resp.headers.get("X-Linked-Size") or resp.headers.get("Content-Length")
-                return (int(val) if val and val.isdigit() else None), int(resp.status)
+                return _store(int(val) if val and val.isdigit() else None, int(resp.status))
         except urllib.error.HTTPError as exc:
             hdrs = exc.headers or {}
             loc = hdrs.get("Location", "")
@@ -1870,9 +2096,9 @@ def _hf_probe_file(repo: str, filename: str, token: str = "") -> tuple[Optional[
                     url = "https://huggingface.co" + loc
                     continue
                 val = hdrs.get("X-Linked-Size") or hdrs.get("Content-Length")
-                return (int(val) if val and val.isdigit() else None), int(exc.code)
+                return _store(int(val) if val and val.isdigit() else None, int(exc.code))
             val = hdrs.get("X-Linked-Size")
-            return (int(val) if val and val.isdigit() else None), int(exc.code)
+            return _store(int(val) if val and val.isdigit() else None, int(exc.code))
         except Exception:  # noqa: BLE001
             return None, 0
     return None, 0
@@ -1940,6 +2166,7 @@ def _preflight_hf_assets(allow_skip_if_present: bool = False) -> None:
             cand_path = target_path if target_path.is_file() else (models_root / hf_path)
             checks.append((repo, hf_path, cand_path, models_root, min_valid, False))
 
+    pending: list[tuple[str, str, bool]] = []
     for repo, fname, local_path, target_root, min_valid_bytes, case_fallback in checks:
         if not force:
             if (
@@ -1959,12 +2186,26 @@ def _preflight_hf_assets(allow_skip_if_present: bool = False) -> None:
                     for c in target_root.glob("*.gguf")
                 ):
                     continue
+        pending.append((repo, fname, case_fallback))
+
+    if not pending:
+        return
+
+    def _probe_one(item: tuple[str, str, bool]) -> tuple[str, str, int]:
+        repo, fname, case_fallback = item
         _, status = _hf_probe_file(repo, fname, token=hf_token)
         if status == 404 and case_fallback:
             resolved = _resolve_hf_gguf_filename(repo, fname, token=hf_token)
             if resolved and resolved != fname:
                 _, status = _hf_probe_file(repo, resolved, token=hf_token)
                 fname = resolved
+        return repo, fname, status
+
+    max_w = min(8, len(pending))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as probe_pool:
+        results = list(probe_pool.map(_probe_one, pending))
+
+    for repo, fname, status in results:
         if status in (401, 403):
             hint = (
                 "HF_TOKEN is not set — run /hf in Telegram to authorize"
@@ -2024,13 +2265,24 @@ def _python_has_hf_xet(py_bin: str) -> bool:
 
 
 def _ensure_hf_tooling() -> tuple[Optional[str], str]:
-    """Return (hf_cli_path_or_None, python_with_huggingface_hub_and_hf_xet)."""
+    """Return (hf_cli_path_or_None, python_with_huggingface_hub_and_hf_xet), cached per process."""
+    global _HF_TOOLING_CACHE
     with _HF_TOOL_LOCK:
+        if _HF_TOOLING_CACHE is not None:
+            cached_cli, cached_py = _HF_TOOLING_CACHE
+            if cached_py and Path(cached_py).is_file() and (cached_cli is None or Path(cached_cli).is_file()):
+                return cached_cli, cached_py
+
+        def _cache_ret(cli_p: Optional[str], py_p: str) -> tuple[Optional[str], str]:
+            global _HF_TOOLING_CACHE
+            _HF_TOOLING_CACHE = (cli_p, py_p)
+            return cli_p, py_p
+
         for cand in ("/opt/envs/basalt/bin/hf", "/opt/envs/vllm-qwen4/bin/hf", shutil.which("hf") or ""):
             if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
                 py_cand = _resolve_script_python(Path(cand))
                 if py_cand and _python_has_hf_xet(py_cand):
-                    return cand, py_cand
+                    return _cache_ret(cand, py_cand)
 
         for py_cand in (
             os.environ.get("BASALT_PYTHON", "").strip(),
@@ -2040,14 +2292,14 @@ def _ensure_hf_tooling() -> tuple[Optional[str], str]:
         ):
             if _python_has_hf_xet(py_cand):
                 hf_sib = Path(py_cand).parent / "hf"
-                return (str(hf_sib) if hf_sib.is_file() else None), py_cand
+                return _cache_ret(str(hf_sib) if hf_sib.is_file() else None, py_cand)
 
         with _ENV_INSTALL_LOCK:
             venv_dir = Path("/opt/envs/basalt")
             venv_py = venv_dir / "bin" / "python"
             if _python_has_hf_xet(str(venv_py)):
                 hf_sib = venv_dir / "bin" / "hf"
-                return (str(hf_sib) if hf_sib.is_file() else None), str(venv_py)
+                return _cache_ret(str(hf_sib) if hf_sib.is_file() else None, str(venv_py))
             uv_bin = shutil.which("uv")
             log("[boot_g4] installing huggingface_hub[hf_xet] into /opt/envs/basalt")
             if uv_bin:
@@ -2076,7 +2328,7 @@ def _ensure_hf_tooling() -> tuple[Optional[str], str]:
                     check=True,
                 )
             hf_sib = venv_dir / "bin" / "hf"
-            return (str(hf_sib) if hf_sib.is_file() else None), str(venv_py)
+            return _cache_ret(str(hf_sib) if hf_sib.is_file() else None, str(venv_py))
 
 
 def _file_written_bytes(path: Path) -> int:
@@ -2199,15 +2451,20 @@ def _resolve_hf_gguf_filename(repo: str, filename: str, token: str = "") -> Opti
     return None
 
 
-def _cleanup_hf_caches(extra_dir: Optional[Path] = None) -> None:
+def _cleanup_hf_caches(extra_dir: Optional[Path] = None, *, local_only: bool = False) -> None:
     """Remove HuggingFace xet/download staging caches to prevent 2x disk usage on 180 GB NVMe."""
-    candidates: list[Path] = [
-        WORK / ".cache",
-        Path.home() / ".cache" / "huggingface" / "xet",
-        Path.home() / ".cache" / "huggingface" / "hub",
-    ]
-    if extra_dir is not None:
-        candidates.append(extra_dir / ".cache")
+    candidates: list[Path] = []
+    if local_only:
+        if extra_dir is not None:
+            candidates.append(extra_dir / ".cache")
+    else:
+        candidates = [
+            WORK / ".cache",
+            Path.home() / ".cache" / "huggingface" / "xet",
+            Path.home() / ".cache" / "huggingface" / "hub",
+        ]
+        if extra_dir is not None:
+            candidates.append(extra_dir / ".cache")
     seen: set[Path] = set()
     for p in candidates:
         if p in seen:
@@ -2218,6 +2475,113 @@ def _cleanup_hf_caches(extra_dir: Optional[Path] = None) -> None:
                 shutil.rmtree(p, ignore_errors=True)
             except OSError:
                 pass
+
+
+def _run_hf_download_with_watchdog(
+    *,
+    label: str,
+    build_cmd_env: Callable[[int, dict[str, str]], tuple[list[str], dict[str, str]]],
+    measure_fn: Callable[[], tuple[int, int]],
+    base_env: dict[str, str],
+    expected_size: Optional[int] = None,
+) -> tuple[int, bool]:
+    """Run a HuggingFace transfer subprocess with progress heartbeat, stall watchdog, retries & HTTPS fallback."""
+    stalled = False
+    stalled_before = False
+    last_rc = 1
+    for attempt in range(1, HF_DOWNLOAD_RETRIES + 1):
+        attempt_env = base_env.copy()
+        if stalled_before and attempt == HF_DOWNLOAD_RETRIES:
+            attempt_env["HF_HUB_DISABLE_XET"] = "1"
+            attempt_env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+            log(
+                f"[boot_g4] retrying {label} (attempt {attempt}/{HF_DOWNLOAD_RETRIES}) "
+                "with standard HTTPS range-resume fallback (HF_HUB_DISABLE_XET=1)"
+            )
+        elif attempt > 1:
+            log(f"[boot_g4] retrying {label} (attempt {attempt}/{HF_DOWNLOAD_RETRIES})...")
+
+        cmd, attempt_env = build_cmd_env(attempt, attempt_env)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            env=attempt_env,
+            start_new_session=True,
+        )
+        with _CHILD_PGIDS_LOCK:
+            _ACTIVE_CHILD_PGIDS.add(proc.pid)
+
+        stalled = False
+        now_m = time.monotonic()
+        attempt_start_m = now_m
+        last_hb_m = now_m
+        last_progress_m = now_m
+        init_file_b, last_act_b = measure_fn()
+        last_hb_file_b = init_file_b
+        last_io_w = _read_proc_tree_write_bytes(proc.pid)
+
+        try:
+            while proc.poll() is None:
+                time.sleep(5)
+                if proc.poll() is not None:
+                    break
+                now_m = time.monotonic()
+                cur_file_b, cur_act_b = measure_fn()
+                cur_io_w = _read_proc_tree_write_bytes(proc.pid)
+
+                if (
+                    cur_act_b - last_act_b >= HF_DOWNLOAD_MIN_DELTA_BYTES
+                    or cur_io_w - last_io_w >= HF_DOWNLOAD_MIN_DELTA_BYTES
+                ):
+                    last_act_b = max(last_act_b, cur_act_b)
+                    last_io_w = max(last_io_w, cur_io_w)
+                    last_progress_m = now_m
+
+                if now_m - last_hb_m >= HF_DOWNLOAD_PROGRESS_SEC:
+                    dt_hb = max(now_m - last_hb_m, 1e-6)
+                    delta_file = max(cur_file_b - last_hb_file_b, 0)
+                    speed_mibs = (delta_file / (1024 * 1024)) / dt_hb
+                    cur_gib = cur_file_b / (1024**3)
+                    if expected_size:
+                        tot_gib = expected_size / (1024**3)
+                        log(
+                            f"[boot_g4] downloading {label}: "
+                            f"{cur_gib:.1f}/{tot_gib:.1f} GiB ({speed_mibs:.1f} MiB/s)"
+                        )
+                    else:
+                        log(
+                            f"[boot_g4] downloading {label}: "
+                            f"{cur_gib:.1f} GiB ({speed_mibs:.1f} MiB/s)"
+                        )
+                    last_hb_m = now_m
+                    last_hb_file_b = cur_file_b
+
+                if now_m - last_progress_m >= HF_DOWNLOAD_STALL_SEC:
+                    stalled = True
+                    stalled_before = True
+                    idle_sec = int(now_m - last_progress_m)
+                    elapsed_sec = int(now_m - attempt_start_m)
+                    log(
+                        f"[boot_g4] WARNING: download stalled for {idle_sec}s "
+                        f"(elapsed={elapsed_sec}s, file={cur_file_b / (1024**3):.2f} GiB) "
+                        f"on {label}; terminating stalled transfer"
+                    )
+                    _kill_pgid(proc.pid, proc=proc)
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+            last_rc = proc.returncode if proc.returncode is not None else 1
+        finally:
+            with _CHILD_PGIDS_LOCK:
+                _ACTIVE_CHILD_PGIDS.discard(proc.pid)
+
+        if not stalled and last_rc == 0:
+            break
+        if attempt < HF_DOWNLOAD_RETRIES:
+            time.sleep(min(5 * attempt, 15))
+    return last_rc, stalled
 
 
 def _download_from_hf(
@@ -2308,8 +2672,10 @@ def _download_from_hf(
 
     hf_cli, hf_py = _ensure_hf_tooling()
     dl_env = os.environ.copy()
-    # Cap hf_xet chunk cache to 2 GiB so large model pulls never double-fill 180 GB NVMe.
+    # Cap hf_xet chunk cache to 2 GiB and isolate per target_root so parallel downloads never race on cache cleanup.
+    isolated_xet = target_root / ".cache" / "huggingface" / "xet"
     dl_env.setdefault("HF_XET_CHUNK_CACHE_SIZE_BYTES", "2147483648")
+    dl_env.setdefault("HF_XET_CACHE", str(isolated_xet))
     dl_env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     dl_env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
     dl_env.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
@@ -2317,7 +2683,7 @@ def _download_from_hf(
         dl_env["HF_TOKEN"] = hf_token
 
     xet_dirs = [
-        Path(dl_env["HF_XET_CACHE"]) if dl_env.get("HF_XET_CACHE") else (Path.home() / ".cache" / "huggingface" / "xet"),
+        Path(dl_env["HF_XET_CACHE"]),
         target_root / ".cache" / "huggingface" / "xet",
     ]
     if dl_env.get("HF_HOME"):
@@ -2325,136 +2691,38 @@ def _download_from_hf(
     size_hint = f"{expected_size / (1024**3):.2f} GiB" if expected_size else "unknown size"
     log(f"[boot_g4] downloading {repo}/{effective_name} ({size_hint}) via HuggingFace hf_xet...")
     t0 = time.time()
-    stalled = False
-    stalled_before = False
-    last_rc = 1
+
+    def _build_file_cmd(_attempt: int, attempt_env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+        if hf_cli:
+            return [hf_cli, "download", repo, effective_name, "--local-dir", str(target_root)], attempt_env
+        attempt_env.update({"_HF_REPO": repo, "_HF_FILE": effective_name, "_HF_DIR": str(target_root)})
+        return [
+            hf_py,
+            "-c",
+            (
+                "import os; from huggingface_hub import hf_hub_download; "
+                "p = hf_hub_download(repo_id=os.environ['_HF_REPO'], "
+                "filename=os.environ['_HF_FILE'], local_dir=os.environ['_HF_DIR']); "
+                "print('downloaded:', p)"
+            ),
+        ], attempt_env
 
     try:
-        for attempt in range(1, HF_DOWNLOAD_RETRIES + 1):
-            attempt_env = dl_env.copy()
-            if stalled_before and attempt == HF_DOWNLOAD_RETRIES:
-                attempt_env["HF_HUB_DISABLE_XET"] = "1"
-                attempt_env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
-                log(
-                    f"[boot_g4] retrying {dst.name} (attempt {attempt}/{HF_DOWNLOAD_RETRIES}) "
-                    "with standard HTTPS range-resume fallback (HF_HUB_DISABLE_XET=1)"
-                )
-            elif attempt > 1:
-                log(f"[boot_g4] retrying {dst.name} (attempt {attempt}/{HF_DOWNLOAD_RETRIES})...")
-
-            if hf_cli:
-                cmd = [hf_cli, "download", repo, effective_name, "--local-dir", str(target_root)]
-            else:
-                cmd = [
-                    hf_py,
-                    "-c",
-                    (
-                        "import os; from huggingface_hub import hf_hub_download; "
-                        "p = hf_hub_download(repo_id=os.environ['_HF_REPO'], "
-                        "filename=os.environ['_HF_FILE'], local_dir=os.environ['_HF_DIR']); "
-                        "print('downloaded:', p)"
-                    ),
-                ]
-                attempt_env.update({"_HF_REPO": repo, "_HF_FILE": effective_name, "_HF_DIR": str(target_root)})
-
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                env=attempt_env,
-                start_new_session=True,
-            )
-            with _CHILD_PGIDS_LOCK:
-                _ACTIVE_CHILD_PGIDS.add(proc.pid)
-
-            stalled = False
-            now_m = time.monotonic()
-            attempt_start_m = now_m
-            last_hb_m = now_m
-            last_progress_m = now_m
-            init_file_b, last_act_b = _measure_hf_progress_bytes(target_root, dst, xet_dirs)
-            last_hb_file_b = init_file_b
-            last_io_w = _read_proc_tree_write_bytes(proc.pid)
-
-            try:
-                while proc.poll() is None:
-                    time.sleep(5)
-                    if proc.poll() is not None:
-                        break
-                    now_m = time.monotonic()
-                    cur_file_b, cur_act_b = _measure_hf_progress_bytes(target_root, dst, xet_dirs)
-                    cur_io_w = _read_proc_tree_write_bytes(proc.pid)
-
-                    if (
-                        cur_act_b - last_act_b >= HF_DOWNLOAD_MIN_DELTA_BYTES
-                        or cur_io_w - last_io_w >= HF_DOWNLOAD_MIN_DELTA_BYTES
-                    ):
-                        last_act_b = max(last_act_b, cur_act_b)
-                        last_io_w = max(last_io_w, cur_io_w)
-                        last_progress_m = now_m
-
-                    if now_m - last_hb_m >= HF_DOWNLOAD_PROGRESS_SEC:
-                        dt_hb = max(now_m - last_hb_m, 1e-6)
-                        delta_file = max(cur_file_b - last_hb_file_b, 0)
-                        speed_mibs = (delta_file / (1024 * 1024)) / dt_hb
-                        cur_gib = cur_file_b / (1024**3)
-                        if expected_size:
-                            tot_gib = expected_size / (1024**3)
-                            log(
-                                f"[boot_g4] downloading {dst.name}: "
-                                f"{cur_gib:.1f}/{tot_gib:.1f} GiB ({speed_mibs:.1f} MiB/s)"
-                            )
-                        else:
-                            log(
-                                f"[boot_g4] downloading {dst.name}: "
-                                f"{cur_gib:.1f} GiB ({speed_mibs:.1f} MiB/s)"
-                            )
-                        last_hb_m = now_m
-                        last_hb_file_b = cur_file_b
-
-                    if now_m - last_progress_m >= HF_DOWNLOAD_STALL_SEC:
-                        stalled = True
-                        stalled_before = True
-                        idle_sec = int(now_m - last_progress_m)
-                        elapsed_sec = int(now_m - attempt_start_m)
-                        log(
-                            f"[boot_g4] WARNING: download stalled for {idle_sec}s "
-                            f"(elapsed={elapsed_sec}s, file={cur_file_b / (1024**3):.2f} GiB) "
-                            f"on {dst.name}; terminating stalled transfer"
-                        )
-                        _kill_pgid(proc.pid)
-                        try:
-                            proc.wait(timeout=5)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        break
-                last_rc = proc.returncode if proc.returncode is not None else 1
-            finally:
-                with _CHILD_PGIDS_LOCK:
-                    _ACTIVE_CHILD_PGIDS.discard(proc.pid)
-
-            if not stalled and last_rc == 0:
-                break
-            if attempt < HF_DOWNLOAD_RETRIES:
-                time.sleep(min(5 * attempt, 15))
-
+        last_rc, stalled = _run_hf_download_with_watchdog(
+            label=dst.name,
+            build_cmd_env=_build_file_cmd,
+            measure_fn=lambda: _measure_hf_progress_bytes(target_root, dst, xet_dirs),
+            base_env=dl_env,
+            expected_size=expected_size,
+        )
         if last_rc != 0 or stalled:
-            if "ltx-2.5" in repo.lower() or "lightricks/" in repo.lower():
-                hint = (
-                    "HF_TOKEN is not set"
-                    if not hf_token
-                    else "check HF_TOKEN permissions and accept the repo license on HuggingFace"
-                )
-                raise SystemExit(
-                    f"[boot_g4] FATAL: failed to download gated model {repo}/{effective_name} "
-                    f"(exit={last_rc}; {hint}). You can also switch COMFYUI_PACKS=qwen_image for image-only."
-                )
             reason = f"stalled after {HF_DOWNLOAD_RETRIES} attempts" if stalled else f"exit={last_rc}"
             raise SystemExit(
                 f"[boot_g4] FATAL: HuggingFace download failed for {repo}/{effective_name} ({reason})"
             )
     finally:
         if clear_cache_after:
-            _cleanup_hf_caches(target_root)
+            _cleanup_hf_caches(target_root, local_only=True)
 
     if not dst.is_file() or dst.stat().st_size <= 0:
         raise SystemExit(f"[boot_g4] HF download completed but missing output file: {dst}")
@@ -2702,37 +2970,9 @@ def ensure_disk_headroom_for_models(comfy_dir: Path) -> None:
     log(f"[boot_g4] disk headroom recovered: free={free_after / (1024**3):.1f} GiB")
 
 
-def ensure_comfyui_install() -> tuple[Path, str]:
-    """Install/update ComfyUI and return (comfy_dir, python_bin), reusing Colab's CUDA 13 PyTorch."""
-    _ensure_apt_packages(["git", "ffmpeg"])
-    comfy_dir = COMFYUI_DIR
-    if (comfy_dir / ".git").is_dir():
-        if COMFYUI_REF:
-            log(f"[boot_g4] checking out ComfyUI ref={COMFYUI_REF} in {comfy_dir}")
-            subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
-            subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"], timeout=60)
-        else:
-            log(f"[boot_g4] reusing existing ComfyUI checkout at {comfy_dir}")
-    else:
-        if comfy_dir.exists():
-            shutil.rmtree(comfy_dir)
-        log(f"[boot_g4] shallow-cloning {COMFYUI_REPO} -> {comfy_dir}")
-        subprocess.check_call(["git", "clone", "--depth", "1", COMFYUI_REPO, str(comfy_dir)], timeout=180)
-        if COMFYUI_REF:
-            subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
-            subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"], timeout=60)
-
-    sha = subprocess.check_output(
-        ["git", "-C", str(comfy_dir), "rev-parse", "--short", "HEAD"], text=True, timeout=30
-    ).strip()
-    log(f"[boot_g4] ComfyUI@{sha} ready at {comfy_dir}")
-
-    venv_dir = Path("/opt/envs/comfyui")
+def _ensure_system_site_venv(venv_dir: Path) -> Path:
+    """Create or verify a --system-site-packages venv matching Colab's system Python + pip."""
     venv_py = venv_dir / "bin" / "python"
-    marker = venv_dir / ".comfy_deps_ok"
-
-    # Always create venv from sys.executable (Colab's system Python) with --system-site-packages
-    # so Colab's preinstalled CUDA 13 / sm_120 PyTorch is inherited intact (~3.5 GB saved) and pip works.
     need_venv = not venv_py.is_file()
     if not need_venv:
         has_pip = (
@@ -2756,12 +2996,80 @@ def ensure_comfyui_install() -> tuple[Path, str]:
             == 0
         )
         if not has_pip or not same_py:
-            log("[boot_g4] recreating /opt/envs/comfyui venv to match Colab system Python + pip")
+            log(f"[boot_g4] recreating {venv_dir} venv to match Colab system Python + pip")
             shutil.rmtree(venv_dir, ignore_errors=True)
             need_venv = True
-
     if need_venv:
         _create_venv(venv_dir, system_site_packages=True, with_pip=True)
+    return venv_py
+
+
+def _pip_install_system_site(venv_py: Path, pip_args: list[str], *, timeout_sec: int = 600) -> None:
+    """Install packages into a --system-site-packages venv preferring uv pip install with pip fallback."""
+    uv_bin = _find_uv_binary()
+    if uv_bin:
+        try:
+            _run_timed_pg(
+                [uv_bin, "pip", "install", "--python", str(venv_py), "--link-mode=copy", *pip_args],
+                timeout_sec=timeout_sec,
+                check=True,
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            log(f"[boot_g4] WARNING: uv pip install failed for {venv_py.parent.parent} ({exc}); falling back to pip")
+    _run_timed_pg(
+        [
+            str(venv_py),
+            "-m",
+            "pip",
+            "install",
+            "--no-input",
+            "--disable-pip-version-check",
+            "--upgrade-strategy",
+            "only-if-needed",
+            *pip_args,
+        ],
+        timeout_sec=timeout_sec,
+        check=True,
+    )
+
+
+def _ensure_comfyui_repo() -> tuple[Path, str]:
+    """Idempotently clone/update ComfyUI repository under a lock so venv install and model download can run in parallel."""
+    with _COMFY_REPO_LOCK:
+        _ensure_apt_packages(["git", "ffmpeg"])
+        comfy_dir = COMFYUI_DIR
+        if (comfy_dir / ".git").is_dir():
+            if COMFYUI_REF:
+                log(f"[boot_g4] checking out ComfyUI ref={COMFYUI_REF} in {comfy_dir}")
+                subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
+                subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"], timeout=60)
+            else:
+                log(f"[boot_g4] reusing existing ComfyUI checkout at {comfy_dir}")
+        else:
+            if comfy_dir.exists():
+                shutil.rmtree(comfy_dir)
+            log(f"[boot_g4] shallow-cloning {COMFYUI_REPO} -> {comfy_dir}")
+            subprocess.check_call(["git", "clone", "--depth", "1", COMFYUI_REPO, str(comfy_dir)], timeout=180)
+            if COMFYUI_REF:
+                subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
+                subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"], timeout=60)
+        sha = subprocess.check_output(
+            ["git", "-C", str(comfy_dir), "rev-parse", "--short", "HEAD"], text=True, timeout=30
+        ).strip()
+        return comfy_dir, sha
+
+
+def ensure_comfyui_install() -> tuple[Path, str]:
+    """Install/update ComfyUI and return (comfy_dir, python_bin), reusing Colab's CUDA 13 PyTorch."""
+    comfy_dir, sha = _ensure_comfyui_repo()
+    log(f"[boot_g4] ComfyUI@{sha} ready at {comfy_dir}")
+
+    venv_dir = Path("/opt/envs/comfyui")
+    marker = venv_dir / ".comfy_deps_ok"
+    # Always create venv from sys.executable (Colab's system Python) with --system-site-packages
+    # so Colab's preinstalled CUDA 13 / sm_120 PyTorch is inherited intact (~3.5 GB saved) and pip works.
+    venv_py = _ensure_system_site_venv(venv_dir)
 
     probe_py = (
         "import importlib.metadata, importlib.util, json, torch; "
@@ -2801,32 +3109,15 @@ def ensure_comfyui_install() -> tuple[Path, str]:
                     continue
                 req_lines.append(s)
         for extra_pkg in ("av", "soundfile"):
-            if not any(re.split(r"[<>=!~;\[\s]", l, maxsplit=1)[0].lower() == extra_pkg for l in req_lines):
+            if not any(re.split(r"[<>=!~;\[\s]", line, maxsplit=1)[0].lower() == extra_pkg for line in req_lines):
                 req_lines.append(extra_pkg)
         filtered_req.write_text("\n".join(req_lines) + "\n", encoding="utf-8")
 
         log(
-            f"[boot_g4] installing ComfyUI dependencies via pip "
+            f"[boot_g4] installing ComfyUI dependencies "
             f"(reuse_system_cuda_torch={has_cuda_torch}, inherited={sorted(present_torch_pkgs.keys())})"
         )
-        # Use pip (NOT uv pip with -c torch==x.y+cu130) because pip respects --system-site-packages
-        # local-version CUDA wheels without trying to fetch +cu128/+cu130 from PyPI.
-        _run_timed_pg(
-            [
-                str(venv_py),
-                "-m",
-                "pip",
-                "install",
-                "--no-input",
-                "--disable-pip-version-check",
-                "--upgrade-strategy",
-                "only-if-needed",
-                "-r",
-                str(filtered_req),
-            ],
-            timeout_sec=600,
-            check=True,
-        )
+        _pip_install_system_site(venv_py, ["-r", str(filtered_req)], timeout_sec=600)
         subprocess.check_call(
             [str(venv_py), "-c", "import torch, av, soundfile; assert torch.cuda.is_available()"],
             timeout=60,
@@ -2838,55 +3129,13 @@ def ensure_comfyui_install() -> tuple[Path, str]:
 
 def _ensure_audio_venv(venv_dir: Path, pkg_name: str, extra_pkgs: tuple[str, ...], marker_name: str) -> str:
     """Create an isolated --system-site-packages venv inheriting Colab CUDA PyTorch and install pkg_name."""
-    venv_py = venv_dir / "bin" / "python"
     marker = venv_dir / marker_name
-    need_venv = not venv_py.is_file()
-    if not need_venv:
-        has_pip = (
-            subprocess.call(
-                [str(venv_py), "-m", "pip", "--version"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            == 0
-        )
-        same_py = (
-            subprocess.call(
-                [
-                    str(venv_py),
-                    "-c",
-                    f"import sys; assert sys.version_info[:2] == ({sys.version_info.major}, {sys.version_info.minor})",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            == 0
-        )
-        if not has_pip or not same_py:
-            log(f"[boot_g4] recreating {venv_dir} venv to match Colab system Python + pip")
-            shutil.rmtree(venv_dir, ignore_errors=True)
-            need_venv = True
-    if need_venv:
-        _create_venv(venv_dir, system_site_packages=True, with_pip=True)
+    venv_py = _ensure_system_site_venv(venv_dir)
 
     if not marker.is_file() or os.environ.get("AUDIO_REINSTALL_DEPS", "0") == "1":
         pkgs = [pkg_name, *extra_pkgs]
         log(f"[boot_g4] installing audio deps {pkgs} into {venv_dir} (reusing system CUDA torch)")
-        _run_timed_pg(
-            [
-                str(venv_py),
-                "-m",
-                "pip",
-                "install",
-                "--no-input",
-                "--disable-pip-version-check",
-                "--upgrade-strategy",
-                "only-if-needed",
-                *pkgs,
-            ],
-            timeout_sec=600,
-            check=True,
-        )
+        _pip_install_system_site(venv_py, pkgs, timeout_sec=600)
         mod_check = pkg_name.replace("-", "_")
         subprocess.check_call(
             [str(venv_py), "-c", f"import torch, soundfile, {mod_check}; assert torch.cuda.is_available()"],
@@ -2897,7 +3146,7 @@ def _ensure_audio_venv(venv_dir: Path, pkg_name: str, extra_pkgs: tuple[str, ...
 
 
 def ensure_audio_install() -> tuple[str, str]:
-    """Ensure isolated venvs for Qwen3-ASR and/or Qwen3-TTS based on AUDIO_PACKS."""
+    """Ensure isolated venvs for Qwen3-ASR and/or Qwen3-TTS based on AUDIO_PACKS (installed in parallel)."""
     models = resolve_audio_packs(AUDIO_PACKS)
     need_asr = any(AUDIO_PACK_SPECS[m][2] == "asr" for m in models)
     need_tts = any(AUDIO_PACK_SPECS[m][2] == "tts" for m in models)
@@ -2908,14 +3157,32 @@ def ensure_audio_install() -> tuple[str, str]:
 
     asr_py = "/opt/envs/qwen-asr/bin/python"
     tts_py = "/opt/envs/qwen-tts/bin/python"
-    if need_asr:
+    if need_asr and need_tts:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as apool:
+            f_asr = apool.submit(
+                _ensure_audio_venv,
+                Path("/opt/envs/qwen-asr"),
+                "qwen-asr",
+                ("soundfile", "librosa"),
+                ".qwen_asr_deps_ok",
+            )
+            f_tts = apool.submit(
+                _ensure_audio_venv,
+                Path("/opt/envs/qwen-tts"),
+                "qwen-tts",
+                ("soundfile", "librosa"),
+                ".qwen_tts_deps_ok",
+            )
+            asr_py = f_asr.result()
+            tts_py = f_tts.result()
+    elif need_asr:
         asr_py = _ensure_audio_venv(
             Path("/opt/envs/qwen-asr"),
             "qwen-asr",
             ("soundfile", "librosa"),
             ".qwen_asr_deps_ok",
         )
-    if need_tts:
+    elif need_tts:
         tts_py = _ensure_audio_venv(
             Path("/opt/envs/qwen-tts"),
             "qwen-tts",
@@ -2926,31 +3193,92 @@ def ensure_audio_install() -> tuple[str, str]:
 
 
 def stage_audio_models(allow_skip_if_present: bool = False) -> Path:
-    """Download required Qwen3-ASR / Qwen3-TTS HuggingFace repos into AUDIO_MODELS_DIR."""
+    """Download required Qwen3-ASR / Qwen3-TTS HuggingFace repos via /opt/envs/basalt hf_xet + stall watchdog."""
     models = resolve_audio_packs(AUDIO_PACKS)
     AUDIO_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     if not models:
         return AUDIO_MODELS_DIR
 
-    hf_token = os.environ.get("HF_TOKEN", "").strip() or None
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    force = os.environ.get("MODEL_FORCE_REDOWNLOAD", "0") == "1"
+    hf_cli, hf_py = _ensure_hf_tooling()
+
     for mid in models:
-        hf_repo, dir_name, _kind, _approx = AUDIO_PACK_SPECS[mid]
+        hf_repo, dir_name, _kind, approx_bytes = AUDIO_PACK_SPECS[mid]
         target_dir = AUDIO_MODELS_DIR / dir_name
         ready_marker = target_dir / ".download_ok"
-        if allow_skip_if_present and ready_marker.is_file() and any(target_dir.glob("*.safetensors")):
+        if (not force) and allow_skip_if_present and ready_marker.is_file() and any(target_dir.glob("*.safetensors")):
             log(f"[boot_g4] audio model {mid} already staged at {target_dir}")
             continue
-        log(f"[boot_g4] downloading audio model {mid} ({hf_repo} -> {target_dir})...")
-        from huggingface_hub import snapshot_download  # type: ignore
+        if (not force) and ready_marker.is_file() and any(target_dir.glob("*.safetensors")) and not _has_incomplete_hf_downloads(target_dir):
+            log(f"[boot_g4] audio model {mid} already staged & complete at {target_dir}")
+            continue
 
-        snapshot_download(
-            repo_id=hf_repo,
-            local_dir=str(target_dir),
-            token=hf_token,
-            ignore_patterns=["*.msgpack", "*.h5", "*.ot"],
-        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        isolated_xet = target_dir / ".cache" / "huggingface" / "xet"
+        dl_env = os.environ.copy()
+        dl_env.setdefault("HF_XET_CHUNK_CACHE_SIZE_BYTES", "2147483648")
+        dl_env["HF_XET_CACHE"] = str(isolated_xet)
+        dl_env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        dl_env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+        dl_env.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
+        if hf_token:
+            dl_env["HF_TOKEN"] = hf_token
+
+        log(f"[boot_g4] downloading audio model {mid} ({hf_repo} -> {target_dir}) via hf_xet...")
+        t0 = time.time()
+
+        def _build_snap_cmd(
+            _attempt: int,
+            attempt_env: dict[str, str],
+            _repo: str = hf_repo,
+            _tdir: Path = target_dir,
+        ) -> tuple[list[str], dict[str, str]]:
+            if hf_cli:
+                return [
+                    hf_cli,
+                    "download",
+                    _repo,
+                    "--local-dir",
+                    str(_tdir),
+                    "--exclude",
+                    "*.msgpack",
+                    "--exclude",
+                    "*.h5",
+                    "--exclude",
+                    "*.ot",
+                ], attempt_env
+            attempt_env.update({"_HF_REPO": _repo, "_HF_DIR": str(_tdir)})
+            return [
+                hf_py,
+                "-c",
+                (
+                    "import os; from huggingface_hub import snapshot_download; "
+                    "snapshot_download(repo_id=os.environ['_HF_REPO'], local_dir=os.environ['_HF_DIR'], "
+                    "ignore_patterns=['*.msgpack', '*.h5', '*.ot'])"
+                ),
+            ], attempt_env
+
+        def _measure_snap(_tdir: Path = target_dir) -> tuple[int, int]:
+            sz = _sum_dir_bytes(_tdir)
+            return sz, sz
+
+        try:
+            last_rc, stalled = _run_hf_download_with_watchdog(
+                label=f"{mid} ({dir_name})",
+                build_cmd_env=_build_snap_cmd,
+                measure_fn=_measure_snap,
+                base_env=dl_env,
+                expected_size=approx_bytes,
+            )
+            if last_rc != 0 or stalled:
+                reason = f"stalled after {HF_DOWNLOAD_RETRIES} attempts" if stalled else f"exit={last_rc}"
+                raise SystemExit(f"[boot_g4] FATAL: audio model download failed for {mid} ({hf_repo}): {reason}")
+        finally:
+            _cleanup_hf_caches(target_dir, local_only=True)
+
         ready_marker.write_text(f"{hf_repo}\n", encoding="utf-8")
-        log(f"[boot_g4] audio model {mid} staged at {target_dir}")
+        log(f"[boot_g4] audio model {mid} staged in {time.time() - t0:.1f}s at {target_dir}")
     return AUDIO_MODELS_DIR
 
 
@@ -3054,7 +3382,7 @@ def stage_comfyui_models(comfy_dir: Path, *, allow_skip_if_present: bool = False
     for sub in ("split_files", "Illustrious"):
         sub_dir = models_root / sub
         if sub_dir.is_dir():
-            for root_p, dirs, files in os.walk(sub_dir, topdown=False):
+            for root_p, _dirs, files in os.walk(sub_dir, topdown=False):
                 rp = Path(root_p)
                 if not files and not any(rp.iterdir()):
                     rp.rmdir()
@@ -3534,6 +3862,7 @@ def _write_timestamped_runner(
     env_lines: tuple[str, ...] = (),
     mode: int = 0o700,
     flush_cr: bool = False,
+    log_max_bytes: int = 10 * 1024 * 1024,
 ) -> tuple[Path, bool]:
     quoted_cmd = " ".join(shlex.quote(c) for c in cmd)
     log_path = shlex.quote(str(log_file))
@@ -3541,36 +3870,59 @@ def _write_timestamped_runner(
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         "export PYTHONUNBUFFERED=1",
+        f"LOG_MAX_BYTES=\"${{LOG_MAX_BYTES:-{max(1024, int(log_max_bytes))}}}\"",
         *env_lines,
     ]
     if workdir is not None:
         lines.append(f"cd {shlex.quote(str(workdir))}")
+    rot_body = (
+        f"_lf={log_path}; _ln=0; _max=\"${{LOG_MAX_BYTES:-{max(1024, int(log_max_bytes))}}}\"; "
+        "exec 3>> \"$_lf\"; "
+        "_rot(){ _ln=$((_ln + 1)); if (( _ln >= 200 )); then _ln=0; "
+        "_sz=$(stat -c%s \"$_lf\" 2>/dev/null || stat -f%z \"$_lf\" 2>/dev/null || echo 0); "
+        "if (( _sz >= _max )); then exec 3>&-; mv -f \"$_lf\" \"${_lf}.1\" 2>/dev/null || : > \"$_lf\"; exec 3>> \"$_lf\"; fi; fi; }; "
+    )
     if flush_cr:
         # ComfyUI tqdm progress bars emit leading '\r' without '\n' until a full pass finishes.
-        # Convert '\r' -> '\n' unbuffered and flush partial lines after 2s idle so logs never appear frozen.
+        # Convert '\r' -> '\n' unbuffered, throttle progress updates to <=1 line/sec, flush partial lines
+        # after 2s idle, and rotate the log file at LOG_MAX_BYTES (keeping 1 backup .1).
         cr_logger = (
-            "set +e +o pipefail; stdbuf -i0 -o0 tr '\\r' '\\n' | while true; do "
+            f"set +e +o pipefail; {rot_body} _last_cr=-1; "
+            "stdbuf -i0 -o0 tr '\\r' '\\n' | while true; do "
             "if IFS= read -r -t 2 line; then "
-            "[[ -n \"$line\" ]] && TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; "
+            "if [[ -n \"$line\" ]]; then "
+            "if [[ (\"$line\" == *'%|'* || \"$line\" == *'it/s'* || \"$line\" == *'s/it'*) && \"$line\" != *'100%'* ]]; then "
+            "(( SECONDS - _last_cr < 1 )) && continue; _last_cr=$SECONDS; fi; "
+            "TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\" >&3; _rot; fi; "
             "else rc=$?; "
-            "[[ -n \"$line\" ]] && TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; "
+            "if [[ -n \"$line\" ]]; then TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\" >&3; _rot; fi; "
             "(( rc == 142 )) && continue; break; fi; done"
+        )
+        fallback_logger = (
+            f"set +e; {rot_body} "
+            "while IFS= read -r line || [[ -n \"$line\" ]]; do "
+            "TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\" >&3; _rot; done"
         )
         lines += [
             "if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then",
             "  if command -v stdbuf >/dev/null 2>&1; then",
-            f"    exec > >({cr_logger} >> {log_path}) 2>&1",
+            f"    exec > >({cr_logger}) 2>&1",
             "  else",
-            f"    exec > >(set +e; while IFS= read -r line || [[ -n \"$line\" ]]; do TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; done >> {log_path}) 2>&1",
+            f"    exec > >({fallback_logger}) 2>&1",
             "  fi",
             f"  exec {quoted_cmd}",
             "fi",
             f"exec {quoted_cmd} >> {log_path} 2>&1",
         ]
     else:
+        std_logger = (
+            f"set +e; {rot_body} "
+            "while IFS= read -r line || [[ -n \"$line\" ]]; do "
+            "TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\" >&3; _rot; done"
+        )
         lines += [
             "if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then",
-            f"  exec > >(set +e; while IFS= read -r line || [[ -n \"$line\" ]]; do TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\\n' -1 \"$line\"; done >> {log_path}) 2>&1",
+            f"  exec > >({std_logger}) 2>&1",
             f"  exec {quoted_cmd}",
             "fi",
             f"exec {quoted_cmd} >> {log_path} 2>&1",
@@ -4347,9 +4699,16 @@ def _wait_local_comfyui_ok(use_tmux: bool, timeout_sec: int = 180) -> None:
 def _stop_old_audio() -> None:
     """Unload any active audio GPU worker and stop audio-server before Basalt sizes VRAM."""
     try:
+        hdrs: dict[str, str] = {}
+        api_key = os.environ.get("BASALT_KEY", "").strip()
+        if not api_key and (WORK / ".api_key").is_file():
+            api_key = (WORK / ".api_key").read_text(encoding="utf-8", errors="ignore").strip()
+        if api_key:
+            hdrs["Authorization"] = f"Bearer {api_key}"
         req = urllib.request.Request(
             f"http://127.0.0.1:{AUDIO_PORT}/free?wait=1",
             data=b"{}",
+            headers=hdrs,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=8):
@@ -5076,13 +5435,61 @@ def run_dry_run() -> int:
         (dl_inc / "model.basalt.etag123.incomplete").write_bytes(b"x" * 4096)
         fb, ab = _measure_hf_progress_bytes(dl_test_root, dl_test_root / "model.basalt", [])
         assert fb == 4096 and ab >= 4096, f"unexpected progress measurement: fb={fb} ab={ab}"
-        # Verify timed process-group killer cleanly reaps hung children on timeout.
+        # Verify timed process-group killer cleanly reaps hung children on timeout without zombie spin.
+        t_kill0 = time.monotonic()
         try:
-            _run_timed_pg([sys.executable, "-c", "import time; time.sleep(10)"], timeout_sec=0.3, check=True)
+            _run_timed_pg([sys.executable, "-c", "import time; time.sleep(10)"], timeout_sec=0.25, check=True)
             raise AssertionError("expected TimeoutExpired")
         except subprocess.TimeoutExpired:
             pass
+        assert (time.monotonic() - t_kill0) < 1.2, "_kill_pgid spun on zombie process instead of reaping promptly"
         assert not _ACTIVE_CHILD_PGIDS, f"leaked tracked child pgids: {_ACTIVE_CHILD_PGIDS}"
+
+        # Verify prebuilt archive verification (SHA256 match, mismatch rejection, missing SHA256, tar traversal).
+        pb_src = work_dir / "pb_src"
+        (pb_src / "bin").mkdir(parents=True, exist_ok=True)
+        fake_bin = pb_src / "bin" / "demo_bin"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        pb_tgz = work_dir / "pb_ok.tar.gz"
+        with tarfile.open(pb_tgz, "w:gz") as tf:
+            tf.add(pb_src / "bin", arcname="bin")
+        pb_sha = hashlib.sha256(pb_tgz.read_bytes()).hexdigest()
+        pb_dest = work_dir / "pb_dest"
+        got_pb = _try_fetch_prebuilt_archive(
+            "demo",
+            pb_tgz.as_uri(),
+            pb_sha,
+            pb_dest,
+            lambda d: (d / "bin" / "demo_bin") if (d / "bin" / "demo_bin").is_file() else None,
+            commit_marker_name=".demo_commit",
+            mode="auto",
+            allow_file_url=True,
+        )
+        assert got_pb == pb_dest / "bin" / "demo_bin" and (pb_dest / ".demo_commit").is_file()
+        assert _try_fetch_prebuilt_archive(
+            "demo", pb_tgz.as_uri(), "0" * 64, work_dir / "pb_bad_sha",
+            lambda d: d / "bin" / "demo_bin", commit_marker_name=".demo_commit", mode="auto", allow_file_url=True,
+        ) is None
+        assert _try_fetch_prebuilt_archive(
+            "demo", pb_tgz.as_uri(), "", work_dir / "pb_no_sha",
+            lambda d: d / "bin" / "demo_bin", commit_marker_name=".demo_commit", mode="auto", allow_file_url=True,
+        ) is None
+        bad_tgz = work_dir / "pb_evil.tar.gz"
+        with tarfile.open(bad_tgz, "w:gz") as tf:
+            ti = tarfile.TarInfo(name="../escape.txt")
+            ti.size = 2
+            import io as _io
+            tf.addfile(ti, _io.BytesIO(b"hi"))
+        bad_sha = hashlib.sha256(bad_tgz.read_bytes()).hexdigest()
+        assert _try_fetch_prebuilt_archive(
+            "demo", bad_tgz.as_uri(), bad_sha, work_dir / "pb_evil_dest",
+            lambda d: d / "bin" / "demo_bin", commit_marker_name=".demo_commit", mode="auto", allow_file_url=True,
+        ) is None
+
+        # Verify runner log rotation markers are present.
+        b_runner_txt = basalt_runner.read_text(encoding="utf-8")
+        assert "LOG_MAX_BYTES" in b_runner_txt and "${_lf}.1" in b_runner_txt
         # Verify resilient venv creation with --system-site-packages (works even without python3-venv/ensurepip).
         test_venv_py = _create_venv(work_dir / "test_comfy_venv", system_site_packages=True, with_pip=True)
         assert test_venv_py.is_file() and _venv_has_pip(test_venv_py), f"venv missing pip: {test_venv_py}"
@@ -5325,20 +5732,38 @@ def main() -> int:
                 )
                 return f_e.result(), f_r.result()
 
+        def _stage_comfyui_models_safe(allow_skip: bool) -> list[Path]:
+            comfy_dir, _ = _ensure_comfyui_repo()
+            return stage_comfyui_models(comfy_dir, allow_skip_if_present=allow_skip)
+
         pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=5 if (LLAMA_RAG_ENABLED or COMFYUI_ENABLED or AUDIO_ENABLED) else 2
+            max_workers=8 if (LLAMA_RAG_ENABLED or COMFYUI_ENABLED or AUDIO_ENABLED) else 3
         )
         pool_failed = False
         try:
+            # Overlap all independent Stage 1 builds/installs with Stage 2 model downloads
+            # (Basalt, RAG GGUFs, ComfyUI packs, and Audio repos all stage into disjoint directories).
             f_bin = pool.submit(ensure_basalt_binary, rebuild)
             f_assets = pool.submit(_fetch_assets, args.restart_basalt_only)
             f_llama_bin = pool.submit(ensure_llama_server_binary, rebuild_llama) if LLAMA_RAG_ENABLED else None
             f_rag_models = pool.submit(_fetch_rag_models, args.restart_basalt_only) if LLAMA_RAG_ENABLED else None
             f_comfy_install = pool.submit(ensure_comfyui_install) if COMFYUI_ENABLED else None
+            f_comfy_models = pool.submit(_stage_comfyui_models_safe, args.restart_basalt_only) if COMFYUI_ENABLED else None
             f_audio_install = pool.submit(ensure_audio_install) if AUDIO_ENABLED else None
+            f_audio_models = pool.submit(stage_audio_models, args.restart_basalt_only) if AUDIO_ENABLED else None
 
             active_futs = [
-                f for f in (f_bin, f_assets, f_llama_bin, f_rag_models, f_comfy_install, f_audio_install)
+                f
+                for f in (
+                    f_bin,
+                    f_assets,
+                    f_llama_bin,
+                    f_rag_models,
+                    f_comfy_install,
+                    f_comfy_models,
+                    f_audio_install,
+                    f_audio_models,
+                )
                 if f is not None
             ]
             done, not_done = concurrent.futures.wait(
@@ -5363,16 +5788,22 @@ def main() -> int:
             llama_bin_pair = f_llama_bin.result() if f_llama_bin is not None else None
             rag_model_pair = f_rag_models.result() if f_rag_models is not None else None
             comfy_install_pair = f_comfy_install.result() if f_comfy_install is not None else None
+            if f_comfy_models is not None:
+                f_comfy_models.result()
             audio_install_pair = f_audio_install.result() if f_audio_install is not None else None
+            if f_audio_models is not None:
+                f_audio_models.result()
         finally:
             pool.shutdown(wait=not pool_failed, cancel_futures=pool_failed)
 
-        # Pull ComfyUI model packs serially AFTER Basalt/RAG downloads complete so peak NVMe staging stays bounded.
+        # Release any shared HF cache directories once all parallel downloads have completed.
+        if COMFYUI_ENABLED or AUDIO_ENABLED:
+            _cleanup_hf_caches()
+
         comfy_runner_pair: Optional[tuple[Path, bool]] = None
         if COMFYUI_ENABLED:
             assert comfy_install_pair is not None
             comfy_dir, comfy_py = comfy_install_pair
-            stage_comfyui_models(comfy_dir, allow_skip_if_present=args.restart_basalt_only)
             comfy_runner_pair = write_comfyui_runner(WORK, LOG_DIR, comfy_dir, comfy_py)
 
         python_bin = ensure_basalt_python(pkg_root)
@@ -5383,7 +5814,6 @@ def main() -> int:
         if AUDIO_ENABLED:
             assert audio_install_pair is not None
             asr_py, tts_py = audio_install_pair
-            stage_audio_models(allow_skip_if_present=args.restart_basalt_only)
             audio_script = DEPLOY_DIR / "audio_server.py"
             if not audio_script.is_file():
                 audio_script = Path(__file__).resolve().parent / "audio_server.py"

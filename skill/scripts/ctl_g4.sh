@@ -15,87 +15,8 @@ else
   WORKDIR="$SCRIPT_DIR"
 fi
 
-parse_dotenv_val() {
-  local rhs="$1"
-  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
-  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
-  while (( i < n )); do
-    ch="${rhs:i:1}"
-    if (( in_sq )); then
-      if [[ "$ch" == "'" ]]; then
-        in_sq=0; after_q=1
-      else
-        out+="$ch"
-      fi
-    elif (( in_dq )); then
-      if [[ "$ch" == '"' ]]; then
-        in_dq=0; after_q=1
-      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
-        next="${rhs:i+1:1}"
-        case "$next" in
-          '"'|'\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
-          *) out+="$ch" ;;
-        esac
-      else
-        out+="$ch"
-      fi
-    else
-      if [[ "$ch" == "'" ]]; then
-        in_sq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '"' ]]; then
-        in_dq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
-        out+="${rhs:i+1:1}"
-        ws_start=-1; after_q=0
-        i=$((i + 1))
-      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
-        if (( ws_start >= 0 )); then
-          out="${out:0:ws_start}"
-          ws_start=-1
-        fi
-        break
-      elif [[ "$ch" == ' ' || "$ch" == $'\t' ]]; then
-        (( ws_start < 0 )) && ws_start=${#out}
-        out+="$ch"
-        after_q=0
-      else
-        ws_start=-1; after_q=0
-        out+="$ch"
-      fi
-    fi
-    i=$((i + 1))
-  done
-  if (( ws_start >= 0 )); then
-    out="${out:0:ws_start}"
-  fi
-  REPLY="$out"
-}
-
-load_dotenv_defaults() {
-  local f="$1"
-  [[ -f "$f" ]] || return 0
-  local line key val REPLY
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* || "$line" == export$'\t'* ]]; then
-      line="${line#export}"
-      line="${line#"${line%%[![:space:]]*}"}"
-    fi
-    [[ "$line" == *=* ]] || continue
-    key="${line%%=*}"
-    key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    parse_dotenv_val "${line#*=}"
-    val="$REPLY"
-    if [[ -z "${!key+x}" ]]; then
-      printf -v "$key" '%s' "$val"
-      # shellcheck disable=SC2163
-      export "$key"
-    fi
-  done < "$f"
-}
+# shellcheck source=_common.sh
+source "$SCRIPT_DIR/_common.sh"
 
 load_dotenv_defaults "$WORKDIR/.env"
 
@@ -143,45 +64,6 @@ if [[ "$TUNNEL_MODE" == "ssh" ]]; then
 else
   ENDPOINT_URL="${PUBLIC_URL%/}"
 fi
-
-noproxy_colab() {
-  env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
-}
-
-noproxy_colab_timeout() {
-  local secs="$1"
-  shift
-  run_with_timeout "$secs" env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
-}
-
-curl_endpoint() {
-  case "${ENDPOINT_URL:-}" in
-    http://127.0.0.1[:/]*|https://127.0.0.1[:/]*|http://localhost[:/]*|https://localhost[:/]*|http://\[::1\][:/]*|https://\[::1\][:/]*)
-      curl --noproxy '*' "$@"
-      ;;
-    *)
-      curl "$@"
-      ;;
-  esac
-}
-
-run_with_timeout() {
-  local secs="$1"
-  shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout --foreground --kill-after=2s "$secs" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout --foreground --kill-after=2s "$secs" "$@"
-  else
-    python3 -B -c '
-import subprocess, sys
-try:
-    raise SystemExit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
-except subprocess.TimeoutExpired:
-    raise SystemExit(124)
-' "$secs" "$@"
-  fi
-}
 
 usage() {
   cat <<'EOF'
@@ -391,14 +273,84 @@ cmd_attach_ssh() {
   local hosts="${SSH_TUNNEL_KNOWN_HOSTS_FILE:-$WORKDIR/ssh-tunnel.known_hosts}"
   [[ "$TUNNEL_MODE" == both && -s "$key" && -s "$hosts" ]] || { echo 'attach-ssh requires both mode, tunnel key and pinned host key' >&2; return 1; }
   build_remote_env "attach-$(date +%s)-$$"
-  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/attach_boot.py
-  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/attach.env
-  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$hosts" /content/work/ssh-tunnel.known_hosts
-  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$key" /content/work/ssh-tunnel.key
-  noproxy_colab_timeout 120 -a "$acc" exec -s "$sess" --timeout 90 <<'PYATTACH'
-import os, subprocess
+  local bundle="$LOG_DIR/.attach_bundle_$$.tar.gz"
+  BUNDLE_OUT="$bundle" BUNDLE_BOOT_PY="$SCRIPTS_ROOT/boot_g4.py" \
+    BUNDLE_REMOTE_ENV="$LOG_DIR/remote.env" BUNDLE_HOSTS="$hosts" BUNDLE_KEY="$key" \
+    python3 -B - <<'PY'
+import os, tarfile, tempfile
+from pathlib import Path
+
+out_path = Path(os.environ["BUNDLE_OUT"])
+items = [
+    (Path(os.environ["BUNDLE_BOOT_PY"]), "attach_boot.py", 0o755),
+    (Path(os.environ["BUNDLE_REMOTE_ENV"]), "attach.env", 0o600),
+    (Path(os.environ["BUNDLE_REMOTE_ENV"]), ".env", 0o600),
+    (Path(os.environ["BUNDLE_HOSTS"]), "ssh-tunnel.known_hosts", 0o600),
+    (Path(os.environ["BUNDLE_KEY"]), "ssh-tunnel.key", 0o600),
+]
+fd, tmp_name = tempfile.mkstemp(prefix=".attach.", suffix=".tar.gz", dir=str(out_path.parent))
+os.close(fd)
 try:
-    subprocess.run(['bash','-ec','cd /content/colab-g4-basalt; chmod 600 attach.env /content/work/ssh-tunnel.key; set -a; source attach.env; set +a; exec python3 attach_boot.py --attach-ssh'],check=True)
+    os.chmod(tmp_name, 0o600)
+    with tarfile.open(tmp_name, "w:gz") as tf:
+        for src, arcname, perm in items:
+            ti = tf.gettarinfo(str(src), arcname=arcname)
+            ti.mode = perm; ti.uid = 0; ti.gid = 0; ti.uname = ""; ti.gname = ""
+            with open(src, "rb") as fh:
+                tf.addfile(ti, fh)
+    os.replace(tmp_name, out_path)
+    os.chmod(out_path, 0o600)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+  local up_rc=0
+  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$bundle" /content/work/.deploy_bundle.tar.gz || up_rc=$?
+  rm -f "$bundle" 2>/dev/null || true
+  if (( up_rc != 0 )); then
+    return "$up_rc"
+  fi
+  noproxy_colab_timeout 120 -a "$acc" exec -s "$sess" --timeout 90 <<'PYATTACH'
+import os, shutil, subprocess, tarfile, tempfile
+from pathlib import Path
+
+bundle = Path('/content/work/.deploy_bundle.tar.gz')
+deploy_dir = Path('/content/colab-g4-basalt')
+work_dir = Path('/content/work')
+deploy_dir.mkdir(parents=True, exist_ok=True)
+work_dir.mkdir(parents=True, exist_ok=True)
+if bundle.is_file():
+    stage = Path(tempfile.mkdtemp(prefix='.attach_stage_', dir=str(work_dir)))
+    try:
+        with tarfile.open(bundle, 'r:gz') as tf:
+            for m in tf.getmembers():
+                if not m.isfile() or '/' in m.name or '\\' in m.name or m.name in ('', '.', '..'):
+                    raise RuntimeError(f'unsafe tar member: {m.name}')
+            tf.extractall(path=stage)
+        secrets = {'ssh-tunnel.key', 'ssh-tunnel.known_hosts'}
+        for f in stage.iterdir():
+            if not f.is_file():
+                continue
+            dst = deploy_dir / f.name
+            tmp = deploy_dir / f'.{f.name}.tmp.{os.getpid()}'
+            shutil.copy2(f, tmp)
+            os.chmod(tmp, 0o600 if (f.name in secrets or f.name.endswith('.env')) else 0o755)
+            os.replace(tmp, dst)
+            if f.name in secrets:
+                wdst = work_dir / f.name
+                wtmp = work_dir / f'.{f.name}.tmp.{os.getpid()}'
+                shutil.copy2(f, wtmp)
+                os.chmod(wtmp, 0o600)
+                os.replace(wtmp, wdst)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        bundle.unlink(missing_ok=True)
+
+try:
+    subprocess.run(['bash','-ec','cd /content/colab-g4-basalt; chmod 600 attach.env .env /content/work/ssh-tunnel.key; set -a; source attach.env; set +a; exec python3 attach_boot.py --attach-ssh'],check=True)
 finally:
     for p in ('/content/colab-g4-basalt/attach.env',):
         try:
@@ -406,7 +358,6 @@ finally:
         except FileNotFoundError:
             pass
 PYATTACH
-  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env || true
   verify_both_endpoints
 }
 
@@ -497,14 +448,50 @@ cmd_restart_basalt() {
   nonce="hot-${rebuild_flag}-$(date +%s)-$$"
   build_remote_env "$nonce"
 
-  echo "[ctl_g4] uploading remote.env + boot_g4.py + rag_gateway.py + comfy_workflows.py + audio_server.py to $acc/$sess (nonce=$nonce)"
-  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/boot_g4.py" /content/colab-g4-basalt/boot_g4.py
-  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/rag_gateway.py" /content/colab-g4-basalt/rag_gateway.py
-  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/comfy_workflows.py" /content/colab-g4-basalt/comfy_workflows.py
-  if [[ -f "$SCRIPTS_ROOT/audio_server.py" ]]; then
-    noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$SCRIPTS_ROOT/audio_server.py" /content/colab-g4-basalt/audio_server.py
+  echo "[ctl_g4] bundling & uploading remote.env + boot_g4.py + rag_gateway.py + comfy_workflows.py + audio_server.py to $acc/$sess (nonce=$nonce)"
+  local bundle="$LOG_DIR/.restart_bundle_$$.tar.gz"
+  BUNDLE_OUT="$bundle" BUNDLE_SCRIPTS_ROOT="$SCRIPTS_ROOT" BUNDLE_REMOTE_ENV="$LOG_DIR/remote.env" \
+    python3 -B - <<'PY'
+import os, tarfile, tempfile
+from pathlib import Path
+
+out_path = Path(os.environ["BUNDLE_OUT"])
+scripts_root = Path(os.environ["BUNDLE_SCRIPTS_ROOT"])
+items = [
+    (scripts_root / "boot_g4.py", "boot_g4.py", 0o755),
+    (scripts_root / "rag_gateway.py", "rag_gateway.py", 0o755),
+    (scripts_root / "comfy_workflows.py", "comfy_workflows.py", 0o755),
+    (Path(os.environ["BUNDLE_REMOTE_ENV"]), ".env", 0o600),
+]
+audio_py = scripts_root / "audio_server.py"
+if audio_py.is_file():
+    items.append((audio_py, "audio_server.py", 0o755))
+
+fd, tmp_name = tempfile.mkstemp(prefix=".restart.", suffix=".tar.gz", dir=str(out_path.parent))
+os.close(fd)
+try:
+    os.chmod(tmp_name, 0o600)
+    with tarfile.open(tmp_name, "w:gz") as tf:
+        for src, arcname, perm in items:
+            ti = tf.gettarinfo(str(src), arcname=arcname)
+            ti.mode = perm; ti.uid = 0; ti.gid = 0; ti.uname = ""; ti.gname = ""
+            with open(src, "rb") as fh:
+                tf.addfile(ti, fh)
+    os.replace(tmp_name, out_path)
+    os.chmod(out_path, 0o600)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+  local up_rc=0
+  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$bundle" /content/work/.deploy_bundle.tar.gz || up_rc=$?
+  rm -f "$bundle" 2>/dev/null || true
+  if (( up_rc != 0 )); then
+    return "$up_rc"
   fi
-  noproxy_colab_timeout 90 -a "$acc" upload -s "$sess" "$LOG_DIR/remote.env" /content/colab-g4-basalt/.env
 
   local -a extra_args=("--restart-basalt-only")
   [[ "$rebuild_flag" == "rebuild" ]] && extra_args=("--rebuild-basalt" "--restart-basalt-only")
@@ -513,8 +500,33 @@ cmd_restart_basalt() {
   {
     python3 -B -c 'import json, sys; print(f"extra_args = {json.dumps(sys.argv[1:])}")' "${extra_args[@]}"
     cat <<'PY'
-import fcntl, os, shlex, signal, subprocess, sys, time
+import fcntl, os, shlex, shutil, signal, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
+
+bundle = Path("/content/work/.deploy_bundle.tar.gz")
+deploy_dir = Path("/content/colab-g4-basalt")
+work_dir = Path("/content/work")
+deploy_dir.mkdir(parents=True, exist_ok=True)
+work_dir.mkdir(parents=True, exist_ok=True)
+if bundle.is_file():
+    stage = Path(tempfile.mkdtemp(prefix=".restart_stage_", dir=str(work_dir)))
+    try:
+        with tarfile.open(bundle, "r:gz") as tf:
+            for m in tf.getmembers():
+                if not m.isfile() or "/" in m.name or "\\" in m.name or m.name in ("", ".", ".."):
+                    raise RuntimeError(f"unsafe tar member: {m.name}")
+            tf.extractall(path=stage)
+        for f in stage.iterdir():
+            if not f.is_file():
+                continue
+            dst = deploy_dir / f.name
+            tmp = deploy_dir / f".{f.name}.tmp.{os.getpid()}"
+            shutil.copy2(f, tmp)
+            os.chmod(tmp, 0o600 if f.name == ".env" else 0o755)
+            os.replace(tmp, dst)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        bundle.unlink(missing_ok=True)
 
 def _collect_descendants(root_pid):
     seen, queue, order = set(), [root_pid], []
@@ -550,18 +562,24 @@ if lock_path.exists():
                     pids.append(int(raw))
             except OSError:
                 pass
+        my_pid = os.getpid()
+        my_pgid = os.getpgid(0)
         for pid in pids:
+            if pid == my_pid:
+                continue
             try:
                 cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
             except OSError:
                 continue
             if "boot_g4.py" not in cmdline:
                 continue
-            tree = _collect_descendants(pid)
+            tree = [tpid for tpid in _collect_descendants(pid) if tpid != my_pid]
             pgids = set()
             for tpid in tree:
                 try:
-                    pgids.add(os.getpgid(tpid))
+                    pg = os.getpgid(tpid)
+                    if pg != my_pgid:
+                        pgids.add(pg)
                 except OSError:
                     pass
             print(f"[ctl_g4] superseding stale boot_g4.py pid={pid} (tree={len(tree)})", flush=True)
@@ -581,10 +599,12 @@ if lock_path.exists():
                     break
                 time.sleep(0.2)
             for tpid in _collect_descendants(pid):
-                if tpid not in tree:
+                if tpid != my_pid and tpid not in tree:
                     tree.append(tpid)
                     try:
-                        pgids.add(os.getpgid(tpid))
+                        pg = os.getpgid(tpid)
+                        if pg != my_pgid:
+                            pgids.add(pg)
                     except OSError:
                         pass
             for tpid in tree:
@@ -875,8 +895,37 @@ cmd_hw() {
   local sess="${2:-$DEFAULT_SESSION}"
   local py_bin="${COLAB_CLI_PYTHON:-python3}"
 
-  local has_ext=1 sess_out rc=0
-  if (( skip_preflight == 0 )); then
+  # Fast path: query local loopback /v1/sys/hw when an SSH/loopback tunnel is configured,
+  # avoiding a 3-8s Colab kernel websocket round-trip. Falls back cleanly to `colab exec`.
+  local raw_out="" rc=1 fast_hit=0 local_sys_base=""
+  if [[ -n "$BASALT_KEY" ]]; then
+    if [[ "$TUNNEL_MODE" == "ssh" || "$TUNNEL_MODE" == "both" ]]; then
+      local_sys_base="${SSH_TUNNEL_URL:-http://${SSH_CONNECT_HOST}:${SSH_TUNNEL_REMOTE_PORT}}"
+    else
+      case "${ENDPOINT_URL:-}" in
+        http://127.0.0.1[:/]*|http://localhost[:/]*|http://\[::1\][:/]*)
+          local_sys_base="${ENDPOINT_URL%/}" ;;
+      esac
+    fi
+  fi
+  if [[ -n "$local_sys_base" ]]; then
+    local fast_body=""
+    if fast_body="$(curl --noproxy '*' -fsS --connect-timeout 2 --max-time 4 \
+        -H "Authorization: Bearer ${BASALT_KEY}" "${local_sys_base%/}/v1/sys/hw" 2>/dev/null)"; then
+      if "$py_bin" -B -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+sys.exit(0 if isinstance(d, dict) and d.get("ok") is True and d.get("status") == "online" and isinstance(d.get("host"), dict) else 1)
+' <<<"$fast_body" 2>/dev/null; then
+        raw_out="$fast_body"
+        rc=0
+        fast_hit=1
+      fi
+    fi
+  fi
+
+  local has_ext=1 sess_out
+  if (( fast_hit == 0 && skip_preflight == 0 )); then
     set +e
     sess_out="$(noproxy_colab_timeout 15 -a "$acc" sessions </dev/null 2>&1)"
     rc=$?
@@ -897,7 +946,8 @@ cmd_hw() {
     fi
   fi
 
-  local remote_py
+  local remote_py=""
+  if (( fast_hit == 0 )); then
   remote_py="$(cat <<'PY'
 import json, os, re, socket, subprocess
 from pathlib import Path
@@ -1148,7 +1198,6 @@ print(json.dumps({"ok": True, "status": "online", "gpu": gpu, "host": host, "ser
 PY
 )"
 
-  local raw_out
   set +e
   if (( has_ext == 1 )); then
     raw_out="$(printf '%s\n' "$remote_py" | noproxy_colab_timeout 20 -a "$acc" exec -s "$sess" --timeout 18 2>&1)"
@@ -1162,6 +1211,7 @@ PY
     rc=$?
   fi
   set -e
+  fi
 
   RAW_HW_OUT="$raw_out" HW_RC="$rc" HW_ACC="$acc" HW_SESS="$sess" HW_JSON="$json_mode" HW_SKIP_PREFLIGHT="$skip_preflight" "$py_bin" -B - <<'PY'
 import json, os

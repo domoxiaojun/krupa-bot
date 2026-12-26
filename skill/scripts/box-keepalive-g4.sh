@@ -39,87 +39,13 @@ else
   fi
 fi
 
-parse_dotenv_val() {
-  local rhs="$1"
-  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
-  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
-  while (( i < n )); do
-    ch="${rhs:i:1}"
-    if (( in_sq )); then
-      if [[ "$ch" == "'" ]]; then
-        in_sq=0; after_q=1
-      else
-        out+="$ch"
-      fi
-    elif (( in_dq )); then
-      if [[ "$ch" == '"' ]]; then
-        in_dq=0; after_q=1
-      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
-        next="${rhs:i+1:1}"
-        case "$next" in
-          '"'|'\\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
-          *) out+="$ch" ;;
-        esac
-      else
-        out+="$ch"
-      fi
-    else
-      if [[ "$ch" == "'" ]]; then
-        in_sq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '"' ]]; then
-        in_dq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '\\' ]] && (( i + 1 < n )); then
-        out+="${rhs:i+1:1}"
-        ws_start=-1; after_q=0
-        i=$((i + 1))
-      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
-        if (( ws_start >= 0 )); then
-          out="${out:0:ws_start}"
-          ws_start=-1
-        fi
-        break
-      elif [[ "$ch" == ' ' || "$ch" == $'\\t' ]]; then
-        (( ws_start < 0 )) && ws_start=${#out}
-        out+="$ch"
-        after_q=0
-      else
-        ws_start=-1; after_q=0
-        out+="$ch"
-      fi
-    fi
-    i=$((i + 1))
-  done
-  if (( ws_start >= 0 )); then
-    out="${out:0:ws_start}"
-  fi
-  REPLY="$out"
-}
-
-load_dotenv_defaults() {
-  local f="$1"
-  [[ -f "$f" ]] || return 0
-  local line key val REPLY
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* || "$line" == export$'\t'* ]]; then
-      line="${line#export}"
-      line="${line#"${line%%[![:space:]]*}"}"
-    fi
-    [[ "$line" == *=* ]] || continue
-    key="${line%%=*}"
-    key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    parse_dotenv_val "${line#*=}"
-    val="$REPLY"
-    if [[ -z "${!key+x}" ]]; then
-      printf -v "$key" '%s' "$val"
-      # shellcheck disable=SC2163
-      export "$key"
-    fi
-  done < "$f"
-}
+if [[ -f "$SCRIPT_DIR/_common.sh" ]]; then
+  # shellcheck source=_common.sh
+  source "$SCRIPT_DIR/_common.sh"
+elif [[ -f "$SCRIPTS_ROOT/_common.sh" ]]; then
+  # shellcheck source=_common.sh
+  source "$SCRIPTS_ROOT/_common.sh"
+fi
 
 load_dotenv_defaults "$WORKDIR/.env"
 
@@ -138,6 +64,23 @@ fi
 INTERVAL_SEC=$((10#$INTERVAL_SEC))
 MISSING_LIMIT=$((10#$MISSING_LIMIT))
 AUTO_REGRAB="${COLAB_KEEPALIVE_AUTO_REGRAB:-0}"
+IDLE_AUTO_STOP_MIN="${COLAB_IDLE_AUTO_STOP_MIN:-0}"
+MIN_CCU_STOP="${COLAB_MIN_CCU_STOP:-0}"
+LOG_MAX_BYTES="${COLAB_KEEPALIVE_LOG_MAX_BYTES:-10485760}"
+if [[ ! "$IDLE_AUTO_STOP_MIN" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: invalid COLAB_IDLE_AUTO_STOP_MIN='$IDLE_AUTO_STOP_MIN' (expected non-negative integer)" >&2
+  exit 2
+fi
+IDLE_AUTO_STOP_MIN=$((10#$IDLE_AUTO_STOP_MIN))
+if [[ ! "$MIN_CCU_STOP" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "ERROR: invalid COLAB_MIN_CCU_STOP='$MIN_CCU_STOP' (expected non-negative number)" >&2
+  exit 2
+fi
+if [[ ! "$LOG_MAX_BYTES" =~ ^[0-9]+$ ]] || (( 10#$LOG_MAX_BYTES < 65536 )); then
+  LOG_MAX_BYTES=10485760
+else
+  LOG_MAX_BYTES=$((10#$LOG_MAX_BYTES))
+fi
 BASALT_PORT="${BASALT_PORT:-18060}"
 TUNNEL_MODE="$(printf '%s' "${TUNNEL_MODE:-cf}" | tr '[:upper:]' '[:lower:]')"
 if [[ "$TUNNEL_MODE" != "cf" && "$TUNNEL_MODE" != "ssh" && "$TUNNEL_MODE" != "both" ]]; then
@@ -182,12 +125,25 @@ PID_FILE="$RUN_DIR/${TAG}.pid"
 LOCK_FILE="$RUN_DIR/${TAG}.lock"
 LOCK_DIR="$RUN_DIR/${TAG}.lockdir"
 MANUAL_STOP_FILE="$WORKDIR/logs/manual_stop"
+KEEP_G4_DEADLINE_FILE="$WORKDIR/logs/keep_g4_deadline"
+ONLINE_STATE_FILE="$WORKDIR/logs/online_state.json"
 REGRAB_LOCK="$WORKDIR/logs/regrab.lock"
 LOCK_OWNED=0
 SLEEP_PID=""
 
 now_utc() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
-log() { echo "[$(now_utc)] $*" >> "$LOG_FILE"; }
+rotate_log_if_needed() {
+  [[ -f "$LOG_FILE" ]] || return 0
+  local sz=0
+  sz="$(stat -c%s "$LOG_FILE" 2>/dev/null || stat -f%z "$LOG_FILE" 2>/dev/null || echo 0)"
+  if [[ "$sz" =~ ^[0-9]+$ ]] && (( sz >= LOG_MAX_BYTES )); then
+    mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || : > "$LOG_FILE"
+  fi
+}
+log() {
+  rotate_log_if_needed
+  echo "[$(now_utc)] $*" >> "$LOG_FILE"
+}
 write_status() { printf '%s\n' "$1" > "$STATUS_FILE"; }
 
 find_colab_python() {
@@ -273,24 +229,6 @@ on_signal() {
   exit 0
 }
 
-run_with_timeout() {
-  local secs="$1"
-  shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout --foreground --kill-after=2s "$secs" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout --foreground --kill-after=2s "$secs" "$@"
-  else
-    "${COLAB_PY:-python3}" -B -c '
-import subprocess, sys
-try:
-    raise SystemExit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
-except subprocess.TimeoutExpired:
-    raise SystemExit(124)
-' "$secs" "$@"
-  fi
-}
-
 trigger_auto_regrab() {
   local grab_script="$SCRIPTS_ROOT/start_g4.sh"
   if [[ ! -x "$grab_script" ]]; then
@@ -334,19 +272,50 @@ if [[ ! -f "$KA_PY" ]]; then
   exit 1
 fi
 
-log "keepalive start account=${ACCOUNT} session=${SESSION} interval=${INTERVAL_SEC}s tunnel=${TUNNEL_MODE} health=${HEALTH_URL} pid=$$ py=${COLAB_PY}"
+log "keepalive start account=${ACCOUNT} session=${SESSION} interval=${INTERVAL_SEC}s tunnel=${TUNNEL_MODE} health=${HEALTH_URL} idle_stop=${IDLE_AUTO_STOP_MIN}m min_ccu=${MIN_CCU_STOP} pid=$$ py=${COLAB_PY}"
 write_status "starting $(now_utc)"
 
-now_ms() {
-  "$COLAB_PY" -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || echo "$(($(date +%s) * 1000))"
+check_keep_g4_deadline() {
+  [[ -f "$KEEP_G4_DEADLINE_FILE" ]] || return 0
+  local dl_ts="" dl_acc="" dl_sess="" now_s
+  read -r dl_ts dl_acc dl_sess _ < "$KEEP_G4_DEADLINE_FILE" 2>/dev/null || return 0
+  [[ "$dl_ts" =~ ^[0-9]+$ ]] || return 0
+  if [[ -n "$dl_acc" && "$dl_acc" != "$ACCOUNT" ]]; then return 0; fi
+  if [[ -n "$dl_sess" && "$dl_sess" != "$SESSION" ]]; then return 0; fi
+  if [[ -f "$ONLINE_STATE_FILE" && "$ONLINE_STATE_FILE" -nt "$KEEP_G4_DEADLINE_FILE" ]]; then
+    rm -f "$KEEP_G4_DEADLINE_FILE" 2>/dev/null || true
+    return 0
+  fi
+  now_s="$(date +%s)"
+  if (( now_s >= dl_ts )); then
+    log "keep_g4_deadline expired (now=${now_s} >= deadline=${dl_ts}) — releasing failed-boot G4 ${ACCOUNT}/${SESSION}"
+    write_status "keep_deadline_stop $(now_utc)"
+    rm -f "$KEEP_G4_DEADLINE_FILE" 2>/dev/null || true
+    if [[ -x "$SCRIPTS_ROOT/stop_g4.sh" ]]; then
+      STOP_NO_MANUAL_MARK=1 COLAB_WORKDIR="$WORKDIR" "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" >> "$LOG_FILE" 2>&1 || true
+    fi
+    exit 0
+  fi
+}
+
+trigger_guard_stop() {
+  local reason="$1"
+  log "auto-stop triggered (${reason}) — stopping ${ACCOUNT}/${SESSION}"
+  write_status "auto_stop_${reason} $(now_utc)"
+  if [[ -x "$SCRIPTS_ROOT/stop_g4.sh" ]]; then
+    COLAB_WORKDIR="$WORKDIR" "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" >> "$LOG_FILE" 2>&1 || true
+  fi
+  exit 0
 }
 
 missing=0
 fail_streak=0
 prev_ts=0
+last_usage_check_ts=0
 while true; do
+  check_keep_g4_deadline
   t_now="$(date +%s)"
-  t_ms_start="$(now_ms)"
+  t_sec_start=$SECONDS
   wall_gap_sec=0
   if (( prev_ts > 0 )); then
     wall_gap_sec=$((t_now - prev_ts))
@@ -361,31 +330,80 @@ while true; do
     --account "$ACCOUNT" --session "$SESSION" \
     --health-url "$HEALTH_URL" --auth "$AUTH_MODE" </dev/null 2>&1)"
   rc=$?
-  t_ms_end="$(now_ms)"
-  run_ms=$((t_ms_end - t_ms_start))
+  run_ms=$(((SECONDS - t_sec_start) * 1000))
   safe="$(printf '%s' "$out" | tr '\n' ' ' | sed -E 's/[A-Za-z0-9_=-]{36,}/<redacted>/g' | cut -c1-500)"
 
   if [[ $rc -eq 0 ]]; then
     missing=0
     fail_streak=0
-    if printf '%s' "$out" | "${COLAB_PY:-python3}" -B -c '
-import json, sys
-raw = sys.stdin.read()
-for line in reversed(raw.splitlines()):
+    health_raw=""
+    if (( IDLE_AUTO_STOP_MIN > 0 )); then
+      health_raw="$(curl_endpoint -fsS --connect-timeout 4 --max-time 8 "$HEALTH_URL" 2>/dev/null || true)"
+    fi
+    usage_raw=""
+    if [[ "$MIN_CCU_STOP" != "0" && "$MIN_CCU_STOP" != "0.0" ]] && (( t_now - last_usage_check_ts >= 900 )); then
+      last_usage_check_ts=$t_now
+      usage_raw="$(noproxy_colab_timeout 20 -a "$ACCOUNT" usage 2>/dev/null || true)"
+    fi
+    eval_res="$(KA_OUT="$out" KA_HEALTH="$health_raw" KA_USAGE="$usage_raw" \
+      KA_IDLE_MIN="$IDLE_AUTO_STOP_MIN" KA_MIN_CCU="$MIN_CCU_STOP" \
+      "${COLAB_PY:-python3}" -B - <<'PY' 2>/dev/null || echo "0 0 0"
+import json, os, re, time
+
+partial = 0
+for line in reversed(os.environ.get("KA_OUT", "").splitlines()):
     s = line.strip()
     if s.startswith("{") and s.endswith("}"):
         try:
             d = json.loads(s)
-            raise SystemExit(0 if d.get("partial") else 1)
+            if d.get("partial"):
+                partial = 1
+            break
         except Exception:
             pass
-raise SystemExit(1)
-' 2>/dev/null; then
+
+idle_stop = 0
+idle_min = int(os.environ.get("KA_IDLE_MIN") or "0")
+if idle_min > 0:
+    hraw = os.environ.get("KA_HEALTH", "").strip()
+    if hraw:
+        try:
+            hd = json.loads(hraw)
+            if isinstance(hd, dict) and str(hd.get("status", "")).lower() == "ok":
+                idle_sec = hd.get("idle_sec")
+                if not isinstance(idle_sec, (int, float)):
+                    ts = hd.get("last_business_activity_ts")
+                    if isinstance(ts, (int, float)):
+                        idle_sec = max(0.0, time.time() - float(ts))
+                if isinstance(idle_sec, (int, float)) and float(idle_sec) >= idle_min * 60:
+                    idle_stop = 1
+        except Exception:
+            pass
+
+ccu_stop = 0
+min_ccu = float(os.environ.get("KA_MIN_CCU") or "0")
+if min_ccu > 0:
+    uraw = os.environ.get("KA_USAGE", "")
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*compute\s*units", uraw, re.IGNORECASE)
+    if m and float(m.group(1)) < min_ccu:
+        ccu_stop = 1
+
+print(f"{partial} {idle_stop} {ccu_stop}")
+PY
+)"
+    read -r is_partial do_idle_stop do_ccu_stop <<<"$eval_res"
+    if [[ "${is_partial:-0}" == "1" ]]; then
       log "WARN keepalive_partial run_ms=${run_ms} wall_gap_sec=${wall_gap_sec} ${safe}"
       write_status "partial run_ms=${run_ms} wall_gap_sec=${wall_gap_sec} $(now_utc)"
     else
       write_status "ok run_ms=${run_ms} wall_gap_sec=${wall_gap_sec} $(now_utc)"
       log "keepalive ok run_ms=${run_ms} wall_gap_sec=${wall_gap_sec} ${safe}"
+    fi
+    if [[ "${do_idle_stop:-0}" == "1" ]]; then
+      trigger_guard_stop "idle_${IDLE_AUTO_STOP_MIN}m"
+    fi
+    if [[ "${do_ccu_stop:-0}" == "1" ]]; then
+      trigger_guard_stop "low_ccu_lt_${MIN_CCU_STOP}"
     fi
   elif [[ $rc -eq 3 ]]; then
     # idle_no_session: do not count toward missing/regrab

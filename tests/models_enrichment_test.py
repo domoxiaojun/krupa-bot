@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import time
@@ -80,6 +81,23 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
         self._runners: list[web.AppRunner] = []
         gw._BASALT_FILE_META_CACHE.clear()
         gw._INSTANCE_META_CACHE.clear()
+        # Allow CI/local runs to scale simulated hang timeouts while preserving exact timeout ratios
+        # (1.2s probe : 1.8s aux : 3.0s simulated hang). Default scale=1.0 is 100% identical to production.
+        raw_delay = os.environ.get("MODEL_ENRICH_TEST_DELAY", "").strip()
+        raw_scale = os.environ.get("TEST_DELAY_SCALE", "").strip()
+        if raw_delay:
+            self._delay_scale = max(0.05, min(2.0, float(raw_delay) / 3.0))
+        elif raw_scale:
+            self._delay_scale = max(0.05, min(2.0, float(raw_scale)))
+        else:
+            self._delay_scale = 1.0
+        self._saved_env: dict[str, str | None] = {
+            "RAG_GATEWAY_MODELS_PROBE_TIMEOUT_SEC": os.environ.get("RAG_GATEWAY_MODELS_PROBE_TIMEOUT_SEC"),
+            "RAG_GATEWAY_MODELS_AUX_TIMEOUT_SEC": os.environ.get("RAG_GATEWAY_MODELS_AUX_TIMEOUT_SEC"),
+        }
+        if self._delay_scale != 1.0:
+            os.environ["RAG_GATEWAY_MODELS_PROBE_TIMEOUT_SEC"] = f"{1.2 * self._delay_scale:.3f}"
+            os.environ["RAG_GATEWAY_MODELS_AUX_TIMEOUT_SEC"] = f"{1.8 * self._delay_scale:.3f}"
         self._tmpdir = tempfile.TemporaryDirectory(prefix="gw_live_test_")
         self.work = Path(self._tmpdir.name)
         self.api_key = "test-live-secret-key-9999"
@@ -400,6 +418,11 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         for runner in reversed(self._runners):
             await runner.cleanup()
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self._tmpdir.cleanup()
 
     async def test_full_enrichment_retrieve_auth_and_cache_lifecycle(self) -> None:
@@ -486,18 +509,23 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(loading_body["data"][0]["status"]["value"], "loading")
             self.assertEqual(self.state["counts"]["props"], props_before, "must skip /props while loading")
 
-            # 6. Slow/hung /props + slow ComfyUI fail-open isolation (<2.0s wall time, preserves /v1/status & /metrics)
+            # 6. Slow/hung /props + slow ComfyUI fail-open isolation (preserves /v1/status & /metrics)
             self.state["status_value"] = "loaded"
             self.state["created"] = 1797060200
-            self.state["props_delay"] = 3.0
+            self.state["props_delay"] = 3.0 * self._delay_scale
             self.state["comfyui_version"] = "0.3.100"
-            self.state["comfy_loras_delay"] = 3.0
+            self.state["comfy_loras_delay"] = 3.0 * self._delay_scale
+            fail_open_budget = max(0.5, 2.0 * self._delay_scale)
             t0 = time.monotonic()
             async with client.get(f"{self.gw_url}/v1/models", headers=hdrs) as r:
                 elapsed = time.monotonic() - t0
                 self.assertEqual(r.status, 200)
                 slow_body = await r.json()
-            self.assertLess(elapsed, 2.0, f"slow /props must fail open within 2.0s (took {elapsed:.2f}s)")
+            self.assertLess(
+                elapsed,
+                fail_open_budget,
+                f"slow /props must fail open within {fail_open_budget:.2f}s (took {elapsed:.2f}s)",
+            )
             slow_q = slow_body["data"][0]
             self.assertEqual(slow_q["meta"]["elastic_kv_ceiling"], 2097152, "/v1/status data must survive slow /props")
             self.assertEqual(slow_q["meta"]["n_layer"], 40, ".basalt header via instance_meta must survive slow /props")

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import http.client
 import io
 import json
 import mimetypes
@@ -30,21 +31,32 @@ import os
 import secrets
 import shutil
 import signal
+import ssl
+import struct
 import subprocess
-import types
 import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any
 
 SERVER_NAME = "comfy-media"
 SERVER_VERSION = "2.2.0"
 DEFAULT_OUTPUT_DIR = "comfy_outputs"
+
+DEFAULT_MCP_MAX_IMAGE_BYTES = 524288
+DEFAULT_MCP_MAX_TOTAL_IMAGE_BYTES = 524288
+DEFAULT_MCP_MAX_INLINE_IMAGES = 1
+DEFAULT_MCP_MAX_STT_CHARS = 16000
+_MAX_VIDEO_LIST_LIMIT = 50
+_VIDEO_ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling"})
+_STATUS_INCLUDE_CHOICES = frozenset({"models", "loras", "voices", "videos", "active_videos"})
 
 _MODEL_SUMMARY_KEYS = (
     "id",
@@ -63,8 +75,27 @@ _MODEL_SUMMARY_KEYS = (
     "basalt",
     "llamacpp",
     "comfyui",
+    "runtime",
     "endpoints",
 )
+
+_COMPACT_PARAM_KEYS = (
+    "default_size",
+    "default_steps",
+    "default_cfg",
+    "default_fps",
+    "default_duration_sec",
+    "frame_rule",
+    "fast_steps",
+    "fast_cfg",
+    "default_first_frame_model",
+    "max_loras",
+)
+
+
+def _compact_json(obj: Any) -> str:
+    """Serialize JSON compactly without indentation/extra spaces to save MCP context tokens."""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
 def _summarize_model_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -76,12 +107,144 @@ def _summarize_model_entry(entry: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _is_media_model(entry: dict[str, Any]) -> bool:
+    """Return True if a /v1/models row represents a ComfyUI image/video or audio media model."""
+    if entry.get("comfyui") is not None:
+        return True
+    eps = entry.get("endpoints")
+    if isinstance(eps, list):
+        for ep in eps:
+            if str(ep).startswith(("/v1/images/", "/v1/videos/", "/v1/audio/")):
+                return True
+    task = str(entry.get("task") or "").lower()
+    if any(tok in task for tok in ("image", "video", "audio", "tts", "stt", "speech", "asr")):
+        return True
+    rt = entry.get("runtime")
+    return isinstance(rt, dict) and "audio" in str(rt.get("backend") or "").lower()
+
+
+def _summarize_model_compact(entry: dict[str, Any]) -> dict[str, Any]:
+    """Compact media-focused model summary for MCP comfy_status(compact=true)."""
+    out: dict[str, Any] = {}
+    if entry.get("id") is not None:
+        out["id"] = entry["id"]
+    if entry.get("task"):
+        out["task"] = entry["task"]
+    default_for = entry.get("default_for")
+    if isinstance(default_for, list) and default_for:
+        out["default_for"] = default_for
+    if isinstance(entry.get("endpoints"), list) and entry["endpoints"]:
+        out["endpoints"] = entry["endpoints"]
+
+    comfy = entry.get("comfyui")
+    if isinstance(comfy, dict):
+        if "assets_ready" in comfy and comfy["assets_ready"] is not None:
+            out["assets_ready"] = bool(comfy["assets_ready"])
+        missing = comfy.get("missing_assets")
+        if isinstance(missing, list) and missing:
+            out["missing_assets"] = missing
+
+    rt = entry.get("runtime")
+    if isinstance(rt, dict):
+        if rt.get("state"):
+            out["state"] = rt["state"]
+        fmts = rt.get("supported_formats")
+        if isinstance(fmts, list) and fmts:
+            out["supported_formats"] = fmts
+
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict) and caps:
+        out["capabilities"] = {k: v for k, v in caps.items() if v is not None}
+
+    params = entry.get("parameters")
+    if isinstance(params, dict) and params:
+        trimmed = {k: params[k] for k in _COMPACT_PARAM_KEYS if k in params and params[k] is not None}
+        if trimmed:
+            out["parameters"] = trimmed
+
+    desc = str(entry.get("description") or "").strip()
+    if desc:
+        out["description"] = desc if len(desc) <= 180 else (desc[:177] + "...")
+    return out
+
+
+def _probe_image_dimensions(raw: bytes) -> tuple[int, int] | None:
+    """Zero-dependency header parser for PNG, JPEG, and WEBP image dimensions."""
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", raw[16:24])
+        if w > 0 and h > 0:
+            return int(w), int(h)
+        return None
+    if len(raw) >= 30 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        chunk = raw[12:16]
+        if chunk == b"VP8X":
+            w = 1 + int.from_bytes(raw[24:27], "little")
+            h = 1 + int.from_bytes(raw[27:30], "little")
+            return w, h
+        if chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", raw[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", raw[28:30])[0] & 0x3FFF
+            if w > 0 and h > 0:
+                return w, h
+        if chunk == b"VP8L" and len(raw) >= 25 and raw[20] == 0x2F:
+            bits = int.from_bytes(raw[21:25], "little")
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        return None
+    if len(raw) >= 4 and raw[:2] == b"\xff\xd8":
+        i = 2
+        n = len(raw)
+        while i + 3 < n:
+            if raw[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and raw[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = raw[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", raw[i : i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if i + 7 <= n:
+                    h, w = struct.unpack(">HH", raw[i + 3 : i + 7])
+                    if w > 0 and h > 0:
+                        return int(w), int(h)
+                break
+            i += seg_len
+    return None
+
+
+_ENV_FILE_CACHE_LOCK = threading.Lock()
+_ENV_FILE_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+_ENV_FILE_DISK_READS = 0
+
+
 def parse_env_file(path: Path) -> dict[str, str]:
-    """Parse KEY=VALUE pairs from a dotenv file (ignoring comments and blank lines)."""
+    """Parse KEY=VALUE pairs from a dotenv file with thread-safe (path, mtime_ns, size) caching."""
+    global _ENV_FILE_DISK_READS
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return {}
+    if not resolved.is_file():
+        return {}
+
+    cache_key = str(resolved)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _ENV_FILE_CACHE_LOCK:
+        cached = _ENV_FILE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+            return dict(cached[2])
+
     out: dict[str, str] = {}
-    if not path.is_file():
-        return out
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in resolved.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -94,6 +257,10 @@ def parse_env_file(path: Path) -> dict[str, str]:
             v = v[1:-1]
         if k:
             out[k] = v
+
+    with _ENV_FILE_CACHE_LOCK:
+        _ENV_FILE_DISK_READS += 1
+        _ENV_FILE_CACHE[cache_key] = (sig[0], sig[1], dict(out))
     return out
 
 
@@ -136,9 +303,7 @@ def resolve_connection(
         host = _get("PUBLIC_HOST")
         if host:
             resolved_url = host if host.startswith(("http://", "https://")) else f"https://{host}"
-    if resolved_url.endswith("/v1"):
-        resolved_url = resolved_url[:-3]
-    resolved_url = resolved_url.rstrip("/")
+    resolved_url = resolved_url.removesuffix("/v1").rstrip("/")
 
     resolved_key = api_key.strip() or _get("COMFY_API_KEY", "BASALT_KEY")
     resolved_comfy_key = comfy_key.strip() or _get("COMFYUI_KEY") or resolved_key
@@ -165,7 +330,7 @@ class _HTTPErrorResponse(RuntimeError):
         self.status = int(status)
         self.url = url
         self.body = body
-        self.json_body: Optional[dict[str, Any]] = None
+        self.json_body: dict[str, Any] | None = None
         try:
             parsed = json.loads(body.decode("utf-8", "replace"))
             if isinstance(parsed, dict):
@@ -227,7 +392,7 @@ def _atomic_write_bytes(dst: Path, data: bytes) -> None:
 
 
 def _atomic_write_json(dst: Path, obj: Any) -> None:
-    _atomic_write_bytes(dst, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    _atomic_write_bytes(dst, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode())
 
 
 def _normalize_media_download_url(base_url: str, raw_url: str) -> str:
@@ -251,6 +416,9 @@ def _normalize_media_download_url(base_url: str, raw_url: str) -> str:
     return u
 
 
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "proxy-authorization", "x-comfy-key"})
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip authorization headers when redirecting to a different scheme/host."""
 
@@ -260,27 +428,224 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None and (old.scheme.lower(), old.netloc.lower()) != (new.scheme.lower(), new.netloc.lower()):
             for hdr in list(new_req.headers):
-                if hdr.lower() in ("authorization", "proxy-authorization", "x-comfy-key"):
+                if hdr.lower() in _SENSITIVE_REDIRECT_HEADERS:
                     del new_req.headers[hdr]
             for hdr in list(new_req.unredirected_hdrs):
-                if hdr.lower() in ("authorization", "proxy-authorization", "x-comfy-key"):
+                if hdr.lower() in _SENSITIVE_REDIRECT_HEADERS:
                     del new_req.unredirected_hdrs[hdr]
         return new_req
 
 
-def _http_request(
+def _should_use_proxy(scheme: str, host: str) -> bool:
+    if host.lower() in ("127.0.0.1", "localhost", "::1"):
+        return False
+    proxies = urllib.request.getproxies()
+    if not proxies or not (proxies.get(scheme) or proxies.get("all")):
+        return False
+    with contextlib.suppress(Exception):
+        if urllib.request.proxy_bypass(host):
+            return False
+    return True
+
+
+class _HTTPConnectionPool:
+    """Thread-safe keep-alive http.client connection pool keyed by (scheme, host, port)."""
+
+    def __init__(self, *, max_per_host: int = 4, idle_ttl: float = 60.0) -> None:
+        self._max_per_host = max(1, int(max_per_host))
+        self._idle_ttl = float(idle_ttl)
+        self._lock = threading.Lock()
+        self._pool: dict[tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
+        self._ssl_ctx: ssl.SSLContext | None = None
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        with self._lock:
+            if self._ssl_ctx is None:
+                self._ssl_ctx = ssl.create_default_context()
+            return self._ssl_ctx
+
+    def _make_conn(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._get_ssl_context())
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _acquire(self, scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._lock:
+            bucket = self._pool.get(key)
+            while bucket:
+                cand, last_used = bucket.pop()
+                if (now - last_used) <= self._idle_ttl and cand.sock is not None:
+                    chosen = cand
+                    break
+                stale.append(cand)
+            if bucket is not None and not bucket:
+                self._pool.pop(key, None)
+        for conn in stale:
+            with contextlib.suppress(Exception):
+                conn.close()
+        if chosen is not None:
+            chosen.timeout = timeout
+            try:
+                if chosen.sock is not None:
+                    chosen.sock.settimeout(timeout)
+                return chosen, True
+            except OSError:
+                with contextlib.suppress(Exception):
+                    chosen.close()
+        return self._make_conn(scheme, host, port, timeout), False
+
+    def _release(self, key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            with contextlib.suppress(Exception):
+                conn.close()
+            return
+        now = time.monotonic()
+        evicted: http.client.HTTPConnection | None = None
+        with self._lock:
+            bucket = self._pool.setdefault(key, [])
+            if len(bucket) >= self._max_per_host:
+                evicted = conn
+            else:
+                bucket.append((conn, now))
+        if evicted is not None:
+            with contextlib.suppress(Exception):
+                evicted.close()
+
+    def close_all(self) -> None:
+        with self._lock:
+            all_conns = [c for bucket in self._pool.values() for c, _ in bucket]
+            self._pool.clear()
+        for conn in all_conns:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout: float = 300.0,
+    ) -> tuple[int, bytes, str]:
+        cur_method = method.upper()
+        cur_url = url
+        cur_body = body
+        cur_headers: dict[str, str] = {"User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}", "Connection": "keep-alive"}
+        for k, v in (headers or {}).items():
+            cur_headers[k] = v
+
+        for _hop in range(6):
+            parsed = urllib.parse.urlsplit(cur_url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname or ""
+            if scheme not in ("http", "https") or not parsed.netloc or not host:
+                raise ValueError(f"unsupported URL scheme for media request: {cur_url!r}")
+            if _should_use_proxy(scheme, host):
+                return _http_request_urllib(cur_method, cur_url, headers=cur_headers, body=cur_body, timeout=timeout)
+
+            port = parsed.port or (443 if scheme == "https" else 80)
+            key = (scheme, host.lower(), port)
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+
+            send_headers = dict(cur_headers)
+            send_body = cur_body
+            if send_body is None and cur_method in ("POST", "PUT", "PATCH"):
+                send_body = b""
+
+            status = 0
+            raw = b""
+            ctype = ""
+            location = ""
+            for attempt in range(2):
+                conn, reused = self._acquire(scheme, host, port, timeout)
+                try:
+                    conn.request(cur_method, target, body=send_body, headers=send_headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    status = int(resp.status)
+                    ctype = resp.getheader("Content-Type", "") or ""
+                    location = resp.getheader("Location", "") or ""
+                    keep_alive = (
+                        not resp.will_close
+                        and (resp.getheader("Connection") or "").lower() != "close"
+                        and conn.sock is not None
+                    )
+                    if keep_alive:
+                        self._release(key, conn)
+                    else:
+                        with contextlib.suppress(Exception):
+                            conn.close()
+                    break
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    http.client.CannotSendRequest,
+                    ConnectionResetError,
+                    BrokenPipeError,
+                    EOFError,
+                ) as exc:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                    if reused and attempt == 0:
+                        continue
+                    raise RuntimeError(f"Network error contacting {cur_url}: {exc}") from exc
+                except (http.client.HTTPException, OSError) as exc:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                    raise RuntimeError(f"Network error contacting {cur_url}: {exc}") from exc
+
+            if status in (301, 302, 303, 307, 308) and location:
+                next_url = urllib.parse.urljoin(cur_url, location)
+                next_parsed = urllib.parse.urlsplit(next_url)
+                if next_parsed.scheme.lower() not in ("http", "https") or not next_parsed.netloc:
+                    raise ValueError(f"unsupported redirect URL scheme: {next_url!r}")
+                if (parsed.scheme.lower(), parsed.netloc.lower()) != (
+                    next_parsed.scheme.lower(),
+                    next_parsed.netloc.lower(),
+                ):
+                    cur_headers = {
+                        k: v for k, v in cur_headers.items() if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                    }
+                if status in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
+                    cur_method = "GET"
+                    cur_body = None
+                    cur_headers = {
+                        k: v
+                        for k, v in cur_headers.items()
+                        if k.lower() not in ("content-length", "content-type")
+                    }
+                cur_url = next_url
+                continue
+
+            if status >= 400:
+                raise _HTTPErrorResponse(status, cur_url, raw)
+            return status, raw, ctype
+
+        raise RuntimeError(f"Too many redirects contacting {url}")
+
+
+_HTTP_POOL = _HTTPConnectionPool()
+
+
+def _http_request_urllib(
     method: str,
     url: str,
     *,
-    headers: Optional[dict[str, str]] = None,
-    body: Optional[bytes] = None,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
     timeout: float = 300.0,
 ) -> tuple[int, bytes, str]:
-    parsed = urllib.parse.urlsplit(str(url or ""))
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"unsupported URL scheme for media request: {url!r}")
     req = urllib.request.Request(url, data=body, method=method.upper())
-    req.add_header("User-Agent", f"{SERVER_NAME}/{SERVER_VERSION}")
+    has_ua = any(k.lower() == "user-agent" for k in (headers or {}))
+    if not has_ua:
+        req.add_header("User-Agent", f"{SERVER_NAME}/{SERVER_VERSION}")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     opener = urllib.request.build_opener(_SafeRedirectHandler())
@@ -295,28 +660,42 @@ def _http_request(
         raise RuntimeError(f"Network error contacting {url}: {exc.reason}") from exc
 
 
+def _http_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 300.0,
+) -> tuple[int, bytes, str]:
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"unsupported URL scheme for media request: {url!r}")
+    return _HTTP_POOL.request(method, url, headers=headers, body=body, timeout=timeout)
+
+
 def _http_json(
     method: str,
     url: str,
     *,
     api_key: str = "",
-    payload: Optional[dict[str, Any]] = None,
+    payload: dict[str, Any] | None = None,
     timeout: float = 300.0,
 ) -> dict[str, Any]:
     headers: dict[str, str] = {"Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    body: Optional[bytes] = None
+    body: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False).encode()
     _status, raw, _ctype = _http_request(method, url, headers=headers, body=body, timeout=timeout)
     try:
         parsed = json.loads(raw.decode("utf-8", "replace"))
     except ValueError as exc:
         raise RuntimeError(f"Invalid JSON from {url}: {raw[:300]!r}") from exc
     if not isinstance(parsed, dict):
-        raise RuntimeError(f"Unexpected non-object JSON from {url}")
+        raise RuntimeError(f"Unexpected non-object JSON from {url}")  # noqa: TRY004
     return parsed
 
 
@@ -328,15 +707,13 @@ def _build_multipart_body(
     buf = io.BytesIO()
     for name, val in fields.items():
         buf.write(f"--{boundary}\r\n".encode("ascii"))
-        buf.write(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
-        buf.write(val.encode("utf-8"))
+        buf.write(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        buf.write(val.encode())
         buf.write(b"\r\n")
     for name, (fname, data, ctype) in files.items():
         safe_fname = Path(fname).name.replace('"', "_")
         buf.write(f"--{boundary}\r\n".encode("ascii"))
-        buf.write(
-            f'Content-Disposition: form-data; name="{name}"; filename="{safe_fname}"\r\n'.encode("utf-8")
-        )
+        buf.write(f'Content-Disposition: form-data; name="{name}"; filename="{safe_fname}"\r\n'.encode())
         buf.write(f"Content-Type: {ctype}\r\n\r\n".encode("ascii"))
         buf.write(data)
         buf.write(b"\r\n")
@@ -345,7 +722,7 @@ def _build_multipart_body(
 
 
 def _resolve_output_path(
-    output_path: Optional[str],
+    output_path: str | None,
     *,
     prefix: str,
     ext: str,
@@ -403,6 +780,23 @@ def _extract_history_outputs(entry: dict[str, Any]) -> list[dict[str, str]]:
     return found
 
 
+def _compact_video_item(item: dict[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    prompt = out.get("prompt")
+    if isinstance(prompt, str) and len(prompt) > 300:
+        out["prompt"] = prompt[:297] + "..."
+    return out
+
+
+def _compact_queue_info(queue: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in queue.items():
+        if isinstance(v, list) and not v and k.endswith("_prompt_ids"):
+            continue
+        out[k] = v
+    return out
+
+
 class ComfyMediaClient:
     """High-level client shared by CLI commands and MCP server tools."""
 
@@ -410,44 +804,134 @@ class ComfyMediaClient:
         self.base_url, self.api_key = _require_connection(base_url, api_key)
         self.comfy_key = comfy_key or self.api_key
 
-    def status(self, *, model_id: Optional[str] = None) -> dict[str, Any]:
+    def status(
+        self,
+        *,
+        model_id: str | None = None,
+        include: list[str] | None = None,
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        sections: list[str] = []
+        if include:
+            seen: set[str] = set()
+            for raw_sec in include:
+                sec = str(raw_sec or "").strip().lower()
+                if sec not in _STATUS_INCLUDE_CHOICES:
+                    raise ValueError(
+                        f"Invalid status include section: {raw_sec!r} "
+                        "(expected any of: models, loras, voices, videos)"
+                    )
+                if sec not in seen:
+                    seen.add(sec)
+                    sections.append(sec)
+
         if model_id and model_id.strip():
-            return self.get_model(model_id.strip())
-        health: Optional[dict[str, Any]] = None
-        for ep in ("/health", "/v1/health"):
-            try:
-                health = _http_json("GET", f"{self.base_url}{ep}", timeout=15.0)
-                break
-            except RuntimeError:
-                continue
-        models = _http_json("GET", f"{self.base_url}/v1/models", api_key=self.api_key, timeout=15.0)
-        raw_items = [m for m in (models.get("data") or []) if isinstance(m, dict)]
-        out: dict[str, Any] = {
-            "base_url": self.base_url,
-            "health": health or {"note": "health endpoint not proxied on this host; /v1/models reachable"},
-            "models": [m.get("id") for m in raw_items if m.get("id")],
-            "model_details": [_summarize_model_entry(m) for m in raw_items],
-        }
-        try:
-            vids = _http_json("GET", f"{self.base_url}/v1/videos/generations", api_key=self.api_key, timeout=5.0)
-            active = [
-                j for j in (vids.get("data") or [])
-                if isinstance(j, dict) and str(j.get("status") or "").lower() in ("queued", "running", "cancelling")
-            ]
-            if active or (isinstance(vids.get("queue"), dict) and (vids["queue"].get("running_count") or vids["queue"].get("pending_count"))):
-                out["active_videos"] = active
-                if isinstance(vids.get("queue"), dict):
-                    out["video_queue"] = vids["queue"]
-        except RuntimeError:
-            pass
+            out = self.get_model(model_id.strip())
+            extra = [s for s in sections if s != "models"]
+            if extra:
+                self._append_status_sections(out, extra, compact=compact)
+            return out
+
+        if not sections:
+            sections = ["models", "active_videos"]
+
+        out = {"base_url": self.base_url}
+        if "models" in sections:
+            if not compact:
+                health: dict[str, Any] | None = None
+                for ep in ("/health", "/v1/health"):
+                    try:
+                        health = _http_json("GET", f"{self.base_url}{ep}", timeout=15.0)
+                        break
+                    except RuntimeError:
+                        continue
+                out["health"] = health or {"note": "health endpoint not proxied on this host; /v1/models reachable"}
+
+            models = _http_json("GET", f"{self.base_url}/v1/models", api_key=self.api_key, timeout=15.0)
+            raw_items = [m for m in (models.get("data") or []) if isinstance(m, dict)]
+            if compact:
+                media_models = [_summarize_model_compact(m) for m in raw_items if _is_media_model(m)]
+                other_models = [str(m["id"]) for m in raw_items if not _is_media_model(m) and m.get("id")]
+                out["models"] = media_models
+                if other_models:
+                    out["other_models"] = other_models
+            else:
+                out["models"] = [m.get("id") for m in raw_items if m.get("id")]
+                out["model_details"] = [_summarize_model_entry(m) for m in raw_items]
+
+        self._append_status_sections(out, [s for s in sections if s != "models"], compact=compact)
         return out
 
-    def list_videos(self) -> dict[str, Any]:
-        """List active and recent gateway video jobs plus live ComfyUI /queue status."""
+    def _append_status_sections(self, out: dict[str, Any], sections: list[str], *, compact: bool) -> None:
+        if "videos" in sections:
+            try:
+                v_res = self.list_videos(active_only=False, limit=10)
+                if compact:
+                    v_res = {k: v for k, v in v_res.items() if k not in ("base_url", "object")}
+                    if isinstance(v_res.get("queue"), dict):
+                        v_res["queue"] = _compact_queue_info(v_res["queue"])
+                out["videos"] = v_res
+            except Exception as exc:  # noqa: BLE001
+                out["videos_error"] = str(exc)
+        elif "active_videos" in sections:
+            try:
+                vids = _http_json("GET", f"{self.base_url}/v1/videos/generations", api_key=self.api_key, timeout=5.0)
+                active = [
+                    _compact_video_item(j)
+                    for j in (vids.get("data") or [])
+                    if isinstance(j, dict) and str(j.get("status") or "").lower() in _VIDEO_ACTIVE_STATUSES
+                ][:10]
+                q = vids.get("queue") if isinstance(vids.get("queue"), dict) else None
+                if active or (q and (q.get("running_count") or q.get("pending_count"))):
+                    out["active_videos"] = active
+                    if q is not None:
+                        out["video_queue"] = _compact_queue_info(q) if compact else q
+            except RuntimeError:
+                pass
+
+        if "loras" in sections:
+            try:
+                out["loras"] = self.list_loras().get("loras", [])
+            except Exception as exc:  # noqa: BLE001
+                out["loras_error"] = str(exc)
+
+        if "voices" in sections:
+            try:
+                v_res = self.list_voices()
+                if compact and isinstance(v_res, dict):
+                    v_res = {k: v for k, v in v_res.items() if k != "object"}
+                out["voices"] = v_res
+            except Exception as exc:  # noqa: BLE001
+                out["voices_error"] = str(exc)
+
+    def list_videos(
+        self,
+        *,
+        active_only: bool = True,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """List active (or recent) gateway video jobs plus live ComfyUI /queue status."""
+        eff_limit = max(1, min(int(limit), _MAX_VIDEO_LIST_LIMIT))
         try:
             res = _http_json("GET", f"{self.base_url}/v1/videos/generations", api_key=self.api_key, timeout=15.0)
-            res.setdefault("base_url", self.base_url)
-            return res
+            raw_items = [j for j in (res.get("data") or []) if isinstance(j, dict)]
+            if active_only:
+                filtered = [
+                    j for j in raw_items if str(j.get("status") or "").lower() in _VIDEO_ACTIVE_STATUSES
+                ]
+            else:
+                filtered = raw_items
+            sliced = [_compact_video_item(j) for j in filtered[:eff_limit]]
+            out = dict(res)
+            out.setdefault("base_url", self.base_url)
+            out["active_only"] = bool(active_only)
+            out["limit"] = eff_limit
+            out["data"] = sliced
+            if len(filtered) > len(sliced) or (active_only and len(raw_items) > len(filtered)):
+                out["total_available"] = len(raw_items)
+                if len(filtered) > len(sliced):
+                    out["truncated"] = True
+            return out
         except _HTTPErrorResponse as exc:
             if exc.status in (404, 405, 501):
                 # Graceful fallback for pre-upgrade gateways (which proxy unknown /v1/* to Basalt -> 501).
@@ -463,6 +947,8 @@ class ComfyMediaClient:
                 return {
                     "base_url": self.base_url,
                     "object": "list",
+                    "active_only": bool(active_only),
+                    "limit": eff_limit,
                     "active_count": q_info.get("running_count", 0) + q_info.get("pending_count", 0),
                     "data": [],
                     "queue": q_info,
@@ -484,16 +970,16 @@ class ComfyMediaClient:
         prompt: str,
         *,
         model: str = "auto",
-        size: Optional[str] = None,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
-        steps: Optional[int] = None,
-        cfg: Optional[float] = None,
-        seed: Optional[int] = None,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        seed: int | None = None,
         n: int = 1,
         negative_prompt: str = "",
-        loras: Optional[list[Any]] = None,
-        output_path: Optional[str] = None,
+        loras: list[Any] | None = None,
+        output_path: str | None = None,
         free_vram: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -531,6 +1017,8 @@ class ComfyMediaClient:
         used_model = str(res.get("model") or model or "image")
         prefix = used_model.replace(".", "_").replace("-", "_")
         saved: list[dict[str, Any]] = []
+        top_w = res.get("width")
+        top_h = res.get("height")
         for idx, item in enumerate(items):
             b64 = str(item.get("b64_json") or "")
             if not b64:
@@ -538,22 +1026,27 @@ class ComfyMediaClient:
             raw = base64.b64decode(b64)
             dst = _resolve_output_path(output_path, prefix=prefix, ext="png", index=idx, total=len(items))
             dst.write_bytes(raw)
-            saved.append(
-                {
-                    "path": str(dst.resolve()),
-                    "bytes": len(raw),
-                    "url": item.get("url", ""),
-                    "seed": item.get("seed", res.get("seed")),
-                    "b64_json": b64,
-                    "mime_type": "image/png",
-                }
-            )
+            dims = _probe_image_dimensions(raw)
+            fw = dims[0] if dims else top_w
+            fh = dims[1] if dims else top_h
+            rec: dict[str, Any] = {
+                "path": str(dst.resolve()),
+                "bytes": len(raw),
+                "url": item.get("url", ""),
+                "seed": item.get("seed", res.get("seed")),
+                "b64_json": b64,
+                "mime_type": "image/png",
+            }
+            if fw is not None:
+                rec["width"] = fw
+            if fh is not None:
+                rec["height"] = fh
+            saved.append(rec)
         return {
             "model": used_model,
-            "width": res.get("width"),
-            "height": res.get("height"),
+            "width": top_w if top_w is not None else (saved[0].get("width") if saved else None),
+            "height": top_h if top_h is not None else (saved[0].get("height") if saved else None),
             "seed": res.get("seed"),
-            "prompt": prompt,
             "files": saved,
         }
 
@@ -563,15 +1056,15 @@ class ComfyMediaClient:
         prompt: str,
         *,
         model: str = "auto",
-        mask_path: Optional[str] = None,
+        mask_path: str | None = None,
         mask_channel: str = "",
-        denoise: Optional[float] = None,
-        steps: Optional[int] = None,
-        cfg: Optional[float] = None,
-        seed: Optional[int] = None,
+        denoise: float | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        seed: int | None = None,
         negative_prompt: str = "",
-        loras: Optional[list[Any]] = None,
-        output_path: Optional[str] = None,
+        loras: list[Any] | None = None,
+        output_path: str | None = None,
         free_vram: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -609,6 +1102,8 @@ class ComfyMediaClient:
         used_model = str(res.get("model") or model or "edit")
         prefix = f"{used_model.replace('.', '_').replace('-', '_')}_edit"
         saved: list[dict[str, Any]] = []
+        top_w = res.get("width")
+        top_h = res.get("height")
         for idx, item in enumerate(items):
             b64 = str(item.get("b64_json") or "")
             if not b64:
@@ -616,22 +1111,27 @@ class ComfyMediaClient:
             raw = base64.b64decode(b64)
             dst = _resolve_output_path(output_path, prefix=prefix, ext="png", index=idx, total=len(items))
             dst.write_bytes(raw)
-            saved.append(
-                {
-                    "path": str(dst.resolve()),
-                    "bytes": len(raw),
-                    "url": item.get("url", ""),
-                    "seed": item.get("seed", res.get("seed")),
-                    "denoise": item.get("denoise", res.get("denoise")),
-                    "b64_json": b64,
-                    "mime_type": "image/png",
-                }
-            )
+            dims = _probe_image_dimensions(raw)
+            fw = dims[0] if dims else top_w
+            fh = dims[1] if dims else top_h
+            rec: dict[str, Any] = {
+                "path": str(dst.resolve()),
+                "bytes": len(raw),
+                "url": item.get("url", ""),
+                "seed": item.get("seed", res.get("seed")),
+                "denoise": item.get("denoise", res.get("denoise")),
+                "b64_json": b64,
+                "mime_type": "image/png",
+            }
+            if fw is not None:
+                rec["width"] = fw
+            if fh is not None:
+                rec["height"] = fh
+            saved.append(rec)
         return {
             "model": used_model,
             "seed": res.get("seed"),
             "denoise": res.get("denoise"),
-            "prompt": prompt,
             "source_image": str(Path(image_path).expanduser().resolve()),
             "files": saved,
         }
@@ -640,7 +1140,7 @@ class ComfyMediaClient:
         self,
         res: dict[str, Any],
         *,
-        output_path: Optional[str],
+        output_path: str | None,
         model_hint: str = "video",
         poll_path: str = "",
     ) -> list[dict[str, Any]]:
@@ -651,7 +1151,7 @@ class ComfyMediaClient:
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
                 continue
-            raw: Optional[bytes] = None
+            raw: bytes | None = None
             b64 = str(item.get("b64_json") or "")
             if b64:
                 raw = base64.b64decode(b64)
@@ -709,8 +1209,9 @@ class ComfyMediaClient:
         self,
         job_id: str,
         *,
-        output_path: Optional[str] = None,
-        timeout_sec: Optional[float] = None,
+        output_path: str | None = None,
+        timeout_sec: float | None = None,
+        poll_interval: float = 2.0,
         cancel_on_interrupt: bool = False,
         model_hint: str = "video",
         attached: bool = False,
@@ -723,11 +1224,14 @@ class ComfyMediaClient:
             timeout_sec = int(os.environ.get("COMFY_MEDIA_VIDEO_POLL_SEC") or "3900")
         if not 0 < timeout_sec <= 86400:
             raise ValueError("Video polling timeout must be positive and at most 86400 seconds")
+        poll_sec = float(poll_interval)
+        if not 0.1 <= poll_sec <= 60.0:
+            raise ValueError("Video poll_interval must be between 0.1 and 60.0 seconds")
         encoded = urllib.parse.quote(jid, safe="")
         poll_path = f"/v1/videos/generations/{encoded}"
         deadline = time.monotonic() + float(timeout_sec)
-        last_prog_sig: Optional[tuple[Any, ...]] = None
-        res: Optional[dict[str, Any]] = None
+        last_prog_sig: tuple[Any, ...] | None = None
+        res: dict[str, Any] | None = None
 
         try:
             with _install_interrupt_signals(True):
@@ -778,8 +1282,16 @@ class ComfyMediaClient:
                             )
                         else:
                             print(f"[comfy-media] {jid} phase={phase}{elapsed_s}", file=sys.stderr, flush=True)
-                    time.sleep(2.0)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    time.sleep(min(poll_sec, rem))
                 else:
+                    raise TimeoutError(
+                        f"Video job {jid} timed out locally after {int(timeout_sec)}s "
+                        f"(remote job is still running; resume with `watch {jid}` or cancel via `cancel {jid}`)"
+                    )
+                if res is None:
                     raise TimeoutError(
                         f"Video job {jid} timed out locally after {int(timeout_sec)}s "
                         f"(remote job is still running; resume with `watch {jid}` or cancel via `cancel {jid}`)"
@@ -836,32 +1348,32 @@ class ComfyMediaClient:
         prompt: str,
         *,
         model: str = "auto",
-        image_path: Optional[str] = None,
-        size: Optional[str] = None,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
+        image_path: str | None = None,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
         duration_sec: float = 5.0,
-        frames: Optional[int] = None,
-        fps: Optional[int] = None,
+        frames: int | None = None,
+        fps: int | None = None,
         strength: float = 0.7,
-        steps: Optional[int] = None,
-        cfg: Optional[float] = None,
+        steps: int | None = None,
+        cfg: float | None = None,
         fast: bool = False,
         style: str = "",
         first_frame_prompt: str = "",
         first_frame_model: str = "",
-        loras: Optional[list[Any]] = None,
-        seed: Optional[int] = None,
+        loras: list[Any] | None = None,
+        seed: int | None = None,
         negative_prompt: str = "",
         video_vae: str = "",
-        output_path: Optional[str] = None,
+        output_path: str | None = None,
         free_vram: bool = True,
-        timeout_sec: Optional[float] = None,
+        timeout_sec: float | None = None,
         detach: bool = False,
         force: bool = False,
         attach_existing: bool = True,
         cancel_on_exit: bool = True,
-        on_job_id: Optional[Callable[[str, bool], None]] = None,
+        on_job_id: Callable[[str, bool], None] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model or "auto",
@@ -1015,24 +1527,24 @@ class ComfyMediaClient:
         self,
         prompts: list[str],
         *,
-        image_path: Optional[str] = None,
+        image_path: str | None = None,
         model: str = "auto",
-        size: Optional[str] = None,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
         segment_duration: float = 5.0,
-        fps: Optional[int] = None,
+        fps: int | None = None,
         fast: bool = False,
         style: str = "",
         first_frame_model: str = "",
-        loras: Optional[list[Any]] = None,
+        loras: list[Any] | None = None,
         negative_prompt: str = "",
-        seed: Optional[int] = None,
-        output_path: Optional[str] = None,
-        timeout_sec: Optional[float] = None,
-        resume_dir: Optional[str] = None,
+        seed: int | None = None,
+        output_path: str | None = None,
+        timeout_sec: float | None = None,
+        resume_dir: str | None = None,
         force: bool = False,
-        cancel_on_exit: Optional[bool] = None,
+        cancel_on_exit: bool | None = None,
     ) -> dict[str, Any]:
         """Generate a multi-segment long video via lossless last-frame chaining (supports crash-safe --resume-dir)."""
         clean_prompts = [p.strip() for p in prompts if str(p).strip()]
@@ -1078,7 +1590,7 @@ class ComfyMediaClient:
                 seg_seed = (seed + idx) if (seed is not None and seed >= 0) else None
                 seg_rec = state["segments"].get(seg_key) if isinstance(state["segments"].get(seg_key), dict) else {}
 
-                res: Optional[dict[str, Any]] = None
+                res: dict[str, Any] | None = None
                 if persistent and seg_rec.get("completed") and seg_out.is_file() and seg_out.stat().st_size > 0:
                     print(
                         f"[comfy-media] resume: reusing completed segment {idx + 1}/{len(clean_prompts)} ({seg_out.name})",
@@ -1121,9 +1633,15 @@ class ComfyMediaClient:
                         res = None
 
                 if res is None:
-                    def _record_job_id(jid: str, _owned: bool, _sk: str = seg_key, _sr: dict[str, Any] = seg_rec) -> None:
+                    def _record_job_id(
+                        jid: str,
+                        _owned: bool,
+                        _sk: str = seg_key,
+                        _sr: dict[str, Any] = seg_rec,
+                        _sp: str = seg_prompt,
+                    ) -> None:
                         _sr["active_job_id"] = jid
-                        _sr["prompt"] = seg_prompt
+                        _sr["prompt"] = _sp
                         state["segments"][_sk] = _sr
                         _save_state()
 
@@ -1211,12 +1729,12 @@ class ComfyMediaClient:
                     if ffprobe_bin:
                         probe = subprocess.run(
                             [ffprobe_bin, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(seg_path)],
-                            capture_output=True, text=True,
+                            check=False, capture_output=True, text=True,
                         )
                         return bool(probe.stdout.strip())
                     probe = subprocess.run(
                         [ffmpeg_bin, "-hide_banner", "-i", str(seg_path)],
-                        capture_output=True, text=True,
+                        check=False, capture_output=True, text=True,
                     )
                     return "Stream #" in probe.stderr and "Audio:" in probe.stderr
 
@@ -1298,8 +1816,8 @@ class ComfyMediaClient:
         self,
         workflow: dict[str, Any],
         *,
-        upload_images: Optional[dict[str, str]] = None,
-        output_dir: Optional[str] = None,
+        upload_images: dict[str, str] | None = None,
+        output_dir: str | None = None,
         timeout_sec: float = 600.0,
     ) -> dict[str, Any]:
         wf_text = json.dumps(workflow, ensure_ascii=False)
@@ -1324,7 +1842,7 @@ class ComfyMediaClient:
             raise RuntimeError(f"ComfyUI /prompt missing prompt_id: {res}")
 
         deadline = time.monotonic() + timeout_sec
-        entry: Optional[dict[str, Any]] = None
+        entry: dict[str, Any] | None = None
         while time.monotonic() < deadline:
             time.sleep(0.75)
             hist = _http_json("GET", f"{self.base_url}/history/{prompt_id}", api_key=self.comfy_key, timeout=15.0)
@@ -1369,6 +1887,9 @@ class ComfyMediaClient:
             }
             if mime.startswith("image/"):
                 rec["b64_json"] = base64.b64encode(raw).decode("ascii")
+                dims = _probe_image_dimensions(raw)
+                if dims:
+                    rec["width"], rec["height"] = dims
             saved.append(rec)
 
         return {"prompt_id": prompt_id, "uploaded": uploaded_map, "files": saved}
@@ -1388,10 +1909,10 @@ class ComfyMediaClient:
         instructions: str = "",
         response_format: str = "mp3",
         speed: float = 1.0,
-        reference_audio: Optional[str] = None,
+        reference_audio: str | None = None,
         reference_text: str = "",
         x_vector_only_mode: bool = False,
-        output_path: Optional[str] = None,
+        output_path: str | None = None,
         timeout_sec: float = 300.0,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1416,7 +1937,7 @@ class ComfyMediaClient:
             if payload["model"] == "qwen3-tts":
                 payload["model"] = "qwen3-tts-clone"
 
-        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw_body = json.dumps(payload, ensure_ascii=False).encode()
         status, body, ctype = _http_request(
             "POST",
             f"{self.base_url}/v1/audio/speech",
@@ -1453,32 +1974,38 @@ class ComfyMediaClient:
         *,
         model: str = "qwen3-asr",
         language: str = "",
-        response_format: str = "verbose_json",
+        response_format: str = "json",
         translate: bool = False,
         timeout_sec: float = 300.0,
     ) -> dict[str, Any]:
+        if translate:
+            raise ValueError(
+                "Audio translation (/v1/audio/translations) is not supported by Qwen3-ASR "
+                "(server returns HTTP 501); transcribe in the original language and translate the text instead."
+            )
         src = Path(audio_path).expanduser()
         if not src.is_file():
             raise FileNotFoundError(f"audio file not found: {audio_path}")
-        endpoint = "/v1/audio/translations" if translate else "/v1/audio/transcriptions"
+        endpoint = "/v1/audio/transcriptions"
         boundary = f"----QwenAudioBoundary{secrets.token_hex(8)}"
         mime = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
         parts: list[bytes] = []
 
         def add_field(k: str, v: str) -> None:
             parts.append(
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
             )
 
+        fmt = response_format or "json"
         add_field("model", model or "qwen3-asr")
-        add_field("response_format", response_format or "verbose_json")
+        add_field("response_format", fmt)
         if language:
             add_field("language", language)
         parts.append(
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{src.name}\"\r\n"
-            f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{src.name}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n".encode()
             + src.read_bytes()
-            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            + f"\r\n--{boundary}--\r\n".encode()
         )
         mp_body = b"".join(parts)
         status, body, ctype = _http_request(
@@ -1493,272 +2020,239 @@ class ComfyMediaClient:
         )
         if status != 200:
             raise RuntimeError(f"POST {endpoint} failed (HTTP {status}): {body.decode('utf-8', 'replace')[:500]}")
-        if response_format == "text":
+        if fmt == "text":
             return {"text": body.decode("utf-8", "replace"), "content_type": ctype}
         return json.loads(body.decode("utf-8", "replace"))
 
 
 # ----------------------------- MCP stdio Server -----------------------------
 
-_DISCOVERY = "Call comfy_status({}) once before each new media task. Use live model_details: match task/endpoints and capabilities; skip assets_ready=false (missing means unknown). Prefer default_for unless requested otherwise. Never silently substitute an unavailable requested model. Refresh after server changes, not on polls or cancellation."
-_PREFLIGHT = "First call comfy_status({}) for this new task; use only compatible live models. "
+_DISCOVERY = (
+    "Call comfy_status({}) once before each new media task "
+    "(optionally pass include=['models','loras','voices','videos']). "
+    "Use live model metadata: match task/endpoints/capabilities, skip assets_ready=false (missing=unknown), "
+    "prefer default_for unless requested otherwise, and never silently substitute an unavailable requested model. "
+    "Do not re-call on video polls or cancellation."
+)
 
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "comfy_status",
-        "description": (
-            "Call without model_id before each new media task. Check G4 server health (Basalt LLM, RAG, ComfyUI) and live enriched /v1/models metadata "
-            "(model IDs, default_for, parameters, comfyui.assets_ready, weights, basalt runtime). "
-            "Optionally pass model_id to inspect one model in full via GET /v1/models/{id}."
-        ),
+        "description": "Live G4 models and optional LoRAs, TTS voices, or video jobs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "model_id": {
-                    "type": "string",
-                    "description": "Optional canonical model ID, alias, or weight filename to retrieve full details from GET /v1/models/{id}.",
-                }
+                "model_id": {"type": "string", "description": "Full /v1/models/{id} details."},
+                "include": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["models", "loras", "voices", "videos"]},
+                    "description": "Default: models + active_videos.",
+                },
+                "compact": {"type": "boolean", "default": True, "description": "Trim non-media ops metadata."},
             },
             "additionalProperties": False,
         },
     },
     {
-        "name": "comfy_list_loras",
-        "description": "List all .safetensors LoRA files currently available in ComfyUI/models/loras on the server.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
         "name": "comfy_generate_image",
-        "description": (
-            _PREFLIGHT + "Generate a PNG and return an inline preview. auto uses the server default, not style detection."
-        ),
+        "description": "Generate PNG(s), save locally, optional preview (1st <=512KiB). 'auto'=server default.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": {"type": "string", "description": "Detailed image generation prompt (match the active model's style/description from comfy_status)."},
-                "model": {"type": "string", "description": "Target image model ID discovered from live comfy_status / GET /v1/models, or 'auto' (default) for server default."},
-                "size": {"type": "string", "description": "WIDTHxHEIGHT or preset ('1024x1024', '3:4', '9:16', '16:9', 'portrait', 'landscape')."},
-                "width": {"type": "integer", "description": "Optional explicit output width (overrides size width)."},
-                "height": {"type": "integer", "description": "Optional explicit output height (overrides size height)."},
-                "steps": {"type": "integer", "description": "Optional sampling steps (omit for live model default)."},
-                "cfg": {"type": "number", "description": "Optional guidance scale (omit for live model default)."},
-                "seed": {"type": "integer", "description": "Optional deterministic seed (>=0)."},
-                "n": {"type": "integer", "description": "Batch count 1..4 (default 1)."},
-                "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
-                "loras": {
-                    "type": "array",
-                    "description": "Optional LoRA specs (e.g. ['my_style.safetensors:0.8']).",
-                    "items": {"type": "string"},
+                "prompt": {
+                    "type": "string",
+                    "description": "Natural-language prompt (Qwen-Image 2.1: Chinese/English; NoobAI/others: see comfy_status).",
                 },
-                "output_path": {"type": "string", "description": "Optional local file path or directory to save PNG."},
-                "return_image": {"type": "boolean", "description": "Include inline base64 image block for visual inspection (default true)."},
-                "free_vram": {"type": "boolean", "description": "Free VRAM immediately after generation (default false; auto-unloads after 60s idle)."},
+                "model": {"type": "string", "default": "auto"},
+                "size": {"type": "string", "description": "WxH or preset (3:4,9:16,16:9,portrait,landscape)."},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "steps": {"type": "integer"},
+                "cfg": {"type": "number"},
+                "seed": {"type": "integer"},
+                "n": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
+                "negative_prompt": {"type": "string"},
+                "loras": {"type": "array", "items": {"type": "string"}, "description": "['name.safetensors:0.8']"},
+                "output_path": {"type": "string"},
+                "return_image": {"type": "boolean", "default": True},
+                "free_vram": {"type": "boolean", "default": False, "description": "Unload VRAM now (else 300s idle)."},
             },
             "required": ["prompt"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "comfy_edit_image",
-        "description": (
-            _PREFLIGHT + "Edit a local image using a model listing /v1/images/edits. "
-            "Saves edited PNG locally and returns inline image preview for visual verification."
-        ),
+        "description": "Edit/inpaint local image (/v1/images/edits), save PNG, optional preview.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "image_path": {"type": "string", "description": "Path to the local input image (PNG/JPG/WEBP)."},
-                "prompt": {"type": "string", "description": "Detailed English prompt describing the desired edited result."},
-                "model": {"type": "string", "description": "Target image-edit model ID from live comfy_status (must list /v1/images/edits), or 'auto' (default)."},
-                "mask_path": {"type": "string", "description": "Optional mask PNG (transparent alpha=0 or white pixels mark edit area)."},
-                "mask_channel": {"type": "string", "description": "Optional mask interpretation: 'auto' (default), 'alpha', or 'red'/'grayscale'."},
-                "denoise": {"type": "number", "description": "Edit strength 0.05..1.0 (default 0.60 img2img / 0.75 inpaint)."},
-                "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum)."},
-                "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum)."},
-                "seed": {"type": "integer", "description": "Optional deterministic seed."},
-                "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
-                "loras": {"type": "array", "description": "Optional LoRA specs.", "items": {"type": "string"}},
-                "output_path": {"type": "string", "description": "Optional local path to save the edited PNG."},
-                "return_image": {"type": "boolean", "description": "Include inline image preview (default true)."},
-                "free_vram": {"type": "boolean", "description": "Ask ComfyUI to free cached VRAM after edit (default false)."},
+                "image_path": {"type": "string", "description": "Local PNG/JPG/WEBP."},
+                "prompt": {
+                    "type": "string",
+                    "description": "Natural-language edit prompt (Qwen-Image 2.1: Chinese/English; NoobAI/others: see comfy_status).",
+                },
+                "model": {"type": "string", "default": "auto"},
+                "mask_path": {"type": "string", "description": "Mask PNG (alpha=0 or white)."},
+                "mask_channel": {"type": "string", "enum": ["auto", "alpha", "red", "grayscale"], "default": "auto"},
+                "denoise": {"type": "number", "minimum": 0.05, "maximum": 1.0, "description": "Default 0.60/0.75 inpaint."},
+                "steps": {"type": "integer"},
+                "cfg": {"type": "number"},
+                "seed": {"type": "integer"},
+                "negative_prompt": {"type": "string"},
+                "loras": {"type": "array", "items": {"type": "string"}},
+                "output_path": {"type": "string"},
+                "return_image": {"type": "boolean", "default": True},
+                "free_vram": {"type": "boolean", "default": False, "description": "Unload VRAM now (else 300s idle)."},
             },
             "required": ["image_path", "prompt"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "comfy_generate_video",
-        "description": (
-            _PREFLIGHT + "Generate MP4 asynchronously. For wan2.2-hq without an image, verify t2i_to_i2v_chain and a ready first-frame model. Check audio support if needed."
-        ),
+        "description": "Generate MP4 async (T2V/I2V). Check audio & t2i_to_i2v_chain in comfy_status.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": {"type": "string", "description": "Cinematic English description of subject, motion, camera, and lighting."},
-                "model": {"type": "string", "description": "Target video model ID discovered from live comfy_status / GET /v1/models, or 'auto' (default)."},
-                "image_path": {"type": "string", "description": "Optional local first-frame image path for Image-to-Video (I2V)."},
-                "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or video preset ('720x1280', '1280x720', '480x832', '832x480', '3:4', '9:16', '16:9')."},
-                "width": {"type": "integer", "description": "Optional output width."},
-                "height": {"type": "integer", "description": "Optional output height."},
-                "duration_sec": {"type": "number", "description": "Target clip duration in seconds (default 5.0; up to 10s Wan 2.2 / 20s LTX-2.5)."},
-                "frames": {"type": "integer", "description": "Optional explicit frame count (4k+1 for Wan 2.2; 8k+1 for LTX-2.5)."},
-                "fps": {"type": "integer", "description": "Optional FPS (omitted uses model native: 16 for Wan 2.2, 24 for LTX-2.5)."},
-                "steps": {"type": "integer", "description": "Optional sampling steps (omitted uses model optimum: Wan 2.2 20 full / 4 fast)."},
-                "cfg": {"type": "number", "description": "Optional guidance scale (omitted uses model optimum: Wan 2.2 3.5 full / 1.0 fast)."},
-                "fast": {"type": "boolean", "description": "Wan 2.2 fast 4-step LightX2V LoRA mode (default false = 20-step full quality)."},
-                "style": {"type": "string", "description": "Wan HQ style hint only. Prefer explicit first_frame_model from ready image models."},
-                "first_frame_prompt": {"type": "string", "description": "Optional dedicated prompt for Step-1 keyframe generation."},
-                "first_frame_model": {"type": "string", "description": "Optional explicit Step-1 T2I model ID from live comfy_status (when video model uses t2i_to_i2v_chain)."},
-                "loras": {"type": "array", "description": "Optional LoRA specs (e.g. ['motion.safetensors:0.8:both']).", "items": {"type": "string"}},
-                "strength": {"type": "number", "description": "LTX-2.5 I2V conditioning strength 0..1 (default 0.7)."},
-                "seed": {"type": "integer", "description": "Optional deterministic seed."},
-                "negative_prompt": {"type": "string", "description": "Optional negative prompt."},
-                "video_vae": {"type": "string", "description": "Optional LTX-2.5 video VAE override filename."},
-                "output_path": {"type": "string", "description": "Optional local path to save the MP4."},
-                "free_vram": {"type": "boolean", "description": "Unload video weights after render (default true)."},
-                "timeout_sec": {"type": "number", "description": "Optional client polling timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)."},
-                "detach": {"type": "boolean", "description": "Submit async job and return job_id immediately without waiting (use comfy_watch_video to download later)."},
-                "force": {"type": "boolean", "description": "Bypass duplicate-job protection (default false auto-attaches to an identical active job)."},
-                "cancel_on_exit": {"type": "boolean", "description": "Cancel the remote video job when this tool call is interrupted or times out (default false in MCP so host call timeouts do not destroy running 720p renders)."},
+                "prompt": {
+                    "type": "string",
+                    "description": "Natural-language scene/motion/camera prompt (follow comfy_status: English for Wan/LTX, Chinese/English for Qwen).",
+                },
+                "model": {"type": "string", "default": "auto"},
+                "image_path": {"type": "string", "description": "First-frame image for I2V."},
+                "size": {"type": "string", "description": "WxH or preset (720x1280,832x480,9:16,16:9,3:4)."},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "duration_sec": {"type": "number", "default": 5.0},
+                "frames": {"type": "integer", "description": "4k+1 Wan / 8k+1 LTX."},
+                "fps": {"type": "integer"},
+                "steps": {"type": "integer"},
+                "cfg": {"type": "number"},
+                "fast": {"type": "boolean", "default": False, "description": "Wan 4-step fast mode."},
+                "style": {"type": "string", "enum": ["realistic", "anime"], "description": "Prefer first_frame_model."},
+                "first_frame_prompt": {"type": "string"},
+                "first_frame_model": {"type": "string"},
+                "loras": {"type": "array", "items": {"type": "string"}, "description": "['name.safetensors:0.8:both']"},
+                "strength": {"type": "number", "default": 0.7, "description": "I2V strength 0..1."},
+                "seed": {"type": "integer"},
+                "negative_prompt": {"type": "string"},
+                "video_vae": {"type": "string"},
+                "output_path": {"type": "string"},
+                "free_vram": {"type": "boolean", "default": True},
+                "timeout_sec": {"type": "number", "default": 3900},
+                "detach": {"type": "boolean", "default": False, "description": "Return job_id; watch via comfy_video_job."},
+                "force": {"type": "boolean", "default": False, "description": "Bypass duplicate attach."},
+                "cancel_on_exit": {"type": "boolean", "default": False},
             },
             "required": ["prompt"],
-        },
-    },
-    {
-        "name": "comfy_list_videos",
-        "description": "List active and recent gateway async video jobs plus live ComfyUI /queue counts. Use before submitting long 720p videos to avoid duplicate queueing.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "comfy_watch_video",
-        "description": "Watch an existing async video job by job_id and download the finished MP4 locally without re-submitting.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "job_id": {"type": "string", "description": "Gateway video job ID (vid_...)."},
-                "output_path": {"type": "string", "description": "Optional local path to save the MP4."},
-                "timeout_sec": {"type": "number", "description": "Optional client polling timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)."},
-            },
-            "required": ["job_id"],
-        },
-    },
-    {
-        "name": "comfy_cancel_video",
-        "description": "Cancel a queued or running async video job (or raw ComfyUI prompt_id) and interrupt ComfyUI immediately.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "job_id": {"type": "string", "description": "Gateway video job ID (vid_...) or ComfyUI prompt_id."},
-            },
-            "required": ["job_id"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "comfy_extend_video",
-        "description": (
-            _PREFLIGHT + "Generate a long seamless multi-segment video (e.g. 15s, 20s, 30s+) by chaining each segment's last frame "
-            "into the next I2V segment and stitching cleanly with ffmpeg (dropping duplicate boundary frames). Pass resume_dir for crash-safe resumption across short tool timeouts."
-        ),
+        "description": "Multi-segment video via last-frame I2V chaining and ffmpeg stitching.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompts": {
-                    "type": "array",
-                    "description": "Ordered list of per-segment motion prompts (e.g. 3 prompts x 5s = 15s video).",
-                    "items": {"type": "string"},
-                    "minItems": 1,
-                },
-                "image_path": {"type": "string", "description": "Optional starting first-frame image for segment 1."},
-                "model": {"type": "string", "description": "Target video model ID from live comfy_status / GET /v1/models, or 'auto' (default)."},
-                "size": {"type": "string", "description": "Optional WIDTHxHEIGHT or video preset ('720x1280', '1280x720', '3:4', '9:16', '16:9')."},
-                "width": {"type": "integer", "description": "Optional output width."},
-                "height": {"type": "integer", "description": "Optional output height."},
-                "segment_duration": {"type": "number", "description": "Seconds per segment (default 5.0)."},
-                "fps": {"type": "integer", "description": "Optional FPS (omitted uses model native: 16 for Wan 2.2, 24 for LTX-2.5)."},
-                "fast": {"type": "boolean", "description": "Wan 2.2 fast 4-step mode (default false = max quality)."},
-                "style": {"type": "string", "description": "Optional 'realistic' or 'anime' for segment 1 keyframe."},
-                "first_frame_model": {"type": "string", "description": "Optional explicit T2I model for segment 1 keyframe."},
-                "loras": {"type": "array", "description": "Optional LoRA specs.", "items": {"type": "string"}},
-                "negative_prompt": {"type": "string", "description": "Optional negative prompt applied to all segments."},
-                "seed": {"type": "integer", "description": "Optional base seed."},
-                "output_path": {"type": "string", "description": "Optional local path for the stitched MP4."},
-                "timeout_sec": {"type": "number", "description": "Optional per-segment client polling timeout seconds."},
-                "resume_dir": {"type": "string", "description": "Optional persistent directory to cache completed segments & active job_id for crash-safe resumption."},
-                "force": {"type": "boolean", "description": "Bypass duplicate-job protection when submitting segments (default false)."},
+                "prompts": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Per-segment prompts."},
+                "image_path": {"type": "string", "description": "Segment-1 image."},
+                "model": {"type": "string", "default": "auto"},
+                "size": {"type": "string"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "segment_duration": {"type": "number", "default": 5.0},
+                "fps": {"type": "integer"},
+                "fast": {"type": "boolean", "default": False},
+                "style": {"type": "string", "enum": ["realistic", "anime"]},
+                "first_frame_model": {"type": "string"},
+                "loras": {"type": "array", "items": {"type": "string"}},
+                "negative_prompt": {"type": "string"},
+                "seed": {"type": "integer"},
+                "output_path": {"type": "string"},
+                "timeout_sec": {"type": "number"},
+                "resume_dir": {"type": "string", "description": "Resume cache dir."},
+                "force": {"type": "boolean", "default": False},
             },
             "required": ["prompts"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "comfy_video_job",
+        "description": "List video jobs/queue, watch a job to download MP4, or cancel a job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "watch", "cancel"]},
+                "job_id": {"type": "string", "description": "For watch/cancel (vid_... or prompt_id)."},
+                "active_only": {"type": "boolean", "default": True, "description": "list: active only."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "list: max items."},
+                "output_path": {"type": "string", "description": "watch: MP4 path."},
+                "poll_interval": {"type": "number", "minimum": 0.1, "maximum": 60.0, "default": 2.0, "description": "watch: poll sec."},
+                "wait_timeout": {"type": "number", "default": 3900, "description": "watch: timeout sec."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "comfy_run_workflow",
-        "description": (
-            _PREFLIGHT + "Execute a ComfyUI API workflow; verify exact assets and nodes separately. "
-            "Optionally upload local images and replace placeholder strings before submission."
-        ),
+        "description": "Run ComfyUI API workflow JSON, optionally uploading placeholder images.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "workflow": {"type": "object", "description": "ComfyUI API prompt JSON object (node_id -> {class_type, inputs})."},
-                "upload_images": {
-                    "type": "object",
-                    "description": "Optional map of placeholder string -> local image path to upload and substitute.",
-                    "additionalProperties": {"type": "string"},
-                },
-                "output_dir": {"type": "string", "description": "Optional directory to save downloaded outputs."},
-                "timeout_sec": {"type": "number", "description": "Execution timeout seconds (default 600)."},
-                "return_images": {"type": "boolean", "description": "Include inline image previews for generated image outputs (default true)."},
+                "workflow": {"type": "object", "description": "node_id -> {class_type, inputs}."},
+                "upload_images": {"type": "object", "additionalProperties": {"type": "string"}, "description": "placeholder -> local path."},
+                "output_dir": {"type": "string"},
+                "timeout_sec": {"type": "number", "default": 600},
+                "return_images": {"type": "boolean", "default": True},
             },
             "required": ["workflow"],
+            "additionalProperties": False,
         },
     },
     {
-        "name": "audio_list_voices",
-        "description": "Call comfy_status({}) first to confirm audio models are enabled; list built-in Qwen3-TTS voices, OpenAI voice aliases, supported formats, and cloning/design availability.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
         "name": "audio_tts",
-        "description": (
-            _PREFLIGHT
-            + "Synthesize speech with Qwen3-TTS (/v1/audio/speech). Supports built-in CustomVoice speakers "
-            "(Vivian, Serena, Uncle_Fu, Dylan, Eric, Ryan, Aiden, Ono_Anna, Sohee + OpenAI aliases), "
-            "zero-shot voice cloning via reference_audio (+ optional reference_text), and VoiceDesign via model='qwen3-tts-design' + instructions."
-        ),
+        "description": "Synthesize speech (/v1/audio/speech): CustomVoice, cloning (reference_audio), or VoiceDesign (instructions). See comfy_status(include=['voices']).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "Text to synthesize."},
-                "model": {"type": "string", "description": "qwen3-tts (default), qwen3-tts-clone, or qwen3-tts-design."},
-                "voice": {"type": "string", "description": "Speaker name or OpenAI alias (default Vivian)."},
-                "language": {"type": "string", "description": "Language name or ISO code (default Auto)."},
-                "instructions": {"type": "string", "description": "Optional emotion/style instruction (CustomVoice) or voice persona description (VoiceDesign)."},
-                "response_format": {"type": "string", "description": "mp3 (default), wav, opus, aac, flac, pcm."},
-                "speed": {"type": "number", "description": "Playback speed 0.25..4.0 (default 1.0)."},
-                "reference_audio": {"type": "string", "description": "Local path to reference audio clip for zero-shot voice cloning."},
-                "reference_text": {"type": "string", "description": "Transcript of reference_audio (recommended for best cloning quality; if omitted uses x_vector_only_mode)."},
-                "x_vector_only_mode": {"type": "boolean", "description": "Force speaker-embedding-only cloning without reference_text."},
-                "output_path": {"type": "string", "description": "Optional local output file path."},
+                "text": {"type": "string"},
+                "model": {"type": "string", "default": "qwen3-tts"},
+                "voice": {"type": "string", "default": "Vivian"},
+                "language": {"type": "string", "default": "Auto"},
+                "instructions": {"type": "string", "description": "Style or VoiceDesign persona."},
+                "response_format": {"type": "string", "enum": ["mp3", "wav", "opus", "aac", "flac", "pcm"], "default": "mp3"},
+                "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0, "default": 1.0},
+                "reference_audio": {"type": "string", "description": "Reference audio for cloning."},
+                "reference_text": {"type": "string", "description": "Reference transcript."},
+                "x_vector_only_mode": {"type": "boolean", "default": False},
+                "output_path": {"type": "string"},
             },
             "required": ["text"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "audio_stt",
-        "description": _PREFLIGHT + "Transcribe or translate an audio file using Qwen3-ASR (/v1/audio/transcriptions or /v1/audio/translations).",
+        "description": "Transcribe audio (/v1/audio/transcriptions). Oversized results save locally and truncate.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "audio_path": {"type": "string", "description": "Local path to input audio file (wav/mp3/m4a/ogg/flac/webm)."},
-                "language": {"type": "string", "description": "Optional language hint (e.g. zh, en, ja); auto-detected when omitted."},
-                "response_format": {"type": "string", "description": "verbose_json (default), json, or text."},
-                "translate": {"type": "boolean", "description": "If true, use /v1/audio/translations to translate speech to English."},
+                "audio_path": {"type": "string", "description": "Local audio (wav/mp3/m4a/ogg/flac/webm)."},
+                "language": {"type": "string", "description": "Language hint (zh,en,ja...)."},
+                "response_format": {"type": "string", "enum": ["json", "text", "verbose_json"], "default": "json"},
             },
             "required": ["audio_path"],
+            "additionalProperties": False,
         },
     },
 ]
 
 
-def _strip_b64_for_text(obj: dict[str, Any]) -> dict[str, Any]:
-    clean = dict(obj)
+def _strip_b64_for_text(obj: dict[str, Any], *, strip_prompt: bool = False) -> dict[str, Any]:
+    clean = {k: v for k, v in obj.items() if not (strip_prompt and k == "prompt")}
     if isinstance(clean.get("files"), list):
         clean["files"] = [
             {k: v for k, v in f.items() if k != "b64_json"}
@@ -1768,11 +2262,166 @@ def _strip_b64_for_text(obj: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def _read_int_env(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _build_image_mcp_content(
+    res: dict[str, Any],
+    *,
+    allow_inline: bool,
+    strip_prompt: bool = False,
+) -> list[dict[str, Any]]:
+    """Build compact JSON summary + budget-capped inline image blocks (preventing base64 context blowups)."""
+    max_single = _read_int_env("COMFY_MCP_MAX_IMAGE_BYTES", DEFAULT_MCP_MAX_IMAGE_BYTES, minimum=0)
+    max_total = _read_int_env("COMFY_MCP_MAX_TOTAL_IMAGE_BYTES", DEFAULT_MCP_MAX_TOTAL_IMAGE_BYTES, minimum=0)
+    max_count = _read_int_env("COMFY_MCP_MAX_INLINE_IMAGES", DEFAULT_MCP_MAX_INLINE_IMAGES, minimum=0)
+
+    summary = {k: v for k, v in res.items() if k != "files" and not (strip_prompt and k == "prompt")}
+    top_w = res.get("width")
+    top_h = res.get("height")
+    image_blocks: list[dict[str, Any]] = []
+    clean_files: list[dict[str, Any]] = []
+    inlined_count = 0
+    inlined_bytes = 0
+
+    for f in res.get("files") or []:
+        if not isinstance(f, dict):
+            continue
+        meta = {k: v for k, v in f.items() if k != "b64_json"}
+        b64 = str(f.get("b64_json") or "")
+        mime = str(f.get("mime_type") or "")
+        is_image = bool(b64) and (not mime or mime.startswith("image/"))
+
+        if is_image:
+            if ("width" not in meta or "height" not in meta) and b64:
+                try:
+                    dims = _probe_image_dimensions(base64.b64decode(b64[:65536] + "==="))
+                except Exception:  # noqa: BLE001
+                    dims = None
+                if dims:
+                    meta.setdefault("width", dims[0])
+                    meta.setdefault("height", dims[1])
+                else:
+                    if top_w is not None:
+                        meta.setdefault("width", top_w)
+                    if top_h is not None:
+                        meta.setdefault("height", top_h)
+
+            img_bytes = int(f.get("bytes") or 0)
+            if img_bytes <= 0:
+                img_bytes = (len(b64) * 3) // 4
+
+            if allow_inline:
+                skip_reason = ""
+                if inlined_count >= max_count:
+                    skip_reason = "max_inline_images_reached"
+                elif img_bytes > max_single:
+                    skip_reason = "exceeds_max_image_bytes"
+                elif inlined_bytes + img_bytes > max_total:
+                    skip_reason = "exceeds_total_image_budget"
+
+                if skip_reason:
+                    meta["inline_image"] = False
+                    meta["inline_skipped_reason"] = skip_reason
+                else:
+                    meta["inline_image"] = True
+                    inlined_count += 1
+                    inlined_bytes += img_bytes
+                    image_blocks.append({"type": "image", "data": b64, "mimeType": mime or "image/png"})
+        clean_files.append(meta)
+
+    if isinstance(res.get("files"), list):
+        summary["files"] = clean_files
+    return [{"type": "text", "text": _compact_json(summary)}, *image_blocks]
+
+
+def _format_stt_mcp_text(res: dict[str, Any]) -> str:
+    """Serialize STT output compactly; save oversized results to disk and return a clear truncated view."""
+    max_chars = _read_int_env("COMFY_MCP_MAX_STT_CHARS", DEFAULT_MCP_MAX_STT_CHARS, minimum=512)
+    compact_full = _compact_json(res)
+    if len(compact_full) <= max_chars:
+        return compact_full
+
+    out_dir_env = os.environ.get("COMFY_OUTPUT_DIR")
+    out_dir = Path(out_dir_env).expanduser() if out_dir_env else (Path(tempfile.gettempdir()) / "qwen3_audio")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved_path = out_dir / f"stt_{int(time.time())}_{secrets.token_hex(4)}.json"
+    _atomic_write_bytes(saved_path, (json.dumps(res, ensure_ascii=False, indent=2) + "\n").encode())
+
+    summary: dict[str, Any] = {
+        "truncated": True,
+        "total_chars": len(compact_full),
+        "max_chars": max_chars,
+        "full_output_path": str(saved_path.resolve()),
+    }
+    for key in ("language", "duration", "task", "content_type"):
+        if key in res and res[key] is not None:
+            summary[key] = res[key]
+    if isinstance(res.get("segments"), list):
+        summary["segments_count"] = len(res["segments"])
+    if isinstance(res.get("words"), list):
+        summary["words_count"] = len(res["words"])
+
+    full_text = res.get("text")
+    if isinstance(full_text, str):
+        overhead = len(_compact_json(summary))
+        budget = max(64, max_chars - overhead - 80)
+        if len(full_text) > budget:
+            summary["text"] = full_text[:budget] + "...[truncated]"
+            summary["text_truncated"] = True
+        else:
+            summary["text"] = full_text
+        encoded = _compact_json(summary)
+        while len(encoded) > max_chars and len(summary["text"]) > 32:
+            shrink = max(32, len(summary["text"]) - (len(encoded) - max_chars) - 32)
+            summary["text"] = full_text[:shrink] + "...[truncated]"
+            summary["text_truncated"] = True
+            encoded = _compact_json(summary)
+        return encoded
+    return _compact_json(summary)
+
+
+def _handle_video_job(client: ComfyMediaClient, args: dict[str, Any]) -> dict[str, Any]:
+    action = str(args.get("action") or "").strip().lower()
+    if action == "list":
+        return client.list_videos(
+            active_only=bool(args.get("active_only", True)),
+            limit=int(args.get("limit", 10)),
+        )
+    if action == "watch":
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("job_id is required when action='watch'")
+        raw_timeout = args.get("wait_timeout") if args.get("wait_timeout") is not None else args.get("timeout_sec")
+        poll_interval = float(args["poll_interval"]) if args.get("poll_interval") is not None else 2.0
+        return _strip_b64_for_text(
+            client.watch_video(
+                job_id,
+                output_path=args.get("output_path"),
+                timeout_sec=float(raw_timeout) if raw_timeout is not None else None,
+                poll_interval=poll_interval,
+            )
+        )
+    if action == "cancel":
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("job_id is required when action='cancel'")
+        return client.cancel_video(job_id)
+    raise ValueError(f"Unsupported comfy_video_job action: {action!r} (expected 'list', 'watch', or 'cancel')")
+
+
 def dispatch_mcp_request(
     req: dict[str, Any],
     *,
     client_factory: Any,
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Handle one JSON-RPC 2.0 MCP message; return response dict or None for notifications."""
     req_id = req.get("id")
     method = str(req.get("method") or "")
@@ -1808,11 +2457,18 @@ def dispatch_mcp_request(
             client: ComfyMediaClient = client_factory()
             content: list[dict[str, Any]] = []
             if name == "comfy_status":
-                res = client.status(model_id=args.get("model_id"))
-                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+                inc = args.get("include")
+                inc_list = list(inc) if isinstance(inc, list) else None
+                res = client.status(
+                    model_id=args.get("model_id"),
+                    include=inc_list,
+                    compact=bool(args.get("compact", True)),
+                )
+                content.append({"type": "text", "text": _compact_json(res)})
             elif name == "comfy_list_loras":
+                # Legacy alias retained for 100% backwards compatibility
                 res = client.list_loras()
-                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+                content.append({"type": "text", "text": _compact_json(res)})
             elif name == "comfy_generate_image":
                 res = client.generate_image(
                     str(args["prompt"]),
@@ -1829,14 +2485,11 @@ def dispatch_mcp_request(
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", False)),
                 )
-                content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
-                if bool(args.get("return_image", True)):
-                    max_inline = int(os.environ.get("COMFY_MCP_MAX_IMAGE_BYTES", "2000000"))
-                    for f in res.get("files") or []:
-                        if f.get("b64_json") and int(f.get("bytes") or 0) <= max_inline:
-                            content.append(
-                                {"type": "image", "data": f["b64_json"], "mimeType": f.get("mime_type", "image/png")}
-                            )
+                content = _build_image_mcp_content(
+                    res,
+                    allow_inline=bool(args.get("return_image", True)),
+                    strip_prompt=True,
+                )
             elif name == "comfy_edit_image":
                 res = client.edit_image(
                     str(args["image_path"]),
@@ -1853,14 +2506,11 @@ def dispatch_mcp_request(
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", False)),
                 )
-                content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
-                if bool(args.get("return_image", True)):
-                    max_inline = int(os.environ.get("COMFY_MCP_MAX_IMAGE_BYTES", "2000000"))
-                    for f in res.get("files") or []:
-                        if f.get("b64_json") and int(f.get("bytes") or 0) <= max_inline:
-                            content.append(
-                                {"type": "image", "data": f["b64_json"], "mimeType": f.get("mime_type", "image/png")}
-                            )
+                content = _build_image_mcp_content(
+                    res,
+                    allow_inline=bool(args.get("return_image", True)),
+                    strip_prompt=True,
+                )
             elif name == "comfy_generate_video":
                 res = client.generate_video(
                     str(args["prompt"]),
@@ -1890,20 +2540,22 @@ def dispatch_mcp_request(
                     force=bool(args.get("force", False)),
                     cancel_on_exit=bool(args.get("cancel_on_exit", False)),
                 )
-                content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
+                content.append({"type": "text", "text": _compact_json(_strip_b64_for_text(res))})
+            elif name == "comfy_video_job":
+                res = _handle_video_job(client, args)
+                content.append({"type": "text", "text": _compact_json(res)})
             elif name == "comfy_list_videos":
-                res = client.list_videos()
-                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+                # Legacy alias -> comfy_video_job(action="list")
+                res = _handle_video_job(client, {"action": "list", **args})
+                content.append({"type": "text", "text": _compact_json(res)})
             elif name == "comfy_watch_video":
-                res = client.watch_video(
-                    str(args["job_id"]),
-                    output_path=args.get("output_path"),
-                    timeout_sec=float(args["timeout_sec"]) if args.get("timeout_sec") is not None else None,
-                )
-                content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
+                # Legacy alias -> comfy_video_job(action="watch")
+                res = _handle_video_job(client, {"action": "watch", **args})
+                content.append({"type": "text", "text": _compact_json(res)})
             elif name == "comfy_cancel_video":
-                res = client.cancel_video(str(args["job_id"]))
-                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+                # Legacy alias -> comfy_video_job(action="cancel")
+                res = _handle_video_job(client, {"action": "cancel", **args})
+                content.append({"type": "text", "text": _compact_json(res)})
             elif name == "comfy_extend_video":
                 res = client.extend_video(
                     list(args["prompts"]),
@@ -1925,7 +2577,7 @@ def dispatch_mcp_request(
                     resume_dir=args.get("resume_dir"),
                     force=bool(args.get("force", False)),
                 )
-                content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
+                content.append({"type": "text", "text": _compact_json(_strip_b64_for_text(res))})
             elif name == "comfy_run_workflow":
                 res = client.run_workflow(
                     args["workflow"],
@@ -1933,21 +2585,15 @@ def dispatch_mcp_request(
                     output_dir=args.get("output_dir"),
                     timeout_sec=float(args.get("timeout_sec", 600.0)),
                 )
-                content.append({"type": "text", "text": json.dumps(_strip_b64_for_text(res), indent=2, ensure_ascii=False)})
-                if bool(args.get("return_images", True)):
-                    max_inline = int(os.environ.get("COMFY_MCP_MAX_IMAGE_BYTES", "2000000"))
-                    for f in res.get("files") or []:
-                        if (
-                            f.get("b64_json")
-                            and str(f.get("mime_type", "")).startswith("image/")
-                            and int(f.get("bytes") or 0) <= max_inline
-                        ):
-                            content.append(
-                                {"type": "image", "data": f["b64_json"], "mimeType": f["mime_type"]}
-                            )
+                content = _build_image_mcp_content(
+                    res,
+                    allow_inline=bool(args.get("return_images", True)),
+                    strip_prompt=False,
+                )
             elif name == "audio_list_voices":
+                # Legacy alias retained for 100% backwards compatibility
                 res = client.list_voices()
-                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+                content.append({"type": "text", "text": _compact_json(res)})
             elif name == "audio_tts":
                 res = client.text_to_speech(
                     str(args["text"]),
@@ -1962,15 +2608,19 @@ def dispatch_mcp_request(
                     x_vector_only_mode=bool(args.get("x_vector_only_mode", False)),
                     output_path=args.get("output_path"),
                 )
-                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+                content.append({"type": "text", "text": _compact_json(res)})
             elif name == "audio_stt":
+                if args.get("translate"):
+                    raise ValueError(
+                        "audio_stt no longer supports 'translate' (Qwen3-ASR returns HTTP 501 on /v1/audio/translations); "
+                        "transcribe first and translate the text instead."
+                    )
                 res = client.speech_to_text(
                     str(args["audio_path"]),
                     language=str(args.get("language") or ""),
-                    response_format=str(args.get("response_format") or "verbose_json"),
-                    translate=bool(args.get("translate", False)),
+                    response_format=str(args.get("response_format") or "json"),
                 )
-                content.append({"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)})
+                content.append({"type": "text", "text": _format_stt_mcp_text(res)})
             else:
                 return err(-32601, f"Unknown tool: {name}")
             return ok({"content": content, "isError": False})
@@ -1984,18 +2634,24 @@ def run_mcp_stdio(args: argparse.Namespace) -> int:
     """Run MCP JSON-RPC 2.0 server over stdin/stdout (auto-supporting NDJSON and Content-Length framing)."""
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
+    cached_conn_sig: tuple[str, str, str] | None = None
+    cached_client: ComfyMediaClient | None = None
 
     def make_client() -> ComfyMediaClient:
-        url, key, ckey = resolve_connection(
+        nonlocal cached_conn_sig, cached_client
+        sig = resolve_connection(
             base_url=args.base_url,
             api_key=args.api_key,
             comfy_key=args.comfy_key,
             env_file=args.env_file,
         )
-        return ComfyMediaClient(url, key, ckey)
+        if cached_client is None or cached_conn_sig != sig:
+            cached_client = ComfyMediaClient(*sig)
+            cached_conn_sig = sig
+        return cached_client
 
     def write_msg(payload: dict[str, Any], framed: bool) -> None:
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw = _compact_json(payload).encode()
         if framed:
             stdout_buf.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
         else:
@@ -2071,31 +2727,93 @@ def run_mcp_stdio(args: argparse.Namespace) -> int:
 
 
 def run_self_test() -> int:
+    def _make_fake_png(width: int, height: int, total_bytes: int = 64) -> bytes:
+        hdr = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", width, height) + b"\x08\x06\x00\x00\x00"
+        pad = max(0, total_bytes - len(hdr))
+        return hdr + (b"\x00" * pad)
+
     with tempfile.TemporaryDirectory(prefix="comfy_media_test_") as td:
+        # 1) .env resolution + (path, mtime_ns, size) cache hit & invalidation
         envp = Path(td) / ".env"
         envp.write_text('PUBLIC_HOST="demo.example.com"\nBASALT_KEY=test-key-123\n', encoding="utf-8")
-        old_env = {k: os.environ.pop(k, None) for k in ("COMFY_API_BASE", "COMFY_API_KEY", "PUBLIC_URL", "PUBLIC_HOST", "BASALT_KEY", "COMFYUI_KEY")}
+        old_env = {
+            k: os.environ.pop(k, None)
+            for k in (
+                "COMFY_API_BASE",
+                "COMFY_API_KEY",
+                "PUBLIC_URL",
+                "PUBLIC_HOST",
+                "BASALT_KEY",
+                "COMFYUI_KEY",
+                "COMFY_MCP_MAX_IMAGE_BYTES",
+                "COMFY_MCP_MAX_TOTAL_IMAGE_BYTES",
+                "COMFY_MCP_MAX_INLINE_IMAGES",
+                "COMFY_MCP_MAX_STT_CHARS",
+                "COMFY_OUTPUT_DIR",
+            )
+        }
         try:
+            reads_before = _ENV_FILE_DISK_READS
             u, k, ck = resolve_connection(env_file=str(envp))
             assert u == "https://demo.example.com", f"unexpected url: {u}"
             assert k == "test-key-123" and ck == "test-key-123"
+            reads_after_first = _ENV_FILE_DISK_READS
+            assert reads_after_first == reads_before + 1
+            # Second call with unchanged file must hit cache (0 extra disk reads)
+            u2, k2, _ = resolve_connection(env_file=str(envp))
+            assert u2 == u and k2 == k and _ENV_FILE_DISK_READS == reads_after_first
+            # Updating file size/mtime invalidates cache and reloads cleanly
+            envp.write_text('PUBLIC_HOST="demo2.example.com"\nBASALT_KEY=test-key-4567\n', encoding="utf-8")
+            u3, k3, _ = resolve_connection(env_file=str(envp))
+            assert u3 == "https://demo2.example.com" and k3 == "test-key-4567"
+            assert _ENV_FILE_DISK_READS == reads_after_first + 1
         finally:
             for k_env, v_env in old_env.items():
                 if v_env is not None:
                     os.environ[k_env] = v_env
 
-        # MCP protocol handshake + tools/list + mock tools/call with inline image & enriched status verification
-        tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        # 2) Schema hygiene, 9-tool consolidation, token footprint, and zero-trap assertions
+        tiny_png_bytes = _make_fake_png(896, 1152, 64)
+        tiny_png = base64.b64encode(tiny_png_bytes).decode("ascii")
         recorded_calls: list[tuple[str, dict[str, Any]]] = []
 
         class _FakeClient:
-            def status(self, *, model_id: Optional[str] = None) -> dict[str, Any]:
-                recorded_calls.append(("status", {"model_id": model_id}))
+            def status(
+                self,
+                *,
+                model_id: str | None = None,
+                include: list[str] | None = None,
+                compact: bool = True,
+            ) -> dict[str, Any]:
+                recorded_calls.append(("status", {"model_id": model_id, "include": include, "compact": compact}))
                 if model_id:
                     return {
                         "base_url": "https://demo.example.com",
                         "model": {"id": model_id, "task": "video", "comfyui": {"assets_ready": True}},
                     }
+                if compact:
+                    out: dict[str, Any] = {
+                        "base_url": "https://demo.example.com",
+                        "models": [
+                            _summarize_model_compact(
+                                {
+                                    "id": "wan2.2-hq",
+                                    "task": "video_generation",
+                                    "default_for": ["video"],
+                                    "endpoints": ["/v1/videos/generations"],
+                                    "comfyui": {"assets_ready": True},
+                                }
+                            )
+                        ],
+                        "other_models": ["qwen4"],
+                    }
+                    if include and "loras" in include:
+                        out["loras"] = [{"name": "style.safetensors"}]
+                    if include and "voices" in include:
+                        out["voices"] = {"voices": [{"id": "Vivian"}]}
+                    if include and "videos" in include:
+                        out["videos"] = {"active_count": 1, "data": [{"id": "vid_live1", "status": "running"}]}
+                    return out
                 return {
                     "base_url": "https://demo.example.com",
                     "models": ["qwen4", "qwen-image-2.1", "wan2.2-hq"],
@@ -2120,29 +2838,50 @@ def run_self_test() -> int:
                     ],
                 }
 
+            def list_loras(self) -> dict[str, Any]:
+                recorded_calls.append(("list_loras", {}))
+                return {"base_url": "https://demo.example.com", "loras": [{"name": "style.safetensors"}]}
+
             def generate_image(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
                 recorded_calls.append(("generate_image", {"prompt": prompt, **kwargs}))
-                p = Path(td) / "out.png"
-                p.write_bytes(base64.b64decode(tiny_png))
-                return {
-                    "model": "qwen-image-2.1",
-                    "width": kwargs.get("width") or 1024,
-                    "height": kwargs.get("height") or 1024,
-                    "seed": 42,
-                    "prompt": prompt,
-                    "files": [{"path": str(p), "bytes": 12, "b64_json": tiny_png, "mime_type": "image/png"}],
-                }
+                count = int(kwargs.get("n", 1))
+                w = int(kwargs.get("width") or 1024)
+                h = int(kwargs.get("height") or 1024)
+                files: list[dict[str, Any]] = []
+                for idx in range(count):
+                    p = Path(td) / f"out_{idx}.png"
+                    p.write_bytes(tiny_png_bytes)
+                    files.append(
+                        {
+                            "path": str(p),
+                            "bytes": 200000 if count > 1 else len(tiny_png_bytes),
+                            "width": w,
+                            "height": h,
+                            "b64_json": tiny_png,
+                            "mime_type": "image/png",
+                        }
+                    )
+                return {"model": "qwen-image-2.1", "width": w, "height": h, "seed": 42, "prompt": prompt, "files": files}
 
             def edit_image(self, image_path: str, prompt: str, **kwargs: Any) -> dict[str, Any]:
                 recorded_calls.append(("edit_image", {"image_path": image_path, "prompt": prompt, **kwargs}))
                 p = Path(td) / "edit.png"
-                p.write_bytes(base64.b64decode(tiny_png))
+                p.write_bytes(tiny_png_bytes)
                 return {
                     "model": "qwen-image-2.1",
                     "seed": 7,
                     "denoise": 0.6,
                     "prompt": prompt,
-                    "files": [{"path": str(p), "bytes": 12, "b64_json": tiny_png, "mime_type": "image/png"}],
+                    "files": [
+                        {
+                            "path": str(p),
+                            "bytes": len(tiny_png_bytes),
+                            "width": 896,
+                            "height": 1152,
+                            "b64_json": tiny_png,
+                            "mime_type": "image/png",
+                        }
+                    ],
                 }
 
             def generate_video(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
@@ -2151,9 +2890,21 @@ def run_self_test() -> int:
                     return {"id": "vid_detached1", "status": "queued", "poll_url": "/v1/videos/generations/vid_detached1"}
                 return {"model": "wan2.2-hq", "mode": "t2i->i2v", "files": [{"path": str(Path(td) / "v.mp4"), "bytes": 99}]}
 
-            def list_videos(self) -> dict[str, Any]:
-                recorded_calls.append(("list_videos", {}))
-                return {"object": "list", "active_count": 1, "data": [{"id": "vid_live1", "status": "running"}]}
+            def list_videos(self, *, active_only: bool = True, limit: int = 10) -> dict[str, Any]:
+                recorded_calls.append(("list_videos", {"active_only": active_only, "limit": limit}))
+                items = [
+                    {"id": "vid_live1", "status": "running"},
+                    {"id": "vid_done1", "status": "completed"},
+                    {"id": "vid_done2", "status": "completed"},
+                ]
+                filtered = [j for j in items if j["status"] in _VIDEO_ACTIVE_STATUSES] if active_only else items
+                return {
+                    "object": "list",
+                    "active_only": active_only,
+                    "limit": limit,
+                    "active_count": 1,
+                    "data": filtered[:limit],
+                }
 
             def watch_video(self, job_id: str, **kwargs: Any) -> dict[str, Any]:
                 recorded_calls.append(("watch_video", {"job_id": job_id, **kwargs}))
@@ -2167,6 +2918,17 @@ def run_self_test() -> int:
                 recorded_calls.append(("extend_video", {"prompts": prompts, **kwargs}))
                 return {"model": "wan2.2-hq", "total_segments": len(prompts), "files": [{"path": str(Path(td) / "ext.mp4"), "bytes": 199}]}
 
+            def run_workflow(self, workflow: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+                recorded_calls.append(("run_workflow", {"workflow": workflow, **kwargs}))
+                return {
+                    "prompt_id": "wf_1",
+                    "uploaded": {},
+                    "files": [
+                        {"path": str(Path(td) / "wf0.png"), "bytes": 300000, "width": 512, "height": 512, "mime_type": "image/png", "b64_json": tiny_png},
+                        {"path": str(Path(td) / "wf1.png"), "bytes": 300000, "width": 512, "height": 512, "mime_type": "image/png", "b64_json": tiny_png},
+                    ],
+                }
+
             def list_voices(self) -> dict[str, Any]:
                 recorded_calls.append(("list_voices", {}))
                 return {"object": "list", "voices": [{"id": "Vivian"}], "voice_cloning": True, "voice_design": True}
@@ -2177,6 +2939,13 @@ def run_self_test() -> int:
 
             def speech_to_text(self, audio_path: str, **kwargs: Any) -> dict[str, Any]:
                 recorded_calls.append(("speech_to_text", {"audio_path": audio_path, **kwargs}))
+                if audio_path == "huge.mp3":
+                    return {
+                        "language": "Chinese",
+                        "duration": 3600.0,
+                        "text": "这是一段超长语音转写内容。" * 2000,
+                        "segments": [{"id": i, "start": float(i), "end": float(i + 1), "text": "片段"} for i in range(400)],
+                    }
                 return {"text": "hello", "language": "English"}
 
         init_resp = dispatch_mcp_request(
@@ -2185,38 +2954,69 @@ def run_self_test() -> int:
         )
         assert init_resp and init_resp["result"]["protocolVersion"] == "2025-03-26"
         assert init_resp["result"]["serverInfo"]["version"] == SERVER_VERSION
+        assert "comfy_status" in init_resp["result"]["instructions"]
         assert dispatch_mcp_request({"jsonrpc": "2.0", "method": "notifications/initialized"}, client_factory=_FakeClient) is None
 
         list_resp = dispatch_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, client_factory=_FakeClient)
-        tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-        assert "comfy_status" in init_resp["result"]["instructions"]
-        for tool in list_resp["result"]["tools"]:
-            if tool["name"] not in {"comfy_status", "comfy_list_loras", "comfy_list_videos", "comfy_watch_video", "comfy_cancel_video"}:
-                assert "comfy_status" in tool["description"]
+        tools_list = list_resp["result"]["tools"]
+        tool_names = [t["name"] for t in tools_list]
         assert tool_names == [
             "comfy_status",
-            "comfy_list_loras",
             "comfy_generate_image",
             "comfy_edit_image",
             "comfy_generate_video",
-            "comfy_list_videos",
-            "comfy_watch_video",
-            "comfy_cancel_video",
             "comfy_extend_video",
+            "comfy_video_job",
             "comfy_run_workflow",
-            "audio_list_voices",
             "audio_tts",
             "audio_stt",
         ]
+        tools_by_name = {t["name"]: t for t in tools_list}
+        tools_compact_chars = len(_compact_json(tools_list))
+        assert tools_compact_chars < 9000, f"expected compact MCP_TOOLS schema < 9000 chars, got {tools_compact_chars}"
 
+        for tool in tools_list:
+            schema = tool["inputSchema"]
+            assert schema.get("additionalProperties") is False, f"{tool['name']} missing additionalProperties: False"
+            assert not tool["description"].startswith("First call comfy_status({})"), f"duplicate preflight in {tool['name']}"
+            props = schema.get("properties") or {}
+            # Never put dynamic model IDs in static enums (breaks prompt cache stability)
+            for model_key in ("model", "model_id", "first_frame_model"):
+                if model_key in props:
+                    assert "enum" not in props[model_key], f"dynamic field {tool['name']}.{model_key} must not have static enum"
+
+        assert "translate" not in tools_by_name["audio_stt"]["inputSchema"]["properties"]
+        assert tools_by_name["audio_stt"]["inputSchema"]["properties"]["response_format"]["enum"] == ["json", "text", "verbose_json"]
+        assert tools_by_name["audio_tts"]["inputSchema"]["properties"]["response_format"]["enum"] == ["mp3", "wav", "opus", "aac", "flac", "pcm"]
+        assert tools_by_name["comfy_edit_image"]["inputSchema"]["properties"]["mask_channel"]["enum"] == ["auto", "alpha", "red", "grayscale"]
+        assert tools_by_name["comfy_video_job"]["inputSchema"]["properties"]["action"]["enum"] == ["list", "watch", "cancel"]
+        assert tools_by_name["comfy_status"]["inputSchema"]["properties"]["include"]["items"]["enum"] == ["models", "loras", "voices", "videos"]
+        fv_desc = tools_by_name["comfy_generate_image"]["inputSchema"]["properties"]["free_vram"]["description"]
+        assert "300s" in fv_desc and "60s" not in fv_desc
+        assert "English prompt" not in tools_by_name["comfy_edit_image"]["inputSchema"]["properties"]["prompt"]["description"]
+        assert "Chinese/English" in tools_by_name["comfy_edit_image"]["inputSchema"]["properties"]["prompt"]["description"]
+        assert "Natural-language" in tools_by_name["comfy_generate_video"]["inputSchema"]["properties"]["prompt"]["description"]
+
+        # 3) comfy_status compact/include/model_id + compact JSON output checks
         st_resp = dispatch_mcp_request(
-            {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "comfy_status", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "comfy_status", "arguments": {"include": ["models", "loras", "voices", "videos"]}}},
             client_factory=_FakeClient,
         )
-        st_json = json.loads(st_resp["result"]["content"][0]["text"])
-        assert st_json["models"] == ["qwen4", "qwen-image-2.1", "wan2.2-hq"]
-        assert st_json["model_details"][0]["weights"]["ple_quantization"] == "Q8_0"
-        assert "ignored_internal" not in st_json["model_details"][0]
+        st_text = st_resp["result"]["content"][0]["text"]
+        assert "\n  " not in st_text, "MCP text output must use compact JSON"
+        st_json = json.loads(st_text)
+        assert "model_details" not in st_json and st_json["models"][0]["id"] == "wan2.2-hq"
+        assert st_json["loras"] and st_json["voices"] and st_json["videos"]
+        assert recorded_calls[-1] == ("status", {"model_id": None, "include": ["models", "loras", "voices", "videos"], "compact": True})
+
+        st_full = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 211, "method": "tools/call", "params": {"name": "comfy_status", "arguments": {"compact": False}}},
+            client_factory=_FakeClient,
+        )
+        st_full_json = json.loads(st_full["result"]["content"][0]["text"])
+        assert st_full_json["models"] == ["qwen4", "qwen-image-2.1", "wan2.2-hq"]
+        assert st_full_json["model_details"][0]["weights"]["ple_quantization"] == "Q8_0"
+        assert "ignored_internal" not in st_full_json["model_details"][0]
 
         st_one = dispatch_mcp_request(
             {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "comfy_status", "arguments": {"model_id": "wan2.2-hq"}}},
@@ -2224,20 +3024,84 @@ def run_self_test() -> int:
         )
         assert json.loads(st_one["result"]["content"][0]["text"])["model"]["comfyui"]["assets_ready"] is True
 
+        # 4) generate_image / edit_image: no prompt echo, compact JSON, inline base64 budget enforcement
         call_resp = dispatch_mcp_request(
             {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "comfy_generate_image", "arguments": {"prompt": "a red panda", "width": 896, "height": 1152}},
+                "params": {"name": "comfy_generate_image", "arguments": {"prompt": "a red panda secret prompt", "width": 896, "height": 1152}},
             },
             client_factory=_FakeClient,
         )
         assert not call_resp["result"]["isError"]
         blocks = call_resp["result"]["content"]
         assert len(blocks) == 2 and blocks[0]["type"] == "text" and blocks[1]["type"] == "image"
+        assert "\n  " not in blocks[0]["text"]
         assert "b64_json" not in blocks[0]["text"]
+        assert "a red panda secret prompt" not in blocks[0]["text"]
+        gen_meta = json.loads(blocks[0]["text"])
+        assert "prompt" not in gen_meta and gen_meta["files"][0]["inline_image"] is True
         assert blocks[1]["data"] == tiny_png
+
+        # Multi-image default cap: only 1st image inlined, remaining keep local path + dimensions
+        multi_resp = dispatch_mcp_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {"name": "comfy_generate_image", "arguments": {"prompt": "batch test", "n": 3, "width": 640, "height": 960}},
+            },
+            client_factory=_FakeClient,
+        )
+        m_blocks = multi_resp["result"]["content"]
+        assert len(m_blocks) == 2, f"expected 1 text + 1 inline image by default, got {len(m_blocks)}"
+        m_json = json.loads(m_blocks[0]["text"])
+        assert len(m_json["files"]) == 3
+        assert m_json["files"][0]["inline_image"] is True
+        assert m_json["files"][1]["inline_image"] is False and m_json["files"][1]["inline_skipped_reason"] == "max_inline_images_reached"
+        assert m_json["files"][1]["width"] == 640 and m_json["files"][1]["height"] == 960 and m_json["files"][1]["path"]
+
+        # Total budget cap when COMFY_MCP_MAX_INLINE_IMAGES allows multiple images (3x200KB > 512KB -> only 2 inlined)
+        os.environ["COMFY_MCP_MAX_INLINE_IMAGES"] = "4"
+        os.environ["COMFY_MCP_MAX_TOTAL_IMAGE_BYTES"] = "524288"
+        try:
+            tot_resp = dispatch_mcp_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "tools/call",
+                    "params": {"name": "comfy_generate_image", "arguments": {"prompt": "budget test", "n": 3}},
+                },
+                client_factory=_FakeClient,
+            )
+            t_blocks = tot_resp["result"]["content"]
+            assert len(t_blocks) == 3, f"expected 1 text + 2 inline images under 512KiB total budget, got {len(t_blocks)}"
+            t_json = json.loads(t_blocks[0]["text"])
+            assert t_json["files"][0]["inline_image"] is True and t_json["files"][1]["inline_image"] is True
+            assert t_json["files"][2]["inline_image"] is False and t_json["files"][2]["inline_skipped_reason"] == "exceeds_total_image_budget"
+        finally:
+            os.environ.pop("COMFY_MCP_MAX_INLINE_IMAGES", None)
+            os.environ.pop("COMFY_MCP_MAX_TOTAL_IMAGE_BYTES", None)
+
+        # Single image exceeding default 512KiB limit is skipped with clear reason
+        oversized_blocks = _build_image_mcp_content(
+            {"model": "qwen-image-2.1", "files": [{"path": "/tmp/big.png", "bytes": 600000, "width": 1024, "height": 1024, "b64_json": tiny_png, "mime_type": "image/png"}]},
+            allow_inline=True,
+            strip_prompt=True,
+        )
+        assert len(oversized_blocks) == 1
+        ov_json = json.loads(oversized_blocks[0]["text"])
+        assert ov_json["files"][0]["inline_image"] is False and ov_json["files"][0]["inline_skipped_reason"] == "exceeds_max_image_bytes"
+
+        # Multi-output workflow respects default 1-image inline cap & total budget
+        wf_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 33, "method": "tools/call", "params": {"name": "comfy_run_workflow", "arguments": {"workflow": {"1": {"class_type": "SaveImage", "inputs": {}}}}}},
+            client_factory=_FakeClient,
+        )
+        assert len(wf_resp["result"]["content"]) == 2
+        wf_json = json.loads(wf_resp["result"]["content"][0]["text"])
+        assert wf_json["files"][0]["inline_image"] is True and wf_json["files"][1]["inline_image"] is False
 
         edit_resp = dispatch_mcp_request(
             {
@@ -2246,12 +3110,13 @@ def run_self_test() -> int:
                 "method": "tools/call",
                 "params": {
                     "name": "comfy_edit_image",
-                    "arguments": {"image_path": "a.png", "prompt": "refine lighting", "mask_channel": "red"},
+                    "arguments": {"image_path": "a.png", "prompt": "refine lighting 中文测试", "mask_channel": "red"},
                 },
             },
             client_factory=_FakeClient,
         )
         assert not edit_resp["result"]["isError"]
+        assert "refine lighting" not in edit_resp["result"]["content"][0]["text"]
         assert recorded_calls[-1][1]["mask_channel"] == "red"
 
         vid_resp = dispatch_mcp_request(
@@ -2303,73 +3168,241 @@ def run_self_test() -> int:
         assert recorded_calls[-1][1]["first_frame_model"] == "qwen-image-2.1"
         assert recorded_calls[-1][1]["width"] == 480 and recorded_calls[-1][1]["height"] == 832
 
-        cancel_resp = dispatch_mcp_request(
-            {
-                "jsonrpc": "2.0",
-                "id": 7,
-                "method": "tools/call",
-                "params": {"name": "comfy_cancel_video", "arguments": {"job_id": "vid_abc123"}},
-            },
+        # 5) Unified comfy_video_job (all actions + validation)
+        vj_list_default = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 70, "method": "tools/call", "params": {"name": "comfy_video_job", "arguments": {"action": "list"}}},
             client_factory=_FakeClient,
         )
-        assert not cancel_resp["result"]["isError"]
-        assert recorded_calls[-1] == ("cancel_video", {"job_id": "vid_abc123"})
+        assert not vj_list_default["result"]["isError"]
+        vj_l_json = json.loads(vj_list_default["result"]["content"][0]["text"])
+        assert vj_l_json["active_only"] is True and vj_l_json["limit"] == 10 and len(vj_l_json["data"]) == 1
 
-        jobs_resp = dispatch_mcp_request(
-            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "comfy_list_videos", "arguments": {}}},
+        vj_list_all = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"name": "comfy_video_job", "arguments": {"action": "list", "active_only": False, "limit": 2}}},
             client_factory=_FakeClient,
         )
-        assert not jobs_resp["result"]["isError"] and json.loads(jobs_resp["result"]["content"][0]["text"])["active_count"] == 1
+        assert len(json.loads(vj_list_all["result"]["content"][0]["text"])["data"]) == 2
 
-        watch_resp = dispatch_mcp_request(
-            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "comfy_watch_video", "arguments": {"job_id": "vid_live1"}}},
+        vj_watch = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 72, "method": "tools/call", "params": {"name": "comfy_video_job", "arguments": {"action": "watch", "job_id": "vid_live1", "poll_interval": 1.5, "wait_timeout": 120}}},
             client_factory=_FakeClient,
         )
-        assert not watch_resp["result"]["isError"] and recorded_calls[-1][0] == "watch_video"
+        assert not vj_watch["result"]["isError"]
+        assert recorded_calls[-1] == ("watch_video", {"job_id": "vid_live1", "output_path": None, "timeout_sec": 120.0, "poll_interval": 1.5})
 
-        # Audio MCP tools dispatch checks
-        voices_resp = dispatch_mcp_request(
-            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "audio_list_voices", "arguments": {}}},
+        vj_cancel = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 73, "method": "tools/call", "params": {"name": "comfy_video_job", "arguments": {"action": "cancel", "job_id": "vid_abc123"}}},
             client_factory=_FakeClient,
         )
-        assert not voices_resp["result"]["isError"] and json.loads(voices_resp["result"]["content"][0]["text"])["voice_cloning"] is True
+        assert not vj_cancel["result"]["isError"] and recorded_calls[-1] == ("cancel_video", {"job_id": "vid_abc123"})
+
+        vj_missing_id = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 74, "method": "tools/call", "params": {"name": "comfy_video_job", "arguments": {"action": "watch"}}},
+            client_factory=_FakeClient,
+        )
+        assert vj_missing_id["result"]["isError"] is True
+
+        # 6) Backwards-compatible routing for all 5 legacy tool names
+        leg_loras = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 80, "method": "tools/call", "params": {"name": "comfy_list_loras", "arguments": {}}},
+            client_factory=_FakeClient,
+        )
+        assert not leg_loras["result"]["isError"] and json.loads(leg_loras["result"]["content"][0]["text"])["loras"]
+
+        leg_voices = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 81, "method": "tools/call", "params": {"name": "audio_list_voices", "arguments": {}}},
+            client_factory=_FakeClient,
+        )
+        assert not leg_voices["result"]["isError"] and json.loads(leg_voices["result"]["content"][0]["text"])["voice_cloning"] is True
+
+        leg_list_v = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 82, "method": "tools/call", "params": {"name": "comfy_list_videos", "arguments": {}}},
+            client_factory=_FakeClient,
+        )
+        leg_lv_json = json.loads(leg_list_v["result"]["content"][0]["text"])
+        assert not leg_list_v["result"]["isError"] and leg_lv_json["active_only"] is True and leg_lv_json["limit"] == 10
+
+        leg_watch_v = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 83, "method": "tools/call", "params": {"name": "comfy_watch_video", "arguments": {"job_id": "vid_live1", "timeout_sec": 90}}},
+            client_factory=_FakeClient,
+        )
+        assert not leg_watch_v["result"]["isError"] and recorded_calls[-1][0] == "watch_video" and recorded_calls[-1][1]["timeout_sec"] == 90.0
+
+        leg_cancel_v = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 84, "method": "tools/call", "params": {"name": "comfy_cancel_video", "arguments": {"job_id": "vid_old1"}}},
+            client_factory=_FakeClient,
+        )
+        assert not leg_cancel_v["result"]["isError"] and recorded_calls[-1] == ("cancel_video", {"job_id": "vid_old1"})
+
+        # 7) Audio MCP tools: TTS + STT default json + translate rejection + oversized truncation
         tts_resp = dispatch_mcp_request(
             {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "audio_tts", "arguments": {"text": "你好", "model": "qwen3-tts-clone", "reference_audio": "ref.wav", "reference_text": "参考"}}},
             client_factory=_FakeClient,
         )
         assert not tts_resp["result"]["isError"]
         assert recorded_calls[-1][1]["model"] == "qwen3-tts-clone" and recorded_calls[-1][1]["reference_audio"] == "ref.wav"
-        stt_resp = dispatch_mcp_request(
-            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "audio_stt", "arguments": {"audio_path": "sample.mp3", "language": "zh", "response_format": "verbose_json"}}},
+
+        stt_default_resp = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "audio_stt", "arguments": {"audio_path": "sample.mp3", "language": "zh"}}},
             client_factory=_FakeClient,
         )
-        assert not stt_resp["result"]["isError"]
-        assert recorded_calls[-1][0] == "speech_to_text" and recorded_calls[-1][1]["audio_path"] == "sample.mp3"
-        assert recorded_calls[-1][1]["language"] == "zh"
+        assert not stt_default_resp["result"]["isError"]
+        assert recorded_calls[-1] == ("speech_to_text", {"audio_path": "sample.mp3", "language": "zh", "response_format": "json"})
 
-        # Real HTTP audio client contract test against a local stub server
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _THS
+        stt_translate_err = dispatch_mcp_request(
+            {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "audio_stt", "arguments": {"audio_path": "sample.mp3", "translate": True}}},
+            client_factory=_FakeClient,
+        )
+        assert stt_translate_err["result"]["isError"] is True and "501" in stt_translate_err["result"]["content"][0]["text"]
+
+        os.environ["COMFY_OUTPUT_DIR"] = td
+        try:
+            stt_huge_resp = dispatch_mcp_request(
+                {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "audio_stt", "arguments": {"audio_path": "huge.mp3", "response_format": "verbose_json"}}},
+                client_factory=_FakeClient,
+            )
+            assert not stt_huge_resp["result"]["isError"]
+            huge_text = stt_huge_resp["result"]["content"][0]["text"]
+            assert len(huge_text) <= DEFAULT_MCP_MAX_STT_CHARS
+            huge_json = json.loads(huge_text)
+            assert huge_json["truncated"] is True and huge_json["text_truncated"] is True
+            assert huge_json["segments_count"] == 400
+            saved_stt = Path(huge_json["full_output_path"])
+            assert saved_stt.is_file()
+            saved_full = json.loads(saved_stt.read_text(encoding="utf-8"))
+            assert len(saved_full["segments"]) == 400
+        finally:
+            os.environ.pop("COMFY_OUTPUT_DIR", None)
+
+        # 8) Real HTTP tests: keep-alive connection reuse, stale-socket auto-reconnect, compact status >50% reduction, list_videos, audio contracts
+        from http.server import BaseHTTPRequestHandler
+        from http.server import ThreadingHTTPServer as _THS
 
         seen_audio: dict[str, Any] = {}
+        conn_addrs: set[tuple[str, int]] = set()
+        drop_once = {"armed": False}
 
-        class _AudioStub(BaseHTTPRequestHandler):
+        class _UnifiedStub(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
+            def _send_json(self, code: int, obj: dict[str, Any], *, close: bool = False) -> None:
+                payload = json.dumps(obj, ensure_ascii=False).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                if close:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(payload)
+
             def do_GET(self) -> None:
+                conn_addrs.add((str(self.client_address[0]), int(self.client_address[1])))
+                if drop_once["armed"]:
+                    drop_once["armed"] = False
+                    self.close_connection = True
+                    return
+                if self.path == "/redirect-cross":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{stub_port}/check-auth-stripped")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/check-auth-stripped":
+                    self._send_json(
+                        200,
+                        {
+                            "has_auth": self.headers.get("Authorization") is not None,
+                            "has_comfy_key": self.headers.get("X-Comfy-Key") is not None,
+                        },
+                    )
+                    return
+                if self.path == "/health":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "basalt": {"pid": 123, "vram_used_mib": 40000, "kv_cache_blocks": 8192, "extra": "x" * 600},
+                            "embed": {"pid": 124, "status": "ok"},
+                            "rerank": {"pid": 125, "status": "ok"},
+                            "comfyui": {"ok": True, "vram_mib": 1024},
+                        },
+                    )
+                    return
+                if self.path == "/v1/models":
+                    self._send_json(
+                        200,
+                        {
+                            "object": "list",
+                            "data": [
+                                {
+                                    "id": "qwen4",
+                                    "owned_by": "basalt",
+                                    "description": "Primary LLM",
+                                    "max_model_len": 1048576,
+                                    "endpoints": ["/v1/chat/completions"],
+                                    "basalt": {"kv": "nvfp4", "metrics": "m" * 500},
+                                    "weights": {"backbone": "qwen4.gguf", "quant": "NVFP4", "detail": "w" * 400},
+                                    "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+                                },
+                                {
+                                    "id": "bge-m3",
+                                    "owned_by": "llamacpp",
+                                    "endpoints": ["/v1/embeddings"],
+                                    "dimensions": 1024,
+                                    "llamacpp": {"ctx": 8192, "meta": "e" * 300},
+                                },
+                                {
+                                    "id": "qwen-image-2.1",
+                                    "task": "image_generation",
+                                    "default_for": ["image"],
+                                    "endpoints": ["/v1/images/generations", "/v1/images/edits"],
+                                    "aliases": ["qwen-image", "qwen_image", "qi21"],
+                                    "description": "Qwen-Image 2.1 BF16 bilingual image generator/editor.",
+                                    "capabilities": {"text_to_image": True, "image_edit": True, "inpaint": True},
+                                    "parameters": {"default_size": "1024x1024", "default_width": 1024, "default_height": 1024, "default_steps": 8, "default_cfg": 1.0, "precision": "BF16", "sampler": "euler"},
+                                    "weights": {"backbone": "qwen_image_bf16.safetensors", "clip": "qwen_clip.safetensors", "vae": "qwen_vae.safetensors"},
+                                    "comfyui": {"assets_ready": True, "idle_unload_sec": 300},
+                                },
+                                {
+                                    "id": "qwen3-tts",
+                                    "owned_by": "qwen",
+                                    "endpoints": ["/v1/audio/speech", "/v1/audio/voices"],
+                                    "capabilities": {"tts": True, "speakers": 9},
+                                    "runtime": {"backend": "qwen3-audio-server", "state": "idle", "residency": "on_demand_idle_unload", "supported_formats": ["mp3", "wav"]},
+                                },
+                            ],
+                        },
+                    )
+                    return
+                if self.path == "/v1/loras":
+                    self._send_json(200, {"data": [{"name": "my_style.safetensors"}]})
+                    return
+                if self.path == "/v1/videos/generations":
+                    self._send_json(
+                        200,
+                        {
+                            "object": "list",
+                            "active_count": 1,
+                            "data": [
+                                {"id": "vid_act1", "status": "running", "prompt": "p" * 400},
+                                *[{"id": f"vid_old_{i}", "status": "completed", "prompt": "old"} for i in range(15)],
+                            ],
+                            "queue": {"running_count": 1, "pending_count": 0, "running_prompt_ids": ["p1"], "pending_prompt_ids": []},
+                        },
+                    )
+                    return
                 if self.path == "/v1/audio/voices":
                     assert self.headers.get("Authorization") == "Bearer k1"
-                    payload = json.dumps({"object": "list", "voices": [{"id": "Vivian"}]}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
+                    self._send_json(200, {"object": "list", "voices": [{"id": "Vivian"}]})
                     return
-                self.send_response(404)
-                self.end_headers()
+                self._send_json(404, {"error": "not found"})
 
             def do_POST(self) -> None:
+                conn_addrs.add((str(self.client_address[0]), int(self.client_address[1])))
                 cl = int(self.headers.get("Content-Length") or "0")
                 body = self.rfile.read(cl)
                 assert self.headers.get("Authorization") == "Bearer k1"
@@ -2385,28 +3418,65 @@ def run_self_test() -> int:
                 if self.path == "/v1/audio/transcriptions":
                     seen_audio["transcribe_ct"] = self.headers.get("Content-Type") or ""
                     seen_audio["transcribe_body"] = body
-                    payload = json.dumps({"text": "识别测试", "language": "Chinese"}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
+                    self._send_json(200, {"text": "识别测试", "language": "Chinese"})
                     return
-                self.send_response(404)
-                self.end_headers()
+                self._send_json(404, {"error": "not found"})
 
-        stub_srv = _THS(("127.0.0.1", 0), _AudioStub)
+        _HTTP_POOL.close_all()
+        stub_srv = _THS(("127.0.0.1", 0), _UnifiedStub)
         stub_port = stub_srv.server_address[1]
         stub_t = threading.Thread(target=stub_srv.serve_forever, daemon=True)
         stub_t.start()
         try:
-            audio_client = ComfyMediaClient(f"http://127.0.0.1:{stub_port}", "k1")
-            v_res = audio_client.list_voices()
+            live_client = ComfyMediaClient(f"http://127.0.0.1:{stub_port}", "k1")
+
+            # Compact status vs full status: verifies >50% reduction and zero model/model_details duplication
+            compact_st = live_client.status(compact=True)
+            full_st = live_client.status(compact=False)
+            assert "model_details" not in compact_st and "health" not in compact_st
+            assert [m["id"] for m in compact_st["models"]] == ["qwen-image-2.1", "qwen3-tts"]
+            assert compact_st["other_models"] == ["qwen4", "bge-m3"]
+            assert compact_st["models"][0]["assets_ready"] is True and "weights" not in compact_st["models"][0]
+            assert len(_compact_json(compact_st)) < len(_compact_json(full_st)) * 0.5
+
+            # Combined include fetch in single status() call
+            combo_st = live_client.status(include=["models", "loras", "voices", "videos"], compact=True)
+            assert combo_st["loras"][0]["name"] == "my_style.safetensors"
+            assert combo_st["voices"]["voices"][0]["id"] == "Vivian"
+            assert combo_st["videos"]["active_count"] == 1 and len(combo_st["videos"]["data"]) == 10
+
+            # list_videos defaults to active_only=True, limit=10 and truncates oversized prompts
+            lv_active = live_client.list_videos()
+            assert len(lv_active["data"]) == 1 and lv_active["data"][0]["id"] == "vid_act1"
+            assert len(lv_active["data"][0]["prompt"]) == 300
+            assert lv_active["total_available"] == 16
+            lv_all = live_client.list_videos(active_only=False, limit=5)
+            assert len(lv_all["data"]) == 5 and lv_all["truncated"] is True
+
+            # Verify HTTP/1.1 keep-alive connection reuse across multiple sequential calls
+            assert len(conn_addrs) == 1, f"expected 1 reused TCP connection, got {len(conn_addrs)}"
+
+            # Simulate remote idle keep-alive close -> pool automatically reconnects and succeeds
+            drop_once["armed"] = True
+            v_res = live_client.list_voices()
             assert v_res["voices"][0]["id"] == "Vivian"
+            assert len(conn_addrs) == 2, f"expected reconnect on new TCP connection, got {conn_addrs}"
+
+            # End-to-end cross-origin redirect strips Authorization & X-Comfy-Key in connection pool
+            _rst, rraw, _rct = _http_request(
+                "GET",
+                f"http://127.0.0.1:{stub_port}/redirect-cross",
+                headers={"Authorization": "Bearer secret", "X-Comfy-Key": "ck"},
+                timeout=10.0,
+            )
+            redir_info = json.loads(rraw.decode("utf-8"))
+            assert redir_info == {"has_auth": False, "has_comfy_key": False}, redir_info
+
+            # Audio TTS + STT default response_format='json' + translate rejection
             ref_wav = Path(td) / "ref.wav"
             ref_wav.write_bytes(b"RIFFref")
             out_wav = Path(td) / "tts_out.wav"
-            tts_out = audio_client.text_to_speech(
+            tts_out = live_client.text_to_speech(
                 "你好",
                 model="qwen3-tts",
                 voice="alloy",
@@ -2419,22 +3489,29 @@ def run_self_test() -> int:
             assert tts_out["model"] == "qwen3-tts-clone" and tts_out["content_type"] == "audio/wav"
             assert seen_audio["speech"]["model"] == "qwen3-tts-clone"
             assert "reference_audio" in seen_audio["speech"] and seen_audio["speech"]["reference_text"] == "参考原文"
+
             in_wav = Path(td) / "in.wav"
             in_wav.write_bytes(b"RIFFin")
-            stt_out = audio_client.speech_to_text(str(in_wav), language="zh", response_format="verbose_json")
+            stt_out = live_client.speech_to_text(str(in_wav), language="zh")
             assert stt_out["text"] == "识别测试" and stt_out["language"] == "Chinese"
             assert seen_audio["transcribe_ct"].startswith("multipart/form-data; boundary=")
+            assert b'name="response_format"\r\n\r\njson\r\n' in seen_audio["transcribe_body"]
             assert b'name="model"' in seen_audio["transcribe_body"] and b"RIFFin" in seen_audio["transcribe_body"]
+            try:
+                live_client.speech_to_text(str(in_wav), translate=True)
+                raise AssertionError("expected ValueError when translate=True")
+            except ValueError as ve:
+                assert "501" in str(ve)
         finally:
+            _HTTP_POOL.close_all()
             stub_srv.shutdown()
             stub_srv.server_close()
 
-
-        # URL normalization behind reverse proxy / Cloudflare Tunnel
+        # 9) URL normalization behind reverse proxy / Cloudflare Tunnel
         assert _normalize_media_download_url("https://g4.example.com", "/view?filename=a.mp4") == "https://g4.example.com/view?filename=a.mp4"
         assert _normalize_media_download_url("https://g4.example.com", "http://127.0.0.1:18060/view?filename=a.mp4") == "https://g4.example.com/view?filename=a.mp4"
 
-        # Ownership-aware signal cancellation + 409 duplicate auto-attach + crash-safe resume_dir
+        # 10) Ownership-aware signal cancellation + 409 duplicate auto-attach + crash-safe resume_dir
         test_client = ComfyMediaClient("https://g4.example.com", "k1")
         cancelled_ids: list[str] = []
         orig_http_json = globals()["_http_json"]
@@ -2442,7 +3519,6 @@ def run_self_test() -> int:
         try:
             test_client.cancel_video = lambda jid: (cancelled_ids.append(jid) or {"id": jid, "cancelled": True})  # type: ignore[method-assign]
 
-            # 1) Owned blocking job cancels on _SignalInterrupted
             def _mock_owned(method: str, url: str, **_kw: Any) -> dict[str, Any]:
                 if method == "POST":
                     return {"id": "vid_owned1", "status": "queued", "poll_url": "/v1/videos/generations/vid_owned1"}
@@ -2456,7 +3532,6 @@ def run_self_test() -> int:
                 assert "remote job cancelled" in str(e)
             assert cancelled_ids == ["vid_owned1"]
 
-            # 2) HTTP 409 duplicate auto-attaches as observer (does NOT cancel on interrupt!)
             cancelled_ids.clear()
             conflict_body = json.dumps({"id": "vid_existing", "status": "running", "poll_url": "/v1/videos/generations/vid_existing"}).encode()
 
@@ -2473,7 +3548,6 @@ def run_self_test() -> int:
                 assert "remote job left running" in str(e)
             assert cancelled_ids == [], "observer attached via 409 must not cancel original job on interrupt"
 
-            # 3) Crash-safe extend_video --resume-dir skips completed segment 0 and re-attaches segment 1
             rdir = Path(td) / "resume_case"
             rdir.mkdir()
             (rdir / "seg_00.mp4").write_bytes(b"FAKE_MP4_SEG0")
@@ -2485,7 +3559,7 @@ def run_self_test() -> int:
             watched_jids: list[str] = []
             orig_watch = test_client.watch_video
 
-            def _mock_watch(jid: str, *, output_path: Optional[str] = None, **_kw: Any) -> dict[str, Any]:
+            def _mock_watch(jid: str, *, output_path: str | None = None, **_kw: Any) -> dict[str, Any]:
                 watched_jids.append(jid)
                 assert output_path is not None
                 Path(output_path).write_bytes(b"FAKE_MP4_SEG1")
@@ -2498,9 +3572,11 @@ def run_self_test() -> int:
             try:
                 shutil.which = lambda name: "/usr/bin/fake_ffmpeg" if name in ("ffmpeg", "ffprobe") else None  # type: ignore[assignment]
                 subprocess.run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="")  # type: ignore[assignment]
+
                 def _fake_ffmpeg(cmd: list[str], *_a: Any, **_kw: Any) -> int:
                     Path(cmd[-1]).write_bytes(b"STITCHED_MP4")
                     return 0
+
                 subprocess.check_call = _fake_ffmpeg  # type: ignore[assignment]
                 ext_out = Path(td) / "final_resumed.mp4"
                 ext_res = test_client.extend_video(["p0", "p1"], resume_dir=str(rdir), output_path=str(ext_out))
@@ -2515,14 +3591,13 @@ def run_self_test() -> int:
             globals()["_http_json"] = orig_http_json
             test_client.cancel_video = orig_cancel  # type: ignore[method-assign]
 
-        # 4) Security & MCP protocol self-tests
+        # 11) Security & MCP protocol stdio tests
         try:
             _http_request("GET", "file:///etc/passwd")
             raise AssertionError("expected ValueError for file:// URL")
         except ValueError:
             pass
 
-        # Redirect handler strips Authorization when crossing origins, keeps it same-origin
         h = _SafeRedirectHandler()
         req_same = urllib.request.Request("https://gw.example/a", headers={"Authorization": "Bearer secret"})
         nr_same = h.redirect_request(req_same, None, 302, "Found", {}, "https://gw.example/b")
@@ -2532,9 +3607,7 @@ def run_self_test() -> int:
         assert nr_cross is not None
         assert nr_cross.headers.get("Authorization") is None and nr_cross.headers.get("X-Comfy-Key") is None
 
-        # MCP notification without id must return None
         assert dispatch_mcp_request({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {}}, client_factory=_FakeClient) is None
-        # MCP generate_video defaults cancel_on_exit=False
         recorded_calls.clear()
         gv_resp = dispatch_mcp_request(
             {"jsonrpc": "2.0", "id": 91, "method": "tools/call", "params": {"name": "comfy_generate_video", "arguments": {"prompt": "test clip"}}},
@@ -2543,9 +3616,8 @@ def run_self_test() -> int:
         assert gv_resp and not gv_resp["result"]["isError"], gv_resp
         gv_call = [c for c in recorded_calls if c[0] == "generate_video"][-1][1]
         assert gv_call.get("cancel_on_exit") is False, gv_call
-        # MCP stdio handles Content-Type before Content-Length
-        import io as _io
-        framed_payload = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}).encode("utf-8")
+
+        framed_payload = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}).encode()
         wire = (
             b"Content-Type: application/json\r\n"
             + f"Content-Length: {len(framed_payload)}\r\n\r\n".encode("ascii")
@@ -2553,18 +3625,20 @@ def run_self_test() -> int:
         )
         old_stdin, old_stdout = sys.stdin, sys.stdout
         try:
-            sin = _io.BytesIO(wire)
-            sout = _io.BytesIO()
-            sin_buf = _io.BufferedReader(sin)
+            sin = io.BytesIO(wire)
+            sout = io.BytesIO()
+            sin_buf = io.BufferedReader(sin)
+
             class _W:
                 buffer = sout
-            sys.stdin = types.SimpleNamespace(buffer=sin_buf)
-            sys.stdout = _W()
+
+            sys.stdin = types.SimpleNamespace(buffer=sin_buf)  # type: ignore[assignment]
+            sys.stdout = _W()  # type: ignore[assignment]
             ns = argparse.Namespace(base_url="https://demo.example.com", api_key="k", comfy_key="", env_file="")
             rc = run_mcp_stdio(ns)
             assert rc == 0
             out_bytes = sout.getvalue()
-            assert b"Content-Length:" in out_bytes and b'"id": 77' in out_bytes, out_bytes
+            assert b"Content-Length:" in out_bytes and b'"id":77' in out_bytes, out_bytes
         finally:
             sys.stdin, sys.stdout = old_stdin, old_stdout
 
@@ -2583,8 +3657,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("mcp", help="Run as an MCP stdio server for Pi / Claude Code / Codex / Cursor / Cline")
-    p_st = sub.add_parser("status", help="Inspect server /health and enriched /v1/models (or single /v1/models/{id})")
+    p_st = sub.add_parser("status", help="Inspect server /v1/models (and optional loras/voices/videos or single /v1/models/{id})")
     p_st.add_argument("--model", default=None, help="Optional model ID / alias to retrieve full metadata via /v1/models/{id}")
+    p_st.add_argument("--include", action="append", choices=("models", "loras", "voices", "videos"), default=None, help="Optional sections to include (repeatable)")
+    p_st.add_argument("--full", action="store_true", help="Return full non-compact diagnostics including /health and non-media model metadata")
     sub.add_parser("loras", help="List available .safetensors LoRAs on ComfyUI server")
 
     p_t2i = sub.add_parser("t2i", help="Text-to-Image (run `status` first to see live model IDs)")
@@ -2668,12 +3744,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_i2v.add_argument("--no-attach-existing", action="store_true", help="Fail with HTTP 409 instead of attaching to an identical running job")
     p_i2v.add_argument("--no-cancel-on-exit", action="store_true", help="Leave remote job running if this CLI receives SIGTERM/SIGINT")
 
-    sub.add_parser("jobs", help="List active & recent gateway async video jobs plus ComfyUI /queue status")
+    p_jobs = sub.add_parser("jobs", help="List active (or recent) gateway async video jobs plus ComfyUI /queue status")
+    p_jobs.add_argument("--all", dest="show_all", action="store_true", help="Include recent finished/failed/cancelled jobs (default: active only)")
+    p_jobs.add_argument("--limit", type=int, default=10, help="Max jobs to return (default 10, max 50)")
 
     p_watch = sub.add_parser("watch", help="Attach to an existing async video job and download MP4 on completion")
     p_watch.add_argument("job_id", help="Video job ID (vid_...)")
     p_watch.add_argument("-o", "--output", default=None)
     p_watch.add_argument("--timeout", type=float, default=None, help="Client poll timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)")
+    p_watch.add_argument("--poll-interval", type=float, default=2.0, help="Poll interval seconds (default 2.0)")
     p_watch.add_argument("--cancel-on-exit", action="store_true", help="Also cancel remote job if interrupted (default leaves it running)")
 
     p_cancel = sub.add_parser("cancel", help="Cancel a queued or running async video job (vid_... or ComfyUI prompt_id)")
@@ -2722,15 +3801,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_tts.add_argument("--x-vector-only", action="store_true", help="Clone using speaker embedding only (no --ref-text)")
     p_tts.add_argument("-o", "--output", default=None, help="Output audio file path")
 
-    p_stt = sub.add_parser("stt", help="Transcribe or translate audio with Qwen3-ASR")
+    p_stt = sub.add_parser("stt", help="Transcribe audio with Qwen3-ASR")
     p_stt.add_argument("audio", help="Input audio file path")
     p_stt.add_argument("-l", "--language", default="", help="Optional language hint (auto-detected if omitted)")
-    p_stt.add_argument("--format", dest="response_format", default="verbose_json", choices=("verbose_json", "json", "text"))
-    p_stt.add_argument("--translate", action="store_true", help="Translate speech to English (/v1/audio/translations)")
+    p_stt.add_argument("--format", dest="response_format", default="json", choices=("json", "text", "verbose_json"))
+    p_stt.add_argument("--translate", action="store_true", help="Unsupported on Qwen3-ASR (raises clear error; transcribe then translate text)")
     return ap
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
 
@@ -2751,7 +3830,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     client = ComfyMediaClient(url, key, ckey)
 
     if args.cmd == "status":
-        res = client.status(model_id=args.model)
+        res = client.status(model_id=args.model, include=args.include, compact=not args.full)
     elif args.cmd == "loras":
         res = client.list_loras()
     elif args.cmd == "voices":
@@ -2871,13 +3950,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         )
     elif args.cmd == "jobs":
-        res = client.list_videos()
+        res = client.list_videos(active_only=not args.show_all, limit=args.limit)
     elif args.cmd == "watch":
         res = _strip_b64_for_text(
             client.watch_video(
                 args.job_id,
                 output_path=args.output,
                 timeout_sec=args.timeout,
+                poll_interval=args.poll_interval,
                 cancel_on_interrupt=args.cancel_on_exit,
             )
         )

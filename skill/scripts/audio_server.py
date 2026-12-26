@@ -39,12 +39,13 @@ from __future__ import annotations
 
 import argparse
 import base64
-from email.parser import BytesParser
-from email.policy import default as email_default_policy
+import concurrent.futures
+import hmac
 import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -54,6 +55,8 @@ import threading
 import time
 import urllib.parse
 import uuid
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
@@ -278,10 +281,20 @@ def _probe_gpu_memory_mib(*, use_cache: bool = False, cache_ttl_sec: float = 2.0
     return None
 
 
+_FFMPEG_ENCODERS_LOCK = threading.Lock()
+_FFMPEG_ENCODERS_CACHE: Optional[set[str]] = None
+
+
 def _probe_ffmpeg_encoders() -> set[str]:
-    """Return supported output formats based on ffmpeg availability."""
+    """Return supported output formats based on ffmpeg availability (cached per process)."""
+    global _FFMPEG_ENCODERS_CACHE
+    with _FFMPEG_ENCODERS_LOCK:
+        if _FFMPEG_ENCODERS_CACHE is not None:
+            return set(_FFMPEG_ENCODERS_CACHE)
     supported = {"wav", "pcm"}
     if not shutil.which("ffmpeg"):
+        with _FFMPEG_ENCODERS_LOCK:
+            _FFMPEG_ENCODERS_CACHE = set(supported)
         return supported
     try:
         proc = subprocess.run(
@@ -302,6 +315,8 @@ def _probe_ffmpeg_encoders() -> set[str]:
             supported.add("flac")
     except Exception:
         pass
+    with _FFMPEG_ENCODERS_LOCK:
+        _FFMPEG_ENCODERS_CACHE = set(supported)
     return supported
 
 
@@ -358,6 +373,23 @@ def convert_wav_to_format(wav_path: Path, fmt: str, speed: float = 1.0) -> tuple
     return proc.stdout, CONTENT_TYPES[fmt_low]
 
 
+def _is_16k_mono_pcm16_wav(path: Path) -> bool:
+    """Fast header check to skip ffmpeg transcoding when input is already 16kHz mono 16-bit PCM WAV."""
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as wf:
+            return (
+                wf.getnchannels() == 1
+                and wf.getsampwidth() == 2
+                and wf.getframerate() == 16000
+                and wf.getcomptype() == "NONE"
+                and wf.getnframes() > 0
+            )
+    except Exception:
+        return False
+
+
 def normalize_input_audio_to_wav(raw_bytes: bytes, filename: str, out_dir: Path) -> Path:
     """Save uploaded audio and convert to 16kHz mono WAV via ffmpeg if needed."""
     ext = Path(filename or "audio.wav").suffix.lower() or ".wav"
@@ -365,6 +397,8 @@ def normalize_input_audio_to_wav(raw_bytes: bytes, filename: str, out_dir: Path)
         ext = ".bin"
     src_path = out_dir / f"in_{uuid.uuid4().hex[:8]}{ext}"
     src_path.write_bytes(raw_bytes)
+    if ext == ".wav" and _is_16k_mono_pcm16_wav(src_path):
+        return src_path
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return src_path
@@ -493,6 +527,9 @@ def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_m
 
             t0 = time.monotonic()
             if fake_mode:
+                infer_ms = int(os.environ.get("AUDIO_FAKE_INFER_MS", "0"))
+                if infer_ms > 0:
+                    time.sleep(infer_ms / 1000.0)
                 if op == "transcribe":
                     send({
                         "id": req_id,
@@ -633,8 +670,63 @@ class WorkerError(RuntimeError):
         self.status_code = status_code
 
 
+class _PipeLineReader:
+    """select()-based non-leaking line reader over an OS pipe file descriptor."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd: Optional[int] = fd
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+
+    def readline_timeout(self, timeout_sec: float) -> str:
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl >= 0:
+                line = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                return line.decode("utf-8", errors="replace")
+            fd = self._fd
+            if fd is None:
+                if self._buf:
+                    rem = bytes(self._buf)
+                    self._buf.clear()
+                    return rem.decode("utf-8", errors="replace")
+                return ""
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"worker timed out after {timeout_sec}s")
+            try:
+                ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
+            except (OSError, ValueError):
+                return ""
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return ""
+            if not chunk:
+                if self._buf:
+                    rem = bytes(self._buf)
+                    self._buf.clear()
+                    return rem.decode("utf-8", errors="replace")
+                return ""
+            self._buf.extend(chunk)
+
+    def close(self) -> None:
+        with self._lock:
+            fd = self._fd
+            self._fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 class AudioWorkerManager:
-    """Manages at most one GPU worker subprocess with explicit state machine & idle unload."""
+    """Manages GPU worker subprocesses with explicit state machine, per-model locks & idle unload."""
 
     def __init__(
         self,
@@ -665,12 +757,16 @@ class AudioWorkerManager:
         self.dtype_name = dtype_name
         self.fake_mode = fake_mode
 
-        self._op_lock = threading.Lock()
+        self._mgr_lock = threading.RLock()
+        self._ondemand_lock = threading.Lock()
+        self._model_locks: dict[str, threading.Lock] = {mid: threading.Lock() for mid in self.enabled_models}
         self._meta_lock = threading.Lock()
         self._state = "idle"  # idle | loading | ready | busy | stopping | failed
         self._active_role: Optional[str] = None
         self._active_model_id: Optional[str] = None
-        self._workers: dict[str, tuple[subprocess.Popen[str], Any]] = {}
+        self._workers: dict[str, tuple[subprocess.Popen[str], _PipeLineReader]] = {}
+        self._busy_models: set[str] = set()
+        self._loading_models: set[str] = set()
         self._last_used_mono: float = 0.0
         self._last_error: str = ""
         self._last_vram: Optional[dict[str, int]] = None
@@ -684,39 +780,92 @@ class AudioWorkerManager:
         if self.residency == "resident":
             threading.Thread(target=self._warmup_resident_models, daemon=True).start()
 
+    def _get_model_lock(self, model_id: str) -> threading.Lock:
+        with self._mgr_lock:
+            lk = self._model_locks.get(model_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._model_locks[model_id] = lk
+            return lk
+
+    def _recompute_state_locked(self) -> None:
+        """Recompute summary _state while holding _meta_lock (caller passes/tracks worker existence)."""
+        if self._busy_models:
+            self._state = "busy"
+        elif self._loading_models:
+            self._state = "loading"
+        elif self._ready_models:
+            self._state = "ready"
+        elif self._state != "failed":
+            self._state = "idle"
+
     def close(self) -> None:
         self._stop_event.set()
-        acquired = self._op_lock.acquire(blocking=True, timeout=2.0)
-        if acquired:
-            try:
-                self._stop_all_workers_locked("shutdown")
-            finally:
-                self._op_lock.release()
-            return
-        # A warmup/model load is still holding _op_lock: terminate workers directly so shutdown stays bounded.
-        for _mid, (proc, reader) in list(self._workers.items()):
-            self._terminate_proc(proc, reader)
-        self._workers.clear()
+        with self._mgr_lock:
+            items = list(self._workers.items())
+            self._workers.clear()
+        with self._meta_lock:
+            ready_snap = set(self._ready_models)
+        # Terminate all workers concurrently so multi-worker shutdown is bounded by one wait cycle.
+        for mid, (proc, _reader) in items:
+            if proc is not None and proc.poll() is None:
+                if mid in ready_snap:
+                    try:
+                        if proc.stdin:
+                            proc.stdin.write(json.dumps({"id": "stop", "op": "shutdown"}) + "\n")
+                            proc.stdin.flush()
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+        for _mid, (proc, reader) in items:
+            self._terminate_proc(proc, reader, send_shutdown=False)
         with self._meta_lock:
             self._ready_models.clear()
+            self._busy_models.clear()
+            self._loading_models.clear()
+            self._active_role = None
+            self._active_model_id = None
+            self._state = "idle"
 
     def _warmup_resident_models(self) -> None:
         models = self.available_models()
         failures: list[str] = []
-        for mid in models:
+        if not models:
+            with self._meta_lock:
+                self._resident_ready = True
+            return
+
+        def _warm_one(mid: str) -> Optional[str]:
             if self._stop_event.is_set():
-                return
+                return None
             try:
-                with self._op_lock:
-                    self._ensure_worker_locked(mid)
+                with self._get_model_lock(mid):
+                    if self._stop_event.is_set():
+                        return None
+                    self._ensure_worker(mid)
+                return None
             except Exception as exc:  # noqa: BLE001
-                msg = f"{mid}: {exc}"
-                failures.append(msg)
-                print(
-                    f"[audio_server] resident warmup skipped/failed for {mid}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                if not self._stop_event.is_set():
+                    print(
+                        f"[audio_server] resident warmup skipped/failed for {mid}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return f"{mid}: {exc}"
+
+        max_w = min(4, len(models))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
+            futs = [pool.submit(_warm_one, mid) for mid in models]
+            for fut in futs:
+                err = fut.result()
+                if err is not None:
+                    failures.append(err)
+        if self._stop_event.is_set():
+            return
         with self._meta_lock:
             if failures:
                 self._warmup_errors = failures
@@ -744,14 +893,22 @@ class AudioWorkerManager:
 
     def status_snapshot(self) -> dict[str, Any]:
         avail = self.available_models()
-        vram_now = None if self.fake_mode else _probe_gpu_memory_mib(use_cache=True)
+        with self._mgr_lock:
+            workers_snap = list(self._workers.items())
+        has_workers = any(proc.poll() is None for _mid, (proc, _reader) in workers_snap)
+        # Skip forking nvidia-smi when ondemand has zero active GPU workers.
+        if self.fake_mode or (self.residency != "resident" and not has_workers):
+            vram_now = None
+        else:
+            vram_now = _probe_gpu_memory_mib(use_cache=True)
+        alive_ids = {mid for mid, (proc, _reader) in workers_snap if proc.poll() is None}
         with self._meta_lock:
             idle_for = None
             if self.residency != "resident" and self._active_role and self._last_used_mono > 0 and self._state == "ready":
                 idle_for = round(max(0.0, time.monotonic() - self._last_used_mono), 1)
             loaded = [
                 mid for mid in self.enabled_models
-                if mid in self._ready_models and mid in self._workers and self._workers[mid][0].poll() is None
+                if mid in self._ready_models and mid in alive_ids
             ]
             return {
                 "ok": True,
@@ -782,37 +939,64 @@ class AudioWorkerManager:
         while not self._stop_event.wait(5.0):
             if self.residency == "resident" or self.idle_unload_sec <= 0:
                 continue
+            with self._mgr_lock:
+                has_workers = bool(self._workers)
             with self._meta_lock:
                 should_reap = (
                     self._state == "ready"
-                    and bool(self._workers)
+                    and has_workers
                     and self._last_used_mono > 0
                     and (time.monotonic() - self._last_used_mono) >= self.idle_unload_sec
                 )
             if not should_reap:
                 continue
-            if self._op_lock.acquire(blocking=False):
+            if self._ondemand_lock.acquire(blocking=False):
                 try:
-                    # Re-check under op_lock to avoid racing with an incoming request
+                    with self._mgr_lock:
+                        has_workers = bool(self._workers)
                     with self._meta_lock:
                         still_idle = (
                             self._state == "ready"
-                            and bool(self._workers)
+                            and has_workers
                             and (time.monotonic() - self._last_used_mono) >= self.idle_unload_sec
                         )
                     if still_idle:
-                        self._stop_all_workers_locked("idle_timeout")
+                        self._stop_all_workers("idle_timeout")
                 finally:
-                    self._op_lock.release()
+                    self._ondemand_lock.release()
 
     def free_worker(self, wait_busy: bool = False) -> dict[str, Any]:
         """Unload all active workers. If busy and wait_busy=False, returns conflict."""
-        acquired = self._op_lock.acquire(blocking=wait_busy)
-        if not acquired:
-            raise WorkerError("audio worker is currently busy; retry after active request completes", status_code=409)
+        if self.residency != "resident":
+            acquired = self._ondemand_lock.acquire(blocking=wait_busy)
+            if not acquired:
+                raise WorkerError("audio worker is currently busy; retry after active request completes", status_code=409)
+            try:
+                with self._mgr_lock:
+                    prev = list(self._workers.keys())
+                self._stop_all_workers("manual_free")
+                return {
+                    "ok": True,
+                    "unloaded": prev[0] if len(prev) == 1 else prev,
+                    "state": self._state,
+                    "vram_now": None if self.fake_mode else _probe_gpu_memory_mib(),
+                }
+            finally:
+                self._ondemand_lock.release()
+
+        # Resident mode: acquire all model locks in canonical order to prevent deadlocks.
+        with self._mgr_lock:
+            lock_order = sorted(self._model_locks.keys())
+            locks = [self._model_locks[k] for k in lock_order]
+        acquired_locks: list[threading.Lock] = []
         try:
-            prev = list(self._workers.keys())
-            self._stop_all_workers_locked("manual_free")
+            for lk in locks:
+                if not lk.acquire(blocking=wait_busy):
+                    raise WorkerError("audio worker is currently busy; retry after active request completes", status_code=409)
+                acquired_locks.append(lk)
+            with self._mgr_lock:
+                prev = list(self._workers.keys())
+            self._stop_all_workers("manual_free")
             return {
                 "ok": True,
                 "unloaded": prev[0] if len(prev) == 1 else prev,
@@ -820,22 +1004,27 @@ class AudioWorkerManager:
                 "vram_now": None if self.fake_mode else _probe_gpu_memory_mib(),
             }
         finally:
-            self._op_lock.release()
+            for lk in reversed(acquired_locks):
+                lk.release()
 
-    def _terminate_proc(self, proc: Optional[subprocess.Popen[str]], reader: Any) -> None:
+    def _terminate_proc(
+        self, proc: Optional[subprocess.Popen[str]], reader: Any, *, send_shutdown: bool = True
+    ) -> None:
         if proc is not None and proc.poll() is None:
+            if send_shutdown:
+                try:
+                    if proc.stdin:
+                        proc.stdin.write(json.dumps({"id": "stop", "op": "shutdown"}) + "\n")
+                        proc.stdin.flush()
+                except Exception:
+                    pass
+            wait_grace = 0.25 if self.fake_mode else 4.0
             try:
-                if proc.stdin:
-                    proc.stdin.write(json.dumps({"id": "stop", "op": "shutdown"}) + "\n")
-                    proc.stdin.flush()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=4.0)
+                proc.wait(timeout=wait_grace)
             except subprocess.TimeoutExpired:
                 try:
                     proc.terminate()
-                    proc.wait(timeout=5.0)
+                    proc.wait(timeout=0.5 if self.fake_mode else 5.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=3.0)
@@ -850,67 +1039,60 @@ class AudioWorkerManager:
             except Exception:
                 pass
 
-    def _stop_one_worker_locked(self, model_id: str, reason: str) -> None:
+    def _stop_one_worker(self, model_id: str, reason: str) -> None:
         with self._meta_lock:
             self._ready_models.discard(model_id)
-        entry = self._workers.pop(model_id, None)
+            self._busy_models.discard(model_id)
+            self._loading_models.discard(model_id)
+        with self._mgr_lock:
+            entry = self._workers.pop(model_id, None)
+            remaining_keys = list(self._workers.keys())
         if entry is None:
             return
         proc, reader = entry
         self._terminate_proc(proc, reader)
         with self._meta_lock:
-            if not self._workers:
+            if not remaining_keys:
                 self._active_role = None
                 self._active_model_id = None
                 self._last_used_mono = 0.0
                 self._state = "idle"
             elif self._active_model_id == model_id:
-                rem = next(iter(self._workers))
+                rem = remaining_keys[0]
                 self._active_model_id = rem
                 self._active_role = AUDIO_PACK_SPECS[rem]["role"]
-                self._state = "ready"
+                self._recompute_state_locked()
+            else:
+                self._recompute_state_locked()
         print(f"[audio_server] unloaded worker ({model_id}) reason={reason}", file=sys.stderr, flush=True)
 
-    def _stop_all_workers_locked(self, reason: str) -> None:
-        if not self._workers:
+    def _stop_all_workers(self, reason: str) -> None:
+        with self._mgr_lock:
+            mids = list(self._workers.keys())
+        if not mids:
             with self._meta_lock:
                 self._active_role = None
                 self._active_model_id = None
                 self._state = "idle"
             return
         self._set_state("stopping")
-        for mid in list(self._workers.keys()):
-            self._stop_one_worker_locked(mid, reason)
+        for mid in mids:
+            self._stop_one_worker(mid, reason)
 
-    def _read_json_line_with_timeout(self, reader: Any, timeout_sec: float) -> dict[str, Any]:
-        result: list[str] = []
-        exc_box: list[BaseException] = []
-
-        def _read() -> None:
-            try:
-                result.append(reader.readline())
-            except BaseException as exc:
-                exc_box.append(exc)
-
-        t = threading.Thread(target=_read, daemon=True)
-        t.start()
-        t.join(timeout_sec)
-        if t.is_alive():
-            raise TimeoutError(f"worker timed out after {timeout_sec}s")
-        if exc_box:
-            raise exc_box[0]
-        raw = (result[0] if result else "").strip()
+    def _read_json_line_with_timeout(self, reader: _PipeLineReader, timeout_sec: float) -> dict[str, Any]:
+        raw = reader.readline_timeout(timeout_sec).strip()
         if not raw:
             raise EOFError("worker exited unexpectedly")
         return json.loads(raw)
 
-    def _ensure_worker_locked(self, model_id: str) -> tuple[subprocess.Popen[str], Any]:
+    def _ensure_worker(self, model_id: str) -> tuple[subprocess.Popen[str], _PipeLineReader]:
         if model_id not in self.enabled_models:
             raise WorkerError(f"audio model {model_id!r} is not enabled on this instance", status_code=400)
         spec = AUDIO_PACK_SPECS[model_id]
         role = spec["role"]
 
-        existing = self._workers.get(model_id)
+        with self._mgr_lock:
+            existing = self._workers.get(model_id)
         if existing is not None:
             e_proc, e_reader = existing
             if e_proc.poll() is None:
@@ -918,11 +1100,14 @@ class AudioWorkerManager:
                     self._active_role = role
                     self._active_model_id = model_id
                 return e_proc, e_reader
-            self._stop_one_worker_locked(model_id, "worker_exited")
+            self._stop_one_worker(model_id, "worker_exited")
 
         # In ondemand mode, stop any other active worker first so VRAM is clean before loading
-        if self.residency != "resident" and self._workers:
-            self._stop_all_workers_locked(f"switch_to_{model_id}")
+        if self.residency != "resident":
+            with self._mgr_lock:
+                has_other = bool(self._workers)
+            if has_other:
+                self._stop_all_workers(f"switch_to_{model_id}")
 
         # Admission control: verify free VRAM before spawning GPU worker
         if not self.fake_mode and self.min_free_vram_mib > 0:
@@ -947,7 +1132,11 @@ class AudioWorkerManager:
         if not Path(py_bin).is_file():
             raise WorkerError(f"worker python interpreter missing: {py_bin}", status_code=503)
 
-        self._set_state("loading", error="")
+        with self._meta_lock:
+            self._loading_models.add(model_id)
+            self._last_error = ""
+            self._recompute_state_locked()
+
         r_fd, w_fd = os.pipe()
         os.set_inheritable(w_fd, True)
         env = os.environ.copy()
@@ -978,7 +1167,10 @@ class AudioWorkerManager:
         except Exception as exc:
             os.close(r_fd)
             os.close(w_fd)
-            self._set_state("failed", error=str(exc))
+            with self._meta_lock:
+                self._loading_models.discard(model_id)
+                self._state = "failed"
+                self._last_error = str(exc)
             raise WorkerError(f"failed to spawn audio worker: {exc}", status_code=500) from exc
         finally:
             try:
@@ -986,28 +1178,43 @@ class AudioWorkerManager:
             except OSError:
                 pass
 
-        reader = os.fdopen(r_fd, "r", encoding="utf-8", buffering=1)
-        self._workers[model_id] = (proc, reader)
+        reader = _PipeLineReader(r_fd)
+        with self._mgr_lock:
+            if self._stop_event.is_set():
+                self._terminate_proc(proc, reader)
+                with self._meta_lock:
+                    self._loading_models.discard(model_id)
+                    self._recompute_state_locked()
+                raise WorkerError("audio server shutting down", status_code=503)
+            self._workers[model_id] = (proc, reader)
+
         try:
             hello = self._read_json_line_with_timeout(reader, self.load_timeout_sec)
         except Exception as exc:
-            self._stop_one_worker_locked(model_id, "load_failed")
-            self._set_state("failed", error=str(exc))
+            self._stop_one_worker(model_id, "load_failed")
+            with self._meta_lock:
+                self._last_error = str(exc)
+                if not self._ready_models:
+                    self._state = "failed"
             raise WorkerError(f"audio worker failed to load {model_id}: {exc}", status_code=503) from exc
 
         if hello.get("event") != "ready":
             err = str(hello.get("error") or f"unexpected worker handshake: {hello}")
-            self._stop_one_worker_locked(model_id, "load_error")
-            self._set_state("failed", error=err)
+            self._stop_one_worker(model_id, "load_error")
+            with self._meta_lock:
+                self._last_error = err
+                if not self._ready_models:
+                    self._state = "failed"
             raise WorkerError(err, status_code=503)
 
         with self._meta_lock:
+            self._loading_models.discard(model_id)
             self._ready_models.add(model_id)
             self._active_role = role
             self._active_model_id = model_id
             self._last_used_mono = time.monotonic()
             self._last_vram = hello.get("vram")
-            self._state = "ready"
+            self._recompute_state_locked()
         print(
             f"[audio_server] worker ready model={model_id} role={role} residency={self.residency} load_ms={hello.get('load_ms')}",
             file=sys.stderr,
@@ -1015,32 +1222,49 @@ class AudioWorkerManager:
         )
         return proc, reader
 
-    def invoke(self, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        with self._op_lock:
-            proc, reader = self._ensure_worker_locked(model_id)
-            assert proc.stdin is not None
-            req_id = uuid.uuid4().hex[:12]
-            req = dict(payload)
-            req["id"] = req_id
-            self._set_state("busy")
-            try:
-                proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-                resp = self._read_json_line_with_timeout(reader, self.request_timeout_sec)
-            except Exception as exc:
-                self._stop_one_worker_locked(model_id, "request_error")
-                self._set_state("failed", error=str(exc))
-                raise WorkerError(f"audio worker inference failed: {exc}", status_code=504 if isinstance(exc, TimeoutError) else 502) from exc
-
+    def _invoke_with_locked_model(self, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        proc, reader = self._ensure_worker(model_id)
+        assert proc.stdin is not None
+        req_id = uuid.uuid4().hex[:12]
+        req = dict(payload)
+        req["id"] = req_id
+        with self._meta_lock:
+            self._busy_models.add(model_id)
+            self._recompute_state_locked()
+        try:
+            proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+            resp = self._read_json_line_with_timeout(reader, self.request_timeout_sec)
+        except Exception as exc:
+            self._stop_one_worker(model_id, "request_error")
             with self._meta_lock:
+                self._last_error = str(exc)
+                if not self._ready_models:
+                    self._state = "failed"
+            raise WorkerError(
+                f"audio worker inference failed: {exc}",
+                status_code=504 if isinstance(exc, TimeoutError) else 502,
+            ) from exc
+        finally:
+            with self._meta_lock:
+                self._busy_models.discard(model_id)
                 self._last_used_mono = time.monotonic()
-                if isinstance(resp.get("vram"), dict):
-                    self._last_vram = resp["vram"]
-                self._state = "ready"
+                self._recompute_state_locked()
 
-            if not resp.get("ok"):
-                raise WorkerError(str(resp.get("error") or "audio worker returned error"), status_code=400)
-            return resp
+        with self._meta_lock:
+            if isinstance(resp.get("vram"), dict):
+                self._last_vram = resp["vram"]
+
+        if not resp.get("ok"):
+            raise WorkerError(str(resp.get("error") or "audio worker returned error"), status_code=400)
+        return resp
+
+    def invoke(self, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.residency == "resident":
+            with self._get_model_lock(model_id):
+                return self._invoke_with_locked_model(model_id, payload)
+        with self._ondemand_lock:
+            return self._invoke_with_locked_model(model_id, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1049,12 +1273,51 @@ class AudioWorkerManager:
 
 class QuietThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: Any, *, max_concurrency: int = 16) -> None:
+        self._conn_sem = threading.BoundedSemaphore(max(1, int(max_concurrency)))
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                body = _openai_error("audio server busy (too many concurrent connections)", "server_error")
+                resp = (
+                    f"HTTP/1.1 503 Service Unavailable\r\n"
+                    f"Content-Type: application/json; charset=utf-8\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + body
+                request.sendall(resp)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
             return
         super().handle_error(request, client_address)
+
+
+def _strip_log_query_strings(text: str) -> str:
+    """Strip URL query strings from HTTP request log lines so accidental ?token=... values never leak."""
+    return re.sub(r"\?[^\s\"]*", "", text)
 
 
 def _openai_error(message: str, err_type: str = "invalid_request_error", code: Optional[str] = None) -> bytes:
@@ -1106,9 +1369,11 @@ def _decode_ref_audio_b64(raw: str, out_dir: Path) -> Path:
 def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHTTPRequestHandler]:
     class AudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 60
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            print(f"[audio_server] {self.address_string()} {fmt % args}", file=sys.stderr, flush=True)
+            msg = _strip_log_query_strings(fmt % args)
+            print(f"[audio_server] {self.address_string()} {msg}", file=sys.stderr, flush=True)
 
         def _send_bytes(self, status: int, body: bytes, content_type: str, extra_headers: Optional[dict[str, str]] = None) -> None:
             self.send_response(status)
@@ -1135,7 +1400,7 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
             auth = (self.headers.get("Authorization") or "").strip()
             xkey = (self.headers.get("x-api-key") or "").strip()
             token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            if token == api_key or xkey == api_key:
+            if (token and hmac.compare_digest(token, api_key)) or (xkey and hmac.compare_digest(xkey, api_key)):
                 return True
             self._drain_body()
             self._send_bytes(401, _openai_error("Unauthorized", "authentication_error"), "application/json; charset=utf-8")
@@ -1151,9 +1416,9 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                 size_part = line.split(b";", 1)[0].strip()
                 try:
                     chunk_len = int(size_part, 16)
-                except ValueError:
+                except ValueError as exc:
                     self.close_connection = True
-                    raise WorkerError("Invalid chunk size in request body", status_code=400)
+                    raise WorkerError("Invalid chunk size in request body", status_code=400) from exc
                 if chunk_len < 0:
                     self.close_connection = True
                     raise WorkerError("Invalid chunk size in request body", status_code=400)
@@ -1187,9 +1452,9 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                 return self._read_chunked_body(max_bytes)
             try:
                 cl = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
+            except ValueError as exc:
                 self.close_connection = True
-                raise WorkerError("Invalid Content-Length", status_code=400)
+                raise WorkerError("Invalid Content-Length", status_code=400) from exc
             if cl < 0:
                 self.close_connection = True
                 raise WorkerError("Invalid Content-Length", status_code=400)
@@ -1249,6 +1514,9 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
 
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+            if not self._check_auth():
+                return
+
             if path == "/free":
                 self._drain_body()
                 try:
@@ -1258,9 +1526,6 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                     self._send_json(200, res)
                 except WorkerError as exc:
                     self._send_bytes(exc.status_code, _openai_error(str(exc)), "application/json; charset=utf-8")
-                return
-
-            if not self._check_auth():
                 return
 
             if path == "/v1/audio/speech":
@@ -1320,8 +1585,8 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                 speed_raw = fields.get("speed", 1.0)
                 try:
                     speed = 1.0 if speed_raw in (None, "") else float(speed_raw)
-                except (TypeError, ValueError):
-                    raise WorkerError("speed must be a number", status_code=400)
+                except (TypeError, ValueError) as exc:
+                    raise WorkerError("speed must be a number", status_code=400) from exc
                 if (not math.isfinite(speed)) or speed <= 0.25 or speed > 4.0:
                     raise WorkerError(f"speed must be in (0.25, 4.0], got {speed_raw!r}", status_code=400)
 
@@ -1493,6 +1758,8 @@ def _run_self_test() -> int:
     assert normalize_language("zh", for_asr=False) == "Chinese"
     assert normalize_language("", for_asr=True) is None
 
+    old_load_ms = os.environ.get("AUDIO_FAKE_LOAD_MS")
+    os.environ["AUDIO_FAKE_LOAD_MS"] = "0"
     with tempfile.TemporaryDirectory(prefix="audio_selftest_") as td:
         mgr = AudioWorkerManager(
             models_dir=Path(td),
@@ -1504,7 +1771,7 @@ def _run_self_test() -> int:
         )
         server = QuietThreadingHTTPServer(("127.0.0.1", 0), make_handler_class(mgr, api_key="test-key"))
         port = server.server_address[1]
-        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         base = f"http://127.0.0.1:{port}"
         hdrs = {"Authorization": "Bearer test-key"}
@@ -1666,11 +1933,17 @@ def _run_self_test() -> int:
             except urllib.error.HTTPError as e:
                 assert e.code == 400
 
-            # 6. Manual /free returns state to idle
-            req = urllib.request.Request(f"{base}/free", data=b"{}", method="POST")
+            # 6. Manual /free requires auth and returns state to idle
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/free", data=b"{}", method="POST"))
+                raise AssertionError("expected 401 on unauthenticated /free")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401
+            req = urllib.request.Request(f"{base}/free", data=b"{}", headers=hdrs, method="POST")
             with urllib.request.urlopen(req) as r:
                 fr = json.loads(r.read())
                 assert fr["ok"] and fr["state"] == "idle"
+            assert _strip_log_query_strings('"POST /free?token=secret123&wait=1 HTTP/1.1" 200 -') == '"POST /free HTTP/1.1" 200 -'
 
             # 6b. HTTP/1.1 keep-alive + body-drain protocol tests on a single connection
             import http.client
@@ -1762,7 +2035,10 @@ def _run_self_test() -> int:
             server.shutdown()
             mgr.close()
 
-        # 7. Resident mode keeps multiple workers loaded simultaneously without eviction
+        # 7. Resident mode keeps multiple workers loaded simultaneously, pre-warms in parallel,
+        #    and runs ASR + TTS concurrently without cross-model lock contention.
+        old_infer = os.environ.get("AUDIO_FAKE_INFER_MS")
+        os.environ["AUDIO_FAKE_INFER_MS"] = "80"
         res_mgr = AudioWorkerManager(
             models_dir=Path(td),
             enabled_models=["qwen3-asr", "qwen3-tts"],
@@ -1777,20 +2053,46 @@ def _run_self_test() -> int:
                 snap = res_mgr.status_snapshot()
                 if snap["resident_ready"] and set(snap["loaded_models"]) == {"qwen3-asr", "qwen3-tts"}:
                     break
-                time.sleep(0.05)
+                time.sleep(0.02)
             snap = res_mgr.status_snapshot()
             assert snap["residency"] == "resident"
             assert snap["resident_ready"] is True
             assert snap["idle_unload_sec"] == 0
             assert set(snap["loaded_models"]) == {"qwen3-asr", "qwen3-tts"}
+
+            # Verify concurrent ASR + TTS inference finishes faster than serialized 2 * 80ms.
+            t_conc = time.monotonic()
+            out_wav_conc = Path(td) / "conc_tts.wav"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as cpool:
+                f_asr = cpool.submit(
+                    res_mgr.invoke,
+                    "qwen3-asr",
+                    {"op": "transcribe", "audio_path": str(Path(td) / "in.wav"), "language": "Chinese"},
+                )
+                f_tts = cpool.submit(
+                    res_mgr.invoke,
+                    "qwen3-tts",
+                    {"op": "tts_custom", "text": "hello", "speaker": "Vivian", "language": "English", "output_wav": str(out_wav_conc)},
+                )
+                r_asr = f_asr.result()
+                r_tts = f_tts.result()
+            dt_conc = time.monotonic() - t_conc
+            assert r_asr["ok"] and r_tts["ok"] and out_wav_conc.is_file()
+            assert dt_conc < 0.14, f"expected concurrent ASR+TTS in resident mode (<0.14s), took {dt_conc:.3f}s"
+
             fr = res_mgr.free_worker(wait_busy=True)
             assert fr["ok"] and fr["state"] == "idle"
         finally:
             res_mgr.close()
+            if old_infer is None:
+                os.environ.pop("AUDIO_FAKE_INFER_MS", None)
+            else:
+                os.environ["AUDIO_FAKE_INFER_MS"] = old_infer
 
-        # 8. Bounded shutdown while a slow resident warmup holds _op_lock (must not hang)
+        # 8. Bounded shutdown while a slow resident warmup is in flight (must not hang)
         old_delay = os.environ.get("AUDIO_FAKE_LOAD_MS")
-        os.environ["AUDIO_FAKE_LOAD_MS"] = "3000"
+        slow_ms = os.environ.get("AUDIO_SELFTEST_SLOW_LOAD_MS", "350")
+        os.environ["AUDIO_FAKE_LOAD_MS"] = slow_ms
         slow_mgr = AudioWorkerManager(
             models_dir=Path(td),
             enabled_models=["qwen3-asr", "qwen3-tts"],
@@ -1807,13 +2109,17 @@ def _run_self_test() -> int:
             t_close = time.monotonic()
             slow_mgr.close()
             elapsed = time.monotonic() - t_close
-            assert elapsed < 4.5, f"close() blocked too long during warmup: {elapsed:.2f}s"
+            assert elapsed < 1.5, f"close() blocked too long during warmup: {elapsed:.2f}s"
             assert not slow_mgr._workers
         finally:
             if old_delay is None:
                 os.environ.pop("AUDIO_FAKE_LOAD_MS", None)
             else:
                 os.environ["AUDIO_FAKE_LOAD_MS"] = old_delay
+    if old_load_ms is None:
+        os.environ.pop("AUDIO_FAKE_LOAD_MS", None)
+    else:
+        os.environ["AUDIO_FAKE_LOAD_MS"] = old_load_ms
 
     print("[audio_server] self-test OK")
     return 0

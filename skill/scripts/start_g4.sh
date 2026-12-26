@@ -22,127 +22,8 @@ else
   KA_DIR="$SCRIPT_DIR"
 fi
 
-# Kernel websocket cannot speak SOCKS: drive mount, exec, and upload go direct.
-noproxy_colab() {
-  env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
-}
-
-noproxy_colab_timeout() {
-  local secs="$1"
-  shift
-  run_with_timeout "$secs" env -u ALL_PROXY -u all_proxy -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy colab "$@"
-}
-
-curl_endpoint() {
-  case "${ENDPOINT_URL:-}" in
-    http://127.0.0.1[:/]*|https://127.0.0.1[:/]*|http://localhost[:/]*|https://localhost[:/]*|http://\[::1\][:/]*|https://\[::1\][:/]*)
-      curl --noproxy '*' "$@"
-      ;;
-    *)
-      curl "$@"
-      ;;
-  esac
-}
-
-parse_dotenv_val() {
-  local rhs="$1"
-  rhs="${rhs#"${rhs%%[![:space:]]*}"}"
-  local n=${#rhs} i=0 ch next in_sq=0 in_dq=0 after_q=0 ws_start=-1 out=""
-  while (( i < n )); do
-    ch="${rhs:i:1}"
-    if (( in_sq )); then
-      if [[ "$ch" == "'" ]]; then
-        in_sq=0; after_q=1
-      else
-        out+="$ch"
-      fi
-    elif (( in_dq )); then
-      if [[ "$ch" == '"' ]]; then
-        in_dq=0; after_q=1
-      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
-        next="${rhs:i+1:1}"
-        case "$next" in
-          '"'|'\'|'$'|'`') out+="$next"; i=$((i + 1)) ;;
-          *) out+="$ch" ;;
-        esac
-      else
-        out+="$ch"
-      fi
-    else
-      if [[ "$ch" == "'" ]]; then
-        in_sq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '"' ]]; then
-        in_dq=1; ws_start=-1; after_q=0
-      elif [[ "$ch" == '\' ]] && (( i + 1 < n )); then
-        out+="${rhs:i+1:1}"
-        ws_start=-1; after_q=0
-        i=$((i + 1))
-      elif [[ "$ch" == '#' ]] && { (( ${#out} == 0 && !after_q )) || (( ws_start >= 0 )) || (( after_q )); }; then
-        if (( ws_start >= 0 )); then
-          out="${out:0:ws_start}"
-          ws_start=-1
-        fi
-        break
-      elif [[ "$ch" == ' ' || "$ch" == $'\t' ]]; then
-        (( ws_start < 0 )) && ws_start=${#out}
-        out+="$ch"
-        after_q=0
-      else
-        ws_start=-1; after_q=0
-        out+="$ch"
-      fi
-    fi
-    i=$((i + 1))
-  done
-  if (( ws_start >= 0 )); then
-    out="${out:0:ws_start}"
-  fi
-  REPLY="$out"
-}
-
-load_dotenv_defaults() {
-  local f="$1"
-  [[ -f "$f" ]] || return 0
-  local line key val REPLY
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    [[ -z "$line" || "$line" == \#* ]] && continue
-    if [[ "$line" == export[[:space:]]* ]]; then
-      line="${line#export}"
-      line="${line#"${line%%[![:space:]]*}"}"
-    fi
-    [[ "$line" == *=* ]] || continue
-    key="${line%%=*}"
-    key="${key%"${key##*[![:space:]]}"}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    parse_dotenv_val "${line#*=}"
-    val="$REPLY"
-    if [[ -z "${!key+x}" ]]; then
-      printf -v "$key" '%s' "$val"
-      # shellcheck disable=SC2163
-      export "$key"
-    fi
-  done < "$f"
-}
-
-run_with_timeout() {
-  local secs="$1"
-  shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout --foreground --kill-after=2s "$secs" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout --foreground --kill-after=2s "$secs" "$@"
-  else
-    python3 -B -c '
-import subprocess, sys
-try:
-    raise SystemExit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
-except subprocess.TimeoutExpired:
-    raise SystemExit(124)
-' "$secs" "$@"
-  fi
-}
+# shellcheck source=_common.sh
+source "$SCRIPT_DIR/_common.sh"
 
 ENV_FILE="$WORKDIR/.env"
 BOOT_PY="$SCRIPTS_ROOT/boot_g4.py"
@@ -583,6 +464,17 @@ PY
   fi
 }
 
+write_keep_g4_deadline() {
+  local ttl_min="${COLAB_KEEP_G4_TTL_MIN:-30}"
+  if [[ "$ttl_min" =~ ^[0-9]+$ ]] && (( 10#$ttl_min > 0 )); then
+    local now_ts deadline_ts
+    now_ts="$(date +%s)"
+    deadline_ts=$((now_ts + 10#$ttl_min * 60))
+    printf '%s %s %s\n' "$deadline_ts" "${ACCOUNT:-}" "${SESSION:-}" > "$LOG_DIR/keep_g4_deadline" 2>/dev/null || true
+    log "keep_g4_deadline armed for ${ttl_min}m (epoch=${deadline_ts}) in $LOG_DIR/keep_g4_deadline"
+  fi
+}
+
 # Called via the EXIT trap.
 # shellcheck disable=SC2329
 cleanup() {
@@ -628,6 +520,7 @@ cleanup() {
   if (( OWNS_NEW_SESSION == 0 )); then
     if [[ "$ec" -ne 0 && "${REUSE_SESSION:-0}" == "1" && -n "${ACCOUNT:-}" && -n "${SESSION:-}" && "$HARDWARE_FUSE_FAILED" -eq 0 && "$USER_CANCELED" -eq 0 ]]; then
       log "KEEPING G4 session $ACCOUNT/$SESSION alive after deploy failure (exit=$ec) — retry reuses this G4 & staged files; stop manually if unneeded"
+      write_keep_g4_deadline
     fi
     return 0
   fi
@@ -637,6 +530,7 @@ cleanup() {
   fi
   if [[ "${COLAB_KEEP_G4_ON_BOOT_FAIL:-1}" == "1" && "$G4_ALLOCATED" -eq 1 && "$HARDWARE_FUSE_FAILED" -eq 0 && "$USER_CANCELED" -eq 0 ]]; then
     log "KEEPING G4 session $ACCOUNT/$SESSION alive after deploy failure (exit=$ec) — retry reuses this G4 & staged files; stop manually if unneeded"
+    write_keep_g4_deadline
     return 0
   fi
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
@@ -1550,18 +1444,24 @@ def _try_supersede_boot_lock(lock_path, log_path):
     if not SUPERSEDE and log_age < 600:
         return False
     killed_any = False
+    my_pid = os.getpid()
+    my_pgid = os.getpgid(0)
     for pid in pids:
+        if pid == my_pid:
+            continue
         try:
             cmdline = Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', errors='ignore')
         except OSError:
             continue
         if 'boot_g4.py' not in cmdline:
             continue
-        tree = _collect_descendants(pid)
+        tree = [tpid for tpid in _collect_descendants(pid) if tpid != my_pid]
         pgids = set()
         for tpid in tree:
             try:
-                pgids.add(os.getpgid(tpid))
+                pg = os.getpgid(tpid)
+                if pg != my_pgid:
+                    pgids.add(pg)
             except OSError:
                 pass
         print(f'superseding stale boot_g4.py pid={pid} (tree={len(tree)}, log_idle={int(log_age)}s)')
@@ -1584,10 +1484,12 @@ def _try_supersede_boot_lock(lock_path, log_path):
             time.sleep(0.2)
         tree2 = _collect_descendants(pid)
         for tpid in tree2:
-            if tpid not in tree:
+            if tpid != my_pid and tpid not in tree:
                 tree.append(tpid)
                 try:
-                    pgids.add(os.getpgid(tpid))
+                    pg = os.getpgid(tpid)
+                    if pg != my_pgid:
+                        pgids.add(pg)
                 except OSError:
                     pass
         for tpid in tree:
@@ -1937,7 +1839,7 @@ PY
   fi
 fi
 
-rm -f "$LOG_DIR/manual_stop"
+rm -f "$LOG_DIR/manual_stop" "$LOG_DIR/keep_g4_deadline"
 ONLINE_STATE_OUT="$LOG_DIR/online_state.json" \
   ONLINE_ACCOUNT="$ACCOUNT" \
   ONLINE_SESSION="$SESSION" \

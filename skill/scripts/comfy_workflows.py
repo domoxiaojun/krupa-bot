@@ -7,8 +7,8 @@ upstream ComfyUI core nodes and Comfy-Org/workflow_templates):
       * Qwen-Image 2.1 Turbo BF16 & Uncensored Omni BF16 (T2I / Native Edit + Model-only LoRAs)
       * NoobAI-XL V-Pred 1.0 FP16                        (Anime SDXL T2I / I2I / Masked Inpaint + Full UNet+CLIP LoRAs)
   - Video models:
-      * LTX-2.5 INT8 / Uncensored v1.1 FP8               (Two-stage T2V / I2V + synced audio + Tiled VAE, up to 20s / 481 frames)
-      * Wan 2.2 14B MoE                                  (Full FP16 I2V or FP8 I2V+T2V; 20-step full-quality & 4-step LightX2V fast mode)
+      * LTX-2.5 Uncensored v1.1 FP8                      (Two-stage T2V / I2V + synced audio + Tiled VAE, up to 20s / 481 frames)
+      * Wan 2.2 14B MoE                                  (Full FP16 I2V; 20-step full-quality & 4-step LightX2V fast mode)
 
 Zero third-party dependencies so `--self-test` runs offline anywhere.
 """
@@ -18,7 +18,6 @@ import math
 import secrets
 import struct
 import zlib
-from pathlib import Path
 from typing import Any, Optional
 
 # Qwen-Image 2.1 (SFW Turbo BF16 & Uncensored Omni BF16 + 4-step Turbo LoRA; shared Qwen3-VL-8B INT8 + VAE)
@@ -37,31 +36,21 @@ DEFAULT_NOOBAI_NEGATIVE = (
     "username, blurry, bad feet, ugly, duplicate, morbid, mutilated, censor"
 )
 
-DEFAULT_LTX25_UNET = "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
-DEFAULT_LTX25_CLIP = "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
-DEFAULT_LTX25_VIDEO_VAE = "ltx-2.5-video-vae-bf16.safetensors"
-DEFAULT_LTX25_AUDIO_VAE = "ltx-2.5-audio-vae-bf16.safetensors"
+# LTX-2.5 Uncensored v1.1 FP8_scaled (public ungated, synced audio + Eros10/DMD/IC-LoRA baked-in)
 DEFAULT_LTX25_UPSCALER = "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
 DEFAULT_LTX25_NEGATIVE = "pc game, console game, video game, cartoon, childish, ugly"
-
-# LTX-2.5 Uncensored v1.1 FP8_scaled (public ungated, synced audio + Eros10/DMD/IC-LoRA baked-in)
 DEFAULT_LTX25_UNC_UNET = "ltx25_uncensored_v1.1-fp8_scaled.safetensors"
 DEFAULT_LTX25_UNC_CLIP = "gemma4_12b_ltx25_uncensored-int8.safetensors"
 DEFAULT_LTX25_UNC_VIDEO_VAE = "ltx25_uncensored_video_vae.safetensors"
 DEFAULT_LTX25_UNC_AUDIO_VAE = "ltx25_uncensored_audio_vae.safetensors"
 
+# Wan 2.2 14B MoE I2V Full FP16 + optional LightX2V 4-step fast LoRA pair
 DEFAULT_WAN22_I2V_HIGH_FP16 = "wan2.2_i2v_high_noise_14B_fp16.safetensors"
 DEFAULT_WAN22_I2V_LOW_FP16 = "wan2.2_i2v_low_noise_14B_fp16.safetensors"
-DEFAULT_WAN22_I2V_HIGH_FP8 = "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"
-DEFAULT_WAN22_I2V_LOW_FP8 = "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"
-DEFAULT_WAN22_T2V_HIGH_FP8 = "wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors"
-DEFAULT_WAN22_T2V_LOW_FP8 = "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors"
 DEFAULT_WAN22_CLIP = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
 DEFAULT_WAN22_VAE = "wan_2.1_vae.safetensors"
 DEFAULT_WAN22_I2V_LORA_HIGH = "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"
 DEFAULT_WAN22_I2V_LORA_LOW = "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"
-DEFAULT_WAN22_T2V_LORA_HIGH = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors"
-DEFAULT_WAN22_T2V_LORA_LOW = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors"
 DEFAULT_WAN22_NEGATIVE = (
     "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，"
     "JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，"
@@ -528,7 +517,7 @@ def build_qwen_image_t2i_workflow(
     eff_loras = list(normalize_loras(loras))
     if uncensored and unet_name == DEFAULT_QWEN_IMAGE_UNET:
         eff_unet = DEFAULT_QWEN_IMAGE_UNC_UNET
-    if uncensored and st <= 8 and not any(l["name"] == DEFAULT_QWEN_IMAGE_UNC_LORA for l in eff_loras):
+    if uncensored and st <= 8 and not any(item["name"] == DEFAULT_QWEN_IMAGE_UNC_LORA for item in eff_loras):
         eff_loras.insert(0, {"name": DEFAULT_QWEN_IMAGE_UNC_LORA, "strength_model": 1.0, "strength_clip": 1.0, "target": "both"})
 
     wf: dict[str, Any] = {
@@ -611,7 +600,7 @@ def build_qwen_image_edit_workflow(
     eff_loras = list(normalize_loras(loras))
     if uncensored and unet_name == DEFAULT_QWEN_IMAGE_UNET:
         eff_unet = DEFAULT_QWEN_IMAGE_UNC_UNET
-    if uncensored and st <= 8 and not any(l["name"] == DEFAULT_QWEN_IMAGE_UNC_LORA for l in eff_loras):
+    if uncensored and st <= 8 and not any(item["name"] == DEFAULT_QWEN_IMAGE_UNC_LORA for item in eff_loras):
         eff_loras.insert(0, {"name": DEFAULT_QWEN_IMAGE_UNC_LORA, "strength_model": 1.0, "strength_clip": 1.0, "target": "both"})
 
     wf: dict[str, Any] = {
@@ -799,7 +788,7 @@ def _format_noobai_prompt(prompt: str) -> str:
 
 
 # ==============================================================================
-# 4. Plan A — LTX-2.5 INT8 Video + Synced Audio (up to 20s / 481 frames)
+# 4. LTX-2.5 Uncensored v1.1 FP8 Video + Synced Audio (up to 20s / 481 frames)
 # ==============================================================================
 
 def build_ltx25_video_workflow(
@@ -816,12 +805,12 @@ def build_ltx25_video_workflow(
     video_cfg: float = 1.0,
     audio_cfg: float = 1.0,
     negative_prompt: str = DEFAULT_LTX25_NEGATIVE,
-    unet_name: str = DEFAULT_LTX25_UNET,
-    clip_name: str = DEFAULT_LTX25_CLIP,
-    video_vae_name: str = DEFAULT_LTX25_VIDEO_VAE,
-    audio_vae_name: str = DEFAULT_LTX25_AUDIO_VAE,
+    unet_name: str = DEFAULT_LTX25_UNC_UNET,
+    clip_name: str = DEFAULT_LTX25_UNC_CLIP,
+    video_vae_name: str = DEFAULT_LTX25_UNC_VIDEO_VAE,
+    audio_vae_name: str = DEFAULT_LTX25_UNC_AUDIO_VAE,
     upscaler_name: str = DEFAULT_LTX25_UPSCALER,
-    filename_prefix: str = "video/api_ltx25",
+    filename_prefix: str = "video/api_ltx25_unc",
 ) -> tuple[dict[str, Any], int, dict[str, Any]]:
     used_seed = resolve_seed(seed)
     out_w = align_multiple(width, 64, minimum=512, maximum=1920)
@@ -992,7 +981,7 @@ def build_ltx25_video_workflow(
 
 
 # ==============================================================================
-# 5. Plan B — Wan 2.2 14B MoE Video (Full FP16 I2V or FP8 I2V/T2V + LightX2V)
+# 5. Plan B — Wan 2.2 14B MoE Video (Full FP16 I2V + optional LightX2V fast mode)
 # ==============================================================================
 
 def build_wan22_video_workflow(
@@ -1018,13 +1007,15 @@ def build_wan22_video_workflow(
     vae_name: str = DEFAULT_WAN22_VAE,
     filename_prefix: str = "video/api_wan22",
 ) -> tuple[dict[str, Any], int, dict[str, Any]]:
-    """Build official dual-expert Wan 2.2 14B MoE workflow (High-Noise -> Low-Noise KSamplerAdvanced + Tiled VAE).
+    """Build official dual-expert Wan 2.2 14B MoE I2V workflow (High-Noise -> Low-Noise KSamplerAdvanced + Tiled VAE).
 
     - `fast=False` (default, max quality): 20 steps (10 high + 10 low), cfg=3.5, no distilled LoRA.
     - `fast=True`  (fast preview):         4 steps (2 high + 2 low), cfg=1.0, official LightX2V 4-step LoRA pair.
     """
+    _ = precision  # Kept for signature compatibility; only full FP16 I2V weights are staged.
+    if not image_filename:
+        raise ValueError("Wan 2.2 14B MoE requires an input image (I2V); use 2-stage T2I->I2V pipeline for T2V")
     used_seed = resolve_seed(seed)
-    is_i2v = bool(image_filename)
     out_w = align_multiple(width, 16, minimum=320, maximum=1280)
     out_h = align_multiple(height, 16, minimum=320, maximum=1280)
     fps_val = max(8, min(30, int(fps)))
@@ -1039,17 +1030,10 @@ def build_wan22_video_workflow(
         cfg_val = max(1.0, min(10.0, float(cfg))) if cfg is not None else 3.5
     split_step = max(1, total_steps // 2)
 
-    prec = (precision or "fp16").strip().lower()
-    if is_i2v:
-        hi_unet = high_noise_unet or (DEFAULT_WAN22_I2V_HIGH_FP8 if prec == "fp8" else DEFAULT_WAN22_I2V_HIGH_FP16)
-        lo_unet = low_noise_unet or (DEFAULT_WAN22_I2V_LOW_FP8 if prec == "fp8" else DEFAULT_WAN22_I2V_LOW_FP16)
-        fast_lora_hi = DEFAULT_WAN22_I2V_LORA_HIGH
-        fast_lora_lo = DEFAULT_WAN22_I2V_LORA_LOW
-    else:
-        hi_unet = high_noise_unet or DEFAULT_WAN22_T2V_HIGH_FP8
-        lo_unet = low_noise_unet or DEFAULT_WAN22_T2V_LOW_FP8
-        fast_lora_hi = DEFAULT_WAN22_T2V_LORA_HIGH
-        fast_lora_lo = DEFAULT_WAN22_T2V_LORA_LOW
+    hi_unet = high_noise_unet or DEFAULT_WAN22_I2V_HIGH_FP16
+    lo_unet = low_noise_unet or DEFAULT_WAN22_I2V_LOW_FP16
+    fast_lora_hi = DEFAULT_WAN22_I2V_LORA_HIGH
+    fast_lora_lo = DEFAULT_WAN22_I2V_LORA_LOW
 
     neg = negative_prompt.strip() or DEFAULT_WAN22_NEGATIVE
     user_loras = normalize_loras(loras)
@@ -1083,38 +1067,31 @@ def build_wan22_video_workflow(
     wf["104"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": hi_ref, "shift": float(shift)}}
     wf["103"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": lo_ref, "shift": float(shift)}}
 
-    if is_i2v:
-        wf["97"] = {"class_type": "LoadImage", "inputs": {"image": image_filename}}
-        wf["97_scale"] = {
-            "class_type": "ImageScale",
-            "inputs": {
-                "image": ["97", 0],
-                "upscale_method": "lanczos",
-                "width": out_w,
-                "height": out_h,
-                "crop": "center",
-            },
-        }
-        wf["98"] = {
-            "class_type": "WanImageToVideo",
-            "inputs": {
-                "positive": ["93", 0],
-                "negative": ["89", 0],
-                "vae": ["90", 0],
-                "start_image": ["97_scale", 0],
-                "width": out_w,
-                "height": out_h,
-                "length": length,
-                "batch_size": 1,
-            },
-        }
-        pos_ref, neg_ref, lat_ref = ["98", 0], ["98", 1], ["98", 2]
-    else:
-        wf["74"] = {
-            "class_type": "EmptyHunyuanLatentVideo",
-            "inputs": {"width": out_w, "height": out_h, "length": length, "batch_size": 1},
-        }
-        pos_ref, neg_ref, lat_ref = ["93", 0], ["89", 0], ["74", 0]
+    wf["97"] = {"class_type": "LoadImage", "inputs": {"image": image_filename}}
+    wf["97_scale"] = {
+        "class_type": "ImageScale",
+        "inputs": {
+            "image": ["97", 0],
+            "upscale_method": "lanczos",
+            "width": out_w,
+            "height": out_h,
+            "crop": "center",
+        },
+    }
+    wf["98"] = {
+        "class_type": "WanImageToVideo",
+        "inputs": {
+            "positive": ["93", 0],
+            "negative": ["89", 0],
+            "vae": ["90", 0],
+            "start_image": ["97_scale", 0],
+            "width": out_w,
+            "height": out_h,
+            "length": length,
+            "batch_size": 1,
+        },
+    }
+    pos_ref, neg_ref, lat_ref = ["98", 0], ["98", 1], ["98", 2]
 
     wf["86"] = {
         "class_type": "KSamplerAdvanced",
@@ -1173,8 +1150,8 @@ def build_wan22_video_workflow(
     }
 
     meta = {
-        "mode": "i2v" if is_i2v else "t2v",
-        "precision": "fp8" if (not is_i2v or prec == "fp8") else "fp16",
+        "mode": "i2v",
+        "precision": "fp16",
         "fast": bool(fast),
         "steps": total_steps,
         "cfg": cfg_val,
@@ -1373,7 +1350,7 @@ def run_self_test() -> int:
     wf_nb_ed, _ = build_noobai_edit_workflow("change dress", "src.png", mask_filename="m.png", mask_from_alpha=False, seed=16)
     assert wf_nb_ed["23"]["class_type"] == "ImageToMask" and wf_nb_ed["3"]["inputs"]["latent_image"] == ["24", 0]
 
-    # Plan B Wan 2.2 14B MoE (Full FP16 I2V 20-step CFG 3.5 + Fast 4-step LightX2V CFG 1.0 + T2V FP8)
+    # Plan B Wan 2.2 14B MoE (Full FP16 I2V 20-step CFG 3.5 + Fast 4-step LightX2V CFG 1.0)
     wf_wan_hq, _, m_hq = build_wan22_video_workflow(
         "slow cinematic motion",
         image_filename="keyframe.png",
@@ -1395,8 +1372,11 @@ def run_self_test() -> int:
     assert wf_wan_fast["101"]["inputs"]["lora_name"] == DEFAULT_WAN22_I2V_LORA_HIGH
     assert wf_wan_fast["102"]["inputs"]["lora_name"] == DEFAULT_WAN22_I2V_LORA_LOW
 
-    wf_wan_t2v, _, m_t2v = build_wan22_video_workflow("ocean waves", precision="fp8", fast=False, seed=101)
-    assert m_t2v["mode"] == "t2v" and wf_wan_t2v["74"]["class_type"] == "EmptyHunyuanLatentVideo"
+    try:
+        build_wan22_video_workflow("ocean waves", image_filename=None, seed=101)
+        raise AssertionError("expected ValueError when calling Wan 2.2 without image_filename")
+    except ValueError:
+        pass
 
     print("COMFY_WORKFLOWS_SELF_TEST_OK")
     return 0
