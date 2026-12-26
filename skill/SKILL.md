@@ -1,7 +1,7 @@
 ---
 name: colab-g4-basalt
 description: >-
-  在 Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell, sm_120) 上通过 HuggingFace hf_xet 并行拉取模型与 Basalt main (>= 1a30e60d3, v0.9.0+ 含 qwen4exp --kv-pool 预留底限与 DFlash 2 CUDA Graph 加速) 源码编译（零 Drive 依赖）、独立实例部署、1M 原生上下文、--vision 0（GPU 0 视觉常驻）与双模式隧道（TUNNEL_MODE=cf Named Cloudflare Tunnel 或 TUNNEL_MODE=ssh 反向打洞直连 VPS 127.0.0.1:18060）部署并长期运维 Qwen4-35B-A3B 服务，同时提供 ctl_g4.sh 统一运维入口、.boot_ready 防假就绪校验、三层无干扰保活与 Agent 基准测试。用于需要在 Colab G4 上抢占、部署、保活、热重启、巡检或验收 Basalt G4 服务（明确不加 --image-remote-only）的任务。
+  在 Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell, sm_120) 上通过 HuggingFace hf_xet 并行拉取模型与 Basalt main (>= 1a30e60d3, v0.9.0+ 含 qwen4exp --kv-pool 预留底限与 DFlash 2 CUDA Graph 加速，可选预编译二进制秒启) 部署（零 Drive 依赖）、独立实例管理、1M 原生上下文、--vision 0（GPU 0 视觉常驻）与三模式隧道（TUNNEL_MODE=cf | ssh | both）部署并长期运维 Qwen4-35B-A3B 服务，同时提供 ctl_g4.sh 统一运维入口、.boot_ready 防假就绪校验、三层无干扰保活与 Agent 基准测试。用于需要在 Colab G4 上抢占、部署、保活、热重启、巡检或验收 Basalt G4 服务（明确不加 --image-remote-only）的任务。
 ---
 
 # Colab G4 Basalt 部署与运维 Skill
@@ -15,8 +15,9 @@ description: >-
   - **方案 A 正常全套**（`COMFYUI_PACKS=all` + `ukisai/Swift-Qwen4-35B-A3B-Basalt` / `Swift-Qwen4-35B-A3B-NVFP4.basalt` 34.4G + `nvfp4` KV）：RAG 切精简 `Q6_K`（`ctx 8192 / parallel 2`, `~7.5 GiB`），Basalt 自动加 `vram-reserve-mib: 28672`、`ram-reserve-mib: 20480`、`--kv-pool 1048576`（`int8` 为 `786432`）、`--vision dynamic`、`--max-running 4`，ComfyUI 以 `--reserve-vram 6`（严禁 `--highvram`）在 `127.0.0.1:8188` 运行 **Qwen-Image 2.1 Turbo BF16** + **LTX-2.5 v1.1 FP8**（全部媒体权重均公开免 HF 授权；生图精简为 `qwen_image_unc`、`qwen_image`、`noobai`，视频精简为 `wan22_hq`、`ltx25_unc`）；
   - **方案 C 二次元**（`COMFYUI_PACKS=anime`）：`noobai-xl`（`Laxhar/noobai-XL-Vpred-1.0`，Euler、v-prediction、ZSNR、30 步 CFG 4.5、CLIP skip -2，默认 `832x1216`，支持 UNet+CLIP LoRA）+ 与方案 B 共用的 Wan 2.2 14B FP16。默认视频 `720x1280`。RAG 关时 `vram-reserve-mib: 53248`（52 GiB）、`--kv-pool 524288`、`--max-running 1`、ComfyUI `--reserve-vram 2`。许可证 Fair AI Public License 1.0-SD：不要出售生成图，也不要做付费生图；
   - **方案 D 写实 720p**（`COMFYUI_PACKS=photo`）：`qwen-image-2.1-uncensored`（无审查 Qwen-Image 2.1 Omni BF16，4步生图+原生改图+模型 LoRA）+ `wan22_hq` 720p，配额与方案 C 相同；
-  - 两者均通过 `/` 与 `/ws` WebSocket 同域对外提供服务（内置 `/_comfy_auth/login` Cookie 鉴权 + 同源 Origin 防 CSRF，默认复用 `BASALT_KEY` 或独立 `COMFYUI_KEY`），同时内置 OpenAI 兼容的 `POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/videos/generations`（异步视频后台托管 + 结束/失败必释显存 + Web UI 空闲自动回收显存 + 已安装模型包校验防误调）与 `GET /v1/loras`、`GET/DELETE /v1/videos/generations[/{id}]` 路由与跨 Agent 零依赖 CLI/MCP 工具 `scripts/comfy_media.py`（v2.2.0，10 工具，含视频列表/续看/取消与多段续写），且模型串行拉取后自动清理 HF 缓存防爆 180 GB NVMe 盘。
-- **双隧道模式（`TUNNEL_MODE=cf | ssh | both`）与两阶段防假就绪**：
+  - **无审查全能带声 & 双图扩展套餐**：`COMFYUI_PACKS=adult_omni`（`qwen_image_unc` + `ltx25_unc`）与 `omni_img`（`qwen_image_unc` + `noobai`），均全公开免 HF 授权；
+  - 上述所有方案均通过 `/` 与 `/ws` WebSocket 同域对外提供服务（内置 `/_comfy_auth/login` Cookie 鉴权 + 同源 Origin 防 CSRF，默认复用 `BASALT_KEY` 或独立 `COMFYUI_KEY`），同时内置 OpenAI 兼容的 `POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/videos/generations`（异步/同步均挂载 WS 进度看门狗 + 300s 停滞自动中断与僵尸软重启自愈 + 空闲 300s 显存自动回收 + `ComfyUI/output/` 4 GiB LRU 清理 + 已安装模型包校验）与 `GET /v1/loras`、`GET/DELETE /v1/videos/generations[/{id}]` 路由与跨 Agent 零依赖 CLI/MCP 工具 `scripts/comfy_media.py`（9 个精简 MCP 工具 + 5 个旧工具名兼容路由），且所有模型与编译支持阶段并行拉取与缓存清理防爆 180 GB NVMe 盘。
+- **三模式隧道（`TUNNEL_MODE=cf | ssh | both`）与两阶段防假就绪**：
   - `TUNNEL_MODE=cf`（默认）：Named Cloudflare Tunnel 固定公网域名入口，收紧 `allowed-host`；
   - `TUNNEL_MODE=ssh`：从 Colab 发起反向 SSH 隧道（`ssh -N -R` + 自动重连），直接将推理服务映射到 VPS 本机 `http://127.0.0.1:18060`，无需暴露公网或经过 Cloudflare；
   - `TUNNEL_MODE=both`：同一实例同时启动 `cf-tunnel` 与 `ssh-tunnel`。容器化部署在原 `g4bot` 容器内运行 `sshd` 接收连接，宿主机回环映射模型端口。对已运行的 CF 实例，`ctl_g4.sh attach-ssh 账号 会话` 可单独接入 SSH；`ctl_g4.sh verify-ssh` 验证副入口鉴权和模型列表。
@@ -48,8 +49,9 @@ description: >-
      restrict,port-forwarding,permitlisten="127.0.0.1:18060" ssh-ed25519 AAAA... colab-tunnel
      ```
    - 部署成功后，VPS 上任意程序直接请求 `http://127.0.0.1:18060/v1`（OpenAI）或 `http://127.0.0.1:18060`（Anthropic）即可。
-4. **可选 SOCKS5 代理辅助（`ensure_us_socks.sh`）**：
-   - 若需通过跳板机分配特定区域算力，必须在 `.env` 或环境变量中显式设置 `US_SOCKS_SSH_TARGET`（如 `user@proxy-host`）与 `US_SOCKS_SSH_KEY`（私钥路径），可选 `US_SOCKS_PORT`（默认 `18082`）。
+4. **可选成本与加速开关**：
+   - `BASALT_PREBUILT_URL` + `BASALT_PREBUILT_SHA256`（以及 `LLAMA_PREBUILT_*`）：提供预编译 `sm_120` 二进制 tarball 时零编译秒启，未配或校验失败自动回退源码编译；
+   - `COLAB_KEEP_G4_TTL_MIN=30`：失败保卡超时自动释放防空烧 20h；`COLAB_IDLE_AUTO_STOP_MIN` / `COLAB_MIN_CCU_STOP`：可选业务空闲自动停机与低余额熔断（默认 `0` 关闭）。
 
 > 默认 `MODEL_SOURCE=hf` 时**无需做任何 Google Drive 授权或上传**（可直接使用 `colab account add --no-drive` 注册的账号）。仅当设置 `MODEL_SOURCE=drive` 或 `COLAB_MOUNT_DRIVE=1` 时才会挂载 Drive。
 

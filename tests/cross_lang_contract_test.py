@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Cross-language Go/Python contract checks (EVAL-05), ctl_g4 prune-models protection, and EVAL-07 shell guard."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = ROOT / "skill" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import boot_g4  # noqa: E402
+import comfy_workflows  # noqa: E402
+import rag_gateway  # noqa: E402
+
+
+class CrossLangContractTests(unittest.TestCase):
+    def test_eval05_active_comfy_packs_and_workflows_aligned(self) -> None:
+        """Go config.go, boot_g4.py, rag_gateway.py, and comfy_workflows.py must agree on active packs & weights."""
+        expected_base_packs = {"qwen_image_unc", "qwen_image", "noobai", "wan22_hq", "ltx25_unc"}
+        self.assertEqual(set(boot_g4.COMFYUI_PACK_SPECS.keys()), expected_base_packs)
+
+        # Every active workflow default weight must exist in boot_g4.COMFYUI_PACK_SPECS targets.
+        all_targets = {
+            Path(rel_target).name
+            for specs in boot_g4.COMFYUI_PACK_SPECS.values()
+            for (_repo, _hf_path, rel_target, _size) in specs
+        }
+        workflow_weights = [
+            comfy_workflows.DEFAULT_QWEN_IMAGE_UNET,
+            comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET,
+            comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_LORA,
+            comfy_workflows.DEFAULT_QWEN_IMAGE_CLIP,
+            comfy_workflows.DEFAULT_QWEN_IMAGE_VAE,
+            comfy_workflows.DEFAULT_NOOBAI_CKPT,
+            comfy_workflows.DEFAULT_LTX25_UPSCALER,
+            comfy_workflows.DEFAULT_LTX25_UNC_UNET,
+            comfy_workflows.DEFAULT_LTX25_UNC_CLIP,
+            comfy_workflows.DEFAULT_LTX25_UNC_VIDEO_VAE,
+            comfy_workflows.DEFAULT_LTX25_UNC_AUDIO_VAE,
+            comfy_workflows.DEFAULT_WAN22_I2V_HIGH_FP16,
+            comfy_workflows.DEFAULT_WAN22_I2V_LOW_FP16,
+            comfy_workflows.DEFAULT_WAN22_CLIP,
+            comfy_workflows.DEFAULT_WAN22_VAE,
+            comfy_workflows.DEFAULT_WAN22_I2V_LORA_HIGH,
+            comfy_workflows.DEFAULT_WAN22_I2V_LORA_LOW,
+        ]
+        for weight in workflow_weights:
+            self.assertIn(weight, all_targets, f"workflow weight {weight} missing from boot_g4.COMFYUI_PACK_SPECS")
+
+        # Parse Go config.go active pack list & verify parity.
+        cfg_go = (ROOT / "internal" / "config" / "config.go").read_text(encoding="utf-8")
+        for pack in expected_base_packs:
+            self.assertIn(f'"{pack}"', cfg_go, f"pack {pack} missing from internal/config/config.go")
+
+        # Verify pack expansion & 720p Wan rule parity across boot_g4.py and rag_gateway.py.
+        for combo, want_720 in [
+            ("anime", True),
+            ("photo", True),
+            ("adult", False),
+            ("all", False),
+            ("adult_omni", False),
+            ("noobai,wan22_hq", True),
+            ("qwen_image_unc,wan22_hq", True),
+            ("qwen_image_unc,noobai,wan22_hq", False),
+        ]:
+            gw_packs = rag_gateway._expand_comfy_packs(combo)
+            boot_packs = list(boot_g4.resolve_comfyui_packs(combo))
+            self.assertEqual(set(gw_packs), set(boot_packs), f"pack expansion drift for {combo!r}: {gw_packs} vs {boot_packs}")
+            self.assertEqual(
+                rag_gateway._wan_portrait_720(gw_packs),
+                want_720,
+                f"rag_gateway._wan_portrait_720({combo!r}) mismatch",
+            )
+
+        # Verify Go cards_resources.go uses unified single-source VRAM constants (no 32G vs 22G split).
+        res_go = (ROOT / "internal" / "bot" / "cards_resources.go").read_text(encoding="utf-8")
+        self.assertIn("32.0", res_go)
+        self.assertIn("57.6", res_go)
+        self.assertNotIn("est.LLMVRAMGiB = 22.0", res_go)
+        self.assertNotIn("est.LLMVRAMGiB = 41.0", res_go)
+
+        # Ensure boot_g4.py no longer misclassifies public LTX-2.5 uncensored as gated license error.
+        boot_src = (SCRIPTS_DIR / "boot_g4.py").read_text(encoding="utf-8")
+        self.assertNotIn('"ltx-2.5" in repo.lower()', boot_src)
+
+    def test_eval07_shell_fixtures_no_uv_python3_recursion(self) -> None:
+        """No shell test fixture may shadow python3 on PATH with `uv run` (68/68 CI failure root cause)."""
+        for sh_path in sorted((ROOT / "tests").glob("*.sh")):
+            non_comment = "\n".join(
+                line for line in sh_path.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#")
+            )
+            self.assertIsNone(
+                re.search(r"bin/python3.*?exec\s+uv\s+run", non_comment, re.S),
+                f"{sh_path.name} defines recursive python3->uv wrapper on PATH",
+            )
+
+    def test_ctl_g4_prune_models_protects_active_model_on_real_delete(self) -> None:
+        """Exercise ctl_g4.sh prune-models real deletion branch with an isolated fake colab exec."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            work_dir = tmp / "work"
+            bin_dir.mkdir()
+            (work_dir / "logs").mkdir(parents=True)
+            (work_dir / ".env").write_text(
+                "COLAB_ACCOUNT=acc1\nCOLAB_SESSION=g4_test\nMODEL_NAME=active-model.basalt\n",
+                encoding="utf-8",
+            )
+            fake_models = tmp / "remote_models"
+            fake_models.mkdir()
+            active_f = fake_models / "active-model.basalt"
+            stale_f = fake_models / "stale-old.basalt"
+            active_f.write_bytes(b"A" * 1024)
+            stale_f.write_bytes(b"B" * 2048)
+
+            # Stub colab CLI: execute stdin python locally against redirected /content/work -> fake_models.
+            colab_stub = bin_dir / "colab"
+            colab_stub.write_text(
+                f"""#!/usr/bin/env bash
+set -eu
+if [[ "$*" == *" exec "* ]]; then
+  code="$(cat)"
+  code="${{code//\\/content\\/work/{fake_models}}}"
+  exec "{sys.executable}" -B -c "$code"
+fi
+exit 0
+""",
+                encoding="utf-8",
+            )
+            colab_stub.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["COLAB_WORKDIR"] = str(work_dir)
+            proc = subprocess.run(
+                ["bash", str(SCRIPTS_DIR / "ctl_g4.sh"), "prune-models", "acc1", "g4_test"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(active_f.exists(), "active model must NEVER be deleted by prune-models")
+            self.assertFalse(stale_f.exists(), "stale inactive .basalt should be deleted by prune-models")
+
+
+if __name__ == "__main__":
+    unittest.main()

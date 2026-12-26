@@ -4,9 +4,10 @@
 
 - **默认行为（`MODEL_SOURCE=hf`，`COLAB_MOUNT_DRIVE=0`）**：
   - `start_g4.sh` 默认跳过 `colab drivemount`，新账号仅需 `colab account add --no-drive` 即可直接抢 G4；
-  - `boot_g4.py` 使用 `ThreadPoolExecutor(max_workers=4)` **并行运行**两路任务：
-    1. 源码编译 `jesdga95/basalt` `main >= e9273b75d`（`v0.7.3+`，含 `qwen4exp --kv-pool` 预留底限，仅编 `qwen4exp` 与 `sm_120`，约 `71s`）；
-    2. 通过 `huggingface_hub[hf_xet]` 下载 `57.62 GiB`（`61.87 GB`）模型（默认 `jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-MXFP8.basalt`，并发直连约 `215 MB/s`）并拉取静态 `cloudflared`（约 `3s`）。
+  - `boot_g4.py` 使用 `ThreadPoolExecutor(max_workers=8)` **全阶段并行重叠**运行编译、依赖安装与模型下载：
+    1. 支持配置 `BASALT_PREBUILT_URL` + `BASALT_PREBUILT_SHA256`（以及 `LLAMA_PREBUILT_*`）零编译秒启（SHA256 强校验 + 失败自动回退源码编译）；源码路径编译 `jesdga95/basalt` `main >= 1a30e60d3`（`v0.9.0+`，含 `qwen4exp --kv-pool` 与 DFlash 2 CUDA Graphs，仅编 `qwen4exp` 与 `sm_120`）；
+    2. 通过 `huggingface_hub[hf_xet]` 并发预检并拉取主模型（默认 `ukisai/Swift-Qwen4-35B-A3B-Basalt` / `Swift-Qwen4-35B-A3B-MXFP8.basalt`，无审查版 `CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt`）与 ComfyUI/Audio 权重（均走 `hf_xet` + stall watchdog），并拉取静态 `cloudflared`；
+    3. 所有 9 个远端服务日志统一采用 10 MiB 自动轮转（保留 `.1`），且对 `comfyui.log` 的 tqdm `\r` 刷新做 1s 节流防止打满 NVMe。
   - 下载前会通过 HEAD 检查 `X-Linked-Size` / `Content-Length`，本地已存在同大小模型时直接跳过重复下载；若开启 `COLAB_MOUNT_DRIVE=1`，编译后的 `basalt-main-<sha>-sm120.tar.gz` 还会通过 `.tmp -> fsync -> os.replace -> sync` 原子回存 Drive。
 - **回退 Drive（`MODEL_SOURCE=drive` 或 `auto`）**：若需使用未上传 HuggingFace 的私有 Drive 模型，可设 `MODEL_SOURCE=drive`；拷贝过程每 25% 输出进度日志，防止长时间静默被误判卡死。
 
@@ -109,4 +110,8 @@ COLAB_WORKDIR="$PWD" ./scripts/ctl_g4.sh restart-basalt
 
 
 ## 说明
-- `comfy_media.py` 当前版本 `v2.2.0`，提供 10 个 MCP 工具（含 `comfy_list_videos` / `comfy_watch_video` / `comfy_cancel_video` / `comfy_extend_video`）；`/v1/models` 与 `.boot_ready` 会回传 `hf_repo` 与 `kv_pool`，并兼容方案 C（anime）与方案 D（photo）720p 配额（无 RAG 52 GiB / 含 RAG 42 GiB 预留，`--reserve-vram 3`/`4`）。
+- `comfy_media.py` 提供 **9 个精简 MCP 工具**（`comfy_status` 含 `include`/`compact` 统一预检、`comfy_video_job` 合并列表/续看/取消、`comfy_generate_image`、`comfy_edit_image`、`comfy_generate_video`、`comfy_extend_video`、`comfy_run_workflow`、`audio_tts`、`audio_stt`，同时透明兼容旧 5 工具名）；默认紧凑 JSON 输出与 512 KiB 内联图预算。
+- **ComfyUI / Audio / 孤儿领养可靠性增强**：
+  - `colab_adopt.py` 自动将网页手动分配的 `[?] <endpoint> | Hardware: G4` 孤儿写入 `0600` 权限 `sessions.json` 直接接管，不再误杀；
+  - `rag_gateway.py` 异步与同步视频均挂载 WS 进度看门狗（300s 无进展中断并触发隔离 `comfy_soft_restart` + 120s 冷却锁）、空闲 300s 显存自动回收（异常自恢复）、`ComfyUI/output/` 4 GiB LRU 自动清理，并在 `/health` 暴露 `last_business_activity_ts` 供可选空闲停机；
+  - `audio_server.py` 采用按模型细粒度锁（`resident` 模式 ASR/TTS 真并发）、`select.select` 零泄漏管道超时与 `/free` 鉴权。

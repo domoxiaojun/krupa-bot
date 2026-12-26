@@ -17,7 +17,7 @@ description: >-
    - **`capabilities`**：检查 `audio`（是否原生带声）、`t2i_to_i2v_chain`（无图时是否自动两段式生首帧→图生视频）、`loras`、`negative_prompt_requires_cfg_gt_1`；
    - **`parameters`**：读取默认分辨率、对齐步长、默认步数/CFG/FPS/时长上限，未显式要求时直接省略让服务端用模型最优默认值；
    - **`comfyui.assets_ready`**：排除 `false`（缺字段为未知，可按需传 `model_id` 详查）。
-3. 未指定模型时优先选匹配需求的 `default_for`（`image` / `video`）或按 `description` 选最贴合场景的已就绪模型；`auto` 是服务端默认，不识别提示词风格。无合适模型或指定模型未安装时说明原因并列出当前实时可用备选，不擅自降画质或切套餐。仅使用 LoRA 时查询 `comfy_list_loras`。
+3. 未指定模型时优先选匹配需求的 `default_for`（`image` / `video`）或按 `description` 选最贴合场景的已就绪模型；`auto` 是服务端默认，不识别提示词风格。无合适模型或指定模型未安装时说明原因并列出当前实时可用备选，不擅自降画质或切套餐。需要 LoRA 或语音音色时，直接传 `comfy_status({"include": ["models", "loras", "voices"]})` 一次拉全，减少往返。
 
 ---
 
@@ -70,10 +70,10 @@ python3 "$SCRIPT" i2i ./realistic.png "same woman, now wearing a red silk evenin
 python3 "$SCRIPT" i2v ./realistic.png "slow cinematic camera push-in, gentle natural hair and fabric movement, warm breathing motion, smooth realistic physics" \
   --model wan2.2-hq --size 480x832 --duration 5 -o ./clip.mp4
 
-# 6) 文生视频（wan2.2-hq 自动执行两段式：先 Chroma/Illustrious 画 ~1MP 首帧，再 Wan 2.2 FP16 生成视频）
+# 6) 文生视频（wan2.2-hq 自动执行两段式：先由 Qwen-Image 2.1 / NoobAI-XL 画 ~1MP 首帧，再 Wan 2.2 FP16 生成视频）
 python3 "$SCRIPT" t2v "slow dolly shot, warm sunset light moving across a sunlit studio portrait, natural subtle motion" \
   --model wan2.2-hq --style realistic --size 832x480 --duration 5 -o ./t2v.mp4
-# 仅在查到可用动漫首帧模型时使用（如方案 B 的 WAI 或方案 C 的 NoobAI）：
+# 仅在查到可用动漫首帧模型时使用（如 noobai-xl）：
 python3 "$SCRIPT" t2v "gentle breeze blowing long silver hair on a moonlit balcony, anime cinema motion" \
   --model wan2.2-hq --style anime --size 480x832 --duration 5 -o ./anime_vid.mp4
 
@@ -122,17 +122,16 @@ python3 "$SCRIPT" workflow ./my_api_workflow.json --upload __INPUT_IMG__=./ref.p
 
 ## 3. MCP Server 接入（Pi / Claude Code / Codex / Cursor / Windsurf / Cline 通吃）
 
-同一份脚本加 `mcp` 子命令即启动标准 **MCP stdio Server**（同时兼容 NDJSON 与 `Content-Length` 帧协议），暴露 **10 个原生工具**：
-- `comfy_status`（返回 `/health`、模型列表、活跃视频任务及 `/v1/models` 富元数据 `model_details`；传 `model_id` 时调用 `GET /v1/models/{id}` 详查单模型）
-- `comfy_list_loras`
-- `comfy_generate_image`（支持 `size`/`width`/`height`/`steps`/`cfg`/`loras`，自动落盘 + 内联回传 `image` base64 视觉块）
-- `comfy_edit_image`（支持 `mask_path`/`mask_channel`/`denoise`/`loras`，自动落盘 + 内联回传 `image` base64 视觉块）
-- `comfy_generate_video`（支持 `steps`/`cfg`/`fast`/`detach`/`force`/`style`/`first_frame_prompt`/`first_frame_model`/`loras`/`video_vae`/`timeout_sec`；自动走 `async` + `response_format=url` 轮询防 CF 524 并输出步数进度，409 重复提交自动接管；`wan2.2-hq` 无图自动两段式 T2I→I2V）
-- `comfy_list_videos`（列出当前在跑/排队视频任务与 ComfyUI `/queue` 深度，提交长任务前防重复排队）
-- `comfy_watch_video`（按 `job_id` 接管观察已有异步视频任务并在完成后下载 MP4）
-- `comfy_cancel_video`（取消排队中或运行中的异步视频任务并立即中断 ComfyUI 释放 GPU）
+同一份脚本加 `mcp` 子命令即启动标准 **MCP stdio Server**（同时兼容 NDJSON 与 `Content-Length` 帧协议，默认紧凑 JSON 输出与 512 KiB 内联图总预算防上下文膨胀），暴露 **9 个精简原生工具**（同时在分发层透明兼容旧 5 工具名 `comfy_list_loras`、`audio_list_voices`、`comfy_list_videos`、`comfy_watch_video`、`comfy_cancel_video`）：
+- `comfy_status`（统一预检：默认 `compact=true` 仅返回选模核心字段；支持 `include: ["models","loras","voices","videos"]` 一次并发拉齐模型/LoRA/音色/活跃视频任务；传 `model_id` 时调用 `GET /v1/models/{id}` 详查单模型）
+- `comfy_generate_image`（支持 `size`/`width`/`height`/`steps`/`cfg`/`loras`，自动落盘 + 在 512 KiB 预算内内联回传首张预览图）
+- `comfy_edit_image`（支持 `mask_path`/`mask_channel`/`denoise`/`loras`，自动落盘 + 预算内联预览图）
+- `comfy_generate_video`（支持 `steps`/`cfg`/`fast`/`detach`/`force`/`style`/`first_frame_prompt`/`first_frame_model`/`loras`/`video_vae`/`timeout_sec`；自动走 `async` + `response_format=url` 轮询防 CF 524，409 重复提交自动接管；`wan2.2-hq` 无图自动两段式 T2I→I2V）
+- `comfy_video_job`（统一视频任务管理：`action="list"` 默认 `active_only=true, limit=10`；`action="watch"` 断点接管并下载 MP4；`action="cancel"` 立即中断释放 GPU）
 - `comfy_extend_video`（多段尾帧无缝长视频续写，15s–30s+；支持 `resume_dir`/`force`/`width`/`height`/`fps`/`fast`/`style`/`first_frame_model`/`negative_prompt`/`loras`/`timeout_sec`）
 - `comfy_run_workflow`（任意自定义 ComfyUI API JSON）
+- `audio_tts`（Qwen3-TTS 语音合成：内置音色+情感指令 / 零样本克隆 / 自然语言捏声）
+- `audio_stt`（Qwen3-ASR 语音转文字，默认紧凑 `json` 格式，超 16K 字符自动落盘并返回截断摘要；`/v1/audio/translations` 不支持）
 
 **Claude Code 一行注册（全局 user scope）**：
 ```bash
@@ -163,7 +162,7 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
 ## 4. Agent 最佳实践（如何把画质拉满）
 
 1. **按开头的实时选模规则执行**；以下示例只适用于已确认可用的模型。
-2. **画幅务必显式匹配 Prompt**：生图 `3:4` 为 `896×1152`（最高单边 `2048` / Anima 与 NoobAI 为 `1536`，超限直接报 `400`，高清 16:9 推荐 `2048×1152` 或 `1536×864`）；视频 `3:4` 在 720p 方案自动走 `768×1024`（`9:16` 为 `720×1280`、`16:9` 为 `1280×720`），在 480p 方案走 `576×768` / `480×832` / `832×480`——切忌写着 `vertical` 却用横屏画布！
+2. **画幅务必显式匹配 Prompt**：生图 `3:4` 为 `896×1152`（最高单边 `2048` / NoobAI 为 `1536`，超限直接报 `400`，高清 16:9 推荐 `2048×1152` 或 `1536×864`）；视频 `3:4` 在 720p 方案自动走 `768×1024`（`9:16` 为 `720×1280`、`16:9` 为 `1280×720`），在 480p 方案走 `576×768` / `480×832` / `832×480`——切忌写着 `vertical` 却用横屏画布！
 3. **写实与二次元分别选对提示词风格**：
    - `qwen-image-2.1` / `qwen-image-2.1-uncensored`：使用完整自然的描述（焦段、光位、材质、景深、中英文文字），无需堆砌 `4K/8K/masterpiece`；原生支持指令改图与 4 步（无审查）/ 8 步（正常）出图。
    - `noobai-xl`：采用精准 Danbooru 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。NoobAI 只用 `euler`，不要改成 `euler_ancestral`。
@@ -180,7 +179,7 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
   - `GET  /v1/audio/voices` — 列出 9 个内置 Qwen3-TTS 音色（`Vivian`/`Serena`/`Uncle_Fu`/`Dylan`/`Eric`/`Ryan`/`Aiden`/`Ono_Anna`/`Sohee` + OpenAI 别名）、支持格式与克隆/设计能力
   - `POST /v1/audio/speech` — 语音合成（支持 `qwen3-tts` 内置音色+情感指令、`qwen3-tts-clone` 零样本音色克隆、`qwen3-tts-design` 自然语言捏声；支持 `mp3`/`wav`/`opus`/`aac`/`flac`/`pcm`）
   - `POST /v1/audio/transcriptions` — 语音转文字（`qwen3-asr`，52 语种与 22 中文方言自动识别；注：Qwen3-ASR 专注转写，`/v1/audio/translations` 明确返回 501，如需翻译请转写后交由 `/v1/chat/completions`）
-- **MCP 工具**：`audio_list_voices`、`audio_tts`、`audio_stt`
+- **MCP 工具**：`audio_tts`、`audio_stt`（音色列表通过 `comfy_status({"include": ["voices"]})` 查询，仍兼容旧工具名 `audio_list_voices`）
 - **CLI 示例**：
 ```bash
 python3 "$SCRIPT" voices

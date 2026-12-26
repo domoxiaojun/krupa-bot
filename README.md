@@ -2,7 +2,7 @@
 
 基于 **Go（纯标准库、零第三方依赖、静态单二进制常驻 ~10 MB 内存）** 与 **Docker Compose** 部署的高性能、低占用 Colab G4 Basalt 运维与交互 Telegram Bot。
 
-完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= e9273b75d (v0.7.3+ --kv-pool)` + 1M 上下文 + `--vision 0`（GPU 0 视觉常驻）+ `llama.cpp` RAG (`Qwen3-Embedding-4B` / `Qwen3-Reranker-4B` 统一 `18060` 入口) + Named Cloudflare Tunnel，明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互特性。
+完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= 1a30e60d3 (v0.9.0+ --kv-pool & DFlash 2 CUDA Graphs)` + 1M 上下文 + `--vision 0`（GPU 0 视觉常驻）+ `llama.cpp` RAG (`Qwen3-Embedding-4B` / `Qwen3-Reranker-4B` 统一 `18060` 入口) + ComfyUI 媒体 + Qwen3-ASR/TTS 语音 + 三模式隧道（CF / 反向 SSH / `both`），明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互与嵌入式 **Web UI / TG Mini App 网关控制台**。
 
 ---
 
@@ -46,21 +46,28 @@ flowchart LR
 
 ```text
 colab-g4-tgbot/
-├── cmd/g4bot/main.go             # 入口、信号优雅退出与 /healthz 探针
+├── cmd/g4bot/
+│   ├── main.go                   # 入口、信号优雅退出、HTTP 多路复用与 /healthz 探针
+│   ├── gateway_wiring.go         # 多实例网关路由零读盘解析与主密钥匹配
+│   └── tunnel_receiver.go        # 可选容器内置反向 SSH 接收端守护
 ├── internal/
-│   ├── config/config.go          # 静态配置、模型预设、bot_state.json 原子持久化（单 .env 即可）
-│   ├── tgapi/                    # Bot API 客户端、流式 DraftUpdater、HTML UTF-16 安全渲染
-│   ├── colab/                    # 进程组任务管理、CCU 解析、三层保活调用、OAuth2
-│   ├── scheduler/scheduler.go    # 三层保活协程、20h 自动重抢、每日定时启停、CCU 低水位告警
-│   └── bot/                      # 白名单鉴权、6 大交互卡片、命令与回调路由
-├── skill/                        # 自包含内置 G4 部署/运维 Skill（与 ../colab-g4-basalt-skill 同步）
-├── comfy-media-skill/            # 跨 Agent 通用多模态 Skill + 零依赖 MCP stdio Server（Qwen-Image 2.1 正常/无审查 + NoobAI-XL + Wan 2.2 / LTX-2.5）
-├── deploy/                       # 生产 Nginx 反代模板（含 ComfyUI WebSocket 与 /v1/ 900s 超时）与 SSH 接收端脚本
-├── Dockerfile                    # 多阶段构建（Go 静态编译 + Debian + uv + colab-ext）
-├── docker-compose.yml            # 一键持久化部署配置
-├── sync-skill.sh                 # 将 ../colab-g4-basalt-skill 同步到 ./skill/
+│   ├── config/                   # 静态配置、模型/Pack 单一真源、bot_state.json 原子落盘
+│   ├── tgapi/                    # Bot API 客户端、非阻塞 StreamUpdater、HTML UTF-16 安全渲染
+│   ├── colab/                    # 进程组任务管理、泛型 singleflight 探测、脱敏、保活、OAuth2
+│   ├── gateway/                  # 多 Key 计量反代(/v1/*)、小时预聚合 Store、嵌入式 Web UI/Mini App(/panel/)
+│   ├── scheduler/                # 三层保活协程、20h 自动重抢、每日定时启停、CCU 低水位告警
+│   └── bot/                      # 白名单鉴权、模块化 4 层交互卡片(cards*.go)、命令与回调路由
+├── skill/                        # 唯一真相源（SSOT）内置 G4 部署/运维 Skill（外部镜像软链至此）
+├── comfy-media-skill/            # 跨 Agent 通用多模态 Skill + 零依赖 MCP stdio Server（9 工具 + 5 旧名兼容）
+├── deploy/                       # Nginx/OpenResty 反代模板（含 keepalive upstream）与 SSH 接收端脚本
+├── tests/                        # Go/Python/Shell 集成测试与历史故障离线 Evals (EVAL-01..08)
+├── Dockerfile                    # BuildKit 分层缓存多阶段构建（Go 静态编译 + Debian + uv + colab-ext）
+├── docker-compose.yml            # 通用单容器部署编排
+├── compose.1panel.yml            # 1Panel 一体化部署编排（内置 SSH 接收端 + 1g 内存上限）
+├── compose.tunnel.yml            # 通用 Compose 反向 SSH 隧道叠加编排
+├── sync-skill.sh                 # 单向 SSOT 同步与 --check 校验脚本
 ├── .env.example                  # 环境变量模板（零真实密钥）
-└── .gitignore
+└── .gitignore / .dockerignore
 ```
 
 ---
@@ -129,7 +136,7 @@ docker compose logs -f g4bot
 - 实例总览和模型页显示 `/health` 返回的实时上下文窗口。API 单次最高输出受该窗口扣除输入与引擎预留后的余额约束；客户端可在请求中指定更小的输出预算。
 - 账号卡片展示 CCU 余额、已知消耗速率及预计可用时长。只有硬件用量展示百分比。
 - `/login <acc>`：无头 OAuth2 账号授权 / 续签
-- `/hf`：交互式登录/管理 HuggingFace Token（支持 `/hf login`、`/hf check`、`/hf logout`，仅私聊收密并自动撤回明文消息，实时核验账号身份与 `Lightricks/LTX-2.5` gated 仓库权限，`0600` 持久化至 `data/workdir/hf.token` 全实例即时生效免重启容器）
+- `/hf`：交互式登录/管理 HuggingFace Token（支持 `/hf login`、`/hf check`、`/hf logout`，仅私聊收密并自动撤回明文消息，用于私有/自定义 HF 仓库或加速下载；现役全部内置 LLM 与 ComfyUI/Audio 模型权重均公开免 HF 授权；`0600` 持久化至 `data/workdir/hf.token` 全实例即时生效）
 - `/schedule 08:50 02:00`：配置并开启每日定时值班启停（`TZ` 默认 `Asia/Singapore`）
 - `/cancel`：取消当前登录流程或终止正在运行的重任务进程组
 
@@ -137,10 +144,10 @@ docker compose logs -f g4bot
 
 ## 5.5 方案 A（官方）与方案 B（成人无审查画质满血）+ 跨 Agent Skill & MCP
 
-单张 Colab G4（94.97 GiB RTX PRO 6000）支持在 TG Bot「🎛 模型方案」一键在 **2×2 四套黄金方案** 间在线热重启切换，无需重抢机器、无需额外域名：
+单张 Colab G4（95.6 GiB RTX PRO 6000）支持在 TG Bot「🎛 模型方案」一键在 **8 套预设组合**（纯推理正常/无审查、方案 A 正常全套、无审查全能带声 `adult_omni`、无审查双图 `omni_img`、方案 B 成人满血 `adult`、方案 C 二次元 `anime` 720p、方案 D 写实 `photo` 720p）间在线热重启切换，无需重抢机器、无需额外域名：
 
 1. **🔥 方案 B · 成人全套（无审查对话 + 满血写实 / 二次元 / 视频，免 HF 授权）**
-   - `qwen4`（`nokeepai` **Unbound v1.3 无审查** NVFP4 + `Q8_0` RAM PLE 44.6G + `nvfp4` KV，显存占用与 34.4G 相同，100% 10,240 专家常驻 GPU + 1.5M+ 上下文）让步至 `vram-reserve-mib: 43008`（42 GiB 保底）+ `max-running 2` + `RAG 关`（可按需手动重开）；
+   - `qwen4`（`CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt` 无审查 NVFP4 + `Q8_0` RAM PLE 44.6G + `nvfp4` KV，显存占用与 34.4G 相同，100% 10,240 专家常驻 GPU + 1.5M+ 上下文）让步至 `vram-reserve-mib: 43008`（42 GiB 保底）+ `max-running 2` + `RAG 关`（可按需手动重开）；
    - ComfyUI 主力生图已精简为 3 款（`qwen-image-2.1-uncensored`、`qwen-image-2.1`、`noobai-xl`），均原生支持 LoRA 叠加（`COMFYUI_EXTRA_LORAS` + `GET /v1/loras`）：
      - **`qwen-image-2.1-uncensored`**（`qwen_image_unc`，BF16 + 4 步 Turbo LoRA）：无审查全能生图 + 原生指令改图 + 中英文排版，支持模型 LoRA；
      - **`qwen-image-2.1`**（`qwen_image`，BF16，8 步）：正常版全能生图 + 原生改图 + 文字渲染，支持模型 LoRA；
@@ -157,15 +164,15 @@ docker compose logs -f g4bot
 4. **🏛 方案 A · 正常全套**
    - `Swift` 正常 NVFP4 (34.4G) + `nvfp4` KV + `vram-reserve-mib: 28672`（100% 10,240 专家 + 4M KV 池）+ 精简 Q6_K RAG 常驻 + ComfyUI（`qwen-image-2.1` BF16 + `ltx-2.5-uncensored` FP8 音视频同步，免 HF 授权）。
 5. **🔓 纯推理 · 无审查 / 🏛 纯推理 · 官方**
-   - 分别为 `Unbound` MXFP8 (61.9G) 与 `Swift` 官方 MXFP8 (61.9G) + `int8` KV + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）。
-- **显存与安全硬隔离**：ComfyUI 视频跑完立刻 `/free unload_models=true` 释放显存，图片空闲 60 秒自动卸载回 177 GiB 主机内存；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。
+   - 分别为 `Swift-Heretic` 无审查 MXFP8 (61.9G) 与 `Swift` 官方 MXFP8 (61.9G) + `int8` KV + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）。
+- **显存与安全硬隔离**：ComfyUI 视频跑完立刻 `/free unload_models=true` 释放显存，图片空闲 **300 秒**（`COMFYUI_IDLE_UNLOAD_SEC=300`）自动卸载回主机内存，并内置视频停滞看门狗（300s）与僵尸软重启自愈及 `ComfyUI/output/` 4 GiB LRU 清理；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。
 - **同域 OpenAI 兼容媒体接口**（严格 `Bearer` / `x-api-key` 鉴权，自动合并当前方案模型至 `/v1/models`）：
   - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `qwen-image-2.1-uncensored` / `qwen-image-2.1` / `noobai-xl` / 语义别名 `realistic` / `anime`，支持 `loras`、`size` 比例预设）
   - `POST https://<域名>/v1/images/edits`（支持 `multipart/form-data` 与 JSON `image_b64`，透明 Alpha / 灰度蒙版自动识别）
-  - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `wan2.2-fp8` / `ltx-2.5`，支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
-  - `GET https://<域名>/v1/models`、`GET https://<域名>/v1/models/{id}`（全模式自动补全真实上下文/量化/显存/默认参数与 ComfyUI 权重就绪状态）、`GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`
+  - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `ltx-2.5-uncensored`，支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
+  - `GET https://<域名>/v1/models`、`GET https://<域名>/v1/models/{id}`（全模式自动补全真实上下文/量化/显存/默认参数与 ComfyUI/Audio 权重就绪状态）、`GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`
 - **跨全 Agent 通用 Skill + MCP Server**（见 [comfy-media-skill/](./comfy-media-skill/)）：
-  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`（v2.2.0），既是 CLI 又是标准 **MCP stdio Server**（10 个工具：`comfy_status`、`comfy_list_loras`、`comfy_generate_image`、`comfy_edit_image`、`comfy_generate_video`、`comfy_list_videos`、`comfy_watch_video`、`comfy_cancel_video`、`comfy_extend_video`、`comfy_run_workflow`；每个新任务先调用 `comfy_status({})`，按实时模型选择，不假定方案 A/B/C/D；支持 `GET/DELETE /v1/videos/generations[/{id}]`、`/v1/models` 富元数据与单模型详查、视频防重异步与断点续接、多段尾帧无损无缝长视频续写）。
+  - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`，既是 CLI 又是标准 **MCP stdio Server**（**9 个精简工具**：`comfy_status`、`comfy_generate_image`、`comfy_edit_image`、`comfy_generate_video`、`comfy_extend_video`、`comfy_video_job`、`comfy_run_workflow`、`audio_tts`、`audio_stt`，同时透明兼容旧 5 工具名 `comfy_list_loras`/`audio_list_voices`/`comfy_list_videos`/`comfy_watch_video`/`comfy_cancel_video`；默认紧凑 JSON 输出与 512 KiB 内联图总预算防上下文污染；每个新任务先调用 `comfy_status({})` 动态选模）。
   - 安装全局 Skill 到本机（Pi / Claude Code / Codex / OpenCode 自动发现）：
     ```bash
     mkdir -p ~/.agents/skills/comfy-media
@@ -226,10 +233,13 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 
 ---
 
-## 7. 开发与离线测试
+## 7. 开发、离线 Evals 与测试
 
 ```bash
+gofmt -l cmd internal
 go vet ./...
-go test -v -race ./...
+go test -race -count=1 ./...
+uv run --no-project --with aiohttp python -B tests/evals_runner.py
+bash sync-skill.sh --check
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/g4bot ./cmd/g4bot
 ```
