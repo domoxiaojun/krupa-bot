@@ -15,6 +15,7 @@ import (
 )
 
 func TestFetchLogsSWRAndForceCacheAndSingleflight(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	scripts := filepath.Join(tmp, "scripts")
 	if err := os.MkdirAll(scripts, 0o755); err != nil {
@@ -74,9 +75,19 @@ func TestFetchLogsSWRAndForceCacheAndSingleflight(t *testing.T) {
 	if calls() != 3 {
 		t.Fatalf("FetchLogsForce should bypass cache, calls=%d", calls())
 	}
+
+	// InvalidateAllCaches must also clear logCache.
+	if !mgr.HasCachedLogs("video", 20) {
+		t.Fatal("expected video|20 cached before InvalidateAllCaches")
+	}
+	mgr.InvalidateAllCaches()
+	if mgr.HasCachedLogs("video", 20) {
+		t.Fatal("expected InvalidateAllCaches to clear logCache")
+	}
 }
 
 func TestGatewaySysFastPathAnd404FallbackCaching(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	scripts := filepath.Join(tmp, "scripts")
 	if err := os.MkdirAll(scripts, 0o755); err != nil {
@@ -158,5 +169,47 @@ func TestGatewaySysFastPathAnd404FallbackCaching(t *testing.T) {
 	}
 	if hwHits.Load() != hwHitsBefore {
 		t.Fatalf("expected /v1/sys/hw suppression to avoid redundant 404 probe")
+	}
+}
+
+func TestLimitedBufferCapsOutputAndManagerCloseCancelsFlights(t *testing.T) {
+	t.Parallel()
+	lb := newLimitedBuffer(16)
+	_, _ = lb.Write([]byte("0123456789"))
+	_, _ = lb.Write([]byte("abcdefghij"))
+	got := lb.String()
+	if !strings.HasPrefix(got, "0123456789abcdef") || !strings.Contains(got, "truncated") {
+		t.Fatalf("unexpected limitedBuffer output: %q", got)
+	}
+
+	tmp := t.TempDir()
+	cfg := &config.Config{WorkDir: tmp, SkillDir: tmp, Location: time.UTC}
+	st := config.DefaultState(filepath.Join(tmp, "bot_state.json"))
+	mgr := NewManager(cfg, st)
+	flightStarted := make(chan struct{})
+	flightCanceled := make(chan struct{})
+	mgr.collectFn = func(ctx context.Context) Snapshot {
+		close(flightStarted)
+		<-ctx.Done()
+		close(flightCanceled)
+		return Snapshot{}
+	}
+
+	callerDone := make(chan struct{})
+	go func() {
+		defer close(callerDone)
+		_ = mgr.CollectSnapshotCached(context.Background(), true)
+	}()
+	<-flightStarted
+	mgr.Close()
+	select {
+	case <-flightCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("Manager.Close did not cancel in-flight snapshot probe")
+	}
+	select {
+	case <-callerDone:
+	case <-time.After(time.Second):
+		t.Fatal("CollectSnapshotCached did not return after Manager.Close")
 	}
 }

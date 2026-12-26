@@ -11,6 +11,7 @@ import (
 )
 
 func TestEnsureValidModelComfyCombo(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		env      string
@@ -64,7 +65,7 @@ func TestEarlyKeepaliveOnG4AllocationLine(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "logs"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\necho 'G4 allocated on attempt 1'\nsleep 1.5\necho done\n"
+	script := "#!/bin/sh\necho 'G4 allocated on attempt 1'\nsleep 0.25\necho done\n"
 	if err := os.WriteFile(filepath.Join(skill, "scripts", "start_g4.sh"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +97,12 @@ func TestEarlyKeepaliveOnG4AllocationLine(t *testing.T) {
 	}
 	select {
 	case <-manualStopRemoved:
-	case <-time.After(1200 * time.Millisecond):
+		select {
+		case <-done:
+			t.Fatal("keepalive only fired after start_g4.sh exited, expected early wake")
+		default:
+		}
+	case <-time.After(1 * time.Second):
 		t.Fatal("keepalive was not activated while start_g4.sh was still running")
 	}
 	select {

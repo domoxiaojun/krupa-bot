@@ -7,6 +7,7 @@ import (
 )
 
 func TestEndpointFailureDiagnostics(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, body, hint string
 		status           int

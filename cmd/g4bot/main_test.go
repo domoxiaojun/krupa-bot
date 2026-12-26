@@ -162,6 +162,7 @@ func TestStatusRequiresDedicatedManagementKey(t *testing.T) {
 }
 
 func TestHealthzReturns503WhileDraining(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	cfg := &config.Config{TGMode: "polling", WorkDir: tmp, Location: time.UTC}
 	st, err := config.LoadState(tmp)

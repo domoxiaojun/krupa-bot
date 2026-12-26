@@ -63,12 +63,13 @@ func (m *Manager) StartOAuthLogin(ctx context.Context, account string) (string, 
 func (m *Manager) CompleteOAuthLogin(ctx context.Context, account, code string) (string, error) {
 	m.oauthMu.Lock()
 	defer m.oauthMu.Unlock()
-	out, err := m.runColabNoAccount(ctx, 25*time.Second, "account", "login", account, "--code", strings.TrimSpace(code), "--no-drive")
+	trimmed := strings.TrimSpace(code)
+	out, err := m.runColabNoAccount(ctx, 25*time.Second, "account", "login", account, "--code", trimmed, "--no-drive")
 	if err == nil && m.acctCache != nil {
 		m.acctCache.Invalidate()
 		m.InvalidateSnapshotCache()
 	}
-	return m.redact(out), err
+	return RedactSecrets(out, m.redactSnapshot(trimmed)...), err
 }
 
 func stripEnvKeys(env []string, drop ...string) []string {
@@ -110,14 +111,6 @@ func (m *Manager) runColabRaw(ctx context.Context, timeout time.Duration, args .
 	defer configureProcessGroup(cmd, 0)()
 	b, err := cmd.CombinedOutput()
 	return string(b), err
-}
-
-func (m *Manager) runColabCmd(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
-	out, err := m.runColabRaw(ctx, timeout, args...)
-	if err != nil && len(args) >= 2 && args[0] == "-a" && strings.Contains(out, "No such option: -a") {
-		return m.runColabRaw(ctx, timeout, args[2:]...)
-	}
-	return out, err
 }
 
 func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) []string {

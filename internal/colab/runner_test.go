@@ -631,17 +631,79 @@ func TestQuickSnapshotAndSWRDecoupledFromHardware(t *testing.T) {
 		t.Fatalf("QuickSnapshot missing live EngineFeatures: %q", q0.EngineFeatures)
 	}
 
-	// Cold SWR populates cache synchronously.
-	s1, stale1 := mgr.CollectSnapshotSWR(context.Background())
-	if stale1 || !s1.HealthOK || calls.Load() != 1 {
-		t.Fatalf("cold SWR unexpected: stale=%v ok=%v calls=%d", stale1, s1.HealthOK, calls.Load())
+	// Cold cache reports hasCache=false, then CollectSnapshotCached populates synchronously.
+	_, hasCache0, stale0 := mgr.CachedSnapshotStatus()
+	if hasCache0 || !stale0 {
+		t.Fatalf("expected empty cold cache, got hasCache=%v stale=%v", hasCache0, stale0)
+	}
+	s1 := mgr.CollectSnapshotCached(context.Background(), false)
+	if !s1.HealthOK || calls.Load() != 1 {
+		t.Fatalf("cold CollectSnapshotCached unexpected: ok=%v calls=%d", s1.HealthOK, calls.Load())
 	}
 
-	// Wait past TTL: SWR returns stale=true immediately without calling collectFn.
+	// Wait past TTL: CachedSnapshotStatus returns stale=true immediately without calling collectFn.
 	time.Sleep(35 * time.Millisecond)
-	s2, stale2 := mgr.CollectSnapshotSWR(context.Background())
-	if !stale2 || !s2.HealthOK || calls.Load() != 1 {
-		t.Fatalf("stale SWR unexpected: stale=%v ok=%v calls=%d", stale2, s2.HealthOK, calls.Load())
+	s2, hasCache2, stale2 := mgr.CachedSnapshotStatus()
+	if !hasCache2 || !stale2 || !s2.HealthOK || calls.Load() != 1 {
+		t.Fatalf("stale CachedSnapshotStatus unexpected: hasCache=%v stale=%v ok=%v calls=%d", hasCache2, stale2, s2.HealthOK, calls.Load())
+	}
+}
+
+func TestRedactSecretsComprehensive(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	envContent := "PANEL_ADMIN_KEY=panel_admin_key_secret_99\nCOMFYUI_KEY=comfy_key_secret_88\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(envContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		WorkDir:       dir,
+		PanelAdminKey: "panel_cfg_secret_77",
+		Location:      time.UTC,
+	}
+	mgr := NewManager(cfg, config.DefaultState(filepath.Join(dir, "bot_state.json")))
+
+	oauthCode := "4/0AeaYSHB_xYz+123.abc-DEF456"
+	jwt := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123DEF_456"
+	shortHF := "hf_AbCdEfGh123456"
+	shortG4 := "sk-g4-short9988"
+	basicTok := "dXNlcjpwYXNzMTIz"
+	apiKey := "my-secret-x-key"
+	tgSecret := "tg_wh_sec_42"
+
+	input := strings.Join([]string{
+		"oauth=" + oauthCode,
+		"jwt=" + jwt,
+		"short_hf=" + shortHF,
+		"short_g4=" + shortG4,
+		"Authorization: Basic " + basicTok,
+		"x-api-key: " + apiKey,
+		"X-Telegram-Bot-Api-Secret-Token: " + tgSecret,
+		"https://oauth.example.com/cb?code=abcXYZ123&access_token=tok_a1&client_secret=cs_99&token=qt_77",
+		"panel=panel_admin_key_secret_99 panel2=panel_cfg_secret_77 comfy=comfy_key_secret_88",
+		"model=Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
+		"repo=CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt",
+		"error_code=429 exit_code=1 status_code=200",
+	}, "\n")
+
+	out := mgr.redact(input)
+	for _, secret := range []string{
+		oauthCode, jwt, shortHF, shortG4, basicTok, apiKey, tgSecret,
+		"abcXYZ123", "tok_a1", "cs_99", "qt_77",
+		"panel_admin_key_secret_99", "panel_cfg_secret_77", "comfy_key_secret_88",
+	} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("secret %q leaked after redact:\n%s", secret, out)
+		}
+	}
+	for _, keep := range []string{
+		"Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
+		"CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt",
+		"error_code=429 exit_code=1 status_code=200",
+	} {
+		if !strings.Contains(out, keep) {
+			t.Fatalf("non-secret %q was wrongly redacted:\n%s", keep, out)
+		}
 	}
 }
 

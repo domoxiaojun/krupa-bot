@@ -18,6 +18,7 @@ import (
 )
 
 func TestHasActiveLoginPurgesExpired(t *testing.T) {
+	t.Parallel()
 	cfg := &config.Config{WorkDir: t.TempDir(), Location: time.UTC}
 	st := config.DefaultState(filepath.Join(cfg.WorkDir, "bot_state.json"))
 	b := New(cfg, st, tgapi.NewClient("http://127.0.0.1:1", "tok"), colab.NewManager(cfg, st))
@@ -36,6 +37,7 @@ func TestHasActiveLoginPurgesExpired(t *testing.T) {
 }
 
 func TestEnsureValidComfyModelComboOnBot(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("COMFYUI_ENABLED=1\nCOMFYUI_PACKS=adult\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -52,7 +54,7 @@ func TestEnsureValidComfyModelComboOnBot(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := New(cfg, st, tgapi.NewClient("http://127.0.0.1:1", "tok"), colab.NewManager(cfg, st))
-	msg, err := b.ensureValidComfyModelCombo()
+	msg, err := b.mgr.EnsureValidModelComfyCombo()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +67,7 @@ func TestEnsureValidComfyModelComboOnBot(t *testing.T) {
 }
 
 func TestRenderLogsViewExpandedToggle(t *testing.T) {
+	t.Parallel()
 	body, kb := renderLogsView("task", 50, "line one\nline two", false, nil, time.Now())
 	_ = body
 	found := false
@@ -93,7 +96,8 @@ func TestRenderLogsViewExpandedToggle(t *testing.T) {
 }
 
 func TestComfyPackLabelsCoverIndividualPacks(t *testing.T) {
-	for _, pack := range []string{"noobai", "chroma", "illustrious", "anima", "zimage", "wan22_hq", "wan22_fp8"} {
+	t.Parallel()
+	for _, pack := range []string{"qwen_image", "qwen_image_unc", "noobai", "wan22_hq", "ltx25_unc", "wan22_fp8"} {
 		if got := comfyPackShortLabel(pack); got == "" || got == pack {
 			t.Fatalf("short label missing for %s: %q", pack, got)
 		}
@@ -104,6 +108,7 @@ func TestComfyPackLabelsCoverIndividualPacks(t *testing.T) {
 }
 
 func TestConfigApplyStatusBootReadyNilDoesNotFalseGreen(t *testing.T) {
+	t.Parallel()
 	base := colab.Snapshot{
 		HealthOK:       true,
 		ModelAlias:     "qwen4",
@@ -134,15 +139,18 @@ func TestConfigApplyStatusBootReadyNilDoesNotFalseGreen(t *testing.T) {
 }
 
 func TestLiveCardEscapesRedactedStageHTML(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	skill := filepath.Join(dir, "skill")
 	if err := os.MkdirAll(filepath.Join(skill, "scripts"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\necho 'stage <redacted> <b>bad</b>'\nsleep 2.2\n"
+	releaseFile := filepath.Join(dir, "release")
+	script := "#!/bin/sh\necho 'stage <redacted> <b>bad</b>'\nwhile [ ! -f '" + releaseFile + "' ]; do sleep 0.02; done\n"
 	if err := os.WriteFile(filepath.Join(skill, "scripts", "ctl_g4.sh"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	gotEscaped := make(chan struct{}, 1)
 	var mu sync.Mutex
 	var texts []string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +162,12 @@ func TestLiveCardEscapesRedactedStageHTML(t *testing.T) {
 			mu.Lock()
 			texts = append(texts, req.Text)
 			mu.Unlock()
+			if strings.Contains(req.Text, "&lt;redacted&gt;") {
+				select {
+				case gotEscaped <- struct{}{}:
+				default:
+				}
+			}
 		}
 		if strings.HasSuffix(r.URL.Path, "sendMessage") {
 			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":9}}`))
@@ -167,21 +181,22 @@ func TestLiveCardEscapesRedactedStageHTML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := New(cfg, st, tgapi.NewClient(api.URL, "tok"), colab.NewManager(cfg, st))
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	mgr := colab.NewManager(cfg, st)
+	mgr.SetProgressIntervalForTest(20 * time.Millisecond)
+	b := New(cfg, st, tgapi.NewClient(api.URL, "tok"), mgr)
+	b.streamMinGap = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	b.launchStreamTask(ctx, 100, 0, true, "运维任务", "ctl_g4.sh", []string{"noop"})
-	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		for _, txt := range texts {
-			if strings.Contains(txt, "&lt;redacted&gt;") {
-				mu.Unlock()
-				return
-			}
-		}
-		mu.Unlock()
-		time.Sleep(25 * time.Millisecond)
+	defer func() {
+		_ = os.WriteFile(releaseFile, []byte("ok"), 0o600)
+		_ = mgr.WaitTaskDone(context.Background())
+	}()
+
+	select {
+	case <-gotEscaped:
+		return
+	case <-time.After(2 * time.Second):
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -191,4 +206,72 @@ func TestLiveCardEscapesRedactedStageHTML(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected escaped <redacted> stage output in live card, got %v", texts)
+}
+
+func TestOAuthCodeMessageDeletedAndRedacted(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Fake colab CLI that echoes the passed --code back on stderr and fails.
+	fakeColab := "#!/bin/sh\necho \"ERROR: invalid grant for code=$*\" >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(binDir, "colab"), []byte(fakeColab), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	const (
+		uid       = int64(7070)
+		oauthCode = "4/0AeaYSHB_testSecretOAuth+Code.12345"
+	)
+	var (
+		mu         sync.Mutex
+		deletedIDs []int
+		sentTexts  []string
+	)
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/deleteMessage"):
+			if id, ok := body["message_id"].(float64); ok {
+				deletedIDs = append(deletedIDs, int(id))
+			}
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			if txt, ok := body["text"].(string); ok {
+				sentTexts = append(sentTexts, txt)
+			}
+		}
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":50}}`))
+	}))
+	defer tgSrv.Close()
+
+	cfg := &config.Config{WorkDir: dir, AllowedUsers: map[int64]bool{uid: true}, Location: time.UTC}
+	st, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := New(cfg, st, tgapi.NewClient(tgSrv.URL, "dummy-tg"), colab.NewManager(cfg, st))
+	b.pendingLogin[uid] = pendingLogin{account: "acc1", expiresAt: time.Now().Add(5 * time.Minute)}
+
+	b.handleMessage(context.Background(), &tgapi.Message{
+		MessageID: 321,
+		From:      &tgapi.User{ID: uid},
+		Chat:      tgapi.Chat{ID: uid, Type: "private"},
+		Text:      oauthCode,
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deletedIDs) == 0 || deletedIDs[0] != 321 {
+		t.Fatalf("expected plaintext OAuth code message 321 deleted, got %v", deletedIDs)
+	}
+	for _, txt := range sentTexts {
+		if strings.Contains(txt, oauthCode) {
+			t.Fatalf("plaintext OAuth code leaked into reply message: %q", txt)
+		}
+	}
 }

@@ -6,6 +6,7 @@ import (
 )
 
 func TestLogLayoutVideoAllAndRefreshCallback(t *testing.T) {
+	t.Parallel()
 	layout := logsSourceLayoutFor("video", 50)
 	var row1Video, row2All bool
 	for _, btn := range layout.row1 {

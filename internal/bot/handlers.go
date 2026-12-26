@@ -128,6 +128,8 @@ type Bot struct {
 	updateRecover  func(any)
 	updateFn       func(context.Context, tgapi.Update)
 	updateSettings func(func(*config.BotStateData)) error
+	bgWG           *sync.WaitGroup
+	streamMinGap   time.Duration
 
 	loginMu      sync.Mutex
 	pendingLogin map[int64]pendingLogin
@@ -149,7 +151,6 @@ type Bot struct {
 
 // New creates a Bot handler instance.
 func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *colab.Manager) *Bot {
-	rawUpdate := state.Update
 	b := &Bot{
 		cfg:            cfg,
 		state:          state,
@@ -165,22 +166,43 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 		panels:         newPanelRegistry(),
 		updateSem:      make(chan struct{}, 32),
 		updateSettings: state.Update,
-	}
-	b.updateSettings = func(update func(*config.BotStateData)) error {
-		if err := rawUpdate(update); err != nil {
-			return err
-		}
-		b.enforceAudioResidencyBudget()
-		return nil
+		bgWG:           new(sync.WaitGroup),
 	}
 	return b
 }
 
-// enforceAudioResidencyBudget previously auto-downgraded resident audio to on-demand
-// under tight VRAM budgets. The hard block is intentionally removed so users can opt into
-// resident audio freely (with non-blocking warnings in UI).
-func (b *Bot) enforceAudioResidencyBudget() string {
-	return ""
+func (b *Bot) goBg(fn func()) {
+	if b == nil || fn == nil {
+		return
+	}
+	wg := b.bgWG
+	if wg != nil {
+		wg.Add(1)
+	}
+	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
+		fn()
+	}()
+}
+
+// WaitBackground waits for all tracked asynchronous Bot goroutines to exit or ctx to expire.
+func (b *Bot) WaitBackground(ctx context.Context) error {
+	if b == nil || b.bgWG == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		b.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // callbackPeers returns configured keepalive peers plus recently used login aliases
@@ -230,31 +252,6 @@ func (b *Bot) hasActiveLogin(uid int64) bool {
 	return active || (b.hfLogins != nil && b.hfLogins.hasActive(uid))
 }
 
-// ensureValidComfyModelCombo applies rule #413 auto-correction when ComfyUI is enabled
-// while an MXFP8 weight is active: adult/unbound packs -> unbound-nvfp4-q8ple, official -> official-nvfp4.
-func (b *Bot) ensureValidComfyModelCombo() (string, error) {
-	if b == nil || b.mgr == nil || !b.mgr.ComfyUIEnabled() {
-		return "", nil
-	}
-	preset, _, mRepo, mName, _ := b.mgr.ModelDeployment()
-	st := b.state.Snapshot()
-	packs := st.ComfyUIPacks
-	if packs == "" {
-		packs = b.cfg.EffectiveDeployment().ComfyUIPacks
-	}
-	targetID, targetLabel, needed := config.ResolveComfyModelCorrection(preset.ID, mName, mRepo, packs, st.ModelPresetSelected)
-	if !needed {
-		return "", nil
-	}
-	if err := b.updateSettings(func(s *config.BotStateData) {
-		s.ModelPreset = targetID
-		s.ModelPresetSelected = true
-	}); err != nil {
-		return "", err
-	}
-	return "已自动切换至" + targetLabel + "以配合 ComfyUI(" + packs + ")", nil
-}
-
 func (b *Bot) renderHomeCard(snap colab.Snapshot) (string, *tgapi.InlineKeyboardMarkup) {
 	return RenderHomeCardForInstance(snap, b.state.Snapshot(), b.instanceName)
 }
@@ -267,11 +264,11 @@ func (b *Bot) reactAsync(ctx context.Context, chatID int64, msgID int, emoji str
 	if baseCtx.Err() != nil {
 		return
 	}
-	go func() {
+	b.goBg(func() {
 		rCtx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
 		defer cancel()
 		b.tg.SetReaction(rCtx, chatID, msgID, emoji)
-	}()
+	})
 }
 
 func (b *Bot) sendSingletonPanel(ctx context.Context, chatID, threadID int64, body string, kb *tgapi.InlineKeyboardMarkup) (*tgapi.Message, error) {
@@ -288,11 +285,12 @@ func (b *Bot) sendSingletonPanel(ctx context.Context, chatID, threadID int64, bo
 		b.nextCardSeq(chatID, delID)
 		baseCtx := b.bgContext(ctx)
 		if baseCtx.Err() == nil {
-			go func(cid int64, mid int) {
+			cid, mid := chatID, delID
+			b.goBg(func() {
 				dCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 				defer cancel()
 				_ = b.tg.DeleteMessage(dCtx, cid, mid)
-			}(chatID, delID)
+			})
 		}
 	}
 	return msg, nil
@@ -459,7 +457,8 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd tgapi.Update) {
 			return
 		}
 	}
-	go func(u tgapi.Update) {
+	u := upd
+	b.goBg(func() {
 		if b.updateSem != nil {
 			defer func() { <-b.updateSem }()
 		}
@@ -476,7 +475,7 @@ func (b *Bot) dispatchUpdate(ctx context.Context, upd tgapi.Update) {
 			return
 		}
 		b.handleUpdate(ctx, u)
-	}(upd)
+	})
 }
 
 func (b *Bot) IsAllowed(userID int64) bool {
@@ -631,7 +630,8 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		}
 		b.loginMu.Unlock()
 		if ok {
-			b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "⚡")
+			// Immediately remove the user's plaintext Google OAuth code from private chat history.
+			_ = b.tg.DeleteMessage(ctx, msg.Chat.ID, msg.MessageID)
 			defer b.releaseLogin(uid, pend)
 			out, err := b.mgr.CompleteOAuthLogin(ctx, pend.account, text)
 			if err == nil {
@@ -644,7 +644,6 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 				} else if b.mgr != nil {
 					b.mgr.InvalidateSnapshotCache()
 				}
-				b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
 				email := lookupMetaEmail(config.ReadColabAccountMeta(), pend.account, out)
 				okMsg := fmt.Sprintf("✅ 账号 <b>%s</b> 已完成登录授权（点击下方账号池刷新后将自动同步 Google 邮箱）。", tgapi.Escape(pend.account))
 				if email != "" {
@@ -666,7 +665,6 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 					ReplyMarkup: &tgapi.InlineKeyboardMarkup{InlineKeyboard: kbRows},
 				})
 			} else {
-				b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "❌")
 				_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
 					ChatID: msg.Chat.ID,
 					Text: fmt.Sprintf("❌ <b>账号 <code>%s</code> 授权失败</b>\n<blockquote expandable>%s</blockquote>",
@@ -828,7 +826,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "请用 /use 实例名 选择目标，再发送 /deploy。"})
 			return
 		}
-		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+		if switched, err := b.mgr.EnsureValidModelComfyCombo(); err != nil {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "❌ 自动修正模型/ComfyUI 组合失败: " + tgapi.Escape(err.Error())})
 			return
 		} else if switched != "" {
@@ -840,7 +838,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		}
 		b.launchStreamTaskWithEnv(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, keepEnv)
 	case "restart":
-		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+		if switched, err := b.mgr.EnsureValidModelComfyCombo(); err != nil {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "❌ 自动修正模型/ComfyUI 组合失败: " + tgapi.Escape(err.Error())})
 			return
 		} else if switched != "" {
@@ -1208,21 +1206,18 @@ func (b *Bot) bgContext(parent context.Context) context.Context {
 	return parent
 }
 
-func formatCooldownRemaining(d time.Duration) string {
-	if d < time.Second {
-		return "1 秒"
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
 	}
-	sec := int(d.Seconds())
-	h := sec / 3600
-	m := (sec % 3600) / 60
-	s := sec % 60
-	if h > 0 {
-		return fmt.Sprintf("%d 小时 %d 分钟", h, m)
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
-	if m > 0 {
-		return fmt.Sprintf("%d 分钟 %d 秒", m, s)
-	}
-	return fmt.Sprintf("%d 秒", s)
 }
 
 func isTG429(err error) bool {
@@ -1294,7 +1289,7 @@ func (b *Bot) scheduleSWRUpdate(
 		return
 	}
 	oldFP := cardFingerprint(oldBody, oldKB)
-	go func() {
+	b.goBg(func() {
 		bgCtx, cancel := context.WithTimeout(baseCtx, 40*time.Second)
 		defer cancel()
 		newBody, newKB := fetchFn(bgCtx)
@@ -1312,7 +1307,7 @@ func (b *Bot) scheduleSWRUpdate(
 			Text:        newBody,
 			ReplyMarkup: newKB,
 		})
-	}()
+	})
 }
 
 func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
@@ -1625,7 +1620,14 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 	case strings.HasPrefix(data, "acc:login:"):
 		acc := strings.TrimPrefix(data, "acc:login:")
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "正在生成 OAuth2 链接...", false)
-		go b.startLoginFlow(ctx, chatID, cq.Message.MessageThreadID, cq.From.ID, acc)
+		loginCtx := b.bgContext(ctx)
+		if loginCtx.Err() == nil {
+			threadID := cq.Message.MessageThreadID
+			fromID := cq.From.ID
+			b.goBg(func() {
+				b.startLoginFlow(loginCtx, chatID, threadID, fromID, acc)
+			})
+		}
 
 	case strings.HasPrefix(data, "combo:"):
 		comboID := strings.TrimPrefix(data, "combo:")
@@ -1987,7 +1989,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		snapPre := b.mgr.QuickSnapshot()
 		bodyPre, kbPre := RenderScheduleCard(snapPre, b.state.Snapshot(), b.cfg.TZ)
 		editCard("", bodyPre+"\n<i>⏳ 正在发送心跳检测…</i>", kbPre)
-		go func() {
+		b.goBg(func() {
 			defer b.keepaliveInFlight.Store(false)
 			kaCtx, cancel := context.WithTimeout(baseCtx, 35*time.Second)
 			defer cancel()
@@ -2020,7 +2022,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 					Text:   fmt.Sprintf("⚠️ <b>心跳检测未通过</b>\n<blockquote>%s</blockquote>", tgapi.Escape(diag)),
 				})
 			}
-		}()
+		})
 
 	case data == "act:cancel_login" || strings.HasPrefix(data, "cancel:login:"):
 		b.loginMu.Lock()
@@ -2104,17 +2106,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				editCard("正在停止本次任务...", cancellingBody, cancellingKB)
 				baseCtx := b.bgContext(ctx)
 				if baseCtx.Err() == nil {
-					go func() {
+					b.goBg(func() {
 						waitCtx, cancel := context.WithTimeout(baseCtx, 4*time.Minute+30*time.Second)
 						defer cancel()
-						ticker := time.NewTicker(400 * time.Millisecond)
-						defer ticker.Stop()
-						for b.mgr.TaskState().Running {
-							select {
-							case <-waitCtx.Done():
-								return
-							case <-ticker.C:
-							}
+						if err := b.mgr.WaitTaskDone(waitCtx); err != nil {
+							return
 						}
 						if !b.isCardSeqCurrent(chatID, msgID, seq) {
 							return
@@ -2140,7 +2136,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 							Text:        newBody,
 							ReplyMarkup: newKB,
 						})
-					}()
+					})
 				}
 				return
 			}
@@ -2175,7 +2171,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "act:deploy":
 		toast := "正在启动实例部署"
-		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+		if switched, err := b.mgr.EnsureValidModelComfyCombo(); err != nil {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "自动修正模型/ComfyUI 组合失败: "+err.Error(), true)
 			return
 		} else if switched != "" {
@@ -2197,7 +2193,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		b.launchStreamTask(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "接入 SSH 副入口", "ctl_g4.sh", []string{"attach-ssh", st.ActiveAccount, st.SessionName})
 	case data == "act:restart_basalt":
 		toast := "开始热重启服务..."
-		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+		if switched, err := b.mgr.EnsureValidModelComfyCombo(); err != nil {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "自动修正模型/ComfyUI 组合失败: "+err.Error(), true)
 			return
 		} else if switched != "" {
@@ -2209,7 +2205,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 
 	case data == "act:rebuild_basalt":
 		toast := "开始重编 Basalt main..."
-		if switched, err := b.ensureValidComfyModelCombo(); err != nil {
+		if switched, err := b.mgr.EnsureValidModelComfyCombo(); err != nil {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "自动修正模型/ComfyUI 组合失败: "+err.Error(), true)
 			return
 		} else if switched != "" {
@@ -2398,6 +2394,9 @@ func (b *Bot) launchStreamTaskWithEnv(
 	extraEnv map[string]string,
 ) {
 	updater := tgapi.NewStreamUpdater(b.tg, chatID, threadID, isPrivate)
+	if b.streamMinGap > 0 {
+		updater.SetMinGapForTest(b.streamMinGap)
+	}
 	cancelLabel := "⏹ 取消任务"
 	if scriptRel == "start_g4.sh" {
 		cancelLabel = "⏹ 取消排队"
@@ -2519,8 +2518,7 @@ func (b *Bot) launchStreamTaskWithEnv(
 			}
 			elapsed := formatElapsed(time.Since(startedAt))
 
-			keptG4 := scriptRel == "start_g4.sh" && taskErr != nil &&
-				(strings.Contains(rawAll, "KEEPING G4 session") || strings.Contains(rawAll, "KEEPING verified G4 session"))
+			keptG4 := scriptRel == "start_g4.sh" && taskErr != nil && tgapi.HasKeptG4Session(lines)
 			var hdr string
 			switch {
 			case taskErr == nil:
@@ -2620,8 +2618,11 @@ func (b *Bot) launchStreamTaskWithEnv(
 			// Always send a fresh bottom message for start_g4.sh so Telegram triggers a push
 			// notification even when the progress card is already the latest message in the chat.
 			relocate := scriptRel == "start_g4.sh" || b.panels.isBuried(chatID, threadID, updater.MessageID())
+			svcCtx := b.bgContext(parentCtx)
 			if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 && cd <= 15*time.Second {
-				time.Sleep(cd + 500*time.Millisecond)
+				if !sleepWithContext(svcCtx, cd+500*time.Millisecond) {
+					return
+				}
 			}
 			finalCtx, finalCancel := context.WithTimeout(context.Background(), 25*time.Second)
 			finErr := updater.FinalizeAtBottom(finalCtx, txt, finalKB, relocate)
@@ -2632,7 +2633,9 @@ func (b *Bot) launchStreamTaskWithEnv(
 					if apiErr.RetryAfter <= 15 {
 						wait := time.Duration(apiErr.RetryAfter)*time.Second + 500*time.Millisecond
 						log.Printf("[task] finalize rate-limited task=%q chat=%d retry_after=%ds; waiting %s before retry", title, chatID, apiErr.RetryAfter, wait)
-						time.Sleep(wait)
+						if !sleepWithContext(svcCtx, wait) {
+							return
+						}
 						retryCtx, retryCancel := context.WithTimeout(context.Background(), 25*time.Second)
 						finErr = updater.FinalizeAtBottom(retryCtx, txt, finalKB, relocate)
 						retryCancel()
@@ -2644,7 +2647,9 @@ func (b *Bot) launchStreamTaskWithEnv(
 			if finErr != nil {
 				log.Printf("[task] finalize failed task=%q chat=%d thread=%d relocate=%v: %v; sending fallback alert", title, chatID, threadID, relocate, finErr)
 				if cd := b.tg.ChatCooldownRemaining(chatID); cd > 0 && cd <= 15*time.Second {
-					time.Sleep(cd + 500*time.Millisecond)
+					if !sleepWithContext(svcCtx, cd+500*time.Millisecond) {
+						return
+					}
 				}
 				fbCtx, fbCancel := context.WithTimeout(tgapi.WithNo429Retry(context.Background()), 25*time.Second)
 				msg, fbErr := b.tg.SendMessage(fbCtx, tgapi.SendMessageReq{

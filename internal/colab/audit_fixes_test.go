@@ -1,9 +1,11 @@
 package colab
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 )
 
 func TestCancelTaskAutoPreservesAllocatedG4(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{WorkDir: dir, SkillDir: dir, Location: time.UTC, TZ: "UTC"}
 	st := config.DefaultState(filepath.Join(dir, "bot_state.json"))
@@ -102,5 +105,51 @@ func TestAudioResidentDoesNotSilentlyBypassSafetyGates(t *testing.T) {
 	}
 	if envMap2["AUDIO_ALLOW_COMFY_CO_RESIDENT"] != "1" {
 		t.Fatalf("expected explicit AUDIO_ALLOW_COMFY_CO_RESIDENT=1 to pass through, got %q", envMap2["AUDIO_ALLOW_COMFY_CO_RESIDENT"])
+	}
+}
+
+func TestWaitTaskDoneAndProgressStopsBeforeOnDone(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	skill := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(filepath.Join(skill, "scripts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\necho line1\nsleep 0.08\necho line2\n"
+	if err := os.WriteFile(filepath.Join(skill, "scripts", "ctl_g4.sh"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: dir, SkillDir: skill, Location: time.UTC}
+	st, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, st)
+	mgr.SetProgressIntervalForTest(10 * time.Millisecond)
+
+	var doneCalled atomic.Bool
+	var progressAfterDone atomic.Bool
+	doneCh := make(chan struct{})
+	if err := mgr.StartTask(context.Background(), "quick", "ctl_g4.sh", []string{"noop"}, nil,
+		func([]string) {
+			if doneCalled.Load() {
+				progressAfterDone.Store(true)
+			}
+		},
+		func(error, []string) {
+			doneCalled.Store(true)
+			close(doneCh)
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := mgr.WaitTaskDone(waitCtx); err != nil {
+		t.Fatalf("WaitTaskDone failed: %v", err)
+	}
+	<-doneCh
+	if progressAfterDone.Load() {
+		t.Fatal("onProgress ran after onDone")
 	}
 }

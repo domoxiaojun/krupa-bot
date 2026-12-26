@@ -15,15 +15,24 @@ import (
 )
 
 var (
-	reToken       = regexp.MustCompile(`[A-Za-z0-9_=-]{36,}`)
-	reBearer      = regexp.MustCompile(`(?i)(bearer\s+)[^\s"']+`)
-	reURL         = regexp.MustCompile(`https://[^\s<>"']+`)
-	reCCUBalance  = regexp.MustCompile(`(?i)(?:available\s+compute\s+units|balance|ccu|remaining)\D{0,20}([0-9]+(?:\.[0-9]+)?)`)
-	reCCURate     = regexp.MustCompile(`(?i)(?:consumption\s+rate|burn\s+rate|rate)\D{0,20}([0-9]+(?:\.[0-9]+)?)\s*/\s*h`)
-	rePlainNumber = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s*(?:CCU|units)\b`)
+	reToken           = regexp.MustCompile(`[A-Za-z0-9_=-]{36,}`)
+	reBearer          = regexp.MustCompile(`(?i)(bearer\s+)[^\s"']+`)
+	reBasicAuth       = regexp.MustCompile(`(?i)(basic\s+)[A-Za-z0-9+/=]{8,}`)
+	reAPIKeyHdr       = regexp.MustCompile(`(?i)(x-api-key\s*:\s*)[^\s"',;]+`)
+	reTGSecretHdr     = regexp.MustCompile(`(?i)(x-telegram-bot-api-secret-token\s*:\s*)[^\s"',;]+`)
+	reQuerySecret     = regexp.MustCompile(`(?i)([?&](?:code|access_token|client_secret|token)=)[^&\s"'<>]+`)
+	reKVSecret        = regexp.MustCompile(`(?i)(\b(?:access_token|client_secret|token)=)[^&\s"'<>]+`)
+	reGoogleOAuthCode = regexp.MustCompile(`\b4/[A-Za-z0-9_./+-]{16,}`)
+	reJWT             = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?`)
+	rePrefixedToken   = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{10,}|sk-g4-[A-Za-z0-9_-]{8,})`)
+	reURL             = regexp.MustCompile(`https://[^\s<>"']+`)
+	reCCUBalance      = regexp.MustCompile(`(?i)(?:available\s+compute\s+units|balance|ccu|remaining)\D{0,20}([0-9]+(?:\.[0-9]+)?)`)
+	reCCURate         = regexp.MustCompile(`(?i)(?:consumption\s+rate|burn\s+rate|rate)\D{0,20}([0-9]+(?:\.[0-9]+)?)\s*/\s*h`)
+	rePlainNumber     = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s*(?:CCU|units)\b`)
 )
 
-// RedactSecrets masks bearer tokens and long credential-like strings while preserving .basalt model stems and repos.
+// RedactSecrets masks bearer/basic/header tokens, OAuth codes, JWTs, query secrets,
+// and long credential-like strings while preserving .basalt model stems and repos.
 func RedactSecrets(s string, extraSecrets ...string) string {
 	out := s
 	for _, sec := range extraSecrets {
@@ -32,6 +41,14 @@ func RedactSecrets(s string, extraSecrets ...string) string {
 		}
 	}
 	out = reBearer.ReplaceAllString(out, "${1}<redacted>")
+	out = reBasicAuth.ReplaceAllString(out, "${1}<redacted>")
+	out = reAPIKeyHdr.ReplaceAllString(out, "${1}<redacted>")
+	out = reTGSecretHdr.ReplaceAllString(out, "${1}<redacted>")
+	out = reQuerySecret.ReplaceAllString(out, "${1}<redacted>")
+	out = reKVSecret.ReplaceAllString(out, "${1}<redacted>")
+	out = reGoogleOAuthCode.ReplaceAllString(out, "<redacted>")
+	out = reJWT.ReplaceAllString(out, "<redacted>")
+	out = rePrefixedToken.ReplaceAllString(out, "<redacted>")
 	locs := reToken.FindAllStringIndex(out, -1)
 	if len(locs) == 0 {
 		return out
@@ -58,26 +75,52 @@ func RedactSecrets(s string, extraSecrets ...string) string {
 	return b.String()
 }
 
-func (r *Manager) redact(s string) string {
-	var basaltKey, apiKey, webhookSecret, hfToken string
+// redactSnapshot collects known runtime secrets once into memory so tight log-scanning loops
+// never re-read .env / hf.token on every output line.
+func (r *Manager) redactSnapshot(extra ...string) []string {
+	var raw []string
 	if r != nil && r.cfg != nil {
+		vars := r.cfg.DeploymentVars()
 		eff := r.cfg.EffectiveDeployment()
-		basaltKey = eff.BasaltKey
-		apiKey = r.cfg.APIKey
-		webhookSecret = r.cfg.TGWebhookSecret
-		hfToken, _ = r.cfg.HFToken()
+		hfToken, _ := r.cfg.HFToken()
+		raw = append(raw,
+			eff.BasaltKey,
+			r.cfg.APIKey,
+			r.cfg.TGWebhookSecret,
+			r.cfg.PanelAdminKey,
+			vars["PANEL_ADMIN_KEY"],
+			vars["COMFYUI_KEY"],
+			hfToken,
+		)
 	}
-	return RedactSecrets(
-		s,
-		basaltKey,
-		apiKey,
-		webhookSecret,
-		hfToken,
+	raw = append(raw,
 		os.Getenv("TG_BOT_TOKEN"),
 		os.Getenv("HF_TOKEN"),
 		os.Getenv("BOT_API_KEY"),
 		os.Getenv("TG_WEBHOOK_SECRET"),
+		os.Getenv("PANEL_ADMIN_KEY"),
+		os.Getenv("COMFYUI_KEY"),
 	)
+	raw = append(raw, extra...)
+
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, sec := range raw {
+		sec = strings.TrimSpace(sec)
+		if len(sec) < 6 {
+			continue
+		}
+		if _, ok := seen[sec]; ok {
+			continue
+		}
+		seen[sec] = struct{}{}
+		out = append(out, sec)
+	}
+	return out
+}
+
+func (r *Manager) redact(s string) string {
+	return RedactSecrets(s, r.redactSnapshot()...)
 }
 
 // RingLog stores the latest N lines in a fixed-capacity circular buffer across goroutines.
@@ -449,26 +492,13 @@ type activeTask struct {
 	allocAttempts    int
 }
 
-type snapCall struct {
-	done   chan struct{}
-	snap   Snapshot
-	forced bool
-}
-
-type hwCall struct {
-	done   chan struct{}
-	hw     *HardwareTelemetry
-	forced bool
-}
-
 type logCacheEntry struct {
 	text string
 	at   time.Time
 	err  error
 }
 
-type logFlight struct {
-	done chan struct{}
+type logResult struct {
 	text string
 	err  error
 }
@@ -480,6 +510,11 @@ type Manager struct {
 	state      *config.BotState
 	httpClient *http.Client
 	startedAt  time.Time
+
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+
+	progressInterval time.Duration
 
 	taskMu   sync.Mutex
 	current  *activeTask
@@ -500,33 +535,35 @@ type Manager struct {
 	snapCache    Snapshot
 	snapCachedAt time.Time
 	snapTTL      time.Duration
-	snapFlight   *snapCall
+	snapFlights  flightGroup[struct{}, Snapshot]
 	collectFn    func(context.Context) Snapshot
 
 	hwMu       sync.Mutex
 	hwCache    *HardwareTelemetry
 	hwCachedAt time.Time
 	hwTTL      time.Duration
-	hwFlight   *hwCall
+	hwFlights  flightGroup[struct{}, *HardwareTelemetry]
 
 	sysCapMu            sync.Mutex
 	sysUnsupportedUntil map[string]time.Time
 
 	logMu      sync.Mutex
 	logCache   map[string]logCacheEntry
-	logFlights map[string]*logFlight
+	logFlights flightGroup[string, logResult]
 }
 
 // NewManager creates a colab Manager.
 func NewManager(cfg *config.Config, state *config.BotState) *Manager {
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &Manager{
 		cfg:        cfg,
 		state:      state,
 		startedAt:  time.Now(),
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
 		snapTTL:    45 * time.Second,
 		hwTTL:      60 * time.Second,
 		logCache:   make(map[string]logCacheEntry),
-		logFlights: make(map[string]*logFlight),
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
@@ -538,6 +575,27 @@ func NewManager(cfg *config.Config, state *config.BotState) *Manager {
 				ExpectContinueTimeout: 1 * time.Second,
 			},
 		},
+	}
+}
+
+// Close cancels background probe flights tied to this Manager's lifecycle.
+func (m *Manager) Close() {
+	if m != nil && m.lifeCancel != nil {
+		m.lifeCancel()
+	}
+}
+
+func (m *Manager) baseContext() context.Context {
+	if m != nil && m.lifeCtx != nil {
+		return m.lifeCtx
+	}
+	return context.Background()
+}
+
+// SetProgressIntervalForTest overrides task onProgress tick cadence in unit tests.
+func (m *Manager) SetProgressIntervalForTest(d time.Duration) {
+	if m != nil {
+		m.progressInterval = d
 	}
 }
 
@@ -577,10 +635,13 @@ func (m *Manager) InvalidateHardwareCache() {
 	m.hwMu.Unlock()
 }
 
-// InvalidateAllCaches clears snapshot, hardware, and shared account pool caches.
+// InvalidateAllCaches clears snapshot, hardware, logs, and shared account pool caches.
 func (m *Manager) InvalidateAllCaches() {
 	m.InvalidateSnapshotCache()
 	m.InvalidateHardwareCache()
+	m.logMu.Lock()
+	clear(m.logCache)
+	m.logMu.Unlock()
 	m.sysCapMu.Lock()
 	m.sysUnsupportedUntil = nil
 	m.sysCapMu.Unlock()

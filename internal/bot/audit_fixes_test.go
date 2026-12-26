@@ -87,6 +87,7 @@ func TestFleetAddNeverPersistsPendingKeyAndMigratesOfflinePending(t *testing.T) 
 }
 
 func TestConfigApplyStatusDetectsKVPoolDrift(t *testing.T) {
+	t.Parallel()
 	snap := colab.Snapshot{
 		HealthOK:       true,
 		ModelsOK:       true,
@@ -126,6 +127,7 @@ func TestConfigApplyStatusDetectsKVPoolDrift(t *testing.T) {
 }
 
 func TestRenderHomeCardMainCustomSessionHasNoRenameDeleteAndShowsAudio(t *testing.T) {
+	t.Parallel()
 	snap := colab.Snapshot{
 		CollectedAt:    time.Now(),
 		PublicURL:      "https://g4.example.com",
@@ -158,15 +160,16 @@ func TestRenderHomeCardMainCustomSessionHasNoRenameDeleteAndShowsAudio(t *testin
 }
 
 func TestResolveComfyModelCorrectionTable(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
-		name        string
-		presetID    string
-		modelName   string
-		hfRepo      string
-		packs       string
-		selected    bool
-		wantTarget  string
-		wantNeeded  bool
+		name       string
+		presetID   string
+		modelName  string
+		hfRepo     string
+		packs      string
+		selected   bool
+		wantTarget string
+		wantNeeded bool
 	}{
 		{"official mxfp8 + official packs", "official-mxfp8", "Qwen4-35B-A3B-MXFP8.basalt", "jesdga/Qwen4-35B-A3B-Basalt", "all", true, "official-nvfp4", true},
 		{"official mxfp8 + adult packs", "official-mxfp8", "Qwen4-35B-A3B-MXFP8.basalt", "jesdga/Qwen4-35B-A3B-Basalt", "adult", true, "unbound-nvfp4-q8ple", true},
@@ -325,6 +328,7 @@ func TestFleetGlobalHFRoutingAndDeletedInstanceToast(t *testing.T) {
 }
 
 func TestCardTrackerBoundedAndMonotonic(t *testing.T) {
+	t.Parallel()
 	b := &Bot{cards: &cardTracker{seq: make(map[cardMsgKey]uint64)}}
 	first := b.nextCardSeq(10, 1)
 	for i := 2; i <= maxTrackedCards+50; i++ {
@@ -343,6 +347,7 @@ func TestCardTrackerBoundedAndMonotonic(t *testing.T) {
 }
 
 func TestScopedClientIdempotentAndCallbackLengthWithin64Bytes(t *testing.T) {
+	t.Parallel()
 	root := tgapi.NewClient("http://127.0.0.1:1", "tok")
 	scoped := root.Scoped("maxlength12x")
 	kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
@@ -366,6 +371,7 @@ func TestScopedClientIdempotentAndCallbackLengthWithin64Bytes(t *testing.T) {
 }
 
 func TestLoadStateNormalizesAudioFields(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	raw := `{"active_account":"acc1","session_name":"g4_main","audio_enabled":"ON","audio_packs":"STANDARD","audio_residency":"GPU_RESIDENT"}`
 	if err := os.WriteFile(filepath.Join(dir, "bot_state.json"), []byte(raw), 0o600); err != nil {

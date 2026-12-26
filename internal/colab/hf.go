@@ -19,8 +19,22 @@ const (
 )
 
 var (
-	hfBaseMu  sync.RWMutex
-	hfBaseURL = defaultHFBaseURL
+	hfBaseMu     sync.RWMutex
+	hfBaseURL    = defaultHFBaseURL
+	hfHTTPClient = &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			MaxIdleConns:          8,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   8 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 )
 
 // SetHFAPIBaseForTest overrides the HuggingFace base URL (returns a restore func) for offline tests.
@@ -61,12 +75,7 @@ func VerifyHFToken(ctx context.Context, rawToken string) (HFVerifyResult, error)
 		return HFVerifyResult{}, err
 	}
 	base := currentHFBaseURL()
-	client := &http.Client{
-		Timeout: 15 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := hfHTTPClient
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/whoami-v2", nil)
 	if err != nil {
@@ -97,41 +106,51 @@ func VerifyHFToken(ctx context.Context, rawToken string) (HFVerifyResult, error)
 		return HFVerifyResult{}, fmt.Errorf("HuggingFace 返回的身份信息格式异常")
 	}
 
+	ltxAccess, probeErr := probeHFLTX25Access(ctx, client, base, token)
+	if probeErr != nil {
+		return HFVerifyResult{}, probeErr
+	}
 	res := HFVerifyResult{
 		Username:     strings.TrimSpace(whoami.Name),
 		FullName:     strings.TrimSpace(whoami.FullName),
 		AccountType:  strings.TrimSpace(whoami.Type),
 		TokenPreview: config.MaskHFToken(token),
-		LTX25Access:  probeHFLTX25Access(ctx, client, base, token),
+		LTX25Access:  ltxAccess,
 	}
 	return res, nil
 }
 
-func probeHFLTX25Access(ctx context.Context, client *http.Client, base, token string) string {
+func probeHFLTX25Access(ctx context.Context, client *http.Client, base, token string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, base+ltx25ProbePath, nil)
 	if err != nil {
-		return "unknown"
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "unknown", nil
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", "colab-g4-tgbot/1.0")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "unknown"
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "unknown", nil
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return "granted"
+		return "granted", nil
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 		loc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Location")))
 		if strings.Contains(loc, "/login") || strings.Contains(loc, "auth") {
-			return "gated"
+			return "gated", nil
 		}
-		return "granted"
+		return "granted", nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return "gated"
+		return "gated", nil
 	default:
-		return "unknown"
+		return "unknown", nil
 	}
 }

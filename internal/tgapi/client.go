@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,6 +32,8 @@ type Client struct {
 
 	rateMu       sync.Mutex
 	chatCooldown map[int64]time.Time
+
+	sleepFn func(context.Context, time.Duration) error
 }
 
 type no429RetryKey struct{}
@@ -249,6 +252,21 @@ func telegramRequestError(ctx context.Context, method string, err error) error {
 	return fmt.Errorf("Telegram %s: request failed", method)
 }
 
+func (c *Client) sleep(ctx context.Context, d time.Duration) error {
+	root := c.rootClient()
+	if root.sleepFn != nil {
+		return root.sleepFn(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *Client) doJSON(ctx context.Context, method string, payload any, out any) error {
 	var raw []byte
 	if payload != nil {
@@ -261,6 +279,16 @@ func (c *Client) doJSON(ctx context.Context, method string, payload any, out any
 
 	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
 	chatID := extractChatIDFromJSON(raw)
+	if isNo429Retry(ctx) && chatID != 0 {
+		if rem := c.ChatCooldownRemaining(chatID); rem > 0 {
+			return &APIError{
+				Method:      method,
+				Code:        429,
+				Description: "local chat 429 cooldown active",
+				RetryAfter:  max(1, int(math.Ceil(rem.Seconds()))),
+			}
+		}
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		var body io.Reader
 		if raw != nil {
@@ -309,12 +337,8 @@ func (c *Client) doJSON(ctx context.Context, method string, payload any, out any
 				// If sleeping would outlive ctx's deadline, surface the real 429 APIError
 				// immediately instead of burning the deadline into an opaque context.DeadlineExceeded.
 				if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > waitDur+time.Second {
-					timer := time.NewTimer(waitDur)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-						return ctx.Err()
-					case <-timer.C:
+					if err := c.sleep(ctx, waitDur); err != nil {
+						return err
 					}
 					continue
 				}
@@ -550,6 +574,8 @@ type StreamUpdater struct {
 	mu             sync.Mutex
 	finalized      bool
 	cancelling     bool
+	pushing        bool
+	pushDone       chan struct{}
 	pendingText    string
 	pendingKB      *InlineKeyboardMarkup
 	hasPending     bool
@@ -611,13 +637,47 @@ func (s *StreamUpdater) MessageID() int {
 	return s.msgID
 }
 
+// SetMinGapForTest overrides edit/draft throttling gaps for deterministic fast tests.
+func (s *StreamUpdater) SetMinGapForTest(d time.Duration) {
+	s.mu.Lock()
+	s.minGapEdit = d
+	s.minGapDraft = d
+	s.mu.Unlock()
+}
+
+func (s *StreamUpdater) minGapLocked() time.Duration {
+	if s.useDraft {
+		if s.minGapDraft > 0 {
+			return s.minGapDraft
+		}
+		return 350 * time.Millisecond
+	}
+	if s.minGapEdit > 0 {
+		return s.minGapEdit
+	}
+	// Progressive edit backoff prevents multi-hour tasks from exhausting Telegram's
+	// 24-hour per-chat edit quota (which causes multi-hour 429 bans).
+	switch {
+	case s.editCount == 0:
+		return 1200 * time.Millisecond
+	case s.editCount < 10:
+		return 3 * time.Second
+	case s.editCount < 30:
+		return 10 * time.Second
+	case s.editCount < 60:
+		return 30 * time.Second
+	default:
+		return 60 * time.Second
+	}
+}
+
 // MarkCancelling transitions the live task card into a frozen cancelling state so late progress ticks
 // cannot overwrite the notice or restore the cancel button before Finalize runs.
 func (s *StreamUpdater) MarkCancelling(ctx context.Context, htmlText string) bool {
 	s.cancelInFlight()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.finalized || s.cancelling {
+		s.mu.Unlock()
 		return false
 	}
 	s.cancelling = true
@@ -627,14 +687,45 @@ func (s *StreamUpdater) MarkCancelling(ctx context.Context, htmlText string) boo
 		s.flushTimer.Stop()
 		s.flushTimer = nil
 	}
-	if s.msgID != 0 {
+	waitPush := s.pushDone
+	s.mu.Unlock()
+
+	if waitPush != nil {
+		select {
+		case <-waitPush:
+		case <-ctx.Done():
+		}
+	}
+
+	s.mu.Lock()
+	if s.finalized {
+		s.mu.Unlock()
+		return true
+	}
+	msgID := s.msgID
+	var cancelDone chan struct{}
+	if msgID != 0 {
+		cancelDone = make(chan struct{})
+		s.pushDone = cancelDone
+	}
+	s.mu.Unlock()
+
+	if msgID != 0 {
 		reqCtx, cancel := context.WithTimeout(WithNo429Retry(ctx), 5*time.Second)
-		defer cancel()
+		s.setInFlightCancel(cancel)
 		_ = s.client.EditMessageText(reqCtx, EditMessageTextReq{
 			ChatID:    s.chatID,
-			MessageID: s.msgID,
+			MessageID: msgID,
 			Text:      htmlText,
 		})
+		s.setInFlightCancel(nil)
+		cancel()
+		s.mu.Lock()
+		if s.pushDone == cancelDone {
+			s.pushDone = nil
+		}
+		s.mu.Unlock()
+		close(cancelDone)
 	}
 	return true
 }
@@ -644,13 +735,13 @@ func (s *StreamUpdater) MarkCancelling(ctx context.Context, htmlText string) boo
 // so the buttons stay visible throughout streaming.
 func (s *StreamUpdater) Start(ctx context.Context, initialHTML string, kb *InlineKeyboardMarkup) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if kb != nil {
 		s.useDraft = false
 	}
+	useDraft := s.useDraft
+	s.mu.Unlock()
 
-	if s.useDraft {
+	if useDraft {
 		err := s.client.SendMessageDraft(ctx, SendMessageDraftReq{
 			ChatID:          s.chatID,
 			MessageThreadID: s.threadID,
@@ -661,11 +752,15 @@ func (s *StreamUpdater) Start(ctx context.Context, initialHTML string, kb *Inlin
 			KeepOnStop:      true,
 		})
 		if err == nil {
+			s.mu.Lock()
 			s.lastSent = time.Now()
+			s.mu.Unlock()
 			return nil
 		}
 		// Seamless fallback to editable card.
+		s.mu.Lock()
 		s.useDraft = false
+		s.mu.Unlock()
 	}
 
 	sendText := initialHTML
@@ -681,51 +776,37 @@ func (s *StreamUpdater) Start(ctx context.Context, initialHTML string, kb *Inlin
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.msgID = msg.MessageID
 	s.lastSent = time.Now()
 	s.lastText = sendText
 	s.lastKBSig = markupSignature(kb)
+	s.mu.Unlock()
 	return nil
 }
 
 // Push throttles intermediate updates with trailing-edge coalescing so the final intermediate frame is never dropped.
 func (s *StreamUpdater) Push(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.finalized || s.cancelling {
-		return
-	}
-
 	kbSig := markupSignature(kb)
-	if s.msgID != 0 && htmlText == s.lastText && kbSig == s.lastKBSig {
+
+	s.mu.Lock()
+	if s.finalized || s.cancelling {
+		s.mu.Unlock()
+		return
+	}
+	if !s.hasPending && s.msgID != 0 && htmlText == s.lastText && kbSig == s.lastKBSig {
+		s.mu.Unlock()
+		return
+	}
+	if s.pushing {
+		s.pendingText = htmlText
+		s.pendingKB = kb
+		s.hasPending = true
+		s.mu.Unlock()
 		return
 	}
 
-	minGap := s.minGapEdit
-	if minGap <= 0 {
-		// Progressive edit backoff prevents multi-hour tasks from exhausting Telegram's
-		// 24-hour per-chat edit quota (which causes multi-hour 429 bans).
-		switch {
-		case s.editCount == 0:
-			minGap = 1200 * time.Millisecond
-		case s.editCount < 10:
-			minGap = 3 * time.Second
-		case s.editCount < 30:
-			minGap = 10 * time.Second
-		case s.editCount < 60:
-			minGap = 30 * time.Second
-		default:
-			minGap = 60 * time.Second
-		}
-	}
-	if s.useDraft {
-		if s.minGapDraft > 0 {
-			minGap = s.minGapDraft
-		} else {
-			minGap = 350 * time.Millisecond
-		}
-	}
-	rem := minGap - time.Since(s.lastSent)
+	rem := s.minGapLocked() - time.Since(s.lastSent)
 	if cd := s.client.ChatCooldownRemaining(s.chatID); cd > 0 {
 		if cdWait := cd + 500*time.Millisecond; cdWait > rem {
 			rem = cdWait
@@ -741,6 +822,7 @@ func (s *StreamUpdater) Push(ctx context.Context, htmlText string, kb *InlineKey
 				s.flushPending(flushCtx)
 			})
 		}
+		s.mu.Unlock()
 		return
 	}
 
@@ -750,48 +832,78 @@ func (s *StreamUpdater) Push(ctx context.Context, htmlText string, kb *InlineKey
 		s.flushTimer.Stop()
 		s.flushTimer = nil
 	}
-	reqCtx, cancel := context.WithTimeout(WithNo429Retry(ctx), 8*time.Second)
-	s.setInFlightCancel(cancel)
-	defer func() {
-		s.setInFlightCancel(nil)
-		cancel()
-	}()
-	s.sendLocked(reqCtx, htmlText, kb)
+	useDraft, msgID := s.useDraft, s.msgID
+	pushDone := make(chan struct{})
+	s.pushing = true
+	s.pushDone = pushDone
+	s.mu.Unlock()
+
+	s.sendFrameUnlocked(ctx, useDraft, msgID, htmlText, kb, kbSig, pushDone)
 }
 
 func (s *StreamUpdater) flushPending(parentCtx context.Context) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.flushTimer = nil
 	if s.finalized || s.cancelling || !s.hasPending || parentCtx.Err() != nil {
 		s.hasPending = false
 		s.pendingText, s.pendingKB = "", nil
+		s.mu.Unlock()
+		return
+	}
+	if s.pushing {
+		s.mu.Unlock()
 		return
 	}
 	if cd := s.client.ChatCooldownRemaining(s.chatID); cd > 0 {
 		s.flushTimer = time.AfterFunc(cd+500*time.Millisecond, func() {
 			s.flushPending(parentCtx)
 		})
+		s.mu.Unlock()
 		return
 	}
 	text, kb := s.pendingText, s.pendingKB
 	s.pendingText, s.pendingKB = "", nil
 	s.hasPending = false
-	if s.msgID != 0 && text == s.lastText && markupSignature(kb) == s.lastKBSig {
+	kbSig := markupSignature(kb)
+	if s.msgID != 0 && text == s.lastText && kbSig == s.lastKBSig {
+		s.mu.Unlock()
 		return
 	}
+	useDraft, msgID := s.useDraft, s.msgID
+	pushDone := make(chan struct{})
+	s.pushing = true
+	s.pushDone = pushDone
+	s.mu.Unlock()
+
+	s.sendFrameUnlocked(parentCtx, useDraft, msgID, text, kb, kbSig, pushDone)
+}
+
+// sendFrameUnlocked performs the network I/O completely outside s.mu and reconciles state afterward.
+func (s *StreamUpdater) sendFrameUnlocked(
+	parentCtx context.Context,
+	useDraft bool,
+	msgID int,
+	htmlText string,
+	kb *InlineKeyboardMarkup,
+	kbSig string,
+	pushDone chan struct{},
+) {
 	reqCtx, cancel := context.WithTimeout(WithNo429Retry(parentCtx), 8*time.Second)
 	s.setInFlightCancel(cancel)
 	defer func() {
 		s.setInFlightCancel(nil)
 		cancel()
 	}()
-	s.sendLocked(reqCtx, text, kb)
-}
 
-func (s *StreamUpdater) sendLocked(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup) {
-	if s.useDraft {
-		err := s.client.SendMessageDraft(ctx, SendMessageDraftReq{
+	var (
+		nextUseDraft = useDraft
+		nextMsgID    = msgID
+		didEdit      bool
+		sentOK       bool
+	)
+
+	if nextUseDraft {
+		err := s.client.SendMessageDraft(reqCtx, SendMessageDraftReq{
 			ChatID:          s.chatID,
 			MessageThreadID: s.threadID,
 			DraftID:         s.draftID,
@@ -800,43 +912,75 @@ func (s *StreamUpdater) sendLocked(ctx context.Context, htmlText string, kb *Inl
 			CanStop:         true,
 			KeepOnStop:      true,
 		})
-		s.lastSent = time.Now()
 		if err == nil {
-			s.lastText = htmlText
-			s.lastKBSig = markupSignature(kb)
-			return
+			sentOK = true
+		} else {
+			nextUseDraft = false
 		}
+	}
+
+	if !sentOK {
+		if nextMsgID == 0 {
+			msg, err := s.client.SendMessage(reqCtx, SendMessageReq{
+				ChatID:          s.chatID,
+				MessageThreadID: s.threadID,
+				Text:            htmlText,
+				ReplyMarkup:     kb,
+			})
+			if err == nil && msg != nil {
+				nextMsgID = msg.MessageID
+				sentOK = true
+			}
+		} else {
+			err := s.client.EditMessageText(reqCtx, EditMessageTextReq{
+				ChatID:      s.chatID,
+				MessageID:   nextMsgID,
+				Text:        htmlText,
+				ReplyMarkup: kb,
+			})
+			didEdit = true
+			if err == nil {
+				sentOK = true
+			}
+		}
+	}
+
+	s.mu.Lock()
+	s.lastSent = time.Now()
+	if !nextUseDraft {
 		s.useDraft = false
 	}
-
-	if s.msgID == 0 {
-		msg, err := s.client.SendMessage(ctx, SendMessageReq{
-			ChatID:          s.chatID,
-			MessageThreadID: s.threadID,
-			Text:            htmlText,
-			ReplyMarkup:     kb,
-		})
-		s.lastSent = time.Now()
-		if err == nil {
-			s.msgID = msg.MessageID
-			s.lastText = htmlText
-			s.lastKBSig = markupSignature(kb)
-		}
-		return
+	if nextMsgID != 0 && s.msgID == 0 {
+		s.msgID = nextMsgID
 	}
-
-	err := s.client.EditMessageText(ctx, EditMessageTextReq{
-		ChatID:      s.chatID,
-		MessageID:   s.msgID,
-		Text:        htmlText,
-		ReplyMarkup: kb,
-	})
-	s.lastSent = time.Now()
-	s.editCount++
-	if err == nil {
+	if didEdit {
+		s.editCount++
+	}
+	if sentOK {
 		s.lastText = htmlText
-		s.lastKBSig = markupSignature(kb)
+		s.lastKBSig = kbSig
 	}
+	s.pushing = false
+	if s.pushDone == pushDone {
+		s.pushDone = nil
+	}
+	if !s.finalized && !s.cancelling && s.hasPending && s.flushTimer == nil && parentCtx.Err() == nil {
+		rem := s.minGapLocked()
+		if cd := s.client.ChatCooldownRemaining(s.chatID); cd > 0 {
+			if cdWait := cd + 500*time.Millisecond; cdWait > rem {
+				rem = cdWait
+			}
+		}
+		if rem < 0 {
+			rem = 0
+		}
+		flushCtx := parentCtx
+		s.flushTimer = time.AfterFunc(rem, func() {
+			s.flushPending(flushCtx)
+		})
+	}
+	s.mu.Unlock()
+	close(pushDone)
 }
 
 // Finalize persists the final result message in place with inline keyboard controls.
@@ -850,7 +994,6 @@ func (s *StreamUpdater) Finalize(ctx context.Context, htmlText string, kb *Inlin
 func (s *StreamUpdater) FinalizeAtBottom(ctx context.Context, htmlText string, kb *InlineKeyboardMarkup, relocate bool) error {
 	s.cancelInFlight()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.finalized = true
 	s.hasPending = false
 	s.pendingText, s.pendingKB = "", nil
@@ -858,16 +1001,31 @@ func (s *StreamUpdater) FinalizeAtBottom(ctx context.Context, htmlText string, k
 		s.flushTimer.Stop()
 		s.flushTimer = nil
 	}
+	waitPush := s.pushDone
+	s.mu.Unlock()
 
-	if s.msgID == 0 {
+	if waitPush != nil {
+		select {
+		case <-waitPush:
+		case <-ctx.Done():
+		}
+	}
+
+	s.mu.Lock()
+	msgID := s.msgID
+	s.mu.Unlock()
+
+	if msgID == 0 {
 		msg, err := s.client.SendMessage(ctx, SendMessageReq{
 			ChatID:          s.chatID,
 			MessageThreadID: s.threadID,
 			Text:            htmlText,
 			ReplyMarkup:     kb,
 		})
-		if err == nil {
+		if err == nil && msg != nil {
+			s.mu.Lock()
 			s.msgID = msg.MessageID
+			s.mu.Unlock()
 		}
 		return err
 	}
@@ -879,9 +1037,11 @@ func (s *StreamUpdater) FinalizeAtBottom(ctx context.Context, htmlText string, k
 			Text:            htmlText,
 			ReplyMarkup:     kb,
 		})
-		if err == nil {
+		if err == nil && msg != nil {
+			s.mu.Lock()
 			oldID := s.msgID
 			s.msgID = msg.MessageID
+			s.mu.Unlock()
 			if oldID != 0 && oldID != msg.MessageID {
 				_ = s.client.DeleteMessage(ctx, s.chatID, oldID)
 			}
@@ -891,7 +1051,7 @@ func (s *StreamUpdater) FinalizeAtBottom(ctx context.Context, htmlText string, k
 
 	return s.client.EditMessageText(ctx, EditMessageTextReq{
 		ChatID:      s.chatID,
-		MessageID:   s.msgID,
+		MessageID:   msgID,
 		Text:        htmlText,
 		ReplyMarkup: kb,
 	})

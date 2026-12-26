@@ -18,35 +18,9 @@ func Escape(s string) string {
 	return html.EscapeString(s)
 }
 
-// Bold wraps escaped text in <b>...</b>.
-func Bold(s string) string {
-	return "<b>" + html.EscapeString(s) + "</b>"
-}
-
 // Code wraps escaped inline code in <code>...</code>.
 func Code(s string) string {
 	return "<code>" + html.EscapeString(s) + "</code>"
-}
-
-// Pre wraps escaped preformatted block in <pre>...</pre>.
-func Pre(lang, s string) string {
-	if lang != "" {
-		return fmt.Sprintf(`<pre><code class="language-%s">%s</code></pre>`, html.EscapeString(lang), html.EscapeString(s))
-	}
-	return "<pre>" + html.EscapeString(s) + "</pre>"
-}
-
-// ExpandableQuote wraps already-formatted HTML body in <blockquote expandable>...</blockquote>.
-func ExpandableQuote(innerHTML string) string {
-	return "<blockquote expandable>" + innerHTML + "</blockquote>"
-}
-
-// StatusBadge returns a colored status indicator badge.
-func StatusBadge(ok bool, label string) string {
-	if ok {
-		return "🟢 <b>" + html.EscapeString(label) + "</b>"
-	}
-	return "🔴 <b>" + html.EscapeString(label) + "</b>"
 }
 
 // ProgressBar renders a compact Unicode bar like "▰▰▰▰▰▰▱▱▱▱ 60%".
@@ -383,9 +357,9 @@ func DiagnoseLogError(rawLog string, err error) string {
 	case strings.Contains(lower, "gpu 释放未确认") || strings.Contains(lower, "切换回滚未确认"):
 		return "请检查账号会话与服务入口，确认 GPU 释放及当前在线账号。"
 	case strings.Contains(lower, "gated model") || (strings.Contains(lower, "ltx-2.5") && (strings.Contains(lower, "hf_token") || strings.Contains(lower, "401") || strings.Contains(lower, "403"))):
-		return "Lightricks/LTX-2.5 为 HuggingFace 授权仓库：请发送 /hf（或点「🎛 模型 → 🤗 登录 HuggingFace」）登录 HF_TOKEN 并同意协议，或先切换「ComfyUI: 仅 Krea2」。"
+		return "受限模型（Gated Repo）需要 HuggingFace 授权：请发送 /hf（或点「🎛 模型 → 🤗 HF 授权」）登录 HF_TOKEN 并同意协议，或切换至免授权媒体方案（如无审查全能带声 / 方案C / 方案D）。"
 	case strings.Contains(lower, "insufficient disk space"):
-		return "Colab NVMe 磁盘空间不足：请先点「🧹 清理旧权重」或将 ComfyUI 切换为「仅 Krea2」/「仅 LTX2.5」。"
+		return "Colab NVMe 磁盘空间不足：请先点「🧹 清理旧权重」，或在「🎛 模型与方案」精简生图/视频多选。"
 	case strings.Contains(lower, "comfyui_enabled=1 is incompatible with mxfp8"):
 		return "MXFP8 权重与 ComfyUI 不能同时开启，请先点「🎛 模型与方案」切换至 NVFP4 方案或关闭 ComfyUI。"
 	case strings.Contains(lower, "comfyui tmux exited early"):

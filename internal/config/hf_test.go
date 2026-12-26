@@ -71,6 +71,7 @@ func TestHFTokenSaveReadPriorityAndClear(t *testing.T) {
 }
 
 func TestValidateHFTokenFormat(t *testing.T) {
+	t.Parallel()
 	if _, err := ValidateHFTokenFormat("short"); err == nil {
 		t.Fatal("expected short token to be rejected")
 	}

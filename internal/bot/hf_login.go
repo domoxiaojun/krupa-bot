@@ -128,14 +128,28 @@ func (b *Bot) invalidateAllHF() {
 	}
 }
 
+func preserveKnownLTX25Access(rootDir, got string) string {
+	if got != "" && got != "unknown" {
+		return got
+	}
+	prev := config.ReadHFMeta(rootDir).LTX25Access
+	if prev == "granted" || prev == "gated" {
+		return prev
+	}
+	if got != "" {
+		return got
+	}
+	return prev
+}
+
 func formatLTX25Access(access string) string {
 	switch access {
 	case "granted":
-		return "🟢 已通过授权（可直接拉取 LTX-2.5 视频模型）"
+		return "🟢 已通过授权（可访问官方受限仓 Lightricks/LTX-2.5）"
 	case "gated":
-		return "⚠️ 无访问权限（请先点下方按钮在 HF 同意 LTX-2.5 协议；若为 Fine-grained Token 请确认勾选 Read access to public gated repos）"
+		return "⚠️ 官方受限仓无访问权限（内置媒体已免授权；仅手工切官方受限仓时才需同意协议并勾选 Read access to public gated repos）"
 	default:
-		return "⚪ 未检测（可点下方按钮实时检测）"
+		return "⚪ 未检测（内置媒体默认免授权，可点下方检测受限仓权限）"
 	}
 }
 
@@ -163,7 +177,7 @@ func RenderHFStatusCard(cfg *config.Config, live *colab.HFVerifyResult) (string,
 	if tok == "" {
 		info := strings.Join([]string{
 			"当前状态: ⚪ 未配置",
-			"什么时候需要: 仅下载受限模型（如官方 LTX-2.5 视频）时才需要；方案 B/C/D 成人/二次元/写实免授权",
+			"什么时候需要: 当前内置对话与媒体权重（含 LTX-2.5 v1.1 音视频与 Wan2.2）均默认公开免授权；仅拉取自定义受限仓或提高 HF 下载限额时才需要",
 			"安全说明: Token 仅保存在本机私密文件 (<code>0600</code>)，全实例共享且无需重启容器",
 		}, "\n")
 		b.WriteString(tgapi.QuoteBlock(info))
@@ -195,7 +209,7 @@ func RenderHFStatusCard(cfg *config.Config, live *colab.HFVerifyResult) (string,
 		if live.TokenPreview != "" {
 			preview = live.TokenPreview
 		}
-		if live.LTX25Access != "" {
+		if live.LTX25Access != "" && (live.LTX25Access != "unknown" || ltxAccess == "") {
 			ltxAccess = live.LTX25Access
 		}
 	}
@@ -252,7 +266,7 @@ func (b *Bot) startHFLoginFlow(ctx context.Context, uid, chatID, threadID int64)
 		"<b>🤗 HuggingFace Token 安全登录向导</b>",
 		"",
 		"<b>第 1 步</b>：点击下方「创建 Read Token」，勾选 <code>Read</code> 权限（或 Fine-grained 开启 <code>Read access to contents of all public gated repos you can access</code>）并复制生成的 <code>hf_...</code> 字符串。",
-		"<b>第 2 步</b>：如需 LTX-2.5 视频生成，请顺手点开「申请 LTX-2.5 权限」点击同意模型协议。",
+		"<b>第 2 步</b>：当前内置 LTX-2.5 v1.1 与 Wan2.2 均已默认公开免授权；仅手工切换官方受限仓库时才需点开「申请 LTX-2.5 权限」同意协议。",
 		"<b>第 3 步</b>：直接在此私聊回复粘贴 <code>hf_...</code> Token 即可。",
 		"",
 		"<i>🔒 收到后我会立刻尝试撤回你的明文消息，实时校验账号与 LTX-2.5 权限，并以 0600 权限安全保存（10 分钟内有效，发送 /cancel 可取消）。</i>",
@@ -408,7 +422,8 @@ func (b *Bot) handleHFCommand(ctx context.Context, msg *tgapi.Message, arg strin
 			})
 			return
 		}
-		if _, src := b.hfConfig().HFToken(); src == "bot" {
+		if _, src := b.hfConfig().HFToken(); src == "bot" && vCtx.Err() == nil {
+			res.LTX25Access = preserveKnownLTX25Access(b.hfRootDir(), res.LTX25Access)
 			_ = config.SaveHFToken(b.hfRootDir(), tok, config.HFMeta{
 				Username:    res.Username,
 				FullName:    res.FullName,
@@ -474,11 +489,11 @@ func (b *Bot) handleHFCallback(ctx context.Context, cq *tgapi.CallbackQuery, dat
 		if baseCtx.Err() != nil {
 			return true
 		}
-		go func() {
+		b.goBg(func() {
 			vCtx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 			defer cancel()
 			res, err := colab.VerifyHFToken(vCtx, tok)
-			if !b.isCardSeqCurrent(chatID, msgID, seq) {
+			if vCtx.Err() != nil || !b.isCardSeqCurrent(chatID, msgID, seq) {
 				return
 			}
 			if err != nil {
@@ -492,7 +507,8 @@ func (b *Bot) handleHFCallback(ctx context.Context, cq *tgapi.CallbackQuery, dat
 				})
 				return
 			}
-			if src == "bot" {
+			res.LTX25Access = preserveKnownLTX25Access(b.hfRootDir(), res.LTX25Access)
+			if src == "bot" && vCtx.Err() == nil {
 				_ = config.SaveHFToken(b.hfRootDir(), tok, config.HFMeta{
 					Username:    res.Username,
 					FullName:    res.FullName,
@@ -501,7 +517,7 @@ func (b *Bot) handleHFCallback(ctx context.Context, cq *tgapi.CallbackQuery, dat
 				})
 				b.invalidateAllHF()
 			}
-			if !b.isCardSeqCurrent(chatID, msgID, seq) {
+			if vCtx.Err() != nil || !b.isCardSeqCurrent(chatID, msgID, seq) {
 				return
 			}
 			body, kb := RenderHFStatusCard(b.hfConfig(), &res)
@@ -511,7 +527,7 @@ func (b *Bot) handleHFCallback(ctx context.Context, cq *tgapi.CallbackQuery, dat
 				Text:        body,
 				ReplyMarkup: kb,
 			})
-		}()
+		})
 		return true
 
 	case "hf:logout":

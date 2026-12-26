@@ -22,7 +22,10 @@ var (
 	reBootGPUName  = regexp.MustCompile(`\[boot_g4\] GPU: name='([^']+)'`)
 )
 
-const maxTaskLogFiles = 10
+const (
+	maxTaskLogFiles = 10
+	maxTaskLogBytes = 10 << 20 // 10 MiB per task log file cap
+)
 
 func taskLogSafeName(name string) string {
 	var b strings.Builder
@@ -292,10 +295,20 @@ func (m *Manager) CancelTaskWithMode(releaseNewG4 bool) (string, bool) {
 	return cur.name, true
 }
 
-// CancelTask terminates any active heavy task process group, preserving an already-allocated G4.
-func (m *Manager) CancelTask() (string, bool) {
-	name, ok, _ := m.CancelTaskAuto()
-	return name, ok
+// WaitTaskDone blocks until the currently running heavy task completes or ctx is canceled.
+func (m *Manager) WaitTaskDone(ctx context.Context) error {
+	m.taskMu.Lock()
+	cur := m.current
+	m.taskMu.Unlock()
+	if cur == nil {
+		return nil
+	}
+	select {
+	case <-cur.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // CancelTaskStartedAtAuto cancels the matching task safely: if start_g4.sh already holds a G4
@@ -512,6 +525,19 @@ func (m *Manager) StartTask(
 		return err
 	}
 
+	var extraSecrets []string
+	for k, v := range extraEnv {
+		lowK := strings.ToLower(k)
+		if strings.Contains(lowK, "key") || strings.Contains(lowK, "token") || strings.Contains(lowK, "secret") {
+			extraSecrets = append(extraSecrets, v)
+		}
+	}
+	redactSecrets := m.redactSnapshot(extraSecrets...)
+	progressTick := m.progressInterval
+	if progressTick <= 0 {
+		progressTick = 900 * time.Millisecond
+	}
+
 	go func() {
 		defer cancel()
 		defer markProcessDone()
@@ -519,9 +545,12 @@ func (m *Manager) StartTask(
 			defer logFile.Close()
 		}
 		stopWatch := make(chan struct{})
+		var progressDone chan struct{}
 		if onProgress != nil {
+			progressDone = make(chan struct{})
 			go func() {
-				ticker := time.NewTicker(900 * time.Millisecond)
+				defer close(progressDone)
+				ticker := time.NewTicker(progressTick)
 				defer ticker.Stop()
 				for {
 					select {
@@ -536,11 +565,20 @@ func (m *Manager) StartTask(
 
 		scanner := bufio.NewScanner(stdoutPipe)
 		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		var writtenBytes int64
+		logTruncated := false
 		for scanner.Scan() {
-			line := m.redact(scanner.Text())
+			line := RedactSecrets(scanner.Text(), redactSecrets...)
 			ring.Append(line)
-			if logFile != nil {
-				_, _ = logFile.WriteString(line + "\n")
+			if logFile != nil && !logTruncated {
+				entry := line + "\n"
+				if writtenBytes+int64(len(entry)) <= maxTaskLogBytes {
+					n, _ := logFile.WriteString(entry)
+					writtenBytes += int64(n)
+				} else {
+					_, _ = logFile.WriteString("[log truncated: exceeded 10 MiB limit]\n")
+					logTruncated = true
+				}
 			}
 			if scriptRel == "start_g4.sh" {
 				if m.observeDeployLine(cur, line) {
@@ -563,6 +601,9 @@ func (m *Manager) StartTask(
 			}
 		}
 		close(stopWatch)
+		if progressDone != nil {
+			<-progressDone
+		}
 		var exitErr *exec.ExitError
 		if scriptRel == "start_g4.sh" && errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 24 {
 			waitErr = fmt.Errorf("GPU 释放未确认，请检查此实例账号：%w", waitErr)

@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"colab-g4-tgbot/internal/colab"
 	"colab-g4-tgbot/internal/config"
@@ -169,9 +171,18 @@ func TestFleetHFLoginAndCheckRouting(t *testing.T) {
 		goodToken = "hf_fleet_valid_token_XYZ987654321"
 		uid       = int64(5151)
 	)
+	var (
+		whoamiCalls atomic.Int32
+		phase       atomic.Int32
+	)
 	hfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/whoami-v2":
+			whoamiCalls.Add(1)
+			if phase.Load() == 1 {
+				_, _ = w.Write([]byte(`{"name":"fleet_user_checked","fullname":"Fleet Checked","type":"user"}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"name":"fleet_user","fullname":"Fleet","type":"user"}`))
 		default:
 			w.WriteHeader(http.StatusFound)
@@ -180,7 +191,20 @@ func TestFleetHFLoginAndCheckRouting(t *testing.T) {
 	defer hfSrv.Close()
 	defer colab.SetHFAPIBaseForTest(hfSrv.URL)()
 
+	var (
+		tgMu        sync.Mutex
+		editedTexts []string
+	)
 	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			if txt, ok := body["text"].(string); ok {
+				tgMu.Lock()
+				editedTexts = append(editedTexts, txt)
+				tgMu.Unlock()
+			}
+		}
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":77}}`))
 	}))
 	defer tgSrv.Close()
@@ -203,7 +227,12 @@ func TestFleetHFLoginAndCheckRouting(t *testing.T) {
 	mgr := colab.NewManager(cfg, st)
 	rootBot := New(cfg, st, tg, mgr)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	defer func() {
+		cancel()
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = rootBot.DrainInstances(drainCtx)
+		drainCancel()
+	}()
 	if err := rootBot.EnableFleet(ctx); err != nil {
 		t.Fatalf("EnableFleet: %v", err)
 	}
@@ -237,7 +266,17 @@ func TestFleetHFLoginAndCheckRouting(t *testing.T) {
 		t.Fatalf("expected Fleet private reply to save bot HF token, got (%q, %q)", tok, src)
 	}
 
-	// 3. Global hf:check callback runs cleanly through Fleet
+	// Overwrite metadata with stale values so step 3 cannot pass by reading step 2's file.
+	if err := config.SaveHFToken(root, goodToken, config.HFMeta{
+		Username:    "stale_before_check",
+		LTX25Access: "unknown",
+	}); err != nil {
+		t.Fatalf("seed stale meta: %v", err)
+	}
+	phase.Store(1)
+	beforeCalls := whoamiCalls.Load()
+
+	// 3. Global hf:check callback runs asynchronously and must converge cleanly.
 	rootBot.handleUpdate(ctx, tgapi.Update{
 		UpdateID: 3,
 		CallbackQuery: &tgapi.CallbackQuery{
@@ -247,8 +286,125 @@ func TestFleetHFLoginAndCheckRouting(t *testing.T) {
 			Data:    "hf:check",
 		},
 	})
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer waitCancel()
+	if err := rootBot.WaitBackground(waitCtx); err != nil {
+		t.Fatalf("WaitBackground timed out: %v", err)
+	}
+	if whoamiCalls.Load() <= beforeCalls {
+		t.Fatalf("expected hf:check to query /api/whoami-v2, calls stayed at %d", whoamiCalls.Load())
+	}
 	meta := config.ReadHFMeta(root)
-	if meta.Username != "fleet_user" || meta.LTX25Access != "granted" {
+	if meta.Username != "fleet_user_checked" || meta.LTX25Access != "granted" {
 		t.Fatalf("unexpected Fleet HF meta after hf:check: %+v", meta)
+	}
+	tgMu.Lock()
+	foundCheckedEdit := false
+	for _, txt := range editedTexts {
+		if strings.Contains(txt, "@fleet_user_checked") {
+			foundCheckedEdit = true
+			break
+		}
+	}
+	tgMu.Unlock()
+	if !foundCheckedEdit {
+		t.Fatalf("expected hf:check background edit with @fleet_user_checked, got %v", editedTexts)
+	}
+}
+
+func TestHFCheckPreservesKnownLTX25OnUnknownAndCancelsCleanly(t *testing.T) {
+	const (
+		tok = "hf_preserve_ltx_token_1234567890"
+		uid = int64(6262)
+	)
+	var blockHead atomic.Bool
+	headEntered := make(chan struct{}, 1)
+	hfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/whoami-v2":
+			_, _ = w.Write([]byte(`{"name":"alice_ok","fullname":"Alice","type":"user"}`))
+		default:
+			if blockHead.Load() {
+				select {
+				case headEntered <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				return
+			}
+			// Transient 503 causes probeHFLTX25Access to return "unknown".
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer hfSrv.Close()
+	defer colab.SetHFAPIBaseForTest(hfSrv.URL)()
+
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":88}}`))
+	}))
+	defer tgSrv.Close()
+
+	root := t.TempDir()
+	t.Setenv("HF_TOKEN", "")
+	if err := config.SaveHFToken(root, tok, config.HFMeta{
+		Username:    "old_name",
+		LTX25Access: "granted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{WorkDir: root, AllowedUsers: map[int64]bool{uid: true}}
+	st, err := config.LoadState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := New(cfg, st, tgapi.NewClient(tgSrv.URL, "dummy-tg"), colab.NewManager(cfg, st))
+
+	// Case 1: transient 503 on LTX-2.5 probe ("unknown") must NOT overwrite known "granted".
+	b.handleCallback(context.Background(), &tgapi.CallbackQuery{
+		ID:      "cq-keep",
+		From:    tgapi.User{ID: uid},
+		Message: &tgapi.Message{MessageID: 30, Chat: tgapi.Chat{ID: uid, Type: "private"}},
+		Data:    "hf:check",
+	})
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer waitCancel()
+	if err := b.WaitBackground(waitCtx); err != nil {
+		t.Fatalf("WaitBackground: %v", err)
+	}
+	meta := config.ReadHFMeta(root)
+	if meta.Username != "alice_ok" || meta.LTX25Access != "granted" {
+		t.Fatalf("expected known LTX25Access=granted preserved on unknown probe, got %+v", meta)
+	}
+
+	// Case 2: cancellation during probe must not overwrite metadata and must converge cleanly.
+	if err := config.SaveHFToken(root, tok, config.HFMeta{
+		Username:    "before_cancel",
+		LTX25Access: "granted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blockHead.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	b.handleCallback(ctx, &tgapi.CallbackQuery{
+		ID:      "cq-cancel",
+		From:    tgapi.User{ID: uid},
+		Message: &tgapi.Message{MessageID: 31, Chat: tgapi.Chat{ID: uid, Type: "private"}},
+		Data:    "hf:check",
+	})
+	select {
+	case <-headEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LTX-2.5 probe to start")
+	}
+	cancel()
+	waitCtx2, waitCancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer waitCancel2()
+	if err := b.WaitBackground(waitCtx2); err != nil {
+		t.Fatalf("WaitBackground after cancel: %v", err)
+	}
+	metaAfterCancel := config.ReadHFMeta(root)
+	if metaAfterCancel.Username != "before_cancel" || metaAfterCancel.LTX25Access != "granted" {
+		t.Fatalf("canceled hf:check must not overwrite saved meta, got %+v", metaAfterCancel)
 	}
 }

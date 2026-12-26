@@ -14,6 +14,7 @@ import (
 )
 
 func TestSafeExpandableLogUTF16AndClosing(t *testing.T) {
+	t.Parallel()
 	// Include characters that expand under HTML escaping plus 2-unit UTF-16 emoji.
 	chunk := "2026-12-09 [INFO] <tag> & \"quoted\" 🚀🟢 progress ok\n"
 	raw := strings.Repeat(chunk, 500) // >25,000 chars
@@ -34,6 +35,7 @@ func TestSafeExpandableLogUTF16AndClosing(t *testing.T) {
 }
 
 func TestSafeCopyButtonAndProgressBar(t *testing.T) {
+	t.Parallel()
 	longVal := strings.Repeat("a", 300)
 	btn := SafeCopyButton("Copy", longVal)
 	if btn.CopyText == nil || len([]rune(btn.CopyText.Text)) != 256 {
@@ -47,6 +49,7 @@ func TestSafeCopyButtonAndProgressBar(t *testing.T) {
 }
 
 func TestClientDowngradeStyleAndStreamDraftFallback(t *testing.T) {
+	t.Parallel()
 	var sendCalls atomic.Int32
 	var draftCalls atomic.Int32
 
@@ -136,6 +139,7 @@ func TestClientDowngradeStyleAndStreamDraftFallback(t *testing.T) {
 }
 
 func TestCleanLogOutputAndDiagnoseLogError(t *testing.T) {
+	t.Parallel()
 	raw := "\x1b[31m[grab_g4_dual 14:35:01]\x1b[0m workdir=/tmp/test-workdir\n" +
 		"╭─ Error ──────────────────────────────────────╮\n" +
 		"│ No such option: -a                           │\n" +
@@ -194,6 +198,7 @@ func TestCleanLogOutputAndDiagnoseLogError(t *testing.T) {
 }
 
 func TestClientRetry429(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -205,13 +210,23 @@ func TestClientRetry429(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"pending_update_count":3}}`))
 	}))
 	defer srv.Close()
-	info, err := NewClient(srv.URL, "fixture").GetWebhookInfo(context.Background())
+	c := NewClient(srv.URL, "fixture")
+	var slept []time.Duration
+	c.sleepFn = func(ctx context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return ctx.Err()
+	}
+	info, err := c.GetWebhookInfo(context.Background())
 	if err != nil || info.PendingUpdateCount != 3 || calls.Load() != 2 {
-		t.Fatalf("retry failed: info=%v err=%v", info, err)
+		t.Fatalf("retry failed: info=%v err=%v calls=%d", info, err, calls.Load())
+	}
+	if len(slept) != 1 || slept[0] != time.Second {
+		t.Fatalf("expected single 1s retry_after sleep, got %v", slept)
 	}
 }
 
 func TestWebhookAPIMethods(t *testing.T) {
+	t.Parallel()
 	var gotSet map[string]any
 	var gotDel map[string]any
 
@@ -264,6 +279,7 @@ func TestWebhookAPIMethods(t *testing.T) {
 }
 
 func TestTransportErrorsHideBotToken(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.NotFoundHandler())
 	server.Close()
 	const marker = "credential-test-marker"
@@ -276,6 +292,7 @@ func TestTransportErrorsHideBotToken(t *testing.T) {
 }
 
 func TestTaskFailurePrefersConcreteReasonOverGenericHarnessLine(t *testing.T) {
+	t.Parallel()
 	alloc := []string{
 		"[colab] Backend returned HTTP 503 while allocating G4.",
 		"[start_g4] G4 allocate failed (rc=1, reason=[colab] Backend returned HTTP 503 while allocating G4.); retrying immediately",
@@ -301,6 +318,7 @@ func TestTaskFailurePrefersConcreteReasonOverGenericHarnessLine(t *testing.T) {
 }
 
 func TestRenderedOperationResults(t *testing.T) {
+	t.Parallel()
 	lines := []string{"auth_gate: unauth=401 wrong_key=401 (expected 401/401)", "OpenAI /v1/chat/completions: HTTP 200", "/health: HTTP 503 {raw}"}
 	if s := SmokeResult(lines); !strings.Contains(s, "✅ 鉴权") || !strings.Contains(s, "❌ 健康检查 · HTTP 503") || strings.Contains(s, "{raw}") {
 		t.Fatal(s)
@@ -317,6 +335,7 @@ func TestRenderedOperationResults(t *testing.T) {
 }
 
 func TestDiagnosticLinesSummarizesServiceLogs(t *testing.T) {
+	t.Parallel()
 	raw := "11:18:12 ERR request failed <upstream>\n" +
 		strings.Repeat("[425/444] Building CXX object CMakeFiles/model.dir/src/a.o\n", 25) +
 		"[444/444] Linking CXX executable /content/work/basalt\n[boot_g4] Basalt build finished in 88.4s\n" +
@@ -337,6 +356,7 @@ func TestDiagnosticLinesSummarizesServiceLogs(t *testing.T) {
 }
 
 func TestStreamUpdaterEmptyFallbackAndScopedDraftUnsupported(t *testing.T) {
+	t.Parallel()
 	var draftCalls atomic.Int32
 	var sentTexts []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -386,6 +406,7 @@ func TestStreamUpdaterEmptyFallbackAndScopedDraftUnsupported(t *testing.T) {
 }
 
 func TestSmokeResultIncludesLastTunnelCheck(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		line, summary string
 		ok            bool
@@ -410,6 +431,7 @@ func TestSmokeResultIncludesLastTunnelCheck(t *testing.T) {
 }
 
 func TestTaskFailureContextCanceledIgnoresPrior503(t *testing.T) {
+	t.Parallel()
 	lines := []string{
 		"[start_g4] G4 allocate attempt 22 (timeout=600s)",
 		"[colab] Backend returned HTTP 503 while allocating G4.",
@@ -423,6 +445,7 @@ func TestTaskFailureContextCanceledIgnoresPrior503(t *testing.T) {
 }
 
 func TestFormatLogSummaryAndExpandableHTML(t *testing.T) {
+	t.Parallel()
 	loc := time.FixedZone("UTC+8", 8*3600)
 	var lines []string
 	// Historical untimed line + no-cache case
@@ -553,6 +576,7 @@ func TestFormatLogSummaryAndExpandableHTML(t *testing.T) {
 }
 
 func TestDiagnosePlanAAndComfyUIErrors(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -585,11 +609,15 @@ func TestDiagnosePlanAAndComfyUIErrors(t *testing.T) {
 			if !strings.Contains(got, tc.want) {
 				t.Fatalf("DiagnoseLogError(%q) = %q, want substring %q", tc.raw, got, tc.want)
 			}
+			if strings.Contains(got, "Krea2") {
+				t.Fatalf("DiagnoseLogError(%q) must not reference removed Krea2 pack: %q", tc.raw, got)
+			}
 		})
 	}
 }
 
 func TestTimelineStagesAndFallback(t *testing.T) {
+	t.Parallel()
 	if got := Timeline([]string{"[start_g4] G4 allocate attempt 3 timed out after 120s; reconciling sessions..."}); !strings.Contains(got, "超时") {
 		t.Fatalf("expected timeout reconciliation stage, got %q", got)
 	}

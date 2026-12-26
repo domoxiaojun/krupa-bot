@@ -147,15 +147,19 @@ func (s *Scheduler) RequestKeepalive() {
 }
 
 // Run blocks until ctx is canceled, executing periodic keepalive and schedule checks.
+// On cancellation, it waits for any in-flight keepalive/CCU goroutines to exit cleanly.
 func (s *Scheduler) Run(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 
+	var wg sync.WaitGroup
 	dispatchKA := func(t time.Time) {
 		if !s.kaRunning.CompareAndSwap(false, true) {
 			return
 		}
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			defer s.kaRunning.Store(false)
 			s.tickKeepalive(ctx, t)
 		}()
@@ -164,7 +168,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 		if !s.ccuRunning.CompareAndSwap(false, true) {
 			return
 		}
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			defer s.ccuRunning.Store(false)
 			s.tickCCU(ctx, t)
 		}()
@@ -173,6 +179,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			wg.Wait()
 			return
 		case <-s.keepaliveWake:
 			dispatchKA(time.Now())
@@ -269,18 +276,7 @@ func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account
 			}
 			log.Printf("[scheduler][%s] auto-regrab cancelled by user; wrote manual_stop to pause automatic retries", s.logTag())
 			if s.notify != nil {
-				kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
-				header := "⏹ <b>20h 自动重抢已手动取消</b>（已暂停自动重抢，重新部署后自动恢复）"
-				kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-					{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
-				}}}
-				if kept {
-					header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
-					kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-						{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
-						{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
-					}}}
-				}
+				header, kb := tgapi.RenderKeptG4Alert("⏹ <b>20h 自动重抢已手动取消</b>（已暂停自动重抢，重新部署后自动恢复）", lines)
 				s.notifyDetached(header, kb)
 			}
 			return
@@ -301,21 +297,11 @@ func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account
 			s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
 			return
 		}
-		kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
 		header := fmt.Sprintf("🔴 <b>20h 自动重抢失败</b>: <code>%s</code>", tgapi.Escape(taskErr.Error()))
 		if nextWait > 0 {
 			header += fmt.Sprintf("\n<i>将在 %d 分钟后自动重试</i>", int(nextWait.Minutes()))
 		}
-		kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-			{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
-		}}}
-		if kept {
-			header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
-			kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-				{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
-				{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
-			}}}
-		}
+		header, kb := tgapi.RenderKeptG4Alert(header, lines)
 		s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
 	}); err == nil {
 		if s.notify != nil {
@@ -639,18 +625,7 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 			})
 			log.Printf("[scheduler][%s] scheduled deployment cancelled by user; skipping automatic retries for %s", tag, dayKey)
 			if s.notify != nil {
-				kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
-				header := "⏹ <b>定时值班抢卡已手动取消</b>（今日不再自动重试）"
-				kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-					{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
-				}}}
-				if kept {
-					header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
-					kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-						{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
-						{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
-					}}}
-				}
+				header, kb := tgapi.RenderKeptG4Alert("⏹ <b>定时值班抢卡已手动取消</b>（今日不再自动重试）", lines)
 				s.notifyDetached(header, kb)
 			}
 			return
@@ -682,18 +657,8 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 		if s.notify == nil {
 			return
 		}
-		kept := strings.Contains(strings.Join(lines, "\n"), "KEEPING G4 session")
 		header := fmt.Sprintf("🔴 <b>定时值班抢卡失败</b>: <code>%s</code>\n<i>将在 %d 分钟后自动重试</i>", tgapi.Escape(taskErr.Error()), int(backoff.Minutes()))
-		kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-			{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
-		}}}
-		if kept {
-			header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
-			kb = &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-				{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
-				{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
-			}}}
-		}
+		header, kb := tgapi.RenderKeptG4Alert(header, lines)
 		s.notifyDetached(s.formatTaskLogAlert(header, lines, taskErr), kb)
 	})
 	if err == nil {
@@ -787,8 +752,16 @@ func (s *Scheduler) tickCCU(ctx context.Context, now time.Time) {
 		return
 	}
 
-	snap := s.mgr.CollectSnapshotCached(ctx, false)
-	for _, acc := range snap.Accounts {
+	var accounts []colab.AccountUsage
+	if prober, ok := s.mgr.(interface {
+		ProbeAccounts(context.Context, bool) ([]colab.AccountUsage, bool)
+	}); ok {
+		// Query shared account balances directly without triggering idle public /health or /v1/models probes.
+		accounts, _ = prober.ProbeAccounts(ctx, false)
+	} else {
+		accounts = s.mgr.CollectSnapshotCached(ctx, false).Accounts
+	}
+	for _, acc := range accounts {
 		if !acc.HasBalance || acc.Balance >= st.CCUAlertThreshold {
 			continue
 		}

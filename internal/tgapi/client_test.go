@@ -15,6 +15,7 @@ import (
 )
 
 func TestStreamUpdaterTrailingFlushAndFinalizeRaceFree(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var texts []string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +85,7 @@ func TestStreamUpdaterTrailingFlushAndFinalizeRaceFree(t *testing.T) {
 }
 
 func TestStreamUpdaterMarkCancellingAndFinalizeAtBottom(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		nextID   = 100
@@ -188,6 +190,7 @@ func TestStreamUpdaterMarkCancellingAndFinalizeAtBottom(t *testing.T) {
 }
 
 func TestStreamUpdaterDedupAndSharedChat429Cooldown(t *testing.T) {
+	t.Parallel()
 	var editCalls atomic.Int32
 	var return429 atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -259,6 +262,7 @@ func TestStreamUpdaterDedupAndSharedChat429Cooldown(t *testing.T) {
 }
 
 func TestStreamUpdaterFinalizeCancelsStuckPush(t *testing.T) {
+	t.Parallel()
 	pushStarted := make(chan struct{})
 	releaseSlow := make(chan struct{})
 	defer close(releaseSlow)
@@ -315,6 +319,7 @@ func TestStreamUpdaterFinalizeCancelsStuckPush(t *testing.T) {
 }
 
 func TestClientLong429CooldownFailFastAndRecovery(t *testing.T) {
+	t.Parallel()
 	var sendCalls atomic.Int32
 	var return429 atomic.Bool
 	return429.Store(true)
@@ -378,4 +383,80 @@ func TestClientLong429CooldownFailFastAndRecovery(t *testing.T) {
 	if _, err := scoped.SendMessage(ctx, SendMessageReq{ChatID: 777, Text: "recovered"}); err != nil {
 		t.Fatalf("expected chat 777 to recover after cooldown expiry: %v", err)
 	}
+}
+
+func TestDoJSONWithNo429RetryFailFastDuringCooldownWithoutHTTP(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 60","parameters":{"retry_after":60}}`))
+	}))
+	defer srv.Close()
+
+	cl := NewClient(srv.URL, "token")
+	if _, err := cl.SendMessage(context.Background(), SendMessageReq{ChatID: 555, Text: "seed"}); err == nil {
+		t.Fatal("expected 429")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 seed hit, got %d", hits.Load())
+	}
+
+	err := cl.EditMessageText(WithNo429Retry(context.Background()), EditMessageTextReq{ChatID: 555, MessageID: 1, Text: "skip"})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != 429 || apiErr.RetryAfter <= 0 {
+		t.Fatalf("expected local fail-fast 429 APIError, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected WithNo429Retry during cooldown not to issue upstream HTTP call, got %d hits", hits.Load())
+	}
+}
+
+func TestStreamUpdaterMessageIDNotBlockedDuringSlowPush(t *testing.T) {
+	t.Parallel()
+	pushStarted := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if strings.HasSuffix(r.URL.Path, "/sendMessage") {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":33}}`))
+			return
+		}
+		if payload["text"] == "slow-edit" {
+			close(pushStarted)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":33}}`))
+	}))
+	defer srv.Close()
+
+	cl := NewClient(srv.URL, "token")
+	up := NewStreamUpdater(cl, 123, 0, false)
+	up.minGapEdit = time.Millisecond
+	if err := up.Start(context.Background(), "init", nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		up.Push(context.Background(), "slow-edit", nil)
+		close(done)
+	}()
+	<-pushStarted
+
+	t0 := time.Now()
+	if got := up.MessageID(); got != 33 {
+		t.Fatalf("expected MessageID 33, got %d", got)
+	}
+	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
+		t.Fatalf("MessageID blocked on in-flight HTTP push for %v", elapsed)
+	}
+	_ = up.Finalize(context.Background(), "done", nil)
+	<-done
 }

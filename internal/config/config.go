@@ -214,6 +214,22 @@ func NormalizeAudioPacks(raw string) (string, bool) {
 	return strings.Join(parts, ","), true
 }
 
+var comfyMetaCanonicalOrder = []string{"all", "adult_omni", "omni_img", "adult", "anime", "photo"}
+
+// ComfyMetaCanonicalOrder returns a copy of the canonical meta-pack matching priority order.
+func ComfyMetaCanonicalOrder() []string {
+	return append([]string(nil), comfyMetaCanonicalOrder...)
+}
+
+// ComfyMetaPackMembers returns a copy of the expanded base pack members for a ComfyUI meta-pack.
+func ComfyMetaPackMembers(metaID string) []string {
+	members, ok := comfyMetaPacks[strings.ToLower(strings.TrimSpace(metaID))]
+	if !ok {
+		return nil
+	}
+	return append([]string(nil), members...)
+}
+
 var comfyMetaPacks = map[string][]string{
 	"all":        {"qwen_image", "ltx25_unc"},
 	"adult_omni": {"qwen_image_unc", "ltx25_unc"},
@@ -357,7 +373,7 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 	for _, t := range expanded {
 		expSet[t] = true
 	}
-	for _, metaID := range []string{"all", "adult_omni", "omni_img", "adult", "anime", "photo"} {
+	for _, metaID := range comfyMetaCanonicalOrder {
 		want := comfyMetaPacks[metaID]
 		if len(expSet) == len(want) {
 			match := true
@@ -468,7 +484,6 @@ type Config struct {
 	WorkDir              string
 	ColabPython          string
 	HTTPListen           string
-	HealthListen         string
 	APIKey               string
 	PanelAdminKey        string
 	PanelURL             string
@@ -588,10 +603,13 @@ type BotStateData struct {
 }
 
 // BotState provides thread-safe atomic persistence around BotStateData.
+// writeMu serializes Update transactions so disk I/O (fsync + rename) runs outside mu,
+// ensuring Snapshot readers never block on filesystem writes.
 type BotState struct {
-	mu   sync.RWMutex
-	path string
-	data BotStateData
+	writeMu sync.Mutex
+	mu      sync.RWMutex
+	path    string
+	data    BotStateData
 }
 
 // DefaultState returns safe production defaults.
@@ -695,36 +713,71 @@ func (s *BotState) Snapshot() BotStateData {
 	return s.data
 }
 
-// Update mutates state under lock and persists atomically to bot_state.json.
+// Update mutates state atomically and persists with fsync outside the read lock.
 func (s *BotState) Update(fn func(st *BotStateData)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	previous := s.data
-	fn(&s.data)
-	if err := s.saveLocked(); err != nil {
-		s.data = previous
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.RLock()
+	next := s.data
+	path := s.path
+	s.mu.RUnlock()
+
+	fn(&next)
+	if err := saveBotStateAtomic(path, next); err != nil {
 		return err
 	}
+
+	s.mu.Lock()
+	s.data = next
+	s.mu.Unlock()
 	return nil
 }
 
-func (s *BotState) saveLocked() error {
-	if s.path == "" {
+func saveBotStateAtomic(path string, data BotStateData) error {
+	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(s.data, "", "  ")
+	b, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	tmpName := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(b); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
 // EffectiveEnv holds merged deployment settings from process env and optional WORKDIR/.env.
@@ -1033,7 +1086,6 @@ func LoadFromEnv() (*Config, error) {
 		WorkDir:              workDir,
 		ColabPython:          detectColabPython(),
 		HTTPListen:           httpListen,
-		HealthListen:         httpListen,
 		APIKey:               strings.TrimSpace(os.Getenv("BOT_API_KEY")),
 		PanelAdminKey:        strings.TrimSpace(os.Getenv("PANEL_ADMIN_KEY")),
 		PanelURL:             strings.TrimSpace(os.Getenv("PANEL_URL")),

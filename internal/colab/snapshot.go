@@ -27,12 +27,15 @@ type cachedAccountEntry struct {
 	at    time.Time
 }
 
+type acctFlightResult struct {
+	hasExt  bool
+	results []AccountUsage
+	ok      bool
+}
+
 type acctFlight struct {
-	done     chan struct{}
 	accounts map[string]bool
-	hasExt   bool
-	results  []AccountUsage
-	ok       bool
+	call     *flightCall[acctFlightResult]
 }
 
 // AccountProbeCache shares recent per-account colab usage/session probes across managers
@@ -138,20 +141,20 @@ func (c *AccountProbeCache) storeResults(hasExt bool, res []AccountUsage) {
 	c.mu.Unlock()
 }
 
-func (c *AccountProbeCache) selectFromCacheOrFlight(peers []string, session string, fl *acctFlight) (bool, []AccountUsage, bool) {
-	byKey := make(map[string]AccountUsage, len(fl.results))
-	for _, au := range fl.results {
+func (c *AccountProbeCache) selectFromCacheOrFlight(peers []string, session string, res acctFlightResult) (bool, []AccountUsage, bool) {
+	byKey := make(map[string]AccountUsage, len(res.results))
+	for _, au := range res.results {
 		byKey[strings.ToLower(au.Account)] = au
 	}
 	out := make([]AccountUsage, len(peers))
 	for i, p := range peers {
 		au, ok := byKey[strings.ToLower(p)]
 		if !ok {
-			return fl.hasExt, nil, false
+			return res.hasExt, nil, false
 		}
 		out[i] = applySessionScope(au, session)
 	}
-	return fl.hasExt, out, fl.ok
+	return res.hasExt, out, res.ok
 }
 
 // StartFlight registers or joins a multi-account probe flight before launching execution.
@@ -161,6 +164,16 @@ func (c *AccountProbeCache) StartFlight(
 	force bool,
 	execFn func() (hasExt bool, accounts []AccountUsage, ok bool),
 ) (wait func(context.Context) (bool, []AccountUsage, bool)) {
+	waiter := func(fl *acctFlight) func(context.Context) (bool, []AccountUsage, bool) {
+		return func(ctx context.Context) (bool, []AccountUsage, bool) {
+			res, ok := waitFlight(ctx, fl.call)
+			if !ok {
+				return false, nil, false
+			}
+			return c.selectFromCacheOrFlight(peers, session, res)
+		}
+	}
+
 	c.mu.Lock()
 	if !force {
 		if cached, hasExt, hit, stale := c.snapshotIfCachedLocked(peers, session); hit && !stale {
@@ -172,20 +185,16 @@ func (c *AccountProbeCache) StartFlight(
 	}
 	if fl := c.findMatchingFlightLocked(peers); fl != nil {
 		c.mu.Unlock()
-		return func(ctx context.Context) (bool, []AccountUsage, bool) {
-			select {
-			case <-fl.done:
-				return c.selectFromCacheOrFlight(peers, session, fl)
-			case <-ctx.Done():
-				return false, nil, false
-			}
-		}
+		return waiter(fl)
 	}
 	accSet := make(map[string]bool, len(peers))
 	for _, p := range peers {
 		accSet[strings.ToLower(p)] = true
 	}
-	fl := &acctFlight{done: make(chan struct{}), accounts: accSet}
+	fl := &acctFlight{
+		accounts: accSet,
+		call:     &flightCall[acctFlightResult]{done: make(chan struct{})},
+	}
 	c.flights = append(c.flights, fl)
 	c.mu.Unlock()
 
@@ -194,25 +203,16 @@ func (c *AccountProbeCache) StartFlight(
 			c.mu.Lock()
 			c.removeFlightLocked(fl)
 			c.mu.Unlock()
-			close(fl.done)
+			close(fl.call.done)
 		}()
 		hasExt, res, ok := execFn()
-		fl.hasExt = hasExt
-		fl.results = res
-		fl.ok = ok
+		fl.call.val = acctFlightResult{hasExt: hasExt, results: res, ok: ok}
 		if ok {
 			c.storeResults(hasExt, res)
 		}
 	}()
 
-	return func(ctx context.Context) (bool, []AccountUsage, bool) {
-		select {
-		case <-fl.done:
-			return c.selectFromCacheOrFlight(peers, session, fl)
-		case <-ctx.Done():
-			return false, nil, false
-		}
-	}
+	return waiter(fl)
 }
 
 func applySessionScope(au AccountUsage, sessionName string) AccountUsage {
@@ -384,24 +384,6 @@ func (m *Manager) CachedSnapshotStatus() (snap Snapshot, hasCache bool, stale bo
 	return m.QuickSnapshot(), false, true
 }
 
-// CollectSnapshotSWR returns cached data immediately when available, indicating whether a background refresh is needed.
-// On a cold start (empty cache), it performs a synchronous probe.
-func (m *Manager) CollectSnapshotSWR(ctx context.Context) (Snapshot, bool) {
-	ttl := m.snapTTL
-	if ttl <= 0 {
-		ttl = 45 * time.Second
-	}
-	m.snapMu.Lock()
-	if !m.snapCachedAt.IsZero() {
-		snap := m.snapCache
-		stale := time.Since(m.snapCachedAt) >= ttl
-		m.snapMu.Unlock()
-		return m.withLocalOverlay(snap), stale
-	}
-	m.snapMu.Unlock()
-	return m.CollectSnapshotCached(ctx, false), false
-}
-
 // CollectSnapshotCached returns a cached Snapshot within 45s TTL unless forceRefresh is true,
 // coalescing concurrent callers via singleflight.
 func (m *Manager) CollectSnapshotCached(ctx context.Context, forceRefresh bool) Snapshot {
@@ -416,57 +398,31 @@ func (m *Manager) CollectSnapshotCached(ctx context.Context, forceRefresh bool) 
 		m.snapMu.Unlock()
 		return m.withLocalOverlay(snap)
 	}
-	if fl := m.snapFlight; fl != nil && (!forceRefresh || fl.forced) {
-		m.snapMu.Unlock()
-		select {
-		case <-fl.done:
-			return m.withLocalOverlay(fl.snap)
-		case <-ctx.Done():
-			m.snapMu.Lock()
-			cached := m.snapCache
-			hasCache := !m.snapCachedAt.IsZero()
-			m.snapMu.Unlock()
-			if hasCache {
-				return m.withLocalOverlay(cached)
-			}
-			return Snapshot{CollectedAt: time.Now()}
-		}
-	}
-	fl := &snapCall{done: make(chan struct{}), forced: forceRefresh}
-	m.snapFlight = fl
 	m.snapMu.Unlock()
 
-	bgCtx, bgCancel := context.WithTimeout(context.Background(), 45*time.Second)
-	go func() {
+	snap, ok := m.snapFlights.do(ctx, struct{}{}, forceRefresh, func() Snapshot {
+		bgCtx, bgCancel := context.WithTimeout(m.baseContext(), 45*time.Second)
 		defer bgCancel()
-		snap := m.collectLiveWithForce(bgCtx, forceRefresh)
-
-		m.snapMu.Lock()
+		live := m.collectLiveWithForce(bgCtx, forceRefresh)
 		if bgCtx.Err() == nil {
-			m.snapCache = snap
+			m.snapMu.Lock()
+			m.snapCache = live
 			m.snapCachedAt = time.Now()
+			m.snapMu.Unlock()
 		}
-		fl.snap = snap
-		if m.snapFlight == fl {
-			m.snapFlight = nil
-		}
-		close(fl.done)
-		m.snapMu.Unlock()
-	}()
-
-	select {
-	case <-fl.done:
-		return m.withLocalOverlay(fl.snap)
-	case <-ctx.Done():
-		m.snapMu.Lock()
-		cached := m.snapCache
-		hasCache := !m.snapCachedAt.IsZero()
-		m.snapMu.Unlock()
-		if hasCache {
-			return m.withLocalOverlay(cached)
-		}
-		return Snapshot{CollectedAt: time.Now()}
+		return live
+	})
+	if ok {
+		return m.withLocalOverlay(snap)
 	}
+	m.snapMu.Lock()
+	cached := m.snapCache
+	hasCache := !m.snapCachedAt.IsZero()
+	m.snapMu.Unlock()
+	if hasCache {
+		return m.withLocalOverlay(cached)
+	}
+	return Snapshot{CollectedAt: time.Now()}
 }
 
 // CollectSnapshot always gathers fresh public endpoint health, environment readiness, and Colab account info.
@@ -577,21 +533,6 @@ func (m *Manager) CachedAccountsStatus() (accounts []AccountUsage, hasCache bool
 	return nil, false, true
 }
 
-// ProbeAccountsSWR returns cached pool accounts immediately if present (marking stale if expired),
-// or performs a synchronous probe on cold start.
-func (m *Manager) ProbeAccountsSWR(ctx context.Context) (accounts []AccountUsage, stale bool) {
-	st := m.state.Snapshot()
-	eff := m.cfg.EffectiveDeployment()
-	if m.acctCache != nil {
-		if cached, _, hit, isStale := m.acctCache.snapshotIfCached(eff.KeepalivePeers, st.SessionName); hit {
-			enrichAccountsMetadata(cached, m.cfg.RootDir())
-			return cached, isStale
-		}
-	}
-	accs, _ := m.ProbeAccounts(ctx, false)
-	return accs, false
-}
-
 func (m *Manager) probeAccountsUncached(ctx context.Context, peers []string, session, active string) (accounts []AccountUsage, hasExt bool, failed bool) {
 	accounts = make([]AccountUsage, len(peers))
 	if ext, probedAccounts, ok := m.probeAccountsSingleProc(ctx, peers, session, active); ok {
@@ -638,10 +579,18 @@ func (m *Manager) probeAccountsUncached(ctx context.Context, peers []string, ses
 	}
 
 	var accWG sync.WaitGroup
+	sem := make(chan struct{}, 3)
 	for i, acc := range peers {
 		accWG.Add(1)
 		go func(idx int, account string) {
 			defer accWG.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				accounts[idx] = AccountUsage{Account: account, AuthState: "error", AuthNote: "已取消"}
+				return
+			}
 			au := AccountUsage{Account: account}
 			uOut, uErr := m.runColabRaw(ctx, 18*time.Second, "-a", account, "usage")
 			sOut, sErr := m.runColabRaw(ctx, 18*time.Second, "-a", account, "sessions")
@@ -1023,50 +972,28 @@ func (m *Manager) EnsureHardware(ctx context.Context, forceRefresh bool) *Hardwa
 		m.hwMu.Unlock()
 		return &cp
 	}
-	if fl := m.hwFlight; fl != nil && (!forceRefresh || fl.forced) {
-		m.hwMu.Unlock()
-		select {
-		case <-fl.done:
-			if fl.hw == nil {
-				return nil
-			}
-			cp := *fl.hw
-			return &cp
-		case <-ctx.Done():
-			return m.CachedHardware(targetAcc, targetSess)
-		}
-	}
-	fl := &hwCall{done: make(chan struct{}), forced: forceRefresh}
-	m.hwFlight = fl
 	m.hwMu.Unlock()
 
-	bgCtx, bgCancel := context.WithTimeout(ctx, 25*time.Second)
-	go func() {
+	hw, ok := m.hwFlights.do(ctx, struct{}{}, forceRefresh, func() *HardwareTelemetry {
+		bgCtx, bgCancel := context.WithTimeout(m.baseContext(), 25*time.Second)
 		defer bgCancel()
 		ht := m.FetchHardwareFast(bgCtx, targetAcc, targetSess, skipPreflight)
-		m.hwMu.Lock()
 		if bgCtx.Err() == nil && ht != nil {
+			m.hwMu.Lock()
 			m.hwCache = ht
 			m.hwCachedAt = time.Now()
+			m.hwMu.Unlock()
 		}
-		fl.hw = ht
-		if m.hwFlight == fl {
-			m.hwFlight = nil
-		}
-		close(fl.done)
-		m.hwMu.Unlock()
-	}()
-
-	select {
-	case <-fl.done:
-		if fl.hw == nil {
-			return nil
-		}
-		cp := *fl.hw
-		return &cp
-	case <-ctx.Done():
+		return ht
+	})
+	if !ok {
 		return m.CachedHardware(targetAcc, targetSess)
 	}
+	if hw == nil {
+		return nil
+	}
+	cp := *hw
+	return &cp
 }
 
 // PrefetchHardwareAsync warms the hardware cache in the background when the instance appears active.
@@ -1091,10 +1018,7 @@ func (m *Manager) PrefetchHardwareAsync(ctx context.Context) {
 	if !active {
 		return
 	}
-	m.hwMu.Lock()
-	inFlight := m.hwFlight != nil
-	m.hwMu.Unlock()
-	if inFlight {
+	if m.hwFlights.inFlight(struct{}{}) {
 		return
 	}
 	go func() {
@@ -1243,11 +1167,6 @@ func ParseHardwareTelemetry(raw string) *HardwareTelemetry {
 	return nil
 }
 
-// FetchHardware queries remote GPU, RAM, disk, and service processes via `ctl_g4.sh hw --json`.
-func (m *Manager) FetchHardware(ctx context.Context, account, session string) *HardwareTelemetry {
-	return m.FetchHardwareFast(ctx, account, session, false)
-}
-
 const sysUnsupportedTTL = 5 * time.Minute
 
 func (m *Manager) sysEndpointBase() (base, key string) {
@@ -1317,7 +1236,10 @@ func (m *Manager) fetchHardwareViaGateway(ctx context.Context, account, session 
 	if err != nil {
 		return nil
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
 		m.suppressSysRoute(capKey)
 		return nil
@@ -1382,7 +1304,10 @@ func (m *Manager) fetchLogsViaGateway(ctx context.Context, target string, lines 
 	if err != nil {
 		return "", false
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
 		m.suppressSysRoute(capKey)
 		return "", false
@@ -1471,6 +1396,8 @@ func (m *Manager) FetchLogs(ctx context.Context, target string, lines int) (stri
 	return m.fetchLogsUncached(ctx, target, lines)
 }
 
+const maxSubprocessLogBytes = 2 << 20 // 2 MiB cap for remote log subprocess output
+
 func (m *Manager) fetchLogsUncached(ctx context.Context, target string, lines int) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
@@ -1482,9 +1409,12 @@ func (m *Manager) fetchLogsUncached(ctx context.Context, target string, lines in
 	cmd := exec.CommandContext(runCtx, ctlPath, "logs", target, strconv.Itoa(lines), st.ActiveAccount, st.SessionName)
 	cmd.Dir = m.cfg.WorkDir
 	cmd.Env = m.buildSubprocessEnv(true, nil)
+	outBuf := newLimitedBuffer(maxSubprocessLogBytes)
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
 	defer configureProcessGroup(cmd, 0)()
-	out, err := cmd.CombinedOutput()
-	text := m.redact(string(out))
+	err := cmd.Run()
+	text := m.redact(outBuf.String())
 	if err != nil && IsNoActiveSessionLog(text) {
 		return text, fmt.Errorf("%w: %v", ErrNoActiveSession, err)
 	}
@@ -1522,51 +1452,24 @@ func (m *Manager) FetchLogsSWR(ctx context.Context, target string, lines int) (s
 // FetchLogsForce coalesces concurrent remote log fetches for the same target/line count.
 func (m *Manager) FetchLogsForce(ctx context.Context, target string, lines int) (string, error) {
 	key := target + "|" + strconv.Itoa(lines)
-	m.logMu.Lock()
-	if fl := m.logFlights[key]; fl != nil {
-		m.logMu.Unlock()
-		select {
-		case <-fl.done:
-			return fl.text, fl.err
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
-	if m.logFlights == nil {
-		m.logFlights = make(map[string]*logFlight)
-	}
-	fl := &logFlight{done: make(chan struct{})}
-	m.logFlights[key] = fl
-	m.logMu.Unlock()
-
-	// Independent timeout in a background goroutine so the leader also respects ctx.Done()
-	// without aborting a shared fetch for other waiters.
-	go func() {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	res, ok := m.logFlights.do(ctx, key, false, func() logResult {
+		bgCtx, cancel := context.WithTimeout(m.baseContext(), 35*time.Second)
+		defer cancel()
 		text, err := m.fetchLogsUncached(bgCtx, target, lines)
-		cancel()
-
-		m.logMu.Lock()
-		fl.text, fl.err = text, err
-		if err == nil || errors.Is(err, ErrNoActiveSession) {
+		if bgCtx.Err() == nil && (err == nil || errors.Is(err, ErrNoActiveSession)) {
+			m.logMu.Lock()
 			if m.logCache == nil {
 				m.logCache = make(map[string]logCacheEntry)
 			}
 			m.logCache[key] = logCacheEntry{text: text, at: time.Now(), err: err}
+			m.logMu.Unlock()
 		}
-		close(fl.done)
-		if m.logFlights[key] == fl {
-			delete(m.logFlights, key)
-		}
-		m.logMu.Unlock()
-	}()
-
-	select {
-	case <-fl.done:
-		return fl.text, fl.err
-	case <-ctx.Done():
+		return logResult{text: text, err: err}
+	})
+	if !ok {
 		return "", ctx.Err()
 	}
+	return res.text, res.err
 }
 
 func nonEmptyFile(path string) bool {

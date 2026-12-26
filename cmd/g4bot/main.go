@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -41,7 +42,20 @@ func buildHTTPMuxWithHealth(
 	tgBot *bot.Bot,
 	draining *atomic.Bool,
 ) *http.ServeMux {
+	mux, _ := buildHTTPMuxWithLifecycle(ctx, cfg, state, mgr, tgBot, draining)
+	return mux
+}
+
+func buildHTTPMuxWithLifecycle(
+	ctx context.Context,
+	cfg *config.Config,
+	state *config.BotState,
+	mgr *colab.Manager,
+	tgBot *bot.Bot,
+	draining *atomic.Bool,
+) (*http.ServeMux, func()) {
 	mux := http.NewServeMux()
+	cleanup := func() {}
 	mode := cfg.TGMode
 	if mode == "" {
 		mode = "polling"
@@ -178,9 +192,14 @@ func buildHTTPMuxWithHealth(
 			if ctx != nil {
 				go gwStore.StartRetentionLoop(ctx)
 			}
+			cleanup = func() {
+				if cerr := gwStore.Close(); cerr != nil {
+					log.Printf("[gateway] warn close store: %v", cerr)
+				}
+			}
 		}
 	}
-	return mux
+	return mux, cleanup
 }
 
 func main() {
@@ -229,7 +248,8 @@ func main() {
 	}
 	var draining atomic.Bool
 	// Unified HTTP server multiplexing /healthz, /api/v1/status, and (in webhook mode) TGWebhookPath.
-	mux := buildHTTPMuxWithHealth(ctx, cfg, state, mgr, tgBot, &draining)
+	mux, gwCleanup := buildHTTPMuxWithLifecycle(ctx, cfg, state, mgr, tgBot, &draining)
+	defer gwCleanup()
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTPListen,
 		Handler:           mux,
@@ -246,6 +266,7 @@ func main() {
 
 	tgBot.RegisterCommands(ctx)
 
+	var bgWG sync.WaitGroup
 	if cfg.TGMode == "webhook" {
 		if err := tg.SetWebhook(ctx, tgapi.SetWebhookReq{
 			URL:                cfg.TGWebhookURL,
@@ -261,16 +282,26 @@ func main() {
 		if err := tg.DeleteWebhook(ctx, cfg.TGWebhookDropPending); err != nil {
 			log.Printf("[main] deleteWebhook note: %v", err)
 		}
-		go tgBot.RunPolling(ctx)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			tgBot.RunPolling(ctx)
+		}()
 		log.Printf("[main] mode=polling listen=%s workdir=%s skill=%s users=%v tz=%s",
 			cfg.HTTPListen, cfg.WorkDir, cfg.SkillDir, cfg.AllowedUsersSlice, cfg.TZ)
 	}
 
 	// Pre-warm shared account pool, snapshots, and online hardware telemetry asynchronously for instant first clicks.
-	go tgBot.WarmupCaches(ctx)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		tgBot.WarmupCaches(ctx)
+	}()
 
 	if cfg.SendStartupCard {
+		bgWG.Add(1)
 		go func() {
+			defer bgWG.Done()
 			snapCtx, snapCancel := context.WithTimeout(ctx, 25*time.Second)
 			defer snapCancel()
 			tgBot.BroadcastDirectory(snapCtx)
@@ -288,6 +319,16 @@ func main() {
 	defer drainCancel()
 	if err := tgBot.DrainInstances(drainCtx); err != nil {
 		log.Printf("[main] task cleanup unconfirmed: %v", err)
+	}
+	waitMainDone := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(waitMainDone)
+	}()
+	select {
+	case <-waitMainDone:
+	case <-drainCtx.Done():
+		log.Printf("[main] background workers did not exit before deadline: %v", drainCtx.Err())
 	}
 	if sshCancel != nil {
 		sshCancel()

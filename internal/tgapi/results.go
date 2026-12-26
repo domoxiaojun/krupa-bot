@@ -603,3 +603,24 @@ func truncateFailureLine(line string) string {
 	}
 	return line
 }
+
+// HasKeptG4Session reports whether start_g4.sh output indicates a billing G4 runtime was kept.
+func HasKeptG4Session(lines []string) bool {
+	joined := strings.Join(lines, "\n")
+	return strings.Contains(joined, "KEEPING G4 session") || strings.Contains(joined, "KEEPING verified G4 session")
+}
+
+// RenderKeptG4Alert appends the billing-G4 retention notice and matching action keyboard
+// when start_g4.sh preserved a live G4 runtime; otherwise it returns the header with a home button.
+func RenderKeptG4Alert(header string, lines []string) (string, *InlineKeyboardMarkup) {
+	if HasKeptG4Session(lines) {
+		header += "\n⚠️ <b>已保留抢到的 G4 机器（未释放，正在计费）</b>，可直接重试部署复用或手动释放"
+		return header, &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{
+			{Text: "🚀 重试部署 (复用本机)", CallbackData: "act:deploy", Style: "primary"},
+			{Text: "🛑 释放 G4", CallbackData: "confirm:stop", Style: "danger"},
+		}}}
+	}
+	return header, &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{
+		{Text: "🏠 主控面板", CallbackData: "tab:home", Style: "primary"},
+	}}}
+}

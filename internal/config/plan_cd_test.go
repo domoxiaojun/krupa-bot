@@ -6,6 +6,7 @@ import (
 )
 
 func TestComfyUIPacksIsWan720CommaCombos(t *testing.T) {
+	t.Parallel()
 	if !ComfyUIPacksIsWan720("anime") {
 		t.Fatal("anime alone must be 720p")
 	}
@@ -30,12 +31,10 @@ func TestComfyUIPacksIsWan720CommaCombos(t *testing.T) {
 }
 
 func TestEngineFeaturesSummaryPlanCD(t *testing.T) {
+	t.Parallel()
 	noRAG := EffectiveEnv{ComfyUIEnabled: "1", ComfyUIPacks: "anime", LlamaRAGEnabled: "0", BasaltKVCache: "nvfp4"}
 	got := noRAG.EngineFeaturesSummary()
-	for _, want := range []string{"12G 会话缓存", "52G VRAM预留", "max-running 1", "--kv-pool 524288", "plan"} {
-		if want == "plan" {
-			continue
-		}
+	for _, want := range []string{"12G 会话缓存", "52G VRAM预留", "max-running 1", "--kv-pool 524288"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("Plan C no-RAG summary missing %q: %s", want, got)
 		}

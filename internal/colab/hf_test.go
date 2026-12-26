@@ -91,3 +91,31 @@ func TestSubprocessEnvAndRedactUseStoredHFToken(t *testing.T) {
 		t.Fatalf("stored HF token leaked after redact: %q", redacted)
 	}
 }
+
+func TestVerifyHFTokenContextCanceledPropagatesError(t *testing.T) {
+	const tok = "hf_cancel_probe_token_1234567890"
+	headEntered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/whoami-v2":
+			_, _ = w.Write([]byte(`{"name":"alice","fullname":"Alice","type":"user"}`))
+		case ltx25ProbePath:
+			close(headEntered)
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer SetHFAPIBaseForTest(srv.URL)()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-headEntered
+		cancel()
+	}()
+	res, err := VerifyHFToken(ctx, tok)
+	if err == nil {
+		t.Fatalf("expected context cancel error from probeHFLTX25Access, got result %+v", res)
+	}
+}

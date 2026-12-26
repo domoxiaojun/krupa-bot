@@ -72,6 +72,7 @@ func (f *fakeBackend) CollectSnapshotCached(context.Context, bool) colab.Snapsho
 }
 
 func TestKeepaliveDedupAndRecoveryAlerts(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	_ = st.Update(func(d *config.BotStateData) {
@@ -118,6 +119,7 @@ func TestKeepaliveDedupAndRecoveryAlerts(t *testing.T) {
 }
 
 func TestSchedulePersistenceAndStopFailureAlertAndCCULimit(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	_ = st.Update(func(d *config.BotStateData) {
@@ -190,6 +192,7 @@ func (f *busyOnceBackend) StartTask(ctx context.Context, name, script string, ar
 	return f.fakeBackend.StartTask(ctx, name, script, args, env, progress, done)
 }
 func TestBusyScheduleSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	for _, hhmm := range []string{"08:50", "02:00"} {
 		t.Run(hhmm, func(t *testing.T) {
 			d := t.TempDir()
@@ -241,6 +244,7 @@ func TestBusyScheduleSurvivesRestart(t *testing.T) {
 }
 
 func TestFailedScheduledStartClearsManualStopAndRetries(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	state, _ := config.LoadState(dir)
 	if err := state.Update(func(d *config.BotStateData) {
@@ -300,6 +304,7 @@ func TestFailedScheduledStartClearsManualStopAndRetries(t *testing.T) {
 }
 
 func TestAllocationWakesKeepaliveBeforeNextTick(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	state, _ := config.LoadState(dir)
 	fb := &fakeBackend{}
@@ -320,6 +325,7 @@ func TestAllocationWakesKeepaliveBeforeNextTick(t *testing.T) {
 }
 
 func TestOverdueStopRetriesUntilReleaseConfirmed(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	state, err := config.LoadState(dir)
 	if err != nil {
@@ -364,6 +370,7 @@ func TestOverdueStopRetriesUntilReleaseConfirmed(t *testing.T) {
 }
 
 func TestFractionalCCUAlertThresholdFormatting(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	if err := st.Update(func(d *config.BotStateData) { d.CCUAlertThreshold = 12.5 }); err != nil {
@@ -385,6 +392,7 @@ func TestFractionalCCUAlertThresholdFormatting(t *testing.T) {
 }
 
 func TestAutoRegrabRecoversPrunedSessionViaOnlineState(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(tmp, "logs"), 0o755); err != nil {
 		t.Fatal(err)
@@ -439,6 +447,7 @@ func TestAutoRegrabRecoversPrunedSessionViaOnlineState(t *testing.T) {
 }
 
 func TestScheduledGrabBackoffAndAuthCircuitBreaker(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	_ = st.Update(func(d *config.BotStateData) {
@@ -470,6 +479,7 @@ func TestScheduledGrabBackoffAndAuthCircuitBreaker(t *testing.T) {
 }
 
 func TestKeepaliveHealthDegradedAlertAndRecovery(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	_ = st.Update(func(d *config.BotStateData) {
@@ -503,6 +513,7 @@ func TestKeepaliveHealthDegradedAlertAndRecovery(t *testing.T) {
 }
 
 func TestScheduledGrabUserCancelDoesNotRetry(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	_ = st.Update(func(d *config.BotStateData) {
@@ -544,6 +555,7 @@ func TestScheduledGrabUserCancelDoesNotRetry(t *testing.T) {
 }
 
 func TestScheduledGrabShutdownPreservesPendingSchedule(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	_ = st.Update(func(d *config.BotStateData) {
@@ -570,6 +582,7 @@ func TestScheduledGrabShutdownPreservesPendingSchedule(t *testing.T) {
 }
 
 func TestAutoRegrabUserCancelWritesManualStopAndStopsRetry(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}
@@ -600,6 +613,7 @@ func TestAutoRegrabUserCancelWritesManualStopAndStopsRetry(t *testing.T) {
 }
 
 func TestAutoRegrabShutdownPreservesState(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	st, _ := config.LoadState(tmp)
 	cfg := &config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}

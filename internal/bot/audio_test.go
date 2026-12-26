@@ -9,6 +9,7 @@ import (
 )
 
 func TestAudioNormalization(t *testing.T) {
+	t.Parallel()
 	if v, ok := config.NormalizeAudioEnabled("1"); !ok || v != "1" {
 		t.Fatalf("expected 1, got %q %v", v, ok)
 	}
@@ -35,6 +36,7 @@ func TestAudioNormalization(t *testing.T) {
 }
 
 func TestRenderModelsAudioCardAndDrift(t *testing.T) {
+	t.Parallel()
 	snap := colab.Snapshot{
 		HealthOK:       true,
 		AudioEnabled:   true,

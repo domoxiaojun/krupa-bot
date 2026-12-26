@@ -361,6 +361,7 @@ func TestCallbackDuringLong429CooldownAlertsImmediately(t *testing.T) {
 }
 
 func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
+	t.Parallel()
 	snap := colab.Snapshot{
 		Preset: config.BuiltinModelPresets[3], // unbound-nvfp4-q8ple (44.6G)
 	}

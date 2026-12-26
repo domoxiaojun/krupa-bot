@@ -23,12 +23,14 @@ import (
 )
 
 type Fleet struct {
+	opMu       sync.Mutex // serializes add/remove/rename filesystem mutations outside mu
 	mu         sync.RWMutex
 	ctx        context.Context
 	root       *Bot
 	acctCache  *colab.AccountProbeCache
 	bots       map[string]*Bot
 	cancels    map[string]context.CancelFunc
+	schedWG    sync.WaitGroup
 	selections map[int64]string
 	setupMu    sync.Mutex
 	setups     map[cardActor]instanceSetup
@@ -140,6 +142,7 @@ func (f *Fleet) attach(name string, cfg *config.Config, st *config.BotState) *Bo
 	child.instanceName = name
 	child.inputs = f.root.inputs
 	child.hfLogins = f.root.hfLogins
+	child.bgWG = f.root.bgWG
 	if f.root.cards != nil {
 		child.cards = f.root.cards
 	}
@@ -153,11 +156,7 @@ func (f *Fleet) attach(name string, cfg *config.Config, st *config.BotState) *Bo
 		if !ok {
 			return fmt.Errorf("实例已移除，请返回实例列表")
 		}
-		if err := st.Update(update); err != nil {
-			return err
-		}
-		child.enforceAudioResidencyBudget()
-		return nil
+		return st.Update(update)
 	}
 	f.bots[name] = child
 	return child
@@ -175,7 +174,11 @@ func (f *Fleet) scheduleLocked(name string, child *Bot) {
 			s.RequestKeepalive()
 		}
 	})
-	go s.Run(sCtx)
+	f.schedWG.Add(1)
+	go func() {
+		defer f.schedWG.Done()
+		s.Run(sCtx)
+	}()
 }
 
 func (f *Fleet) checkAvailable(i config.Instance, cfg *config.Config) error {
@@ -265,8 +268,8 @@ func (f *Fleet) add(args []string) error {
 	if len(args) != 4 {
 		return fmt.Errorf("用法：/instance add 名称 账号 模型预设 入口")
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.opMu.Lock()
+	defer f.opMu.Unlock()
 	if f.ctx.Err() != nil {
 		return f.ctx.Err()
 	}
@@ -280,7 +283,10 @@ func (f *Fleet) add(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err = f.checkAvailable(i, cfg); err != nil {
+	f.mu.RLock()
+	err = f.checkAvailable(i, cfg)
+	f.mu.RUnlock()
+	if err != nil {
 		return err
 	}
 	// Clear placeholder key so SaveInstance inherits BASALT_KEY or generates a 32-byte random hex key.
@@ -288,6 +294,12 @@ func (f *Fleet) add(args []string) error {
 	cfg, st, err := f.root.cfg.SaveInstance(i, args[2])
 	if err != nil {
 		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ctx.Err() != nil {
+		_ = os.RemoveAll(cfg.WorkDir)
+		return f.ctx.Err()
 	}
 	f.scheduleLocked(i.Name, f.attach(i.Name, cfg, st))
 	return nil
@@ -298,6 +310,9 @@ func (f *Fleet) remove(name string) error {
 	if name == "" || strings.EqualFold(name, "main") {
 		return fmt.Errorf("主实例 main 不可移除")
 	}
+	f.opMu.Lock()
+	defer f.opMu.Unlock()
+
 	child := f.get(name)
 	if child == nil {
 		return fmt.Errorf("未找到实例 %s", name)
@@ -305,22 +320,31 @@ func (f *Fleet) remove(name string) error {
 	if err := f.verifyInstanceIdle(f.ctx, name, child, "删除"); err != nil {
 		return err
 	}
+
+	var (
+		cancelFn context.CancelFunc
+		oldMgr   *colab.Manager
+		rmDir    string
+	)
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	child, ok := f.bots[name]
 	if !ok || child == nil {
+		f.mu.Unlock()
 		return fmt.Errorf("未找到实例 %s", name)
 	}
 	if child.mgr != nil && child.mgr.HasActiveTask() {
+		f.mu.Unlock()
 		return fmt.Errorf("实例 %s 有任务正在运行，请先取消或等待完成", name)
 	}
 	if child.mgr != nil && instanceInUse(child.mgr.QuickSnapshot(), child.state.Snapshot().ActiveAccount) {
+		f.mu.Unlock()
 		return fmt.Errorf("实例 %s 仍在线或持有 G4 会话，请先停机释放后再删除", name)
 	}
 	if cancel := f.cancels[name]; cancel != nil {
-		cancel()
+		cancelFn = cancel
 		delete(f.cancels, name)
 	}
+	oldMgr = child.mgr
 	delete(f.bots, name)
 	for uid, sel := range f.selections {
 		if sel == name {
@@ -328,7 +352,18 @@ func (f *Fleet) remove(name string) error {
 		}
 	}
 	if f.root != nil && f.root.cfg != nil {
-		if err := os.RemoveAll(filepath.Join(f.root.cfg.WorkDir, "instances", name)); err != nil {
+		rmDir = filepath.Join(f.root.cfg.WorkDir, "instances", name)
+	}
+	f.mu.Unlock()
+
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if oldMgr != nil {
+		oldMgr.Close()
+	}
+	if rmDir != "" {
+		if err := os.RemoveAll(rmDir); err != nil {
 			return err
 		}
 	}
@@ -349,6 +384,9 @@ func (f *Fleet) rename(oldName, newName string) error {
 	if oldName == newName {
 		return nil
 	}
+	f.opMu.Lock()
+	defer f.opMu.Unlock()
+
 	child := f.get(oldName)
 	if child == nil {
 		return fmt.Errorf("未找到实例 %s", oldName)
@@ -356,24 +394,31 @@ func (f *Fleet) rename(oldName, newName string) error {
 	if err := f.verifyInstanceIdle(f.ctx, oldName, child, "重命名"); err != nil {
 		return err
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+
+	// Pre-validate against in-memory state under RLock without holding mu during filesystem I/O.
+	f.mu.RLock()
 	child, ok := f.bots[oldName]
 	if !ok || child == nil {
+		f.mu.RUnlock()
 		return fmt.Errorf("未找到实例 %s", oldName)
 	}
 	if child.mgr != nil && child.mgr.HasActiveTask() {
+		f.mu.RUnlock()
 		return fmt.Errorf("实例 %s 有任务正在运行，请先取消或等待完成", oldName)
 	}
 	if child.mgr != nil && instanceInUse(child.mgr.QuickSnapshot(), child.state.Snapshot().ActiveAccount) {
+		f.mu.RUnlock()
 		return fmt.Errorf("实例 %s 仍在线或持有 G4 会话，请先停机释放后再重命名", oldName)
 	}
 	for name := range f.bots {
 		if !strings.EqualFold(name, oldName) && strings.EqualFold(name, newName) {
+			f.mu.RUnlock()
 			return fmt.Errorf("实例名 %s 已被使用", newName)
 		}
 	}
 	base := f.root.cfg.WorkDir
+	f.mu.RUnlock()
+
 	oldDir := filepath.Join(base, "instances", oldName)
 	newDir := filepath.Join(base, "instances", newName)
 	if _, err := os.Stat(newDir); err == nil {
@@ -397,8 +442,11 @@ func (f *Fleet) rename(oldName, newName string) error {
 	if err != nil {
 		return err
 	}
-	if err := f.checkAvailableExcept(inst, newCfg, oldName); err != nil {
-		return err
+	f.mu.RLock()
+	availErr := f.checkAvailableExcept(inst, newCfg, oldName)
+	f.mu.RUnlock()
+	if availErr != nil {
+		return availErr
 	}
 	updatedJSON, err := json.Marshal(inst)
 	if err != nil {
@@ -422,8 +470,22 @@ func (f *Fleet) rename(oldName, newName string) error {
 	if err := st.Update(func(s *config.BotStateData) { s.SessionName = "g4_" + newName }); err != nil {
 		return rollback(err)
 	}
+
+	// Atomically swap in-memory routing under short write lock.
+	var (
+		oldCancel context.CancelFunc
+		oldMgr    *colab.Manager
+	)
+	f.mu.Lock()
+	if cur, exists := f.bots[oldName]; !exists || cur != child {
+		f.mu.Unlock()
+		return rollback(fmt.Errorf("实例 %s 状态已变更，请重试", oldName))
+	}
+	if cur := f.bots[oldName]; cur != nil {
+		oldMgr = cur.mgr
+	}
 	if cancel := f.cancels[oldName]; cancel != nil {
-		cancel()
+		oldCancel = cancel
 		delete(f.cancels, oldName)
 	}
 	delete(f.bots, oldName)
@@ -434,6 +496,14 @@ func (f *Fleet) rename(oldName, newName string) error {
 	}
 	newBot := f.attach(newName, newCfg, st)
 	f.scheduleLocked(newName, newBot)
+	f.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldMgr != nil {
+		oldMgr.Close()
+	}
 	return nil
 }
 
@@ -457,12 +527,12 @@ func (f *Fleet) askInstanceRename(ctx context.Context, cq *tgapi.CallbackQuery, 
 	prompt := fmt.Sprintf("输入实例 <code>%s</code> 的新名称：1–12 位字母、数字、下划线或连字符，以字母开头；main（不区分大小写）保留。", tgapi.Escape(oldName))
 	err := f.root.askCardInput(ctx, actor, prompt, func(ctx context.Context, input string) {
 		if err := f.rename(oldName, input); err != nil {
-			body, kb, _ := f.panelSWR(ctx, oldName)
+			body, kb, _ := f.panelInstant(oldName)
 			f.root.sendSettingsCard(ctx, actor, "⚠️ 重命名失败："+tgapi.Escape(err.Error())+"\n\n"+body, kb)
 			return
 		}
 		f.selectInstance(actor.user, input)
-		body, kb, _ := f.panelSWR(ctx, input)
+		body, kb, _ := f.panelInstant(input)
 		notice := fmt.Sprintf("✅ 已将实例 <code>%s</code> 重命名为 <code>%s</code>。\n\n", tgapi.Escape(oldName), tgapi.Escape(input)) + body
 		if originMsgID > 0 {
 			_ = f.root.tg.EditMessageText(ctx, tgapi.EditMessageTextReq{
@@ -544,6 +614,36 @@ func (b *Bot) InstanceConfig(n string) (*config.Config, *config.BotState, *colab
 }
 
 func (b *Bot) DrainInstances(ctx context.Context) error {
+	var all []error
+	if b.fleet == nil {
+		if b.mgr != nil {
+			b.mgr.Close()
+			if err := b.mgr.DrainTask(ctx); err != nil {
+				all = append(all, err)
+			}
+		}
+		if err := b.WaitBackground(ctx); err != nil {
+			all = append(all, err)
+		}
+		return errors.Join(all...)
+	}
+
+	b.fleet.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(b.fleet.cancels))
+	for k, cancel := range b.fleet.cancels {
+		cancels = append(cancels, cancel)
+		delete(b.fleet.cancels, k)
+	}
+	b.fleet.mu.Unlock()
+	for _, cancel := range cancels {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	if b.mgr != nil {
+		b.mgr.Close()
+	}
+
 	var wg sync.WaitGroup
 	names := b.InstanceNames()
 	errs := make(chan error, len(names))
@@ -552,6 +652,7 @@ func (b *Bot) DrainInstances(ctx context.Context) error {
 		if inst == nil || inst.mgr == nil {
 			continue
 		}
+		inst.mgr.Close()
 		wg.Add(1)
 		go func(m *colab.Manager) {
 			defer wg.Done()
@@ -562,11 +663,25 @@ func (b *Bot) DrainInstances(ctx context.Context) error {
 	}
 	wg.Wait()
 	close(errs)
-	var all []error
 	for err := range errs {
 		if err != nil {
 			all = append(all, err)
 		}
+	}
+
+	schedDone := make(chan struct{})
+	go func() {
+		b.fleet.schedWG.Wait()
+		close(schedDone)
+	}()
+	select {
+	case <-schedDone:
+	case <-ctx.Done():
+		all = append(all, ctx.Err())
+	}
+
+	if err := b.WaitBackground(ctx); err != nil {
+		all = append(all, err)
 	}
 	return errors.Join(all...)
 }
@@ -649,18 +764,6 @@ func (f *Fleet) gatherAccountEntries(ctx context.Context, forceRefresh bool) []G
 		probed, _ = f.root.mgr.ProbeAccounts(probeCtx, forceRefresh)
 	}
 	return f.buildAccountEntries(probed)
-}
-
-func (f *Fleet) gatherAccountEntriesSWR(ctx context.Context) ([]GlobalAccountEntry, bool) {
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-
-	var probed []colab.AccountUsage
-	var stale bool
-	if f.root != nil && f.root.mgr != nil {
-		probed, stale = f.root.mgr.ProbeAccountsSWR(probeCtx)
-	}
-	return f.buildAccountEntries(probed), stale
 }
 
 func (f *Fleet) now() time.Time {
@@ -842,82 +945,9 @@ func (f *Fleet) panelInstant(name string) (string, *tgapi.InlineKeyboardMarkup, 
 	return b.tg.ScopeText(body), b.tg.ScopeMarkup(kb), !hasCache || stale
 }
 
-func (f *Fleet) cardSWR(ctx context.Context, page int) (string, *tgapi.InlineKeyboardMarkup, bool) {
-	names := f.list()
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-
-	items := make([]FleetInstanceSummary, 0, len(names))
-	var poolAccounts []colab.AccountUsage
-	var poolStale bool
-	instStale := make([]bool, 0, len(names))
-	var wg sync.WaitGroup
-
-	if f.root != nil && f.root.mgr != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			poolAccounts, poolStale = f.root.mgr.ProbeAccountsSWR(probeCtx)
-		}()
-	}
-
-	type pendingInstanceProbe struct {
-		idx int
-		mgr *colab.Manager
-	}
-	var probes []pendingInstanceProbe
-	for _, name := range names {
-		inst := f.get(name)
-		if inst == nil {
-			continue
-		}
-		idx := len(items)
-		items = append(items, FleetInstanceSummary{
-			Name:   name,
-			Config: inst.cfg,
-			State:  inst.state.Snapshot(),
-		})
-		instStale = append(instStale, false)
-		if inst.mgr != nil {
-			probes = append(probes, pendingInstanceProbe{idx: idx, mgr: inst.mgr})
-		}
-	}
-	for _, p := range probes {
-		wg.Add(1)
-		go func(pos int, mgr *colab.Manager) {
-			defer wg.Done()
-			snap, st := mgr.CollectSnapshotSWR(probeCtx)
-			items[pos].Snap = snap
-			items[pos].HasSnap = true
-			instStale[pos] = st
-		}(p.idx, p.mgr)
-	}
-	wg.Wait()
-
-	stale := poolStale
-	for _, s := range instStale {
-		if s {
-			stale = true
-			break
-		}
-	}
-	botMode := "polling"
-	if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
-		botMode = f.root.cfg.TGMode
-	}
-	body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
-	return body, f.attachGatewayPanelButton(kb), stale
-}
-
 func (f *Fleet) accountsCard(ctx context.Context, page int, forceRefresh bool) (string, *tgapi.InlineKeyboardMarkup) {
 	entries := f.gatherAccountEntries(ctx, forceRefresh)
 	return RenderGlobalAccountsCard(entries, page, f.now())
-}
-
-func (f *Fleet) accountsCardSWR(ctx context.Context, page int) (string, *tgapi.InlineKeyboardMarkup, bool) {
-	entries, stale := f.gatherAccountEntriesSWR(ctx)
-	body, kb := RenderGlobalAccountsCard(entries, page, f.now())
-	return body, kb, stale
 }
 
 func (f *Fleet) searchAccounts(ctx context.Context, query string) (string, *tgapi.InlineKeyboardMarkup) {
@@ -957,17 +987,6 @@ func (f *Fleet) accountDetailCard(ctx context.Context, acc string, forceRefresh 
 		}
 	}
 	return "当前账号池中未找到该账号，请刷新列表。", &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{{Text: "返回账号池", CallbackData: "fleet:accounts"}}}}
-}
-
-func (f *Fleet) accountDetailCardSWR(ctx context.Context, acc string) (string, *tgapi.InlineKeyboardMarkup, bool) {
-	entries, stale := f.gatherAccountEntriesSWR(ctx)
-	for _, e := range entries {
-		if strings.EqualFold(e.Usage.Account, acc) {
-			body, kb := RenderAccountDetailCard(e, f.now())
-			return body, kb, stale
-		}
-	}
-	return "当前账号池中未找到该账号，请刷新列表。", &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{{Text: "返回账号池", CallbackData: "fleet:accounts"}}}}, stale
 }
 
 func nextAutoAccountAlias(entries []GlobalAccountEntry) string {
@@ -1127,7 +1146,7 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 				kb = settingsMarkup([]tgapi.InlineKeyboardButton{settingsButton("返回实例管理", "fleet:list")})
 				break
 			}
-			body, kb, stale = f.cardSWR(ctx, 0)
+			body, kb, stale = f.cardInstant(0)
 			body = fmt.Sprintf("🗑 已删除实例 <code>%s</code>。\n\n", tgapi.Escape(name)) + body
 			if stale {
 				swrFetch = func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
@@ -1662,22 +1681,6 @@ func (f *Fleet) panel(ctx context.Context, name string) (string, *tgapi.InlineKe
 	}
 	body, kb := RenderHomeCardForInstance(snap, b.state.Snapshot(), name)
 	return b.tg.ScopeText(body), b.tg.ScopeMarkup(kb)
-}
-
-func (f *Fleet) panelSWR(ctx context.Context, name string) (string, *tgapi.InlineKeyboardMarkup, bool) {
-	b := f.get(name)
-	if b == nil {
-		body, kb, stale := f.cardSWR(ctx, 0)
-		return body, kb, stale
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	snap, stale := b.mgr.CollectSnapshotSWR(probeCtx)
-	if snap.Hardware == nil {
-		b.mgr.PrefetchHardwareAsync(ctx)
-	}
-	body, kb := RenderHomeCardForInstance(snap, b.state.Snapshot(), name)
-	return b.tg.ScopeText(body), b.tg.ScopeMarkup(kb), stale
 }
 
 func (b *Bot) HasFleet() bool { return b.fleet != nil }
