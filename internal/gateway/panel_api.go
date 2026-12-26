@@ -307,7 +307,12 @@ func (h *PanelHandler) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *PanelHandler) handleInstances(w http.ResponseWriter, r *http.Request) {
-	list := h.resolver.ListInstances()
+	var list []InstanceTarget
+	if sr, ok := h.resolver.(StatusInstanceResolver); ok {
+		list = sr.ListInstancesWithStatus()
+	} else {
+		list = h.resolver.ListInstances()
+	}
 	if list == nil {
 		list = []InstanceTarget{}
 	}
@@ -369,13 +374,7 @@ func (h *PanelHandler) handleUpdateKey(w http.ResponseWriter, r *http.Request, c
 		writePanelJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效: " + err.Error()})
 		return
 	}
-	var requestedInstances []string
-	if in.Instances != nil {
-		requestedInstances = NormalizeKeyInstances(*in.Instances, "")
-	} else if in.Instance != nil {
-		requestedInstances = NormalizeKeyInstances(nil, *in.Instance)
-	}
-	if in.Instances != nil || in.Instance != nil {
+	if requestedInstances, ok := normalizeUpdateKeyInstances(in.Instances, in.Instance); ok {
 		for _, inst := range requestedInstances {
 			if _, ok := h.resolver.ResolveInstance(inst); !ok {
 				writePanelJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未知实例: " + inst})

@@ -757,3 +757,818 @@ func TestPanelAuthTGInitDataWebLoginAndAPI(t *testing.T) {
 		t.Fatalf("expected 401 for expired TG initData, got %d", oldResp.StatusCode)
 	}
 }
+
+func TestFeedSSEOversizedLineAcrossThreeChunks(t *testing.T) {
+	// Case 1: Single oversized SSE line spanning 3 chunks:
+	// chunk1 (100KiB) + chunk2 (200KiB, exceeds 256KiB cap) + chunk3 (tail + '\n' + valid SSE line).
+	// Without sseOverflow, chunk1 + chunk3 would splice into valid JSON with bogus model/usage.
+	rec := httptest.NewRecorder()
+	mw := newMeteringResponseWriter(rec, true, CatChat)
+	mw.Header().Set("Content-Type", "text/event-stream")
+	mw.WriteHeader(http.StatusOK)
+
+	chunk1 := append([]byte(`data: {"model":"bad-spliced","pad":"`), bytes.Repeat([]byte("A"), 100<<10)...)
+	chunk2 := bytes.Repeat([]byte("B"), 200<<10)
+	chunk3 := append(
+		[]byte(`","usage":{"prompt_tokens":9999,"completion_tokens":9999,"total_tokens":19998}}`+"\n"),
+		[]byte(`data: {"model":"good-model","usage":{"prompt_tokens":33,"completion_tokens":17,"total_tokens":50}}`+"\n")...,
+	)
+
+	if _, err := mw.Write(chunk1); err != nil {
+		t.Fatalf("write chunk1: %v", err)
+	}
+	if _, err := mw.Write(chunk2); err != nil {
+		t.Fatalf("write chunk2: %v", err)
+	}
+	if _, err := mw.Write(chunk3); err != nil {
+		t.Fatalf("write chunk3: %v", err)
+	}
+	mw.finalize()
+
+	if mw.model != "good-model" {
+		t.Fatalf("expected model good-model (no cross-chunk splice), got %q", mw.model)
+	}
+	if !mw.usageKnown || mw.promptTokens != 33 || mw.completionTokens != 17 || mw.totalTokens != 50 {
+		t.Fatalf("unexpected usage after oversized line: known=%v prompt=%d comp=%d total=%d",
+			mw.usageKnown, mw.promptTokens, mw.completionTokens, mw.totalTokens)
+	}
+
+	// Case 2: Oversized line in a single chunk followed by a valid line.
+	rec2 := httptest.NewRecorder()
+	mw2 := newMeteringResponseWriter(rec2, true, CatChat)
+	mw2.Header().Set("Content-Type", "text/event-stream")
+	mw2.WriteHeader(http.StatusOK)
+	singleBig := append([]byte(`data: {"model":"too-big","pad":"`), bytes.Repeat([]byte("X"), 300<<10)...)
+	singleBig = append(singleBig, []byte(`"}`+"\n"+`data: {"model":"after-big","usage":{"prompt_tokens":7,"completion_tokens":8,"total_tokens":15}}`+"\n")...)
+	_, _ = mw2.Write(singleBig)
+	mw2.finalize()
+	if mw2.model != "after-big" || mw2.totalTokens != 15 {
+		t.Fatalf("single-chunk oversized line corrupted next line: model=%q total=%d", mw2.model, mw2.totalTokens)
+	}
+
+	// Case 3: Oversized line with no trailing newline before EOF must be discarded on finalize.
+	rec3 := httptest.NewRecorder()
+	mw3 := newMeteringResponseWriter(rec3, true, CatChat)
+	mw3.Header().Set("Content-Type", "text/event-stream")
+	mw3.WriteHeader(http.StatusOK)
+	_, _ = mw3.Write(chunk1)
+	_, _ = mw3.Write(chunk2)
+	_, _ = mw3.Write([]byte(`","usage":{"prompt_tokens":123,"completion_tokens":456,"total_tokens":579}}`))
+	mw3.finalize()
+	if mw3.usageKnown || mw3.model != "" {
+		t.Fatalf("expected EOF oversized line to be discarded, got model=%q usageKnown=%v", mw3.model, mw3.usageKnown)
+	}
+}
+
+func TestInspectRequestBodyInjectsStreamOptionsPreservesAllFields(t *testing.T) {
+	// 1. Streaming /v1/chat/completions without stream_options injects include_usage=true while preserving all other fields verbatim.
+	orig := `{
+  "model": "  qwen4-35b ",
+  "stream": true,
+  "temperature": 0.75,
+  "max_tokens": 4096,
+  "seed": 9007199254740991,
+  "stop": null,
+  "messages": [
+    {"role": "system", "content": "你是资深助手 🚀"},
+    {"role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}
+  ],
+  "tools": [
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
+  ]
+}`
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(orig))
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	meta, body := inspectRequestBody(req, "/v1/chat/completions", true)
+	outBytes, err := io.ReadAll(body)
+	_ = body.Close()
+	if err != nil {
+		t.Fatalf("read inspected body: %v", err)
+	}
+	if meta.model != "qwen4-35b" || !meta.stream {
+		t.Fatalf("unexpected meta: %+v", meta)
+	}
+	if req.ContentLength != int64(len(outBytes)) || meta.bytesRead() != int64(len(outBytes)) {
+		t.Fatalf("content length mismatch: req=%d meta=%d actual=%d", req.ContentLength, meta.bytesRead(), len(outBytes))
+	}
+
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(outBytes, &parsed); err != nil {
+		t.Fatalf("patched JSON invalid: %v", err)
+	}
+	var so map[string]bool
+	if err := json.Unmarshal(parsed["stream_options"], &so); err != nil || !so["include_usage"] {
+		t.Fatalf("expected stream_options.include_usage=true, got %s", string(parsed["stream_options"]))
+	}
+	// Verify all original fields remain intact and exact.
+	var origMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(orig), &origMap); err != nil {
+		t.Fatalf("unmarshal orig: %v", err)
+	}
+	for k, wantRaw := range origMap {
+		gotRaw, ok := parsed[k]
+		if !ok {
+			t.Fatalf("missing preserved field %q", k)
+		}
+		var wantComp, gotComp bytes.Buffer
+		_ = json.Compact(&wantComp, wantRaw)
+		_ = json.Compact(&gotComp, gotRaw)
+		if wantComp.String() != gotComp.String() {
+			t.Fatalf("field %q altered:\nwant: %s\ngot:  %s", k, wantComp.String(), gotComp.String())
+		}
+	}
+
+	// 2. Existing stream_options is NOT overwritten.
+	withSO := `{"model":"qwen4","stream":true,"stream_options":{"include_usage":false},"messages":[]}`
+	req2 := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(withSO))
+	req2.Header.Set("Content-Type", "application/json")
+	_, body2 := inspectRequestBody(req2, "/v1/chat/completions", true)
+	out2, _ := io.ReadAll(body2)
+	_ = body2.Close()
+	if string(out2) != withSO {
+		t.Fatalf("existing stream_options should stay untouched, got %s", string(out2))
+	}
+
+	// 3. Non-streaming chat/completions does not inject stream_options.
+	nonStream := `{"model":"qwen4","stream":false,"messages":[]}`
+	req3 := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(nonStream))
+	req3.Header.Set("Content-Type", "application/json")
+	meta3, body3 := inspectRequestBody(req3, "/v1/chat/completions", true)
+	out3, _ := io.ReadAll(body3)
+	_ = body3.Close()
+	if meta3.stream || string(out3) != nonStream {
+		t.Fatalf("non-stream request unexpectedly modified: stream=%v body=%s", meta3.stream, string(out3))
+	}
+
+	// 4. Payload exceeding 2 MiB is streamed intact without truncation.
+	bigPayload := `{"model":"big","stream":true,"blob":"` + strings.Repeat("Z", maxJSONInspectBytes+1024) + `"}`
+	req4 := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(bigPayload))
+	req4.Header.Set("Content-Type", "application/json")
+	req4.ContentLength = -1 // simulate chunked transfer exceeding cap
+	_, body4 := inspectRequestBody(req4, "/v1/chat/completions", true)
+	out4, _ := io.ReadAll(body4)
+	_ = body4.Close()
+	if len(out4) != len(bigPayload) || string(out4) != bigPayload {
+		t.Fatalf("oversized JSON payload corrupted: got len=%d want len=%d", len(out4), len(bigPayload))
+	}
+}
+
+func TestProxyHealthMultiInstanceReachableRouting(t *testing.T) {
+	betaHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"instance":"beta"}`))
+	}))
+	defer betaHealth.Close()
+
+	store, err := NewStore(t.TempDir(), 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Main is offline; beta is online. /v1/health should succeed via pickReachableTarget.
+	res := &stubResolver{
+		order: []string{"main", "beta"},
+		instances: map[string]InstanceTarget{
+			"main": {Name: "main", UpstreamURL: "http://127.0.0.1:1", BasaltKey: "k1"},
+			"beta": {Name: "beta", UpstreamURL: betaHealth.URL, BasaltKey: "k2"},
+		},
+	}
+	proxy := NewProxy(store, res)
+	srv := httptest.NewServer(proxy)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/v1/health")
+	if err != nil {
+		t.Fatalf("GET /v1/health: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"beta"`) {
+		t.Fatalf("expected /v1/health to route to reachable beta, got status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	// Verify health cache invalidation on live upstream failure:
+	// Start with main online, warm cache, shut main down, next request fails & invalidates cache,
+	// and subsequent request routes immediately to beta.
+	mainHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"instance":"main"}`))
+	}))
+	res2 := &stubResolver{
+		order: []string{"main", "beta"},
+		instances: map[string]InstanceTarget{
+			"main": {Name: "main", UpstreamURL: mainHealth.URL, BasaltKey: "k1"},
+			"beta": {Name: "beta", UpstreamURL: betaHealth.URL, BasaltKey: "k2"},
+		},
+	}
+	proxy2 := NewProxy(store, res2)
+	srv2 := httptest.NewServer(proxy2)
+	defer srv2.Close()
+
+	r1, err := http.Get(srv2.URL + "/v1/health")
+	if err != nil {
+		t.Fatalf("r1: %v", err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || !strings.Contains(string(b1), `"main"`) {
+		t.Fatalf("expected main when online, got %d %s", r1.StatusCode, string(b1))
+	}
+
+	// Take main down while its health cache entry is still fresh (<2s).
+	mainHealth.Close()
+
+	// Next request hits cached main -> proxy ErrorHandler returns 502 and invalidates main's health cache.
+	r2, err := http.Get(srv2.URL + "/v1/health")
+	if err != nil {
+		t.Fatalf("r2: %v", err)
+	}
+	_ = r2.Body.Close()
+	if r2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 when cached main just died, got %d", r2.StatusCode)
+	}
+
+	// Immediately afterward, main's cache was invalidated so routing fails over to beta without waiting 2s.
+	r3, err := http.Get(srv2.URL + "/v1/health")
+	if err != nil {
+		t.Fatalf("r3: %v", err)
+	}
+	b3, _ := io.ReadAll(r3.Body)
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusOK || !strings.Contains(string(b3), `"beta"`) {
+		t.Fatalf("expected immediate failover to beta after health cache invalidation, got %d %s", r3.StatusCode, string(b3))
+	}
+}
+
+// referenceOverview computes overview directly by scanning a slice of events to verify rollup accuracy.
+func referenceOverview(events []UsageEvent, keys map[string]*APIKey, f StatsFilter) OverviewStats {
+	now := f.Now.UTC()
+	rng := strings.ToLower(strings.TrimSpace(f.Range))
+	if rng == "" {
+		rng = "24h"
+	}
+	var since time.Time
+	hourly := false
+	switch rng {
+	case "24h":
+		since = now.Add(-24 * time.Hour)
+		hourly = true
+	case "7d":
+		since = now.AddDate(0, 0, -7)
+	case "30d":
+		since = now.AddDate(0, 0, -30)
+	case "all":
+		since = time.Time{}
+	}
+
+	var totals OverviewTotals
+	totals.TotalKeys = len(keys)
+	for _, k := range keys {
+		if k.Enabled && (k.ExpiresAt == nil || !now.After(*k.ExpiresAt)) {
+			totals.ActiveKeys++
+		}
+	}
+
+	bucketIdx := make(map[string]int)
+	var series []TimeBucket
+	if hourly {
+		startHour := now.Truncate(time.Hour).Add(-23 * time.Hour)
+		for i := 0; i < 24; i++ {
+			t := startHour.Add(time.Duration(i) * time.Hour)
+			bucketIdx[t.Format("2006-01-02T15")] = len(series)
+			series = append(series, TimeBucket{Label: t.Format("15:00"), Start: t.Format(time.RFC3339)})
+		}
+	} else if rng == "7d" || rng == "30d" {
+		days := 7
+		if rng == "30d" {
+			days = 30
+		}
+		startDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -(days - 1))
+		for i := 0; i < days; i++ {
+			t := startDay.AddDate(0, 0, i)
+			bucketIdx[t.Format("2006-01-02")] = len(series)
+			series = append(series, TimeBucket{Label: t.Format("01-02"), Start: t.Format(time.RFC3339)})
+		}
+	}
+
+	byModel := make(map[string]*AggregateRow)
+	byCategory := make(map[string]*AggregateRow)
+	byInstance := make(map[string]*AggregateRow)
+	byKey := make(map[string]*AggregateRow)
+	var totalLatency int64
+
+	for _, ev := range events {
+		if !since.IsZero() && ev.Timestamp.Before(since) {
+			continue
+		}
+		if f.Instance != "" && ev.Instance != f.Instance {
+			continue
+		}
+		if f.KeyID != "" && ev.KeyID != f.KeyID {
+			continue
+		}
+		if f.Category != "" && ev.Category != f.Category {
+			continue
+		}
+		if f.Model != "" && !strings.EqualFold(ev.Model, f.Model) {
+			continue
+		}
+		var errs int64
+		if ev.StatusCode >= 400 || ev.StatusCode == 0 {
+			errs = 1
+		}
+		rm := rollupMetrics{
+			Requests:         1,
+			Errors:           errs,
+			PromptTokens:     ev.PromptTokens,
+			CompletionTokens: ev.CompletionTokens,
+			CachedTokens:     ev.CachedTokens,
+			TotalTokens:      ev.TotalTokens,
+			MediaCount:       int64(ev.MediaCount),
+			ReqBytes:         ev.ReqBytes,
+			RespBytes:        ev.RespBytes,
+			TotalLatencyMs:   ev.DurationMs,
+		}
+		totals.Requests++
+		totals.Errors += errs
+		totals.PromptTokens += ev.PromptTokens
+		totals.CompletionTokens += ev.CompletionTokens
+		totals.CachedTokens += ev.CachedTokens
+		totals.TotalTokens += ev.TotalTokens
+		totals.MediaCount += int64(ev.MediaCount)
+		totals.ReqBytes += ev.ReqBytes
+		totals.RespBytes += ev.RespBytes
+		totalLatency += ev.DurationMs
+
+		bKey := ev.Timestamp.UTC().Format("2006-01-02")
+		if hourly {
+			bKey = ev.Timestamp.UTC().Format("2006-01-02T15")
+		}
+		if idx, ok := bucketIdx[bKey]; ok {
+			series[idx].Requests++
+			series[idx].Errors += errs
+			series[idx].TotalTokens += ev.TotalTokens
+			series[idx].MediaCount += int64(ev.MediaCount)
+		} else if rng == "all" {
+			t := time.Date(ev.Timestamp.UTC().Year(), ev.Timestamp.UTC().Month(), ev.Timestamp.UTC().Day(), 0, 0, 0, 0, time.UTC)
+			bucketIdx[bKey] = len(series)
+			series = append(series, TimeBucket{
+				Label: t.Format("01-02"), Start: t.Format(time.RFC3339),
+				Requests: 1, Errors: errs, TotalTokens: ev.TotalTokens, MediaCount: int64(ev.MediaCount),
+			})
+		}
+
+		modelName := ev.Model
+		if modelName == "" {
+			modelName = "(未指定)"
+		}
+		addAggMetrics(byModel, modelName, "", ev.Category, rm)
+		catName := ev.Category
+		if catName == "" {
+			catName = CatOther
+		}
+		addAggMetrics(byCategory, catName, "", catName, rm)
+		instName := ev.Instance
+		if instName == "" {
+			instName = "main"
+		}
+		addAggMetrics(byInstance, instName, "", "", rm)
+		keyLabel := ev.KeyName
+		if k, ok := keys[ev.KeyID]; ok && k.Name != "" {
+			keyLabel = k.Name
+		}
+		if keyLabel == "" {
+			keyLabel = ev.KeyID
+		}
+		addAggMetrics(byKey, ev.KeyID, keyLabel, "", rm)
+	}
+	if totals.Requests > 0 {
+		totals.SuccessRate = float64(totals.Requests-totals.Errors) * 100.0 / float64(totals.Requests)
+		totals.AvgLatencyMs = totalLatency / totals.Requests
+	}
+	if rng == "all" {
+		sort.Slice(series, func(i, j int) bool { return series[i].Start < series[j].Start })
+	}
+	if series == nil {
+		series = []TimeBucket{}
+	}
+	return OverviewStats{
+		Range:      rng,
+		Totals:     totals,
+		Series:     series,
+		ByModel:    finalizeAgg(byModel),
+		ByCategory: finalizeAgg(byCategory),
+		ByInstance: finalizeAgg(byInstance),
+		ByKey:      finalizeAgg(byKey),
+	}
+}
+
+func TestStoreRollupMatchesOverviewAndPrune(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	k1, _, err := store.CreateKey(CreateKeyInput{Name: "Key One"})
+	if err != nil {
+		t.Fatalf("CreateKey 1: %v", err)
+	}
+	k2, _, err := store.CreateKey(CreateKeyInput{Name: "Key Two", Instances: []string{"beta"}})
+	if err != nil {
+		t.Fatalf("CreateKey 2: %v", err)
+	}
+
+	// Non-whole-hour "now" to exercise mid-hour boundary precision for 24h / 7d / 30d.
+	now := time.Date(2026, 6, 15, 14, 35, 0, 0, time.UTC)
+	events := []UsageEvent{
+		// Older than 30d retention (will be removed by PruneOldFiles(now)).
+		{Timestamp: now.AddDate(0, 0, -45), KeyID: k1.ID, KeyName: k1.Name, Instance: "main", Category: CatChat, Model: "qwen4", StatusCode: 200, DurationMs: 500, PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500},
+		// 20 days ago (in 30d & all).
+		{Timestamp: now.AddDate(0, 0, -20), KeyID: k2.ID, KeyName: k2.Name, Instance: "beta", Category: CatImage, Model: "chroma1", StatusCode: 200, DurationMs: 1200, MediaCount: 2, ReqBytes: 400, RespBytes: 8000},
+		// 5 days ago (in 7d, 30d & all), error event.
+		{Timestamp: now.AddDate(0, 0, -5), KeyID: k1.ID, KeyName: k1.Name, Instance: "main", Category: CatChat, Model: "qwen4", StatusCode: 502, DurationMs: 200, ReqBytes: 120, RespBytes: 80},
+		// Boundary hour for 24h: 10 minutes BEFORE since (excluded from 24h, included in 7d/30d/all).
+		{Timestamp: now.Add(-24*time.Hour - 10*time.Minute), KeyID: k1.ID, KeyName: k1.Name, Instance: "main", Category: CatChat, Model: "qwen4", StatusCode: 200, DurationMs: 300, PromptTokens: 40, CompletionTokens: 10, TotalTokens: 50},
+		// Boundary hour for 24h: 10 minutes AFTER since (included in 24h totals/by_*, outside 24-bar series).
+		{Timestamp: now.Add(-24*time.Hour + 10*time.Minute), KeyID: k1.ID, KeyName: k1.Name, Instance: "main", Category: CatChat, Model: "qwen4", StatusCode: 200, DurationMs: 400, PromptTokens: 60, CompletionTokens: 20, TotalTokens: 80},
+		// 3 hours ago on master:main.
+		{Timestamp: now.Add(-3 * time.Hour), KeyID: "master:main", KeyName: "主密钥 (main)", Instance: "main", Category: CatRAG, Model: "qwen3-embed", StatusCode: 200, DurationMs: 50, PromptTokens: 200, TotalTokens: 200},
+		// Current hour on beta.
+		{Timestamp: now.Add(-5 * time.Minute), KeyID: k2.ID, KeyName: k2.Name, Instance: "beta", Category: CatVideo, Model: "wan2.2-hq", StatusCode: 200, DurationMs: 3000, MediaCount: 1, PromptTokens: 10, CompletionTokens: 5, CachedTokens: 3, TotalTokens: 15},
+	}
+	for _, ev := range events {
+		store.RecordUsage(ev)
+	}
+
+	store.mu.RLock()
+	keysCopy := make(map[string]*APIKey, len(store.keys))
+	for id, k := range store.keys {
+		keysCopy[id] = cloneKey(k)
+	}
+	store.mu.RUnlock()
+
+	filters := []StatsFilter{
+		{Range: "24h", Now: now},
+		{Range: "7d", Now: now},
+		{Range: "30d", Now: now},
+		{Range: "all", Now: now},
+		{Range: "24h", Instance: "main", Now: now},
+		{Range: "30d", KeyID: k2.ID, Now: now},
+		{Range: "all", Model: "QWEN4", Now: now},
+		{Range: "all", Category: CatChat, Now: now},
+	}
+	for _, flt := range filters {
+		got := store.QueryOverview(flt)
+		want := referenceOverview(events, keysCopy, flt)
+		gotJSON, _ := json.Marshal(got)
+		wantJSON, _ := json.Marshal(want)
+		if string(gotJSON) != string(wantJSON) {
+			t.Fatalf("overview mismatch for filter %+v:\ngot:  %s\nwant: %s", flt, string(gotJSON), string(wantJSON))
+		}
+	}
+
+	// Verify ListPublicKeys matches incremental keyTotals.
+	pub := store.ListPublicKeys(now)
+	byID := map[string]PublicAPIKey{}
+	for _, p := range pub {
+		byID[p.ID] = p
+	}
+	if byID[k1.ID].Stats.Requests != 4 || byID[k1.ID].Stats.Errors != 1 || byID[k1.ID].Stats.TotalTokens != 1630 {
+		t.Fatalf("unexpected k1 keyTotals before prune: %+v", byID[k1.ID].Stats)
+	}
+	if byID[k2.ID].Stats.Requests != 2 || byID[k2.ID].Stats.MediaCount != 3 || byID[k2.ID].Stats.TotalTokens != 15 {
+		t.Fatalf("unexpected k2 keyTotals before prune: %+v", byID[k2.ID].Stats)
+	}
+
+	// Prune expired events (>30d before now) and verify both QueryOverview and keyTotals drop the 45-day-old event.
+	store.PruneOldFiles(now)
+	ovAfterPrune := store.QueryOverview(StatsFilter{Range: "all", Now: now})
+	wantAfterPrune := referenceOverview(events[1:], keysCopy, StatsFilter{Range: "all", Now: now})
+	gotP, _ := json.Marshal(ovAfterPrune)
+	wantP, _ := json.Marshal(wantAfterPrune)
+	if string(gotP) != string(wantP) {
+		t.Fatalf("overview mismatch after prune:\ngot:  %s\nwant: %s", string(gotP), string(wantP))
+	}
+	pubAfter := store.ListPublicKeys(now)
+	for _, p := range pubAfter {
+		if p.ID == k1.ID {
+			if p.Stats.Requests != 3 || p.Stats.TotalTokens != 130 {
+				t.Fatalf("expected k1 stats to exclude pruned 45d event, got %+v", p.Stats)
+			}
+		}
+	}
+
+	// Verify bounded s.events cap prevents unbounded memory growth while hourlyRollup keeps 100% totals.
+	cappedStore, err := NewStore(t.TempDir(), 90)
+	if err != nil {
+		t.Fatalf("NewStore capped: %v", err)
+	}
+	defer func() { _ = cappedStore.Close() }()
+	cappedStore.maxEvents = 20
+	ck, _, err := cappedStore.CreateKey(CreateKeyInput{Name: "Capped Key"})
+	if err != nil {
+		t.Fatalf("CreateKey capped: %v", err)
+	}
+	for i := 0; i < 65; i++ {
+		cappedStore.RecordUsage(UsageEvent{
+			Timestamp:   now.Add(-time.Duration(65-i) * time.Hour),
+			KeyID:       ck.ID,
+			KeyName:     ck.Name,
+			Instance:    "main",
+			Category:    CatChat,
+			Model:       "qwen4",
+			StatusCode:  200,
+			TotalTokens: 10,
+		})
+	}
+	cappedStore.mu.RLock()
+	retainedLen := len(cappedStore.events)
+	cappedStore.mu.RUnlock()
+	if retainedLen > 40 {
+		t.Fatalf("expected s.events to be trimmed near maxEvents=20, got %d", retainedLen)
+	}
+	cappedOv := cappedStore.QueryOverview(StatsFilter{Range: "all", Now: now})
+	if cappedOv.Totals.Requests != 65 || cappedOv.Totals.TotalTokens != 650 {
+		t.Fatalf("rollup lost counts after s.events trim: %+v", cappedOv.Totals)
+	}
+	cappedPub := cappedStore.ListPublicKeys(now)
+	if len(cappedPub) != 1 || cappedPub[0].Stats.Requests != 65 || cappedPub[0].Stats.TotalTokens != 650 {
+		t.Fatalf("keyTotals lost counts after s.events trim: %+v", cappedPub)
+	}
+}
+
+func TestStoreAuditLogRotation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	store.auditMaxBytes = 400
+
+	for i := 0; i < 20; i++ {
+		store.RecordAudit("web:admin", "key.update", fmt.Sprintf("k_%02d", i), "detail="+strings.Repeat("x", 40))
+	}
+
+	curPath := filepath.Join(dir, "audit.jsonl")
+	rotPath := filepath.Join(dir, "audit.jsonl.1")
+	curBytes, err := os.ReadFile(curPath)
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	rotBytes, err := os.ReadFile(rotPath)
+	if err != nil {
+		t.Fatalf("expected rotated audit.jsonl.1 to exist: %v", err)
+	}
+	if int64(len(curBytes)) > store.auditMaxBytes {
+		t.Fatalf("audit.jsonl exceeded max size: %d > %d", len(curBytes), store.auditMaxBytes)
+	}
+	if len(rotBytes) == 0 {
+		t.Fatalf("audit.jsonl.1 should not be empty")
+	}
+	// Verify every line in both files is valid AuditEvent JSON.
+	for name, raw := range map[string][]byte{"audit.jsonl": curBytes, "audit.jsonl.1": rotBytes} {
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) == 0 {
+			t.Fatalf("%s has no lines", name)
+		}
+		for idx, ln := range lines {
+			var ev AuditEvent
+			if err := json.Unmarshal([]byte(ln), &ev); err != nil {
+				t.Fatalf("%s line %d invalid JSON: %v", name, idx+1, err)
+			}
+			if ev.Actor != "web:admin" || ev.Action != "key.update" {
+				t.Fatalf("%s line %d unexpected audit event: %+v", name, idx+1, ev)
+			}
+		}
+	}
+	if !strings.Contains(string(curBytes), `"k_19"`) {
+		t.Fatalf("latest audit entry k_19 missing from current audit.jsonl")
+	}
+}
+
+func TestStoreConcurrentRecordUsageAndAuthenticateRace(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	k, rawKey, err := store.CreateKey(CreateKeyInput{Name: "Race Key"})
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+	// Force LastUsedAt sync throttle to fire during concurrent RecordUsage.
+	store.mu.Lock()
+	store.lastKeySync = time.Now().UTC().Add(-time.Minute)
+	store.mu.Unlock()
+
+	const (
+		writers    = 8
+		perWriter  = 40
+		authLoops  = 120
+		queryLoops = 40
+	)
+	now := time.Now().UTC()
+	var wg sync.WaitGroup
+
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				ts := now
+				if i%10 == 0 {
+					// Cross-day writes exercise daily usage file handle switching under fileMu.
+					ts = now.Add(-24 * time.Hour)
+				}
+				store.RecordUsage(UsageEvent{
+					Timestamp:        ts,
+					KeyID:            k.ID,
+					KeyName:          k.Name,
+					Instance:         "main",
+					Method:           http.MethodPost,
+					Path:             "/v1/chat/completions",
+					Category:         CatChat,
+					Model:            "qwen4",
+					StatusCode:       200,
+					DurationMs:       int64(10 + worker),
+					UsageKnown:       true,
+					PromptTokens:     10,
+					CompletionTokens: 5,
+					TotalTokens:      15,
+				})
+			}
+		}(w)
+	}
+
+	for a := 0; a < 4; a++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < authLoops; i++ {
+				got, st := store.AuthenticateKey(rawKey, now)
+				if st != AuthOK || got == nil || got.ID != k.ID {
+					t.Errorf("AuthenticateKey failed concurrently: st=%v got=%+v", st, got)
+					return
+				}
+			}
+		}()
+	}
+
+	for q := 0; q < 2; q++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < queryLoops; i++ {
+				_ = store.QueryOverview(StatsFilter{Range: "7d", Now: now})
+				_ = store.ListPublicKeys(now)
+				_ = store.QueryLogs(LogFilter{Limit: 50, KeyID: k.ID})
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			note := fmt.Sprintf("note-%d", i)
+			if _, err := store.UpdateKey(k.ID, UpdateKeyInput{Note: &note}); err != nil {
+				t.Errorf("concurrent UpdateKey: %v", err)
+				return
+			}
+			store.RecordAudit("test", "key.update", k.ID, note)
+		}
+	}()
+
+	wg.Wait()
+
+	wantTotal := int64(writers * perWriter)
+	ov := store.QueryOverview(StatsFilter{Range: "7d", Now: now})
+	if ov.Totals.Requests != wantTotal || ov.Totals.TotalTokens != wantTotal*15 {
+		t.Fatalf("concurrent totals mismatch: got req=%d tok=%d want req=%d tok=%d",
+			ov.Totals.Requests, ov.Totals.TotalTokens, wantTotal, wantTotal*15)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+}
+
+func BenchmarkInspectRequestBodyLarge(b *testing.B) {
+	// Build a ~1.5 MiB chat/completions JSON body with large messages & tools arrays.
+	var sb strings.Builder
+	sb.WriteString(`{"model":"qwen4-35b-a3b","stream":true,"temperature":0.7,"messages":[`)
+	msgChunk := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 25)
+	for i := 0; i < 1200; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"role":"user","content":"`)
+		sb.WriteString(msgChunk)
+		sb.WriteString(`"}`)
+	}
+	sb.WriteString(`],"tools":[{"type":"function","function":{"name":"search","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]}`)
+	payload := []byte(sb.String())
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		meta, rc := inspectRequestBody(req, "/v1/chat/completions", true)
+		_ = rc.Close()
+		if meta.model == "" || !meta.stream {
+			b.Fatalf("unexpected meta: %+v", meta)
+		}
+	}
+}
+
+func BenchmarkParseSSELine(b *testing.B) {
+	deltaLine := []byte(`data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1730000000,"model":"qwen4-35b","choices":[{"index":0,"delta":{"content":"hello world"},"finish_reason":null}]}`)
+	usageLine := []byte(`data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1730000000,"model":"qwen4-35b","choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":340,"total_tokens":1540}}`)
+
+	b.Run("delta_after_model_known", func(b *testing.B) {
+		mw := newMeteringResponseWriter(httptest.NewRecorder(), true, CatChat)
+		mw.parseSSELine(deltaLine) // capture model on chunk 1
+		if mw.model == "" {
+			b.Fatal("expected model to be captured")
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			mw.parseSSELine(deltaLine)
+		}
+	})
+
+	b.Run("usage_chunk", func(b *testing.B) {
+		mw := newMeteringResponseWriter(httptest.NewRecorder(), true, CatChat)
+		mw.model = "qwen4-35b"
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			mw.parseSSELine(usageLine)
+		}
+	})
+}
+
+func BenchmarkStoreQueryOverview(b *testing.B) {
+	store, err := NewStore(b.TempDir(), 90)
+	if err != nil {
+		b.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	now := time.Date(2026, 6, 15, 14, 0, 0, 0, time.UTC)
+	models := []string{"qwen4-35b", "qwen4-nvfp4", "qwen3-embed", "wan2.2-hq", "chroma1-hd"}
+	cats := []string{CatChat, CatChat, CatRAG, CatVideo, CatImage}
+	insts := []string{"main", "beta"}
+	keyIDs := []string{"k_1", "k_2", "k_3", "master:main"}
+
+	// Seed 50,000 events across 30 days directly into in-memory store structures to benchmark query speed cleanly.
+	const totalEvents = 50000
+	store.mu.Lock()
+	for i := 0; i < totalEvents; i++ {
+		ts := now.Add(-time.Duration(totalEvents-i) * 52 * time.Second) // ~30 days
+		mi := i % len(models)
+		status := 200
+		if i%50 == 0 {
+			status = 502
+		}
+		store.appendEventLocked(UsageEvent{
+			Timestamp:        ts,
+			KeyID:            keyIDs[i%len(keyIDs)],
+			KeyName:          keyIDs[i%len(keyIDs)],
+			Instance:         insts[i%len(insts)],
+			Method:           http.MethodPost,
+			Path:             "/v1/chat/completions",
+			Category:         cats[mi],
+			Model:            models[mi],
+			StatusCode:       status,
+			DurationMs:       int64(80 + (i % 500)),
+			UsageKnown:       true,
+			PromptTokens:     120,
+			CompletionTokens: 45,
+			TotalTokens:      165,
+		})
+	}
+	store.mu.Unlock()
+
+	for _, rng := range []string{"24h", "30d", "all"} {
+		b.Run(rng, func(b *testing.B) {
+			flt := StatsFilter{Range: rng, Now: now}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ov := store.QueryOverview(flt)
+				if ov.Totals.Requests == 0 {
+					b.Fatal("expected non-zero requests")
+				}
+			}
+		})
+	}
+}

@@ -16,6 +16,43 @@
     logs: [],
   };
 
+  const reqCtrl = {
+    overview: { controller: null, seq: 0 },
+    logs: { controller: null, seq: 0 },
+  };
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === "AbortError" || (err.cause && err.cause.name === "AbortError")));
+  }
+
+  function abortPendingQueries() {
+    for (const slot of Object.values(reqCtrl)) {
+      if (slot.controller) {
+        slot.controller.abort();
+        slot.controller = null;
+      }
+      slot.seq++;
+    }
+  }
+
+  function formatKeyFallbackLabel(keyId) {
+    if (keyId && keyId.startsWith("master:")) {
+      return `主密钥 (${keyId.slice("master:".length)})`;
+    }
+    return keyId || "";
+  }
+
+  function ensureSelectOption(selectEl, value, label) {
+    if (!selectEl || !value) return;
+    const exists = Array.from(selectEl.options).some((opt) => opt.value === value);
+    if (!exists) {
+      const opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = label || formatKeyFallbackLabel(value);
+      selectEl.appendChild(opt);
+    }
+  }
+
   const $ = (id) => document.getElementById(id);
 
   function esc(v) {
@@ -93,6 +130,7 @@
   }
 
   function showAuth(errMsg) {
+    abortPendingQueries();
     $("app-view").classList.add("hidden");
     $("auth-view").classList.remove("hidden");
     const errEl = $("auth-error");
@@ -201,14 +239,38 @@
     $("log-instance").innerHTML = instOpts;
     $("log-instance").value = prevLogInst;
 
-    const keyOpts = ['<option value="">全部 Key</option>']
-      .concat(state.keys.map((k) => `<option value="${esc(k.id)}">${esc(k.name)} (${esc(k.prefix)})</option>`))
-      .join("");
-    $("ov-key").innerHTML = keyOpts;
-    $("ov-key").value = state.ovKey;
     const prevLogKey = $("log-key").value;
-    $("log-key").innerHTML = keyOpts;
-    $("log-key").value = prevLogKey;
+    const seenKeyIDs = new Set();
+    const keyOptsArr = ['<option value="">全部 Key</option>'];
+    for (const k of state.keys) {
+      seenKeyIDs.add(k.id);
+      keyOptsArr.push(`<option value="${esc(k.id)}">${esc(k.name)} (${esc(k.prefix)})</option>`);
+    }
+    for (const inst of state.instances) {
+      const mid = "master:" + inst.name;
+      if (!seenKeyIDs.has(mid)) {
+        seenKeyIDs.add(mid);
+        keyOptsArr.push(`<option value="${esc(mid)}">${esc(formatKeyFallbackLabel(mid))}</option>`);
+      }
+    }
+    if (state.overview && Array.isArray(state.overview.by_key)) {
+      for (const row of state.overview.by_key) {
+        if (row.name && !seenKeyIDs.has(row.name)) {
+          seenKeyIDs.add(row.name);
+          keyOptsArr.push(`<option value="${esc(row.name)}">${esc(row.label || formatKeyFallbackLabel(row.name))}</option>`);
+        }
+      }
+    }
+    const keyOpts = keyOptsArr.join("");
+    const ovKeyEl = $("ov-key");
+    ovKeyEl.innerHTML = keyOpts;
+    if (state.ovKey) ensureSelectOption(ovKeyEl, state.ovKey);
+    ovKeyEl.value = state.ovKey;
+
+    const logKeyEl = $("log-key");
+    logKeyEl.innerHTML = keyOpts;
+    if (prevLogKey) ensureSelectOption(logKeyEl, prevLogKey);
+    logKeyEl.value = prevLogKey;
 
     const instBox = $("kf-instances");
     const list = state.instances.length ? state.instances : [{ name: "main" }];
@@ -220,12 +282,29 @@
   }
 
   async function loadOverview() {
+    if (reqCtrl.overview.controller) {
+      reqCtrl.overview.controller.abort();
+    }
+    const controller = new AbortController();
+    const seq = ++reqCtrl.overview.seq;
+    reqCtrl.overview.controller = controller;
+
     const q = new URLSearchParams({ range: state.range });
     if (state.ovInstance) q.set("instance", state.ovInstance);
     if (state.ovKey) q.set("key_id", state.ovKey);
-    const res = await api("overview?" + q.toString());
-    state.overview = res.overview;
-    renderOverview();
+    try {
+      const res = await api("overview?" + q.toString(), { signal: controller.signal });
+      if (seq !== reqCtrl.overview.seq) return;
+      state.overview = res.overview;
+      renderOverview();
+    } catch (err) {
+      if (isAbortError(err) || seq !== reqCtrl.overview.seq) return;
+      throw err;
+    } finally {
+      if (reqCtrl.overview.controller === controller) {
+        reqCtrl.overview.controller = null;
+      }
+    }
   }
 
   function renderOverview() {
@@ -246,6 +325,16 @@
     renderKeyStatsTable(ov.by_key || []);
     renderAggTable("tbl-instances", ov.by_instance || [], "实例", false);
     renderAggTable("tbl-categories", ov.by_category || [], "类别", false);
+
+    // Ensure any master:* or historical key IDs seen in overview are selectable in filter dropdowns.
+    const ovKeyEl = $("ov-key");
+    const logKeyEl = $("log-key");
+    for (const row of (ov.by_key || [])) {
+      if (row && row.name) {
+        ensureSelectOption(ovKeyEl, row.name, row.label || formatKeyFallbackLabel(row.name));
+        ensureSelectOption(logKeyEl, row.name, row.label || formatKeyFallbackLabel(row.name));
+      }
+    }
   }
 
   function kpiCard(label, value, sub) {
@@ -335,7 +424,7 @@
       <td class="num">${fmtExact(r.requests)}</td>
       <td class="num">${fmtNum(r.total_tokens)}</td>
       <td class="num">${fmtExact(r.media_count)}</td>
-      <td><button class="btn btn-ghost btn-sm" data-drill-key="${esc(r.name)}" type="button">看明细</button></td>
+      <td><button class="btn btn-ghost btn-sm" data-drill-key="${esc(r.name)}" data-drill-label="${esc(r.label || r.name)}" type="button">看明细</button></td>
     </tr>`).join("");
     tbl.innerHTML = head + `<tbody>${body}</tbody>`;
   }
@@ -376,15 +465,32 @@
   }
 
   async function loadLogs() {
+    if (reqCtrl.logs.controller) {
+      reqCtrl.logs.controller.abort();
+    }
+    const controller = new AbortController();
+    const seq = ++reqCtrl.logs.seq;
+    reqCtrl.logs.controller = controller;
+
     const q = new URLSearchParams({ limit: "150" });
     if ($("log-key").value) q.set("key_id", $("log-key").value);
     if ($("log-instance").value) q.set("instance", $("log-instance").value);
     if ($("log-category").value) q.set("category", $("log-category").value);
     if ($("log-status").value) q.set("status", $("log-status").value);
     if ($("log-model").value.trim()) q.set("model", $("log-model").value.trim());
-    const res = await api("logs?" + q.toString());
-    state.logs = res.logs || [];
-    renderLogsTable();
+    try {
+      const res = await api("logs?" + q.toString(), { signal: controller.signal });
+      if (seq !== reqCtrl.logs.seq) return;
+      state.logs = res.logs || [];
+      renderLogsTable();
+    } catch (err) {
+      if (isAbortError(err) || seq !== reqCtrl.logs.seq) return;
+      throw err;
+    } finally {
+      if (reqCtrl.logs.controller === controller) {
+        reqCtrl.logs.controller = null;
+      }
+    }
   }
 
   function renderLogsTable() {
@@ -529,7 +635,10 @@
     const btn = e.target.closest("[data-drill-key]");
     if (!btn) return;
     const kid = btn.dataset.drillKey;
-    $("log-key").value = kid;
+    const klabel = btn.dataset.drillLabel || "";
+    const logKeyEl = $("log-key");
+    ensureSelectOption(logKeyEl, kid, klabel);
+    logKeyEl.value = kid;
     switchTab("logs");
   });
 
