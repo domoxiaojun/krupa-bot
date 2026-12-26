@@ -342,6 +342,7 @@ func (b *Bot) RegisterCommands(ctx context.Context) {
 		{Command: "instance", Description: "新建或管理独立实例"},
 		{Command: "use", Description: "切换当前控制的实例"},
 		{Command: "deploy", Description: "一键抢卡并部署启动"},
+		{Command: "race", Description: "多账号竞速抢 G4（先抢到自动停其余）"},
 		{Command: "restart", Description: "应用新配置（不断显卡热重启）"},
 		{Command: "stop", Description: "停机并释放 G4 停止计费"},
 		{Command: "logs", Description: "查看运行与部署日志"},
@@ -821,6 +822,12 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 				return RenderAccountsCard(b.mgr.CollectSnapshot(bgCtx), b.state.Snapshot())
 			})
 		}
+	case "race":
+		_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{
+			ChatID:          msg.Chat.ID,
+			MessageThreadID: msg.MessageThreadID,
+			Text:            "⚠️ 多账号竞速需要在多实例（Fleet）模式下且至少配置 2 个空闲实例；发送 /instances 查看实例。",
+		})
 	case "grab", "deploy":
 		if arg != "" && !strings.EqualFold(arg, b.state.Snapshot().ActiveAccount) {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "请用 /use 实例名 选择目标，再发送 /deploy。"})

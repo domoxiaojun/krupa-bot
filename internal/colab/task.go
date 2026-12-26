@@ -583,7 +583,9 @@ func (m *Manager) StartTask(
 			if scriptRel == "start_g4.sh" {
 				if m.observeDeployLine(cur, line) {
 					m.InvalidateAllCaches()
-					m.activateGrabKeepalive(cur, m.state.Snapshot().ActiveAccount)
+					acct := m.state.Snapshot().ActiveAccount
+					m.emitTaskEvent("G4_ALLOCATED", acct)
+					m.activateGrabKeepalive(cur, acct)
 				}
 			}
 		}

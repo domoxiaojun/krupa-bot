@@ -128,6 +128,7 @@ docker compose logs -f g4bot
 `add` 保存配置并选中实例，`/deploy` 才开始申请 GPU。实例名支持 1–12 位大小写字母、数字、下划线和连字符（以字母开头，`main` 不区分大小写保留），实例间按不区分大小写唯一。实例卡片上的「✏️ 重命名」「🗑 删除」仅对非 `main` 实例显示；重命名/删除要求实例空闲且未持有 G4 会话，删除前会二次确认。账号须先登记，输入 `/instance add` 可查看可选模型 ID。已迁移的账号直接用 `/use main` 管理。SSH 实例复用部署主机配置的 SSH 目标与密钥，每个实例使用独立反向端口；VPS 的转发权限需允许对应端口，Bot 须能访问该端口。使用 Cloudflare 时入口写成 `cf:beta.example.com`，为该域名配置独立的 Named Tunnel，将它的 token 存为 `data/workdir/instances/beta/cf-tunnel.token`。新实例的服务 API 密钥保存在权限为 0600 的 `instance.json` 中。
 
 - `/use <实例名>` 选择当前实例。新增实例初始处于待部署状态，每个实例可单独启动、热重启、压测、定时或停机。
+- `/race`（或在实例控制台点击「🏁 多号竞速抢 G4」）：让所有空闲且认证正常的实例并发排队抢 1 台 G4（也支持 `/race 实例1 实例2` 指定子集）；任意实例率先抢占成功后，协调器自动向其余参赛实例写入 `cancel_release` 并触发防孤儿双复查安全停止（极端毫秒同时出机也会立即释放第二台），翻倍中签率且杜绝双开空烧 CU。
 - `/panel` 或 `/status` 查看当前实例；`/hw` 查看硬件，`/accounts` 查看全局账号池，筛选已绑定、未绑定或待登录账号；`/accounts 关键词` 按别名、邮箱或备注搜索，`/login <别名>` 管理共享登录。
 - `/bench` 完成后直接展示功能检查结果、冷/热首字延迟和并发吞吐。完整 JSON 位于该实例的 `logs/bench_quick.json`。`/smoke` 展示逐项 HTTP 检查，`/logs` 展示近期诊断事件。
 - `/restart`：不断隧道热重启 Basalt（切换模型预设后使用）
@@ -192,8 +193,8 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 | `GET /healthz` | 无 | 容器存活检查、当前模式 (`polling`/`webhook`)、保活摘要 |
 | `GET /api/v1/status` | `Authorization: Bearer <BOT_API_KEY>`（未设置时返回 503） | 用 `?instance=beta` 查询指定实例的账号、算力与压测快照；加 `refresh=1` 强制重采 |
 | `POST /telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + `update_id` 去重 | 仅在 `TG_MODE=webhook` 时挂载接收 Telegram 推送 |
-| `GET /panel/` & `/panel/api/*` | Telegram Mini App (`initData` HMAC + `TG_ALLOWED_USERS`) 或 Web 登录 (`PANEL_ADMIN_KEY` / `BOT_API_KEY`) | 网关用量与虚拟 API Key 控制台（Web UI + TG Mini App 同源合一） |
-| `ANY /v1/*` | 虚拟 Key (`sk-g4-...`) 或原有主密钥 (`BASALT_KEY`) | 多实例 Fleet 计量反代：校验权限/模型白名单、记录 Token 与媒体调用统计、注入真实 `BASALT_KEY` 转发到绑定实例。虚拟 Key 默认绑定**全部实例**（可单选/多选实例；多实例或全部时自动路由到可连通实例，也可用请求头 `X-G4-Instance: <实例名>` 指定），多个实例共用同一主密钥时同样优先选择可连通实例 |
+| `GET /panel/` & `/panel/api/*` | Telegram Mini App (`initData` HMAC + `TG_ALLOWED_USERS`) 或 Web 登录 (`PANEL_ADMIN_KEY` / `BOT_API_KEY`) | **G4 Studio 旗舰指挥台**（Web UI + TG Mini App，预压缩 Gzip + ETag、暗/亮双主题、⌘K 快捷命令）：实时 SSE 请求脉搏、P50/P95 延迟与 KV Cache 命中率、集群 GPU/路由健康态势、虚拟 Key 限流配额与一键轮换、全客户端一键接入向导（cURL/OpenAI/Claude Code/Codex/OpenWebUI/MCP）、在线流式测速台 Playground 与 CSV/JSON 导出及审计日志 |
+| `ANY /v1/*` | 虚拟 Key (`sk-g4-...`) 或原有主密钥 (`BASALT_KEY`) | **多实例自适应路由反代**：零分配大请求扫描（12.7 GB/s）、RPM/并发/日 Token 配额保护、最少并发 + EWMA 延迟智能调度、断路器与透明自动 Failover（502/503/504 无感切流）、`X-G4-Instance` / `X-G4-Request-Id` / `Server-Timing` 全链路观测头。虚拟 Key 默认绑定**全部实例**（支持 `X-G4-Instance: <实例名>` 显式指定），主密钥同样优先自动择优连通实例 |
 
 ### 切换方式
 - **默认 Polling 模式**（零域名零配置）：`TG_MODE=polling`，启动时会自动 `deleteWebhook`。

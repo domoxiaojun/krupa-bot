@@ -34,6 +34,8 @@ type Fleet struct {
 	selections map[int64]string
 	setupMu    sync.Mutex
 	setups     map[cardActor]instanceSetup
+	raceMu     sync.Mutex
+	activeRace *fleetRace
 }
 
 // EnableFleet adopts the existing workdir and restores separately stored instances.
@@ -169,9 +171,12 @@ func (f *Fleet) scheduleLocked(name string, child *Bot) {
 	sCtx, sCancel := context.WithCancel(f.ctx)
 	f.cancels[name] = sCancel
 	s := scheduler.New(child.cfg, child.state, child.mgr, child.Broadcast)
-	child.mgr.SetTaskEventHook(func(event, _ string) {
-		if event == "KEEPALIVE_DUE" {
+	child.mgr.SetTaskEventHook(func(event, account string) {
+		switch event {
+		case "KEEPALIVE_DUE":
 			s.RequestKeepalive()
+		case "G4_ALLOCATED":
+			f.onInstanceG4Allocated(name, account)
 		}
 	})
 	f.schedWG.Add(1)
@@ -628,6 +633,8 @@ func (b *Bot) DrainInstances(ctx context.Context) error {
 		return errors.Join(all...)
 	}
 
+	b.fleet.stopActiveRaceForDrain()
+
 	b.fleet.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(b.fleet.cancels))
 	for k, cancel := range b.fleet.cancels {
@@ -844,7 +851,7 @@ func (f *Fleet) card(ctx context.Context, page int, forceRefresh bool) (string, 
 	if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
 		botMode = f.root.cfg.TGMode
 	}
-	body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
+	body, kb := RenderFleetCardWithRace(items, poolAccounts, page, botMode, f.now(), f.activeRaceSummary())
 	return body, f.attachGatewayPanelButton(kb)
 }
 
@@ -855,7 +862,7 @@ func (f *Fleet) cardInstant(page int) (string, *tgapi.InlineKeyboardMarkup, bool
 		if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
 			botMode = f.root.cfg.TGMode
 		}
-		body, kb := RenderFleetCard(nil, nil, page, botMode, f.now())
+		body, kb := RenderFleetCardWithRace(nil, nil, page, botMode, f.now(), f.activeRaceSummary())
 		return body, f.attachGatewayPanelButton(kb), false
 	}
 
@@ -900,7 +907,7 @@ func (f *Fleet) cardInstant(page int) (string, *tgapi.InlineKeyboardMarkup, bool
 		if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
 			botMode = f.root.cfg.TGMode
 		}
-		body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
+		body, kb := RenderFleetCardWithRace(items, poolAccounts, page, botMode, f.now(), f.activeRaceSummary())
 		return body + "\n<i>⏳ 正在同步在线状态与算力余额…</i>", f.attachGatewayPanelButton(kb), true
 	}
 
@@ -908,7 +915,7 @@ func (f *Fleet) cardInstant(page int) (string, *tgapi.InlineKeyboardMarkup, bool
 	if f.root != nil && f.root.cfg != nil && f.root.cfg.TGMode != "" {
 		botMode = f.root.cfg.TGMode
 	}
-	body, kb := RenderFleetCard(items, poolAccounts, page, botMode, f.now())
+	body, kb := RenderFleetCardWithRace(items, poolAccounts, page, botMode, f.now(), f.activeRaceSummary())
 	return body, f.attachGatewayPanelButton(kb), anyStale
 }
 
@@ -1135,6 +1142,33 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		var swrFetch func(context.Context) (string, *tgapi.InlineKeyboardMarkup)
 		toast := ""
 		switch {
+		case data == "fleet:race":
+			started, notice := f.startRace(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), nil)
+			if !started {
+				runes := []rune(notice)
+				if len(runes) > 180 {
+					notice = string(runes[:177]) + "..."
+				}
+				_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, notice, true)
+				return true
+			}
+			_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, "🏁 已启动多账号竞速抢 G4", false)
+			return true
+		case strings.HasPrefix(data, "fleet:race:cancel:"):
+			raceID := parseRaceCallbackID("fleet:race:cancel:", data)
+			_, _, cToast := f.cancelActiveRace(raceID, "auto")
+			_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, cToast, false)
+			return true
+		case strings.HasPrefix(data, "fleet:race:keep:"):
+			raceID := parseRaceCallbackID("fleet:race:keep:", data)
+			_, _, cToast := f.cancelActiveRace(raceID, "keep")
+			_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, cToast, false)
+			return true
+		case strings.HasPrefix(data, "fleet:race:release:"):
+			raceID := parseRaceCallbackID("fleet:race:release:", data)
+			_, _, cToast := f.cancelActiveRace(raceID, "release")
+			_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, cToast, false)
+			return true
 		case strings.HasPrefix(data, "fleet:rename:"):
 			f.askInstanceRename(ctx, cq, strings.TrimPrefix(data, "fleet:rename:"))
 			return true
@@ -1413,6 +1447,15 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		return false
 	}
 	if cmd == "cancel" && !f.root.hasActiveLogin(uid) {
+		if f.activeRaceSummary() != nil {
+			_, _, cToast := f.cancelActiveRace(0, "auto")
+			_, _ = f.root.tg.SendMessage(ctx, tgapi.SendMessageReq{
+				ChatID:          m.Chat.ID,
+				MessageThreadID: m.MessageThreadID,
+				Text:            "⏳ " + tgapi.Escape(cToast),
+			})
+			return true
+		}
 		if target := f.selected(uid); target == nil || target.mgr == nil || !target.mgr.TaskState().Running {
 			var runningNames []string
 			var runningBots []*Bot
@@ -1462,6 +1505,22 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 	var msgSWR func(context.Context) (string, *tgapi.InlineKeyboardMarkup)
 	isSingletonPanel := false
 	switch {
+	case cmd == "race":
+		var requested []string
+		if strings.TrimSpace(arg) != "" {
+			requested = strings.Fields(arg)
+		}
+		started, notice := f.startRace(ctx, m.Chat.ID, m.MessageThreadID, m.Chat.IsPrivate(), requested)
+		if !started {
+			body = "⚠️ " + tgapi.Escape(notice)
+			kb = &tgapi.InlineKeyboardMarkup{
+				InlineKeyboard: [][]tgapi.InlineKeyboardButton{
+					{{Text: "🗂 实例控制台", CallbackData: "fleet:list", Style: "primary"}},
+				},
+			}
+			break
+		}
+		return true
 	case cmd == "note":
 		body, kb = f.handleNoteCommand(arg)
 	case cmd == "prefer":

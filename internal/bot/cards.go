@@ -411,11 +411,16 @@ func findAccountInSnapshot(snap colab.Snapshot, name string) (colab.AccountUsage
 
 func isDeployTaskName(name string) bool {
 	low := strings.ToLower(name)
-	return strings.Contains(name, "部署") || strings.Contains(low, "regrab") || strings.Contains(low, "grab")
+	return strings.Contains(name, "部署") || strings.Contains(name, "竞速") || strings.Contains(low, "regrab") || strings.Contains(low, "grab")
 }
 
 // RenderFleetCard renders the Layer-1 Instance Management Console.
 func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountUsage, page int, botMode string, now time.Time) (string, *tgapi.InlineKeyboardMarkup) {
+	return RenderFleetCardWithRace(items, poolAccounts, page, botMode, now, nil)
+}
+
+// RenderFleetCardWithRace renders the Layer-1 Instance Management Console with optional active race state.
+func RenderFleetCardWithRace(items []FleetInstanceSummary, poolAccounts []colab.AccountUsage, page int, botMode string, now time.Time, race *FleetRaceSummary) (string, *tgapi.InlineKeyboardMarkup) {
 	if botMode == "" {
 		botMode = "polling"
 	}
@@ -425,6 +430,7 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 		acctMap[strings.ToLower(a.Account)] = a
 	}
 	runningCount := 0
+	raceReadyCount := 0
 	for _, it := range items {
 		for _, a := range it.Snap.Accounts {
 			key := strings.ToLower(a.Account)
@@ -433,8 +439,21 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 			}
 		}
 		boundAU, hasBound := findAccountInSnapshot(it.Snap, it.State.ActiveAccount)
-		if it.Snap.HealthOK || it.Snap.ModelsOK || (it.Snap.SSHRoute != nil && it.Snap.SSHRoute.OK) || (hasBound && boundAU.ActiveG4) || it.Snap.Task.Running || (it.Snap.Hardware != nil && it.Snap.Hardware.OK) {
+		if !hasBound {
+			if pooled, ok := acctMap[strings.ToLower(it.State.ActiveAccount)]; ok {
+				boundAU = pooled
+				hasBound = true
+			}
+		}
+		busy := it.Snap.HealthOK || it.Snap.ModelsOK || (it.Snap.SSHRoute != nil && it.Snap.SSHRoute.OK) || (hasBound && (boundAU.ActiveG4 || boundAU.AnyActiveG4 || len(boundAU.Sessions) > 0)) || it.Snap.Task.Running || (it.Snap.Hardware != nil && it.Snap.Hardware.OK)
+		if busy {
 			runningCount++
+		} else {
+			unauth := hasBound && boundAU.AuthState == "unauthenticated"
+			zeroBal := hasBound && boundAU.HasBalance && boundAU.Balance <= 0
+			if !unauth && !zeroBal {
+				raceReadyCount++
+			}
 		}
 	}
 
@@ -460,6 +479,17 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 	}
 	summaryLine += "\n<i>点下方「管理」进入该实例；可独立配置模型、保活与定时。</i>"
 	b.WriteString(tgapi.QuoteBlock(summaryLine) + "\n\n")
+	if race != nil {
+		var raceBanner string
+		if race.Winner != "" {
+			raceBanner = fmt.Sprintf("🏁 <b>多账号竞速已出机</b> · 胜出 <code>%s</code> (<code>%s</code>)，其余已停",
+				tgapi.Escape(race.Winner), tgapi.Escape(race.WinnerAccount))
+		} else {
+			raceBanner = fmt.Sprintf("🏁 <b>多账号竞速排队中</b> · 参赛 <code>%s</code> · 累计 %d 轮",
+				tgapi.Escape(strings.Join(race.Participants, ", ")), race.TotalAttempts)
+		}
+		b.WriteString(tgapi.QuoteBlock(raceBanner) + "\n\n")
+	}
 
 	if len(items) == 0 {
 		guide := strings.Join([]string{
@@ -654,6 +684,21 @@ func RenderFleetCard(items []FleetInstanceSummary, poolAccounts []colab.AccountU
 
 	if len(nav) > 0 {
 		rows = append(rows, nav)
+	}
+	if race != nil {
+		if race.Winner == "" {
+			rows = append(rows, []tgapi.InlineKeyboardButton{
+				{Text: "⏹ 取消竞速排队", CallbackData: fmt.Sprintf("fleet:race:cancel:%d", race.ID), Style: "danger"},
+			})
+		} else {
+			rows = append(rows, []tgapi.InlineKeyboardButton{
+				{Text: "🏆 查看胜出实例 " + race.Winner, CallbackData: "fleet:use:" + race.Winner, Style: "primary"},
+			})
+		}
+	} else if raceReadyCount >= 2 {
+		rows = append(rows, []tgapi.InlineKeyboardButton{
+			{Text: fmt.Sprintf("🏁 多号竞速抢 G4 (%d个空闲)", raceReadyCount), CallbackData: "fleet:race", Style: "success"},
+		})
 	}
 	rows = append(rows,
 		[]tgapi.InlineKeyboardButton{
