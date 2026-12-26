@@ -1,5 +1,7 @@
 # 1Panel / OpenResty 站点反代片断（可直接保存为站点 proxy/colab-model-api.conf）
 # 宿主机 127.0.0.1:18090 映射到 g4bot 容器的 SSH 反向转发端口（-> Colab 127.0.0.1:18060 rag_gateway）。
+# 性能优化提示：可在 http {} 上下文引入同目录 `upstreams-1panel.conf` 并将下方 `127.0.0.1:18092/18090`
+# 替换为 `g4bot_backend`/`colab_ssh_tunnel`，复用长连接池避免每请求新建 SSH channel。
 #
 # 特点：
 #   - 不声明 `location /`，不与 1Panel 已有的 `proxy/root.conf`（g4bot /telegram/webhook 等）冲突；

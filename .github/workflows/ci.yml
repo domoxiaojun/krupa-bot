@@ -6,49 +6,122 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   go-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.24"
           cache: false
-      - name: Run go vet
-        run: go vet ./...
+      - name: Restore Go build cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/go-build
+          key: ${{ runner.os }}-go-build-1.24-${{ hashFiles('go.mod', '**/*.go') }}
+          restore-keys: |
+            ${{ runner.os }}-go-build-1.24-
+      - name: Check Go formatting and static analysis
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [[ -n "$unformatted" ]]; then
+            echo "Unformatted Go files:" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
       - name: Run Go test suite with race detector
-        run: go test -count=1 -race ./...
+        run: go test -count=1 -race -timeout 120s ./...
       - name: Build g4bot binary
         run: go build -trimpath -o /tmp/g4bot ./cmd/g4bot
 
   scripts-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
-      - name: Check shell syntax
+        uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+          cache-dependency-glob: "tests/requirements-ci.txt"
+      - name: Prepare shared Python test venv
+        run: |
+          uv venv .ci-venv
+          uv pip install --python .ci-venv/bin/python -r tests/requirements-ci.txt
+      - name: Static checks (Shell, Python, JS, Skill mirrors)
         run: |
           bash -n sync-skill.sh skill/scripts/*.sh deploy/*.sh tests/*.sh
           sh -n deploy/tunnel-receiver.sh
-      - name: Verify skill mirrors
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error skill/scripts/*.sh
+          fi
+          .ci-venv/bin/ruff check --select F,E4,E7,E9,B,W,I \
+            skill/scripts/rag_gateway.py \
+            skill/scripts/audio_server.py \
+            skill/scripts/boot_g4.py \
+            skill/scripts/comfy_workflows.py \
+            skill/scripts/colab_adopt.py \
+            comfy-media-skill/scripts/comfy_media.py \
+            tests/colab_adopt_test.py \
+            tests/rag_gateway_async_test.py \
+            tests/cross_lang_contract_test.py \
+            tests/evals_runner.py
+          node --check internal/gateway/ui/app.js
+          bash sync-skill.sh --check --ci
+      - name: Run Python self-tests, dry-runs and async/contract suites in parallel
+        env:
+          MODEL_ENRICH_TEST_DELAY: "0.25"
         run: |
-          cmp -s skill/scripts/comfy_media.py comfy-media-skill/scripts/comfy_media.py
-      - name: Run Python self-tests and dry-runs
+          set -euo pipefail
+          PY=".ci-venv/bin/python -B"
+          pids=()
+          run_bg() {
+            local name="$1"; shift
+            (
+              echo ">>> [$name] starting"
+              timeout 120 "$@"
+              echo "<<< [$name] OK"
+            ) &
+            pids+=("$!")
+          }
+          run_bg "patch-colab-cli" $PY deploy/patch-colab-cli.py --self-test
+          run_bg "rag_gateway" $PY skill/scripts/rag_gateway.py --self-test
+          run_bg "audio_server" $PY skill/scripts/audio_server.py --self-test
+          run_bg "comfy_workflows" $PY skill/scripts/comfy_workflows.py --self-test
+          run_bg "comfy_media" $PY skill/scripts/comfy_media.py --self-test
+          run_bg "colab_probe" $PY skill/scripts/colab_probe.py --self-test
+          run_bg "keepalive_3layer" $PY skill/scripts/keepalive_3layer.py --self-test
+          run_bg "tunnel_lifecycle" $PY -m unittest tests/tunnel_lifecycle.py
+          run_bg "colab_adopt" $PY -m unittest tests/colab_adopt_test.py
+          run_bg "cross_lang_contract" $PY -m unittest tests/cross_lang_contract_test.py
+          run_bg "models_enrichment" $PY -m unittest tests/models_enrichment_test.py
+          run_bg "rag_gateway_async" $PY -m unittest tests/rag_gateway_async_test.py
+          run_bg "boot_cf" env BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid TUNNEL_MODE=cf $PY skill/scripts/boot_g4.py --dry-run
+          run_bg "boot_ssh" env BASALT_KEY=ci-dummy SSH_TUNNEL_HOST=ci.example.invalid TUNNEL_MODE=ssh $PY skill/scripts/boot_g4.py --dry-run
+          run_bg "boot_both" env BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid SSH_TUNNEL_HOST=ci.example.invalid TUNNEL_MODE=both $PY skill/scripts/boot_g4.py --dry-run
+
+          fail=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              fail=1
+            fi
+          done
+          exit "$fail"
+      - name: Run Shell CLI fixture & retry suites in parallel
         run: |
-          uv run --no-project python deploy/patch-colab-cli.py --self-test
-          uv run --no-project python skill/scripts/rag_gateway.py --self-test
-          uv run --no-project python skill/scripts/comfy_workflows.py --self-test
-          uv run --no-project python skill/scripts/comfy_media.py --self-test
-          uv run --no-project python -m unittest tests/tunnel_lifecycle.py
-          uv run --no-project --with aiohttp python -m unittest tests/models_enrichment_test.py
-          uv run --no-project python skill/scripts/colab_probe.py --self-test
-          uv run --no-project python skill/scripts/keepalive_3layer.py --self-test
-          BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid TUNNEL_MODE=cf uv run --no-project python skill/scripts/boot_g4.py --dry-run
-          BASALT_KEY=ci-dummy SSH_TUNNEL_HOST=ci.example.invalid TUNNEL_MODE=ssh uv run --no-project python skill/scripts/boot_g4.py --dry-run
-          BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid SSH_TUNNEL_HOST=ci.example.invalid TUNNEL_MODE=both uv run --no-project python skill/scripts/boot_g4.py --dry-run
-      - name: Run multi-instance CLI fixture tests
-        run: bash tests/instances.sh
-      - name: Run start_g4 retry and offline log regression
-        run: bash tests/start_g4_retry.sh
+          set -euo pipefail
+          timeout 120 bash tests/instances.sh &
+          p1=$!
+          timeout 120 bash tests/start_g4_retry.sh &
+          p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          exit "$fail"

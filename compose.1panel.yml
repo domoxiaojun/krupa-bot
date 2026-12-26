@@ -48,7 +48,7 @@ services:
       - ./data/workdir:/data/workdir
       - tunnel-host:/keys/server
       - tunnel-client:/keys/client
-    mem_limit: 512m
+    mem_limit: 1g
     logging:
       driver: json-file
       options:
