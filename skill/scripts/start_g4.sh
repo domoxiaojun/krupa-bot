@@ -76,6 +76,15 @@ extract_retry_after_sec() {
   fi
 }
 
+extract_alloc_post_elapsed_ms() {
+  local f="$1" ms=""
+  [[ -s "$f" ]] || return 0
+  ms="$(grep -Eo '\[alloc-http\] POST HTTP [0-9]+ elapsed_ms=[0-9]+' "$f" | tail -n 1 | grep -Eo '[0-9]+$' || true)"
+  if [[ "$ms" =~ ^[0-9]{1,9}$ ]]; then
+    printf '%s' "$((10#$ms))"
+  fi
+}
+
 cleanup_stale_cancel_markers() {
   local f
   for f in "$LOG_DIR"/cancel_release_*; do
@@ -722,10 +731,14 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   ATTEMPT_TIMEOUT_USED=120
   retry_delay=0
   RATE_LIMIT_STREAK=0
-  TRANSIENT_503_STREAK=0
+  CONSEC_503_COUNT=0
+  FAST_503_STREAK=0
   backoff_503_max="${COLAB_ALLOC_503_BACKOFF_MAX:-15}"
-  if ! [[ "$backoff_503_max" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
-    log "ERROR: invalid COLAB_ALLOC_503_BACKOFF_MAX"; exit 2
+  long_503_wait_sec="${COLAB_ALLOC_503_LONG_WAIT_SEC:-20}"
+  long_503_jitter_max="${COLAB_ALLOC_503_LONG_JITTER_MAX:-1}"
+  reconcile_503_every="${COLAB_ALLOC_503_RECONCILE_EVERY:-4}"
+  if ! [[ "$backoff_503_max" =~ ^(0|[1-9][0-9]{0,8})$ && "$long_503_wait_sec" =~ ^(0|[1-9][0-9]{0,8})$ && "$long_503_jitter_max" =~ ^(0|[1-9][0-9]{0,8})$ && "$reconcile_503_every" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    log "ERROR: invalid COLAB_ALLOC_503_* pacing parameters"; exit 2
   fi
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
     wall_limit="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
@@ -871,7 +884,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       ALLOC_IN_FLIGHT=0
       set -e
       if [[ -s "$ALLOC_OUT_FILE" ]]; then
-        if (( NEW_RC != 0 )) && (( TRANSIENT_503_STREAK >= 1 )) && grep -qiE 'Backend returned HTTP 503 while allocating G4' "$ALLOC_OUT_FILE" 2>/dev/null; then
+        if (( NEW_RC != 0 )) && (( CONSEC_503_COUNT >= 1 )) && grep -qiE 'Backend returned HTTP 503 while allocating G4' "$ALLOC_OUT_FILE" 2>/dev/null; then
           grep '^\[alloc-http\]' "$ALLOC_OUT_FILE" || true
           # First 503 prints full CLI message; subsequent consecutive 503s emit concise single-line summary.
           printf '[colab] HTTP 503 allocating G4 (%s)\n' "$(date +%H:%M:%S)"
@@ -884,18 +897,33 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         ALLOC_REASON="timed out after ${ATTEMPT_TIMEOUT_USED}s"
       fi
       [[ -n "$ALLOC_REASON" ]] || ALLOC_REASON="rc=${NEW_RC}, no output"
-      if (( TRANSIENT_503_STREAK >= 1 )) && grep -qiE 'Backend returned HTTP 503 while allocating G4' "$ALLOC_OUT_FILE" 2>/dev/null; then
+      if (( CONSEC_503_COUNT >= 1 )) && grep -qiE 'Backend returned HTTP 503 while allocating G4' "$ALLOC_OUT_FILE" 2>/dev/null; then
         ALLOC_REASON="[colab] Backend returned HTTP 503 while allocating G4."
       fi
       ALLOC_ERR_CLASS="retryable"
+      IS_ALLOC_503=0
+      IS_LONG_QUEUE_503=0
+      ALLOC_POST_ELAPSED_MS=""
       if (( NEW_RC != 0 )); then
         LAST_ALLOC_REASON="$ALLOC_REASON"
         ALLOC_ERR_CLASS="$(classify_alloc_error "$ALLOC_OUT_FILE")"
+        if [[ "$ALLOC_ERR_CLASS" == "retryable" ]] && grep -qiE 'HTTP 503|503 Service Unavailable|Service Unavailable' "$ALLOC_OUT_FILE" 2>/dev/null; then
+          IS_ALLOC_503=1
+          CONSEC_503_COUNT=$((CONSEC_503_COUNT + 1))
+          ALLOC_POST_ELAPSED_MS="$(extract_alloc_post_elapsed_ms "$ALLOC_OUT_FILE")"
+          eff_wait_ms="${ALLOC_POST_ELAPSED_MS:-$((call_sec * 1000))}"
+          if (( long_503_wait_sec > 0 && eff_wait_ms >= long_503_wait_sec * 1000 )); then
+            IS_LONG_QUEUE_503=1
+          fi
+        else
+          CONSEC_503_COUNT=0
+        fi
       fi
       if (( NEW_RC == 0 )); then
         ALLOC_UNCERTAIN=0
         RATE_LIMIT_STREAK=0
-        TRANSIENT_503_STREAK=0
+        CONSEC_503_COUNT=0
+        FAST_503_STREAK=0
       elif [[ "$ALLOC_ERR_CLASS" == "fatal_auth" || "$ALLOC_ERR_CLASS" == "fatal_billing" ]]; then
         OWNS_NEW_SESSION=0
         ALLOC_UNCERTAIN=0
@@ -919,37 +947,48 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
         if [[ $NEW_RC -eq 124 ]]; then
           log "G4 allocate attempt $attempt timed out after ${call_timeout}s; reconciling sessions..."
         fi
-        RECON_RC=0
-        recon_start=$SECONDS
-        reconcile_session || RECON_RC=$?
-        recon_sec=$((SECONDS - recon_start))
-        case "$RECON_RC" in
-          0)
-            NEW_RC=0
-            OWNS_NEW_SESSION=1
-            ALLOC_UNCERTAIN=0
-            RECON_PENDING=0
-            log "G4 session $SESSION detected live after timeout/non-zero rc; proceeding"
-            ;;
-          1)
-            OWNS_NEW_SESSION=0
-            ALLOC_UNCERTAIN=0
-            RECON_PENDING=0
-            ;;
-          2)
-            OWNS_NEW_SESSION=0
-            ALLOC_UNCERTAIN=0
-            unlock_account_alloc
-            log "ERROR: 账号出现其他会话，停止申请"; exit 2
-            ;;
-          *)
-            RECON_PENDING=1
-            if (( ALLOC_UNCERTAIN == 0 && G4_ALLOCATED == 0 )); then
+        need_reconcile=1
+        if (( IS_ALLOC_503 == 1 && NEW_RC != 124 && NEW_RC < 128 && CONSEC_503_COUNT > 1 )) && (( (CONSEC_503_COUNT - 1) % reconcile_503_every != 0 )); then
+          need_reconcile=0
+        fi
+        if (( need_reconcile == 0 )); then
+          OWNS_NEW_SESSION=0
+          ALLOC_UNCERTAIN=0
+          RECON_PENDING=0
+          recon_sec=0
+        else
+          RECON_RC=0
+          recon_start=$SECONDS
+          reconcile_session || RECON_RC=$?
+          recon_sec=$((SECONDS - recon_start))
+          case "$RECON_RC" in
+            0)
+              NEW_RC=0
+              OWNS_NEW_SESSION=1
+              ALLOC_UNCERTAIN=0
+              RECON_PENDING=0
+              log "G4 session $SESSION detected live after timeout/non-zero rc; proceeding"
+              ;;
+            1)
               OWNS_NEW_SESSION=0
-            fi
-            log "WARNING: GPU 分配状态暂不可确认（sessions 查询失败），进入待对账重试"
-            ;;
-        esac
+              ALLOC_UNCERTAIN=0
+              RECON_PENDING=0
+              ;;
+            2)
+              OWNS_NEW_SESSION=0
+              ALLOC_UNCERTAIN=0
+              unlock_account_alloc
+              log "ERROR: 账号出现其他会话，停止申请"; exit 2
+              ;;
+            *)
+              RECON_PENDING=1
+              if (( ALLOC_UNCERTAIN == 0 && G4_ALLOCATED == 0 )); then
+                OWNS_NEW_SESSION=0
+              fi
+              log "WARNING: GPU 分配状态暂不可确认（sessions 查询失败），进入待对账重试"
+              ;;
+          esac
+        fi
       elif [[ $NEW_RC -ne 0 && ${COLAB_MANAGED_INSTANCE:-0} != 1 ]]; then
         recon_start=$SECONDS
         listing="$(run_with_timeout 25 colab -a "$ACCOUNT" sessions 2>&1 || true)"
@@ -970,7 +1009,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       delay=$retry_delay
       if [[ "$ALLOC_ERR_CLASS" == "rate_limit" ]]; then
         RATE_LIMIT_STREAK=$((RATE_LIMIT_STREAK + 1))
-        TRANSIENT_503_STREAK=0
+        FAST_503_STREAK=0
         case "$RATE_LIMIT_STREAK" in
           1) floor=30 ;;
           2) floor=60 ;;
@@ -979,18 +1018,30 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       else
         RATE_LIMIT_STREAK=0
         floor=0
-        if grep -qiE 'HTTP 503|503 Service Unavailable|Service Unavailable' "$ALLOC_OUT_FILE"; then
-          TRANSIENT_503_STREAK=$((TRANSIENT_503_STREAK + 1))
-          case "$TRANSIENT_503_STREAK" in
-            1|2) floor=2 ;;
-            3|4|5) floor=5 ;;
-            6|7|8|9|10) floor=10 ;;
-            *) floor=13 ;;
-          esac
-          floor=$((floor + RANDOM % 3))
-          if (( floor > backoff_503_max )); then floor=$backoff_503_max; fi
+        if (( IS_ALLOC_503 == 1 )); then
+          if (( IS_LONG_QUEUE_503 == 1 )); then
+            # Google backend already held the POST /assign request in its ~30s wait queue;
+            # keep only minimal jitter (0-1s) so queue duty-cycle stays ~97% instead of sleeping 15s.
+            FAST_503_STREAK=0
+            if (( backoff_503_max > 0 && long_503_jitter_max > 0 )); then
+              floor=$((RANDOM % (long_503_jitter_max + 1)))
+              if (( floor > backoff_503_max )); then floor=$backoff_503_max; fi
+            else
+              floor=0
+            fi
+          else
+            FAST_503_STREAK=$((FAST_503_STREAK + 1))
+            case "$FAST_503_STREAK" in
+              1|2) floor=2 ;;
+              3|4|5) floor=5 ;;
+              6|7|8|9|10) floor=10 ;;
+              *) floor=13 ;;
+            esac
+            floor=$((floor + RANDOM % 3))
+            if (( floor > backoff_503_max )); then floor=$backoff_503_max; fi
+          fi
         else
-          TRANSIENT_503_STREAK=0
+          FAST_503_STREAK=0
         fi
       fi
       if (( floor > delay )); then delay=$floor; fi

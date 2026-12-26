@@ -421,4 +421,58 @@ assert s.count('G4 timing attempt=') == 15
 PY
 done
 
+# Scenario 11: duration-aware 503 pacing + throttled 503 reconcile.
+# - Long-queued 503s (elapsed_ms >= 20000) keep 0-1s jitter instead of 13-15s backoff,
+#   and only reconcile on 1st + every COLAB_ALLOC_503_RECONCILE_EVERY (default 4 -> attempts 1, 5).
+# - Long-queued 503 with explicit Retry-After still honors Retry-After strictly.
+# - Fast-fail 503 (elapsed_ms=200) still enters tiered backoff (2-4s).
+cat > "$tmp5/bin/colab" <<'COLAB'
+#!/bin/sh
+case "$*" in
+  *" usage"*) echo "Current balance: 1300 compute units";;
+  *" sessions"*)
+    echo sessions >> "$STUB_SESS_COUNT"
+    echo "[colab] No active sessions found on server.";;
+  *" new"*)
+    echo new >> "$STUB_CALLS"
+    case $(wc -l < "$STUB_CALLS" | tr -d ' ') in
+      1|2|3|4|5)
+        echo '[alloc-http] GET HTTP 200 elapsed_ms=150'
+        echo '[alloc-http] POST HTTP 503 elapsed_ms=30250'
+        echo '[colab] Backend returned HTTP 503 while allocating G4.';;
+      6)
+        echo '[alloc-http] POST HTTP 503 elapsed_ms=30250 Retry-After: 45'
+        echo 'HTTP 503';;
+      7)
+        echo '[alloc-http] POST HTTP 503 elapsed_ms=200'
+        echo 'HTTP 503';;
+      8)
+        echo 'invalid_grant';;
+    esac
+    exit 1;;
+  *) exit 2;;
+esac
+COLAB
+: > "$tmp5/calls.log"
+: > "$tmp5/sess.count"
+rc11=0
+base_env "$tmp5" COLAB_ALLOC_MAX_WALL_SEC=0 COLAB_ALLOC_RETRY_SLEEP=0 \
+  bash "$tmp5/skill/scripts/start_g4.sh" > "$tmp5/smart503.log" 2>&1 || rc11=$?
+[[ $rc11 == 2 ]] || { echo "FAIL scenario11 rc=$rc11"; cat "$tmp5/smart503.log"; exit 1; }
+python3 - "$tmp5/smart503.log" "$tmp5/sess.count" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+sess_calls = len([ln for ln in open(sys.argv[2]).read().splitlines() if ln.strip()])
+delays = [int(n or 0) for n in re.findall(r'(?:sleeping |backing off )(\d+)s then retry|retrying immediately', s)]
+assert len(delays) == 7, (len(delays), delays)
+# Attempts 1..5: 30.25s server-queued 503 -> 0..1s jitter only.
+assert all(0 <= d <= 1 for d in delays[:5]), f"long-queued 503 should not sleep >1s: {delays}"
+# Attempt 6: long-queued 503 with Retry-After: 45 -> strictly 45s.
+assert delays[5] == 45, f"expected Retry-After 45s, got {delays[5]}"
+# Attempt 7: fast 200ms 503 -> tiered backoff 2..4s.
+assert 2 <= delays[6] <= 4, f"expected fast 503 tiered backoff 2..4s, got {delays[6]}"
+# Sessions calls: 1 preflight + reconcile on 503 #1 (attempt 1) + reconcile on 503 #5 (attempt 5) = 3 total!
+assert sess_calls == 3, f"expected 3 sessions calls (1 preflight + 2 throttled reconciles), got {sess_calls}"
+PY
+
 echo "[start_g4_retry] OK"
