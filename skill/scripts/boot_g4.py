@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
@@ -937,10 +938,32 @@ BASALT_REPO = os.environ.get("BASALT_REPO", "https://github.com/jesdga95/basalt"
 BASALT_MIN_COMMIT = os.environ.get("BASALT_MIN_COMMIT", "1a30e60d3")
 BASALT_BUILD_MODE = os.environ.get("BASALT_BUILD_MODE", "auto")  # auto|source|drive-only
 BASALT_PREBUILT = os.environ.get("BASALT_PREBUILT", "auto").strip().lower() or "auto"  # auto|1|0
+DEFAULT_PREBUILT_MANIFEST_URL = (
+    "https://github.com/domoxiaojun/krupa-bot/releases/download/"
+    "prebuilt-sm120/prebuilt-manifest.json"
+)
+DEFAULT_PREBUILT_ALLOWED_HOSTS = (
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
+BASALT_PREBUILT_MANIFEST_URL = os.environ.get(
+    "BASALT_PREBUILT_MANIFEST_URL", DEFAULT_PREBUILT_MANIFEST_URL
+).strip()
+BASALT_PREBUILT_ALLOWED_HOSTS = tuple(
+    h.strip().lower()
+    for h in os.environ.get(
+        "BASALT_PREBUILT_ALLOWED_HOSTS", ",".join(DEFAULT_PREBUILT_ALLOWED_HOSTS)
+    ).split(",")
+    if h.strip()
+) or DEFAULT_PREBUILT_ALLOWED_HOSTS
 BASALT_PREBUILT_URL = os.environ.get("BASALT_PREBUILT_URL", "").strip()
 BASALT_PREBUILT_SHA256 = os.environ.get("BASALT_PREBUILT_SHA256", "").strip().lower()
 LLAMA_PREBUILT_URL = os.environ.get("LLAMA_PREBUILT_URL", "").strip()
 LLAMA_PREBUILT_SHA256 = os.environ.get("LLAMA_PREBUILT_SHA256", "").strip().lower()
+_PREBUILT_MANIFEST_LOCK = threading.Lock()
+_PREBUILT_MANIFEST_CACHE: dict[str, Optional[dict[str, object]]] = {}
+_BASALT_BUILD_SOURCE = "unknown"
 BASALT_V071_TGZ = "basalt-v0.7.1-linux-x64.tar.gz"
 BASALT_PKG_ITEMS = ("bin", "serve", "tools", "data", "pyproject.toml", "uv.lock", "requirements.txt")
 CF_BIN_NAME = "cloudflared-linux-amd64"
@@ -1382,10 +1405,215 @@ def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
                     raise ValueError(f"escaping hardlink in archive: {m.name!r} -> {m.linkname!r}")
             elif not (m.isfile() or m.isdir()):
                 raise ValueError(f"unsupported special tar member: {m.name!r}")
+        extract_kwargs: dict[str, object] = {"path": dest_dir, "set_attrs": True}
+        if hasattr(tarfile, "fully_trusted_filter"):
+            extract_kwargs["filter"] = "fully_trusted"
         for m in members:
             if m.name in (".", "./"):
                 continue
-            tf.extract(m, path=dest_dir, set_attrs=True)
+            tf.extract(m, **extract_kwargs)
+
+
+def _collect_cuda_lib_dirs() -> list[str]:
+    """Discover existing CUDA / cuBLAS shared-library directories on the host (deduplicated)."""
+    raw_dirs: list[Path] = [Path("/usr/local/cuda/lib64")]
+    cuda_root = Path("/usr/local")
+    if cuda_root.is_dir():
+        for cand in sorted(cuda_root.glob("cuda-*/lib64"), reverse=True):
+            raw_dirs.append(cand)
+    for base in (Path("/usr/local/lib"), Path("/usr/lib")):
+        if not base.is_dir():
+            continue
+        for pat in (
+            "python*/dist-packages/nvidia/cublas/lib",
+            "python*/dist-packages/nvidia/cuda_runtime/lib",
+            "python*/site-packages/nvidia/cublas/lib",
+            "python*/site-packages/nvidia/cuda_runtime/lib",
+        ):
+            for cand in sorted(base.glob(pat)):
+                raw_dirs.append(cand)
+    out: list[str] = []
+    seen: set[str] = set()
+    for d in raw_dirs:
+        if not d.is_dir():
+            continue
+        s = str(d)
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _env_with_cuda_libs(extra_front: Optional[list[str]] = None) -> dict[str, str]:
+    env = dict(os.environ)
+    parts: list[str] = []
+    for p in (extra_front or []):
+        if p and p not in parts:
+            parts.append(p)
+    cur = env.get("LD_LIBRARY_PATH", "")
+    for p in cur.split(os.pathsep):
+        if p and p not in parts:
+            parts.append(p)
+    for p in _collect_cuda_lib_dirs():
+        if p not in parts:
+            parts.append(p)
+    if parts:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _probe_nvidia_driver_major() -> Optional[int]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).strip()
+    except Exception:  # noqa: BLE001
+        return None
+    if not out:
+        return None
+    first = out.splitlines()[0].strip().split(".")[0]
+    return int(first) if first.isdigit() else None
+
+
+def _cuda_major_from_version(ver: str) -> Optional[int]:
+    m = re.match(r"^\s*(\d+)", str(ver or ""))
+    return int(m.group(1)) if m else None
+
+
+def _can_load_cublas_major(cuda_major: int) -> bool:
+    """Verify libcublasLt.so.<major> and libcublas.so.<major> are loadable on Linux."""
+    if sys.platform != "linux" or cuda_major <= 0:
+        return True
+    import ctypes
+
+    names = (f"libcublasLt.so.{cuda_major}", f"libcublas.so.{cuda_major}")
+    search_dirs = [None, *_collect_cuda_lib_dirs()]
+    for lib_name in names:
+        loaded = False
+        for d in search_dirs:
+            cand = lib_name if d is None else str(Path(d) / lib_name)
+            try:
+                ctypes.CDLL(cand)
+                loaded = True
+                break
+            except OSError:
+                continue
+        if not loaded:
+            return False
+    return True
+
+
+def _host_allowed(url: str, allowed_hosts: tuple[str, ...], *, allow_file_url: bool = False) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    if allow_file_url and parsed.scheme == "file":
+        return True
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    return host in allowed_hosts
+
+
+def _fetch_prebuilt_manifest(
+    manifest_url: str,
+    *,
+    allowed_hosts: tuple[str, ...] = BASALT_PREBUILT_ALLOWED_HOSTS,
+    allow_file_url: bool = False,
+) -> Optional[dict[str, object]]:
+    """Singleflight-cached fetch of prebuilt-manifest.json (fail-open returning None)."""
+    norm_url = (manifest_url or "").strip()
+    if not norm_url or norm_url.lower() in ("none", "0", "off", "false"):
+        return None
+    with _PREBUILT_MANIFEST_LOCK:
+        if norm_url in _PREBUILT_MANIFEST_CACHE:
+            return _PREBUILT_MANIFEST_CACHE[norm_url]
+        if not _host_allowed(norm_url, allowed_hosts, allow_file_url=allow_file_url):
+            log(f"[boot_g4] WARNING: refusing untrusted prebuilt manifest URL: {norm_url!r}")
+            _PREBUILT_MANIFEST_CACHE[norm_url] = None
+            return None
+        try:
+            req = urllib.request.Request(norm_url, headers={"User-Agent": "colab-g4-basalt/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310
+                final_url = resp.geturl() or norm_url
+                if not _host_allowed(final_url, allowed_hosts, allow_file_url=allow_file_url):
+                    raise ValueError(f"manifest redirected to untrusted URL: {final_url!r}")
+                raw = resp.read(256 * 1024)
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("manifest root must be a JSON object")
+            if data.get("schema_version") != 1:
+                raise ValueError(f"unsupported manifest schema_version={data.get('schema_version')!r}")
+            if str(data.get("arch", "")).strip().lower() != "sm_120":
+                raise ValueError(f"unsupported manifest arch={data.get('arch')!r}")
+            if str(data.get("os", "linux-x64")).strip().lower() != "linux-x64":
+                raise ValueError(f"unsupported manifest os={data.get('os')!r}")
+            _PREBUILT_MANIFEST_CACHE[norm_url] = data
+            return data
+        except Exception as exc:  # noqa: BLE001
+            log(f"[boot_g4] WARNING: prebuilt manifest unavailable ({exc}); will fall back to source build if needed")
+            _PREBUILT_MANIFEST_CACHE[norm_url] = None
+            return None
+
+
+def _resolve_prebuilt_from_manifest(
+    component: str,
+    *,
+    manifest_url: str = BASALT_PREBUILT_MANIFEST_URL,
+    allowed_hosts: tuple[str, ...] = BASALT_PREBUILT_ALLOWED_HOSTS,
+    mode: str = BASALT_PREBUILT,
+    allow_file_url: bool = False,
+    driver_major_override: Optional[int] = None,
+    check_cublas: bool = True,
+) -> Optional[dict[str, object]]:
+    """Resolve (url, sha256, commit, cuda_version, min_driver) for `basalt` or `llama` from manifest."""
+    norm_mode = (mode or "auto").strip().lower()
+    if norm_mode == "0":
+        return None
+    if norm_mode not in ("auto", "1"):
+        return None
+    manifest = _fetch_prebuilt_manifest(
+        manifest_url, allowed_hosts=allowed_hosts, allow_file_url=allow_file_url
+    )
+    if not manifest:
+        return None
+    entry = manifest.get(component)
+    if not isinstance(entry, dict):
+        return None
+    url = str(entry.get("url") or "").strip()
+    sha = str(entry.get("sha256") or "").strip().lower()
+    if not url or not _RE_SHA256.fullmatch(sha):
+        log(f"[boot_g4] WARNING: manifest entry for {component} has invalid url/sha256")
+        return None
+    if not _host_allowed(url, allowed_hosts, allow_file_url=allow_file_url):
+        log(f"[boot_g4] WARNING: manifest asset URL for {component} outside allowed hosts: {url!r}")
+        return None
+    min_drv = int(entry.get("min_driver") or manifest.get("min_driver") or 0)
+    host_drv = driver_major_override if driver_major_override is not None else _probe_nvidia_driver_major()
+    if min_drv > 0 and host_drv is not None and host_drv < min_drv:
+        log(
+            f"[boot_g4] WARNING: prebuilt {component} requires NVIDIA driver >= {min_drv}, "
+            f"host has {host_drv}; falling back to source build"
+        )
+        return None
+    cuda_ver = str(entry.get("cuda_version") or manifest.get("cuda_version") or "").strip()
+    cuda_major = _cuda_major_from_version(cuda_ver)
+    if check_cublas and cuda_major and not _can_load_cublas_major(cuda_major):
+        log(
+            f"[boot_g4] WARNING: prebuilt {component} needs CUDA {cuda_major} cuBLAS "
+            f"(libcublas.so.{cuda_major}), not loadable on host; falling back to source build"
+        )
+        return None
+    return {
+        "url": url,
+        "sha256": sha,
+        "commit": str(entry.get("commit") or "").strip(),
+        "cuda_version": cuda_ver,
+        "min_driver": min_drv,
+    }
 
 
 def _try_fetch_prebuilt_archive(
@@ -1396,6 +1624,7 @@ def _try_fetch_prebuilt_archive(
     validate_fn: Callable[[Path], Optional[Path]],
     *,
     commit_marker_name: str,
+    commit_label: str = "",
     mode: str = BASALT_PREBUILT,
     allow_file_url: bool = False,
 ) -> Optional[Path]:
@@ -1430,7 +1659,10 @@ def _try_fetch_prebuilt_archive(
         req = urllib.request.Request(url, headers={"User-Agent": "colab-g4-basalt/1.0"})
         hasher = hashlib.sha256()
         total_bytes = 0
-        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_archive, "wb") as fh:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_archive, "wb") as fh:  # noqa: S310
+            final_url = resp.geturl() or url
+            if not (final_url.startswith("https://") or (allow_file_url and final_url.startswith("file://"))):
+                raise ValueError(f"refusing redirect to non-HTTPS URL: {final_url!r}")
             while True:
                 chunk = resp.read(1 << 20)
                 if not chunk:
@@ -1449,7 +1681,9 @@ def _try_fetch_prebuilt_archive(
             raise ValueError(f"prebuilt {label} failed binary/package verification")
 
         rel_exe = exe_in_stage.resolve().relative_to(stage_dir.resolve())
-        (stage_dir / commit_marker_name).write_text(f"prebuilt-{sha_want[:12]}\n", encoding="utf-8")
+        clean_tag = re.sub(r"[^A-Za-z0-9._+-]+", "-", (commit_label or "").strip()).strip("-.")[:20]
+        marker_val = f"prebuilt-{clean_tag}" if clean_tag else f"prebuilt-{sha_want[:12]}"
+        (stage_dir / commit_marker_name).write_text(f"{marker_val}\n", encoding="utf-8")
         if dest_dir.exists():
             shutil.rmtree(dest_dir)
         os.replace(stage_dir, dest_dir)
@@ -1457,7 +1691,7 @@ def _try_fetch_prebuilt_archive(
         final_exe = dest_dir / rel_exe
         log(
             f"[boot_g4] prebuilt {label} verified & staged in {time.monotonic() - t0:.1f}s "
-            f"({total_bytes / (1024 * 1024):.1f} MiB) -> {final_exe}"
+            f"({total_bytes / (1024 * 1024):.1f} MiB, {marker_val}) -> {final_exe}"
         )
         return final_exe
     except Exception as exc:  # noqa: BLE001
@@ -1659,6 +1893,7 @@ def _basalt_bin_supports_kv_pool_floor(basalt_bin: Path) -> bool:
 
 def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
     """Return (basalt_bin, pkg_root). Prefers main >= 1a30e60d3 (v0.9.0+ with --kv-pool floor & DFlash 2 CUDA graphs)."""
+    global _BASALT_BUILD_SOURCE
     pkg = WORK / "basalt_pkg"
     commit_marker = pkg / ".basalt_commit"
 
@@ -1667,7 +1902,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
         commit_val = commit_marker.read_text(encoding="utf-8").strip()
         commit_ok = bool(commit_val)
         src_dir = WORK / "basalt-src"
-        if commit_ok and (src_dir / ".git").is_dir() and commit_val != "drive-cached":
+        if commit_ok and (src_dir / ".git").is_dir() and commit_val != "drive-cached" and not commit_val.startswith("prebuilt-"):
             rc = subprocess.call(
                 ["git", "-C", str(src_dir), "merge-base", "--is-ancestor", BASALT_MIN_COMMIT, commit_val]
             )
@@ -1688,6 +1923,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                 _backfill_basalt_pkg_metadata(pkg_root, src_dir)
             if _basalt_pkg_complete(pkg_root):
                 _chmod_basalt_bins(existing)
+                _BASALT_BUILD_SOURCE = "prebuilt" if commit_val.startswith("prebuilt-") else "staged"
                 log(f"[boot_g4] reusing staged Basalt main ({commit_val}): {existing}")
                 return existing, pkg_root
             log(
@@ -1695,7 +1931,17 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                 "(missing tools/ or uv.lock/pyproject.toml); discarding stale package"
             )
 
-    if not rebuild and BASALT_BUILD_MODE != "drive-only":
+    if not rebuild and BASALT_BUILD_MODE not in ("drive-only", "source"):
+        pb_url = BASALT_PREBUILT_URL
+        pb_sha = BASALT_PREBUILT_SHA256
+        pb_commit = ""
+        if not pb_url:
+            resolved = _resolve_prebuilt_from_manifest("basalt")
+            if resolved:
+                pb_url = str(resolved["url"])
+                pb_sha = str(resolved["sha256"])
+                pb_commit = str(resolved.get("commit") or "")
+
         def _validate_basalt_prebuilt(stage_dir: Path) -> Optional[Path]:
             b = _find_basalt_bin_in_pkg(stage_dir)
             if not b:
@@ -1710,13 +1956,15 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
 
         pb = _try_fetch_prebuilt_archive(
             "basalt",
-            BASALT_PREBUILT_URL,
-            BASALT_PREBUILT_SHA256,
+            pb_url,
+            pb_sha,
             pkg,
             _validate_basalt_prebuilt,
             commit_marker_name=".basalt_commit",
+            commit_label=pb_commit,
         )
         if pb is not None:
+            _BASALT_BUILD_SOURCE = "prebuilt"
             return pb, pb.parent.parent
 
     if not rebuild:
@@ -1749,6 +1997,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                     if b is not None:
                         if not commit_marker.is_file():
                             commit_marker.write_text("drive-cached\n", encoding="utf-8")
+                        _BASALT_BUILD_SOURCE = "drive"
                         return b, pkg_root
                 else:
                     log(
@@ -1758,6 +2007,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
 
     if BASALT_BUILD_MODE != "drive-only":
         b = _build_basalt_from_source(pkg)
+        _BASALT_BUILD_SOURCE = "source"
         return b, b.parent.parent
 
     if os.environ.get("BASALT_ALLOW_V071_FALLBACK", "0") == "1":
@@ -1793,7 +2043,17 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
         log(f"[boot_g4] reusing staged llama-server ({commit_val}): {llama_bin}")
         return llama_bin, llama_bin_dir
 
-    if not rebuild:
+    if not rebuild and BASALT_BUILD_MODE != "source":
+        pl_url = LLAMA_PREBUILT_URL
+        pl_sha = LLAMA_PREBUILT_SHA256
+        pl_commit = ""
+        if not pl_url:
+            resolved = _resolve_prebuilt_from_manifest("llama")
+            if resolved:
+                pl_url = str(resolved["url"])
+                pl_sha = str(resolved["sha256"])
+                pl_commit = str(resolved.get("commit") or "")
+
         def _validate_llama_prebuilt(stage_dir: Path) -> Optional[Path]:
             cand = stage_dir / "bin" / "llama-server"
             if not cand.is_file():
@@ -1806,7 +2066,7 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=15,
-                    env={**os.environ, "LD_LIBRARY_PATH": f"{cand.parent}:{os.environ.get('LD_LIBRARY_PATH', '')}"},
+                    env=_env_with_cuda_libs([str(cand.parent)]),
                 )
                 if rc != 0:
                     return None
@@ -1816,11 +2076,12 @@ def ensure_llama_server_binary(rebuild: bool = False) -> tuple[Path, Path]:
 
         pl = _try_fetch_prebuilt_archive(
             "llama-server",
-            LLAMA_PREBUILT_URL,
-            LLAMA_PREBUILT_SHA256,
+            pl_url,
+            pl_sha,
             llama_pkg,
             _validate_llama_prebuilt,
             commit_marker_name=".llama_commit",
+            commit_label=pl_commit,
         )
         if pl is not None:
             return pl, llama_bin_dir
@@ -3931,17 +4192,39 @@ def _write_timestamped_runner(
     return runner_path, changed
 
 
+def _build_ld_library_path_line(extra_front: tuple[str, ...] = ()) -> Optional[str]:
+    cuda_dirs = _collect_cuda_lib_dirs()
+    front = [p for p in extra_front if p]
+    if not front and not cuda_dirs:
+        return None
+    parts: list[str] = []
+    for p in front:
+        parts.append(shlex.quote(p))
+    if front:
+        parts.append('"${LD_LIBRARY_PATH:-}"')
+    else:
+        parts.append('"${LD_LIBRARY_PATH:-}"')
+    for p in cuda_dirs:
+        parts.append(shlex.quote(p))
+    joined = ":".join(parts)
+    # Strip empty leading/trailing/duplicate colons cleanly at runtime.
+    return f'_ldp={joined}; _ldp="${{_ldp#:}}"; _ldp="${{_ldp%:}}"; export LD_LIBRARY_PATH="${{_ldp//::/:}}"'
+
+
 def write_basalt_runner(
     work_dir: Path,
     log_dir: Path,
     pkg_root: Path,
     basalt_cmd: list[str],
 ) -> Path:
+    ld_line = _build_ld_library_path_line()
+    env_lines = (ld_line,) if ld_line else ()
     runner, _ = _write_timestamped_runner(
         work_dir / "run_basalt.sh",
         pkg_root,
         basalt_cmd,
         log_dir / "basalt_server.log",
+        env_lines=env_lines,
         mode=0o700,
     )
     return runner
@@ -3954,7 +4237,8 @@ def write_llama_runner(
     role: str,
     llama_cmd: list[str],
 ) -> tuple[Path, bool]:
-    ld_line = f'export LD_LIBRARY_PATH={shlex.quote(str(llama_pkg_bin))}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"'
+    ld_line = _build_ld_library_path_line((str(llama_pkg_bin),))
+    assert ld_line is not None
     return _write_timestamped_runner(
         work_dir / f"run_llama_{role}.sh",
         work_dir,
@@ -4003,6 +4287,7 @@ def write_instance_meta(
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "basalt": {
             "alias": MODEL_ALIAS,
+            "build_source": _BASALT_BUILD_SOURCE,
             "model_source": MODEL_SOURCE,
             "hf_repo": MODEL_HF_REPO if MODEL_SOURCE != "drive" else "",
             "weight_file": MODEL_NAME,
@@ -5463,10 +5748,71 @@ def run_dry_run() -> int:
             pb_dest,
             lambda d: (d / "bin" / "demo_bin") if (d / "bin" / "demo_bin").is_file() else None,
             commit_marker_name=".demo_commit",
+            commit_label="deadbeef99",
             mode="auto",
             allow_file_url=True,
         )
-        assert got_pb == pb_dest / "bin" / "demo_bin" and (pb_dest / ".demo_commit").is_file()
+        assert got_pb == pb_dest / "bin" / "demo_bin"
+        assert (pb_dest / ".demo_commit").read_text(encoding="utf-8").strip() == "prebuilt-deadbeef99"
+
+        # Verify manifest discovery: valid entry, singleflight cache, driver mismatch rejection, untrusted host rejection.
+        mf_path = work_dir / "prebuilt-manifest.json"
+        mf_obj = {
+            "schema_version": 1,
+            "arch": "sm_120",
+            "os": "linux-x64",
+            "cuda_version": "13.0",
+            "min_driver": 580,
+            "basalt": {
+                "filename": pb_tgz.name,
+                "url": pb_tgz.as_uri(),
+                "sha256": pb_sha,
+                "commit": "6b73525ef7",
+                "cuda_version": "13.0",
+                "min_driver": 580,
+            },
+            "llama": {
+                "filename": pb_tgz.name,
+                "url": "https://evil.example.invalid/llama.tar.gz",
+                "sha256": pb_sha,
+                "commit": "1234567890",
+            },
+        }
+        mf_path.write_text(json.dumps(mf_obj), encoding="utf-8")
+        mf_res = _resolve_prebuilt_from_manifest(
+            "basalt",
+            manifest_url=mf_path.as_uri(),
+            mode="auto",
+            allow_file_url=True,
+            driver_major_override=585,
+            check_cublas=False,
+        )
+        assert mf_res is not None and mf_res["sha256"] == pb_sha and mf_res["commit"] == "6b73525ef7"
+        assert _resolve_prebuilt_from_manifest(
+            "basalt",
+            manifest_url=mf_path.as_uri(),
+            mode="auto",
+            allow_file_url=True,
+            driver_major_override=570,
+            check_cublas=False,
+        ) is None
+        assert _resolve_prebuilt_from_manifest(
+            "llama",
+            manifest_url=mf_path.as_uri(),
+            mode="auto",
+            allow_file_url=True,
+            driver_major_override=585,
+            check_cublas=False,
+        ) is None
+        assert _resolve_prebuilt_from_manifest(
+            "basalt",
+            manifest_url="none",
+            mode="auto",
+            allow_file_url=True,
+            check_cublas=False,
+        ) is None
+        _PREBUILT_MANIFEST_CACHE.pop(mf_path.as_uri(), None)
+
         assert _try_fetch_prebuilt_archive(
             "demo", pb_tgz.as_uri(), "0" * 64, work_dir / "pb_bad_sha",
             lambda d: d / "bin" / "demo_bin", commit_marker_name=".demo_commit", mode="auto", allow_file_url=True,

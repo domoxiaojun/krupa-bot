@@ -5,7 +5,7 @@
 - **默认行为（`MODEL_SOURCE=hf`，`COLAB_MOUNT_DRIVE=0`）**：
   - `start_g4.sh` 默认跳过 `colab drivemount`，新账号仅需 `colab account add --no-drive` 即可直接抢 G4；
   - `boot_g4.py` 使用 `ThreadPoolExecutor(max_workers=8)` **全阶段并行重叠**运行编译、依赖安装与模型下载：
-    1. 支持配置 `BASALT_PREBUILT_URL` + `BASALT_PREBUILT_SHA256`（以及 `LLAMA_PREBUILT_*`）零编译秒启（SHA256 强校验 + 失败自动回退源码编译）；源码路径编译 `jesdga95/basalt` `main >= 1a30e60d3`（`v0.9.0+`，含 `qwen4exp --kv-pool` 与 DFlash 2 CUDA Graphs，仅编 `qwen4exp` 与 `sm_120`）；
+    1. **预编译秒启闭环（零编译省 ~4 分钟）**：默认 `BASALT_PREBUILT=auto` 按“手动 `BASALT_PREBUILT_URL`+`SHA256` → 自动发现 `BASALT_PREBUILT_MANIFEST_URL`（单飞缓存，默认指向 `prebuilt-sm120` Release，校验域名白名单 + 驱动版本 + `libcublas.so.<major>` 可加载 + SHA256 + 防穿越解包 + `basalt --help`/`llama-server --version` 探测）→ Drive 缓存 → 源码编译”的顺序自动降级；可通过 `.github/workflows/build-prebuilt.yml`（云端 `ubuntu-24.04` + CUDA 13.0 自动编译发布）或 `ctl_g4.sh export-prebuilt --publish`（从在线 G4 导出）刷新预编译资产；源码路径编译 `jesdga95/basalt` `main >= 1a30e60d3`（`v0.9.0+`，含 `qwen4exp --kv-pool` 与 DFlash 2 CUDA Graphs，仅编 `qwen4exp` 与 `sm_120`）；
     2. 通过 `huggingface_hub[hf_xet]` 并发预检并拉取主模型（默认 `ukisai/Swift-Qwen4-35B-A3B-Basalt` / `Swift-Qwen4-35B-A3B-MXFP8.basalt`，无审查版 `CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt`）与 ComfyUI/Audio 权重（均走 `hf_xet` + stall watchdog），并拉取静态 `cloudflared`；
     3. 所有 9 个远端服务日志统一采用 10 MiB 自动轮转（保留 `.1`），且对 `comfyui.log` 的 tqdm `\r` 刷新做 1s 节流防止打满 NVMe。
   - 下载前会通过 HEAD 检查 `X-Linked-Size` / `Content-Length`，本地已存在同大小模型时直接跳过重复下载；若开启 `COLAB_MOUNT_DRIVE=1`，编译后的 `basalt-main-<sha>-sm120.tar.gz` 还会通过 `.tmp -> fsync -> os.replace -> sync` 原子回存 Drive。

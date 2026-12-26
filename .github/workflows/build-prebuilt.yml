@@ -1,0 +1,428 @@
+name: Build Prebuilt Binaries (sm_120)
+
+on:
+  workflow_dispatch:
+    inputs:
+      basalt_ref:
+        description: "Upstream jesdga95/basalt Git ref (branch/tag/commit)"
+        required: false
+        default: "main"
+        type: string
+      llama_ref:
+        description: "Upstream ggml-org/llama.cpp Git ref (branch/tag/commit)"
+        required: false
+        default: "master"
+        type: string
+      release_tag:
+        description: "Target GitHub Release tag for rolling sm_120 prebuilt assets"
+        required: false
+        default: "prebuilt-sm120"
+        type: string
+      build_basalt:
+        description: "Build Basalt (qwen4exp, sm_120)"
+        required: false
+        default: true
+        type: boolean
+      build_llama:
+        description: "Build llama-server (CUDA sm_120)"
+        required: false
+        default: true
+        type: boolean
+      force_rebuild:
+        description: "Force rebuild even if upstream commit already matches release manifest"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Weekly Sunday 04:00 UTC check; skips build jobs automatically when upstream commits have not changed.
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prebuilt-${{ inputs.release_tag || 'prebuilt-sm120' }}
+  cancel-in-progress: false
+
+env:
+  CUDA_VERSION: "13.0.2"
+  CUDA_MINOR: "13.0"
+  CUDA_PKG_SUFFIX: "13-0"
+  MIN_DRIVER: "580"
+  BASALT_REPO: "https://github.com/jesdga95/basalt.git"
+  BASALT_MIN_COMMIT: "1a30e60d3"
+  LLAMA_REPO: "https://github.com/ggml-org/llama.cpp.git"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      basalt_ref: ${{ steps.resolve.outputs.basalt_ref }}
+      llama_ref: ${{ steps.resolve.outputs.llama_ref }}
+      basalt_sha: ${{ steps.resolve.outputs.basalt_sha }}
+      llama_sha: ${{ steps.resolve.outputs.llama_sha }}
+      run_basalt: ${{ steps.resolve.outputs.run_basalt }}
+      run_llama: ${{ steps.resolve.outputs.run_llama }}
+    steps:
+      - name: Resolve upstream commits and compare with existing manifest
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IN_TAG: ${{ inputs.release_tag || 'prebuilt-sm120' }}
+          IN_BASALT_REF: ${{ inputs.basalt_ref || 'main' }}
+          IN_LLAMA_REF: ${{ inputs.llama_ref || 'master' }}
+          IN_BUILD_BASALT: ${{ github.event_name == 'schedule' || inputs.build_basalt }}
+          IN_BUILD_LLAMA: ${{ github.event_name == 'schedule' || inputs.build_llama }}
+          IN_FORCE: ${{ inputs.force_rebuild == true }}
+        run: |
+          set -euo pipefail
+          resolve_sha() {
+            local repo="$1" ref="$2" full=""
+            full="$(git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref^{}" "refs/tags/$ref" | awk 'NR==1{print $1}')"
+            if [[ -z "$full" ]]; then
+              full="$ref"
+            fi
+            printf '%s' "${full:0:10}"
+          }
+
+          basalt_sha="$(resolve_sha "$BASALT_REPO" "$IN_BASALT_REF")"
+          llama_sha="$(resolve_sha "$LLAMA_REPO" "$IN_LLAMA_REF")"
+
+          prev_basalt=""
+          prev_llama=""
+          if gh release download "$IN_TAG" --repo "$GITHUB_REPOSITORY" -p prebuilt-manifest.json -O /tmp/prev-manifest.json >/dev/null 2>&1; then
+            prev_basalt="$(python3 -c 'import json; d=json.load(open("/tmp/prev-manifest.json")); print(d.get("basalt",{}).get("commit",""))' 2>/dev/null || true)"
+            prev_llama="$(python3 -c 'import json; d=json.load(open("/tmp/prev-manifest.json")); print(d.get("llama",{}).get("commit",""))' 2>/dev/null || true)"
+          fi
+
+          run_basalt="false"
+          if [[ "$IN_BUILD_BASALT" == "true" ]]; then
+            if [[ "$IN_FORCE" == "true" || -z "$prev_basalt" || "$prev_basalt" != "$basalt_sha" ]]; then
+              run_basalt="true"
+            fi
+          fi
+
+          run_llama="false"
+          if [[ "$IN_BUILD_LLAMA" == "true" ]]; then
+            if [[ "$IN_FORCE" == "true" || -z "$prev_llama" || "$prev_llama" != "$llama_sha" ]]; then
+              run_llama="true"
+            fi
+          fi
+
+          echo "release_tag=$IN_TAG" >> "$GITHUB_OUTPUT"
+          echo "basalt_ref=$IN_BASALT_REF" >> "$GITHUB_OUTPUT"
+          echo "llama_ref=$IN_LLAMA_REF" >> "$GITHUB_OUTPUT"
+          echo "basalt_sha=$basalt_sha" >> "$GITHUB_OUTPUT"
+          echo "llama_sha=$llama_sha" >> "$GITHUB_OUTPUT"
+          echo "run_basalt=$run_basalt" >> "$GITHUB_OUTPUT"
+          echo "run_llama=$run_llama" >> "$GITHUB_OUTPUT"
+          echo "Plan: tag=$IN_TAG basalt=$basalt_sha (prev=${prev_basalt:-none}, build=$run_basalt) llama=$llama_sha (prev=${prev_llama:-none}, build=$run_llama)"
+
+  build-basalt:
+    needs: plan
+    if: needs.plan.outputs.run_basalt == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare CUDA directory
+        run: |
+          sudo mkdir -p "/usr/local/cuda-${CUDA_MINOR}"
+          sudo chown "$USER:$USER" "/usr/local/cuda-${CUDA_MINOR}"
+      - name: Restore CUDA toolkit cache
+        id: cuda-cache
+        uses: actions/cache@v6
+        with:
+          path: /usr/local/cuda-13.0
+          key: cuda-linux-x64-${{ env.CUDA_VERSION }}-v1
+      - name: Install CUDA ${{ env.CUDA_VERSION }} toolkit and build tools
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.cuda-cache.outputs.cache-hit }}" != "true" ]]; then
+            wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb"
+            sudo dpkg -i cuda-keyring_1.1-1_all.deb
+            rm -f cuda-keyring_1.1-1_all.deb
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends \
+              ninja-build ccache \
+              "cuda-nvcc-${CUDA_PKG_SUFFIX}" \
+              "cuda-cuobjdump-${CUDA_PKG_SUFFIX}" \
+              "cuda-nvdisasm-${CUDA_PKG_SUFFIX}" \
+              "cuda-cudart-dev-${CUDA_PKG_SUFFIX}" \
+              "cuda-driver-dev-${CUDA_PKG_SUFFIX}" \
+              "cuda-crt-${CUDA_PKG_SUFFIX}" \
+              "cuda-cccl-${CUDA_PKG_SUFFIX}" \
+              "cuda-nvrtc-dev-${CUDA_PKG_SUFFIX}" \
+              "libcublas-dev-${CUDA_PKG_SUFFIX}"
+            sudo chown -R "$USER:$USER" "/usr/local/cuda-${CUDA_MINOR}"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ninja-build ccache
+          fi
+          echo "/usr/local/cuda-${CUDA_MINOR}/lib64" | sudo tee /etc/ld.so.conf.d/cuda-13-0.conf >/dev/null
+          sudo ldconfig
+          echo "/usr/local/cuda-${CUDA_MINOR}/bin" >> "$GITHUB_PATH"
+          echo "CUDA_PATH=/usr/local/cuda-${CUDA_MINOR}" >> "$GITHUB_ENV"
+      - name: Restore ccache for Basalt
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-basalt-${{ env.CUDA_VERSION }}-qwen4exp-${{ needs.plan.outputs.basalt_sha }}
+          restore-keys: |
+            ccache-basalt-${{ env.CUDA_VERSION }}-qwen4exp-
+      - name: Clone & verify Basalt source
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none "$BASALT_REPO" "$RUNNER_TEMP/basalt-src"
+          git -C "$RUNNER_TEMP/basalt-src" checkout "${{ needs.plan.outputs.basalt_ref }}"
+          git -C "$RUNNER_TEMP/basalt-src" merge-base --is-ancestor "$BASALT_MIN_COMMIT" HEAD
+          sha="$(git -C "$RUNNER_TEMP/basalt-src" rev-parse --short=10 HEAD)"
+          echo "RESOLVED_BASALT_SHA=$sha" >> "$GITHUB_ENV"
+          echo "Basalt HEAD: $sha"
+      - name: Configure & build Basalt (qwen4exp, sm_120)
+        run: |
+          set -euo pipefail
+          ccache --set-config=max_size=2G
+          ccache --zero-stats
+          cmake -S "$RUNNER_TEMP/basalt-src" -B "$RUNNER_TEMP/basalt-src/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DBASALT_MODELS=qwen4exp \
+            -DBASALT_PYTHON_ENV=OFF \
+            -DBASALT_CUDA_RUNPATH=OFF \
+            -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          cmake --build "$RUNNER_TEMP/basalt-src/build" -j "$(nproc)"
+          ccache --show-stats
+      - name: Verify binaries & package Basalt archive
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/basalt-src"
+          "$src/bin/basalt" --version
+          help_out="$("$src/bin/basalt" --help 2>&1)"
+          grep -q -- "--kv-pool" <<<"$help_out"
+          grep -Eq "on\|full\|N|full\|N|count of tokens" <<<"$help_out"
+          ldd "$src/bin/basalt"
+          if ldd "$src/bin/basalt" | grep -q "not found"; then
+            echo "ERROR: missing shared library in bin/basalt" >&2
+            exit 1
+          fi
+          cuobjdump --list-elf "$src/bin/basalt" | grep -q "sm_120"
+          mkdir -p "$RUNNER_TEMP/dist-basalt"
+          python3 -B skill/scripts/package_prebuilt.py pack-basalt \
+            --src-or-pkg "$src" \
+            --out "$RUNNER_TEMP/dist-basalt" \
+            --commit "$RESOLVED_BASALT_SHA" \
+            --cuda-version "$CUDA_MINOR" \
+            --min-driver "$MIN_DRIVER" \
+            --models qwen4exp \
+            --meta-out "$RUNNER_TEMP/dist-basalt/basalt-meta.json"
+          ls -lh "$RUNNER_TEMP/dist-basalt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prebuilt-basalt
+          path: ${{ runner.temp }}/dist-basalt/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-llama:
+    needs: plan
+    if: needs.plan.outputs.run_llama == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare CUDA directory
+        run: |
+          sudo mkdir -p "/usr/local/cuda-${CUDA_MINOR}"
+          sudo chown "$USER:$USER" "/usr/local/cuda-${CUDA_MINOR}"
+      - name: Restore CUDA toolkit cache
+        id: cuda-cache
+        uses: actions/cache@v6
+        with:
+          path: /usr/local/cuda-13.0
+          key: cuda-linux-x64-${{ env.CUDA_VERSION }}-v1
+      - name: Install CUDA ${{ env.CUDA_VERSION }} toolkit and build tools
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.cuda-cache.outputs.cache-hit }}" != "true" ]]; then
+            wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb"
+            sudo dpkg -i cuda-keyring_1.1-1_all.deb
+            rm -f cuda-keyring_1.1-1_all.deb
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends \
+              ninja-build ccache \
+              "cuda-nvcc-${CUDA_PKG_SUFFIX}" \
+              "cuda-cuobjdump-${CUDA_PKG_SUFFIX}" \
+              "cuda-nvdisasm-${CUDA_PKG_SUFFIX}" \
+              "cuda-cudart-dev-${CUDA_PKG_SUFFIX}" \
+              "cuda-driver-dev-${CUDA_PKG_SUFFIX}" \
+              "cuda-crt-${CUDA_PKG_SUFFIX}" \
+              "cuda-cccl-${CUDA_PKG_SUFFIX}" \
+              "cuda-nvrtc-dev-${CUDA_PKG_SUFFIX}" \
+              "libcublas-dev-${CUDA_PKG_SUFFIX}"
+            sudo chown -R "$USER:$USER" "/usr/local/cuda-${CUDA_MINOR}"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ninja-build ccache
+          fi
+          echo "/usr/local/cuda-${CUDA_MINOR}/lib64" | sudo tee /etc/ld.so.conf.d/cuda-13-0.conf >/dev/null
+          sudo ldconfig
+          echo "/usr/local/cuda-${CUDA_MINOR}/bin" >> "$GITHUB_PATH"
+          echo "CUDA_PATH=/usr/local/cuda-${CUDA_MINOR}" >> "$GITHUB_ENV"
+      - name: Restore ccache for llama.cpp
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-llama-${{ env.CUDA_VERSION }}-sm120-${{ needs.plan.outputs.llama_sha }}
+          restore-keys: |
+            ccache-llama-${{ env.CUDA_VERSION }}-sm120-
+      - name: Clone llama.cpp source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ needs.plan.outputs.llama_ref }}" "$LLAMA_REPO" "$RUNNER_TEMP/llama-src" \
+            || (git clone --depth 1 "$LLAMA_REPO" "$RUNNER_TEMP/llama-src" \
+                && git -C "$RUNNER_TEMP/llama-src" fetch --depth 1 origin "${{ needs.plan.outputs.llama_ref }}" \
+                && git -C "$RUNNER_TEMP/llama-src" checkout FETCH_HEAD)
+          sha="$(git -C "$RUNNER_TEMP/llama-src" rev-parse --short=10 HEAD)"
+          echo "RESOLVED_LLAMA_SHA=$sha" >> "$GITHUB_ENV"
+          echo "llama.cpp HEAD: $sha"
+      - name: Configure & build llama-server (CUDA sm_120)
+        run: |
+          set -euo pipefail
+          stubs_dir="/usr/local/cuda-${CUDA_MINOR}/lib64/stubs"
+          if [[ -f "$stubs_dir/libcuda.so" && ! -e "$stubs_dir/libcuda.so.1" ]]; then
+            ln -sf libcuda.so "$stubs_dir/libcuda.so.1"
+          fi
+          ccache --set-config=max_size=2G
+          ccache --zero-stats
+          cmake -S "$RUNNER_TEMP/llama-src" -B "$RUNNER_TEMP/llama-src/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,${stubs_dir}" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-rpath-link,${stubs_dir}" \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_CURL=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          cmake --build "$RUNNER_TEMP/llama-src/build" --target llama-server -j "$(nproc)"
+          ccache --show-stats
+      - name: Verify binaries & package llama-server archive
+        run: |
+          set -euo pipefail
+          bdir="$RUNNER_TEMP/llama-src/build/bin"
+          ls -lh "$bdir"
+          LD_LIBRARY_PATH="$bdir:/usr/local/cuda-${CUDA_MINOR}/lib64" ldd "$bdir/llama-server"
+          # Only libcuda.so.1 is expected to be absent on a GPU-less GitHub runner.
+          if LD_LIBRARY_PATH="$bdir:/usr/local/cuda-${CUDA_MINOR}/lib64" ldd "$bdir/llama-server" | grep "not found" | grep -vq "libcuda\.so\.1"; then
+            echo "ERROR: unexpected missing shared library in llama-server" >&2
+            exit 1
+          fi
+          cuda_so="$(find "$bdir" -maxdepth 1 -name 'libggml-cuda.so*' -type f | head -n 1)"
+          if [[ -n "$cuda_so" ]]; then
+            cuobjdump --list-elf "$cuda_so" | grep -q "sm_120"
+          else
+            cuobjdump --list-elf "$bdir/llama-server" | grep -q "sm_120"
+          fi
+          mkdir -p "$RUNNER_TEMP/dist-llama"
+          python3 -B skill/scripts/package_prebuilt.py pack-llama \
+            --bin-dir "$bdir" \
+            --out "$RUNNER_TEMP/dist-llama" \
+            --commit "$RESOLVED_LLAMA_SHA" \
+            --cuda-version "$CUDA_MINOR" \
+            --min-driver "$MIN_DRIVER" \
+            --meta-out "$RUNNER_TEMP/dist-llama/llama-meta.json"
+          ls -lh "$RUNNER_TEMP/dist-llama"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prebuilt-llama
+          path: ${{ runner.temp }}/dist-llama/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [plan, build-basalt, build-llama]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.build-basalt.result != 'failure' &&
+      needs.build-basalt.result != 'cancelled' &&
+      needs.build-llama.result != 'failure' &&
+      needs.build-llama.result != 'cancelled' &&
+      (needs.build-basalt.result == 'success' || needs.build-llama.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download built Basalt artifact
+        if: needs.build-basalt.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: prebuilt-basalt
+          path: ${{ runner.temp }}/dist
+      - name: Download built llama-server artifact
+        if: needs.build-llama.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: prebuilt-llama
+          path: ${{ runner.temp }}/dist
+      - name: Generate merged manifest and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          prev="$RUNNER_TEMP/prev-manifest.json"
+          args=(manifest --repo "$GITHUB_REPOSITORY" --tag "$TAG" --out "$dist" --cuda-version "$CUDA_MINOR" --min-driver "$MIN_DRIVER")
+          if [[ -f "$dist/basalt-meta.json" ]]; then
+            args+=(--basalt-meta "$dist/basalt-meta.json")
+          fi
+          if [[ -f "$dist/llama-meta.json" ]]; then
+            args+=(--llama-meta "$dist/llama-meta.json")
+          fi
+          if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p prebuilt-manifest.json -O "$prev" >/dev/null 2>&1; then
+            args+=(--merge-existing "$prev")
+          fi
+          python3 -B skill/scripts/package_prebuilt.py "${args[@]}"
+          cat "$dist/prebuilt-manifest.json"
+          cat "$dist/SHA256SUMS.txt"
+
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Colab G4 Prebuilt Binaries ($TAG)" \
+              --notes-file "$dist/release-notes.md"
+          fi
+
+          shopt -s nullglob
+          upload_files=("$dist"/prebuilt-manifest.json "$dist"/SHA256SUMS.txt "$dist"/*.tar.gz)
+          gh release upload "$TAG" "${upload_files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$dist/release-notes.md"
+
+          # Prune superseded tarballs beyond the active assets so the rolling release stays compact.
+          active_files="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d[k]["filename"] for k in ("basalt","llama") if k in d))' "$dist/prebuilt-manifest.json")"
+          existing_assets="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          while IFS= read -r asset; do
+            [[ "$asset" == *.tar.gz ]] || continue
+            if ! grep -Fxq "$asset" <<<"$active_files"; then
+              echo "Pruning superseded release asset: $asset"
+              gh release delete-asset "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" -y || true
+            fi
+          done <<<"$existing_assets"

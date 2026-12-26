@@ -100,6 +100,7 @@ EVALS: list[EvalSpec] = [
                 "set -euo pipefail; "
                 "BASALT_KEY=ci-dummy PUBLIC_HOST=ci.example.invalid TUNNEL_MODE=cf "
                 "uv run --no-project python -B skill/scripts/boot_g4.py --dry-run >/dev/null && "
+                "uv run --no-project python -B skill/scripts/package_prebuilt.py --self-test >/dev/null && "
                 "uv run --no-project python -B skill/scripts/audio_server.py --self-test >/dev/null"
             ),
         ],

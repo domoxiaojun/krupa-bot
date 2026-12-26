@@ -4,7 +4,7 @@
 
 ## 核心特点
 
-- **零 Google Drive 依赖（编译与模型下载全并行 + 可选预编译秒启）**：默认从 HuggingFace（`ukisai/Swift-Qwen4-35B-A3B-Basalt` / `Swift-Qwen4-35B-A3B-MXFP8.basalt`，无审查版 `CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt`）用 `hf_xet` 拉取模型，并与 `Basalt main`、ComfyUI/Audio 权重下载真正并行重叠；支持配置 `BASALT_PREBUILT_URL` + `BASALT_PREBUILT_SHA256` 跳过源码编译，失败自动回退源码编译。
+- **零 Google Drive 依赖（编译与模型下载全并行 + 预编译秒启闭环）**：默认从 HuggingFace（`ukisai/Swift-Qwen4-35B-A3B-Basalt` / `Swift-Qwen4-35B-A3B-MXFP8.basalt`，无审查版 `CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt`）用 `hf_xet` 拉取模型，并与 `Basalt main`、ComfyUI/Audio 权重下载真正并行重叠；默认 `BASALT_PREBUILT=auto` 自动拉取 `BASALT_PREBUILT_MANIFEST_URL`（滚动 `prebuilt-sm120` Release，或显式 `BASALT_PREBUILT_URL` + `BASALT_PREBUILT_SHA256` / `LLAMA_PREBUILT_*`）经驱动/CUDA/SHA256/功能强校验后跳过源码编译秒启，任一校验失败静默回退源码编译。
 - **三模式隧道（`TUNNEL_MODE=cf | ssh | both`）**：`cf` 走 Named Cloudflare Tunnel；`ssh` 反向映射至 VPS `127.0.0.1:18060` 绕开公网与 CF 100s 超时；`both` 同实例双隧道并存。
 - **统一单入口网关（全模式常驻 `18060`）**：`rag_gateway.py` 始终常驻 `18060` 负责 `/v1/models` 实时参数富化、Basalt (`18069`) / RAG (`18061`/`18062`) / ComfyUI (`8188`) / Audio (`18063`) 统一分流、WS 进度监听与 300s 停滞僵尸自愈、300s 空闲显存回收、`ComfyUI/output/` 4 GiB LRU 自动清理与 `/health` 活跃度追踪。
 - **活跃 5 媒体包 + Qwen3 语音（100% 公开免 HF 授权）**：生图 `qwen_image_unc`、`qwen_image`、`noobai`；视频 `wan22_hq`（14B FP16）、`ltx25_unc`（22B v1.1 FP8 带声）；语音 `Qwen3-ASR-1.7B` + `Qwen3-TTS-12Hz-1.7B`（`ondemand`/`resident`）。
@@ -25,7 +25,8 @@ skill/
 └── scripts/
     ├── _common.sh                               # 统一公共 Shell 库（.env 解析、timeout、curl、noproxy）
     ├── apply_model_preset.sh                    # TG Bot 传入模型预设变量叠加辅助脚本
-    ├── ctl_g4.sh                                # 统一运维入口（status/hw/prune-models/restart/rebuild/logs/attach-ssh/verify-ssh/smoke）
+    ├── ctl_g4.sh                                # 统一运维入口（status/hw/prune-models/restart/rebuild/export-prebuilt/logs/attach-ssh/verify-ssh/smoke）
+    ├── package_prebuilt.py                      # sm_120 预编译二进制打包、SHA256 与 Manifest 生成器（含 --self-test）
     ├── start_g4.sh                              # 单账号一键部署、孤儿领养、失败保卡 TTL 与两阶段验收
     ├── stop_g4.sh                               # 优雅停机（manual_stop、停隧道、停会话）
     ├── colab_adopt.py                           # 自动接管网页手动分配的 [?] G4 孤儿会话

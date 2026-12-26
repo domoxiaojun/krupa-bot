@@ -66,6 +66,7 @@ jobs:
             skill/scripts/rag_gateway.py \
             skill/scripts/audio_server.py \
             skill/scripts/boot_g4.py \
+            skill/scripts/package_prebuilt.py \
             skill/scripts/comfy_workflows.py \
             skill/scripts/colab_adopt.py \
             comfy-media-skill/scripts/comfy_media.py \
@@ -98,6 +99,7 @@ jobs:
           run_bg "comfy_media" $PY skill/scripts/comfy_media.py --self-test
           run_bg "colab_probe" $PY skill/scripts/colab_probe.py --self-test
           run_bg "keepalive_3layer" $PY skill/scripts/keepalive_3layer.py --self-test
+          run_bg "package_prebuilt" $PY skill/scripts/package_prebuilt.py --self-test
           run_bg "tunnel_lifecycle" $PY -m unittest tests/tunnel_lifecycle.py
           run_bg "colab_adopt" $PY -m unittest tests/colab_adopt_test.py
           run_bg "cross_lang_contract" $PY -m unittest tests/cross_lang_contract_test.py

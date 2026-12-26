@@ -74,6 +74,7 @@ Commands:
   hw [--json] [--skip-preflight] [acc] [sess] Inspect remote GPU, host RAM/disk/CPU load, and inference process telemetry
   restart-basalt [account] [session]          Upload updated .env + boot_g4.py and hot-restart basalt-server (keeps active tunnel up)
   rebuild-basalt [account] [session]          Rebuild Basalt main from source and hot-restart basalt-server
+  export-prebuilt [account] [session] [opts]  Export compiled sm_120 basalt/llama tarballs from a live G4 (--out-dir DIR --publish --repo OWNER/REPO --tag TAG --only both|basalt|llama)
   prune-models [--dry-run] [account] [sess]   Remove unused *.basalt model weights on Colab while keeping active/running weights
   logs <basalt|rag|video|comfyui|audio|rag-gateway|llama-embed|llama-rerank|tunnel|cf-tunnel|ssh-tunnel|boot|keepalive|all> [N] [account] [session]
                                               Print last N lines (default 50, >= 1) from remote/local logs (all = key logs of video/gateway/comfyui/audio/boot)
@@ -1428,6 +1429,173 @@ PY
   return "$rc"
 }
 
+cmd_export_prebuilt() {
+  local acc="$DEFAULT_ACCOUNT"
+  local sess="$DEFAULT_SESSION"
+  local out_dir="$WORKDIR/prebuilt-dist"
+  local do_publish=0
+  local repo="${PREBUILT_GH_REPO:-}"
+  local tag="${PREBUILT_RELEASE_TAG:-prebuilt-sm120}"
+  local only="both"
+  local pos=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --out-dir) out_dir="${2:?--out-dir requires a path}"; shift 2 ;;
+      --publish) do_publish=1; shift ;;
+      --repo) repo="${2:?--repo requires owner/repo}"; shift 2 ;;
+      --tag) tag="${2:?--tag requires a tag}"; shift 2 ;;
+      --only) only="${2:?--only requires both|basalt|llama}"; shift 2 ;;
+      -h|--help)
+        echo "Usage: ctl_g4.sh export-prebuilt [account] [session] [--out-dir DIR] [--publish] [--repo OWNER/REPO] [--tag prebuilt-sm120] [--only both|basalt|llama]"
+        return 0
+        ;;
+      --) shift; pos+=("$@"); break ;;
+      -*) echo "ERROR: unknown option for export-prebuilt: $1" >&2; return 2 ;;
+      *) pos+=("$1"); shift ;;
+    esac
+  done
+  [[ ${#pos[@]} -ge 1 ]] && acc="${pos[0]}"
+  [[ ${#pos[@]} -ge 2 ]] && sess="${pos[1]}"
+  case "$only" in
+    both|basalt|llama) ;;
+    *) echo "ERROR: invalid --only=$only (expected both|basalt|llama)" >&2; return 2 ;;
+  esac
+
+  local pack_py="$SCRIPT_DIR/package_prebuilt.py"
+  [[ -f "$pack_py" ]] || { echo "ERROR: missing $pack_py" >&2; return 1; }
+  if [[ -z "$repo" ]]; then
+    repo="$(git -C "$SCRIPT_DIR/../.." remote get-url origin 2>/dev/null | sed -nE 's#.*github\.com[:/]([^/]+/[^/.]+)(\.git)?$#\1#p' || true)"
+    repo="${repo:-domoxiaojun/krupa-bot}"
+  fi
+  if (( do_publish == 1 )); then
+    command -v gh >/dev/null 2>&1 || { echo "ERROR: --publish requires GitHub CLI (gh)" >&2; return 1; }
+  fi
+
+  mkdir -p "$out_dir"
+  echo "[ctl_g4] uploading package_prebuilt.py to $acc/$sess ..."
+  noproxy_colab_timeout 60 -a "$acc" upload -s "$sess" "$pack_py" /content/work/.package_prebuilt.py
+
+  echo "[ctl_g4] packing remote sm_120 prebuilt archives on $acc/$sess (only=$only) ..."
+  local remote_json
+  remote_json="$(
+    noproxy_colab_timeout 300 -a "$acc" exec -s "$sess" --timeout 240 <<PYEXPORT
+import json, re, shutil, subprocess, sys
+from pathlib import Path
+
+only = "${only}"
+work = Path("/content/work")
+out_dir = work / ".prebuilt_export"
+shutil.rmtree(out_dir, ignore_errors=True)
+out_dir.mkdir(parents=True, exist_ok=True)
+pack_py = str(work / ".package_prebuilt.py")
+
+def detect_cuda():
+    try:
+        txt = subprocess.check_output(["nvcc", "--version"], text=True, stderr=subprocess.STDOUT, timeout=5)
+        m = re.search(r"release\s+(\d+\.\d+)", txt)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "13.0"
+
+def detect_driver_min(cuda_ver):
+    maj = int(cuda_ver.split(".")[0]) if cuda_ver and cuda_ver[0].isdigit() else 13
+    return 580 if maj >= 13 else 570
+
+cuda_ver = detect_cuda()
+min_drv = detect_driver_min(cuda_ver)
+res = {"cuda_version": cuda_ver, "min_driver": min_drv, "files": []}
+
+if only in ("both", "basalt") and (work / "basalt_pkg" / "bin" / "basalt").is_file():
+    out = subprocess.check_output(
+        [sys.executable, "-B", pack_py, "pack-basalt",
+         "--src-or-pkg", str(work / "basalt_pkg"),
+         "--out", str(out_dir),
+         "--cuda-version", cuda_ver,
+         "--min-driver", str(min_drv),
+         "--meta-out", str(out_dir / "basalt-meta.json")],
+        text=True,
+    ).strip()
+    meta = json.loads(out.splitlines()[-1])
+    res["basalt"] = meta
+    res["files"].extend([meta["filename"], "basalt-meta.json"])
+
+if only in ("both", "llama") and (work / "llama_pkg" / "bin" / "llama-server").is_file():
+    out = subprocess.check_output(
+        [sys.executable, "-B", pack_py, "pack-llama",
+         "--bin-dir", str(work / "llama_pkg" / "bin"),
+         "--out", str(out_dir),
+         "--cuda-version", cuda_ver,
+         "--min-driver", str(min_drv),
+         "--meta-out", str(out_dir / "llama-meta.json")],
+        text=True,
+    ).strip()
+    meta = json.loads(out.splitlines()[-1])
+    res["llama"] = meta
+    res["files"].extend([meta["filename"], "llama-meta.json"])
+
+if not res["files"]:
+    raise SystemExit("no compiled basalt_pkg or llama_pkg found under /content/work")
+print("EXPORT_PREBUILT_JSON=" + json.dumps(res, ensure_ascii=False))
+PYEXPORT
+  )"
+  local payload
+  payload="$(printf '%s\n' "$remote_json" | sed -n 's/^EXPORT_PREBUILT_JSON=//p' | tail -n 1)"
+  if [[ -z "$payload" ]]; then
+    echo "ERROR: remote prebuilt export failed:" >&2
+    printf '%s\n' "$remote_json" >&2
+    return 1
+  fi
+
+  local fname
+  while IFS= read -r fname; do
+    [[ -n "$fname" ]] || continue
+    echo "[ctl_g4] downloading $fname -> $out_dir/$fname ..."
+    noproxy_colab_timeout 300 -a "$acc" download -s "$sess" "/content/work/.prebuilt_export/$fname" "$out_dir/$fname"
+  done < <(python3 -B -c 'import json,sys; [print(f) for f in json.loads(sys.argv[1]).get("files",[])]' "$payload")
+
+  # Clean remote temporary export directory.
+  noproxy_colab_timeout 30 -a "$acc" exec -s "$sess" --timeout 20 \
+    <<<'import shutil; from pathlib import Path; shutil.rmtree("/content/work/.prebuilt_export", ignore_errors=True); Path("/content/work/.package_prebuilt.py").unlink(missing_ok=True)' \
+    >/dev/null 2>&1 || true
+
+  local -a mf_args=(manifest --repo "$repo" --tag "$tag" --out "$out_dir")
+  [[ -f "$out_dir/basalt-meta.json" ]] && mf_args+=(--basalt-meta "$out_dir/basalt-meta.json")
+  [[ -f "$out_dir/llama-meta.json" ]] && mf_args+=(--llama-meta "$out_dir/llama-meta.json")
+
+  if (( do_publish == 1 )); then
+    local prev_mf="$out_dir/.existing-manifest.json"
+    rm -f "$prev_mf"
+    if gh release download "$tag" --repo "$repo" -p prebuilt-manifest.json -O "$prev_mf" >/dev/null 2>&1; then
+      mf_args+=(--merge-existing "$prev_mf")
+    fi
+  fi
+
+  python3 -B "$pack_py" "${mf_args[@]}" >/dev/null
+  rm -f "$out_dir/.existing-manifest.json"
+
+  echo "[ctl_g4] exported prebuilt artifacts to $out_dir:"
+  cat "$out_dir/SHA256SUMS.txt"
+
+  if (( do_publish == 1 )); then
+    echo "[ctl_g4] publishing prebuilt release $repo@$tag ..."
+    if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+      gh release create "$tag" --repo "$repo" --title "Colab G4 Prebuilt Binaries ($tag)" --notes-file "$out_dir/release-notes.md"
+    fi
+    local -a upload_files=("$out_dir/prebuilt-manifest.json" "$out_dir/SHA256SUMS.txt")
+    while IFS= read -r fname; do
+      [[ "$fname" == *.tar.gz ]] && upload_files+=("$out_dir/$fname")
+    done < <(python3 -B -c 'import json,sys; [print(f) for f in json.loads(sys.argv[1]).get("files",[])]' "$payload")
+    gh release upload "$tag" "${upload_files[@]}" --repo "$repo" --clobber
+    gh release edit "$tag" --repo "$repo" --notes-file "$out_dir/release-notes.md"
+    echo "[ctl_g4] published: https://github.com/$repo/releases/tag/$tag"
+  fi
+  echo "---"
+  cat "$out_dir/release-notes.md"
+}
+
 sub="${1:-}"
 case "$sub" in
   -h|--help|"")
@@ -1445,6 +1613,10 @@ case "$sub" in
   prune-models)
     shift
     cmd_prune_models "$@"
+    ;;
+  export-prebuilt)
+    shift
+    cmd_export_prebuilt "$@"
     ;;
   attach-ssh) shift; cmd_attach_ssh "$@" ;;
   verify-ssh) verify_ssh_endpoint ;;

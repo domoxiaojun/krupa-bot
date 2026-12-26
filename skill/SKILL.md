@@ -50,7 +50,7 @@ description: >-
      ```
    - 部署成功后，VPS 上任意程序直接请求 `http://127.0.0.1:18060/v1`（OpenAI）或 `http://127.0.0.1:18060`（Anthropic）即可。
 4. **可选成本与加速开关**：
-   - `BASALT_PREBUILT_URL` + `BASALT_PREBUILT_SHA256`（以及 `LLAMA_PREBUILT_*`）：提供预编译 `sm_120` 二进制 tarball 时零编译秒启，未配或校验失败自动回退源码编译；
+   - **Basalt / llama-server 预编译秒启闭环**：默认 `BASALT_PREBUILT=auto` 自动拉取 `BASALT_PREBUILT_MANIFEST_URL`（滚动 GitHub Release `prebuilt-sm120`，由 `.github/workflows/build-prebuilt.yml` 在 `ubuntu-24.04` + CUDA 13.0 自动构建，或由 `ctl_g4.sh export-prebuilt --publish` 从在线 G4 导出），经域名白名单 + 驱动/cuBLAS 兼容性 + SHA256 + 防穿越解包 + 功能探测后秒启，任一环节失败静默回退源码编译；如需固定版本可显式配置 `BASALT_PREBUILT_URL` + `BASALT_PREBUILT_SHA256`（以及 `LLAMA_PREBUILT_*`），设 `BASALT_PREBUILT=0` 或 `BASALT_BUILD_MODE=source` 可完全禁用；
    - `COLAB_KEEP_G4_TTL_MIN=30`：失败保卡超时自动释放防空烧 20h；`COLAB_IDLE_AUTO_STOP_MIN` / `COLAB_MIN_CCU_STOP`：可选业务空闲自动停机与低余额熔断（默认 `0` 关闭）。
 
 > 默认 `MODEL_SOURCE=hf` 时**无需做任何 Google Drive 授权或上传**（可直接使用 `colab account add --no-drive` 注册的账号）。仅当设置 `MODEL_SOURCE=drive` 或 `COLAB_MOUNT_DRIVE=1` 时才会挂载 Drive。
@@ -116,8 +116,9 @@ COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh logs keepa
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh hw
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh prune-models --dry-run
 
-# 5) 强制重编最新 Basalt main 并热重启
+# 5) 强制重编最新 Basalt main 并热重启；或从在线 G4 一键导出/发布预编译 sm_120 二进制包
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh rebuild-basalt
+COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh export-prebuilt acc1 g4_unbound --publish
 
 # 6) 在已运行的 Cloudflare 实例上动态接入 SSH 副入口并验收（需 TUNNEL_MODE=both）
 COLAB_WORKDIR="$PWD" .agents/skills/colab-g4-basalt/scripts/ctl_g4.sh attach-ssh acc1 g4_unbound
