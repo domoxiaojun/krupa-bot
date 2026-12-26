@@ -107,6 +107,7 @@ COLAB_WORKDIR="$PWD" ./scripts/ctl_g4.sh restart-basalt
 | `Backend returned HTTP 503 while allocating G4` / `Allocation refused (precondition failed)` | Google 侧 G4 容量暂不可用或配额受限，会话未创建 | 受管模式 `start_g4.sh` 会自动重试并对账，不要切换其他 GPU（规则禁止降级卡）；确认无活动会话后等待容量恢复再重试部署。临时的 `sessions` 查询失败只会进入待对账重试，不会中止部署；列表中的 `[?]` 孤儿分配会被自动释放避免重复计费 |
 | 查看日志报 `Session '<name>' not found` / `NO_ACTIVE_SESSION` | 当前账号没有活动 Colab 会话（尚未抢占或已释放） | 这是无会话时的预期状态；Telegram 日志页会直接提示并给出「🚀 抢占部署」按钮，先部署抢占 G4 后再读取远端日志 |
 | 外部图片 URL 在公网调用被拒绝 | 通过 Cloudflare Tunnel 进入的请求被 Basalt 判为 remote | 客户端优先传 `data:` base64 图片块，或通过 `BASALT_EXTRA_ARGS="--image-url-host <host>"` 放行指定域名（本 Skill 不加 `--image-remote-only`） |
+| `FATAL: Command '[…/opt/envs/qwen-tts/bin/python -c import torch, soundfile, qwen_tts…]' timed out after 60 seconds` | 冷启动 8 路并行安装/下载时，新建 venv 首次冷 `import torch` 读盘超过固定 60s；旧逻辑还会被 uv 无视 `--system-site-packages` 重复装入 torch+CUDA（~3.5 GB/venv）放大耗时 | 已改为 `_probe_venv_python`（每次 300s、超时重试 2 次并打印 `check completed in …s` 耗时），audio venv 改用 pip 优先以真正继承 Colab 系统 torch；重跑时 marker 已写则直接跳过安装 |
 
 
 ## 说明

@@ -3265,33 +3265,116 @@ def _ensure_system_site_venv(venv_dir: Path) -> Path:
     return venv_py
 
 
-def _pip_install_system_site(venv_py: Path, pip_args: list[str], *, timeout_sec: int = 600) -> None:
-    """Install packages into a --system-site-packages venv preferring uv pip install with pip fallback."""
-    uv_bin = _find_uv_binary()
-    if uv_bin:
+def _probe_venv_python(
+    venv_py: Path,
+    code: str,
+    *,
+    label: str,
+    timeout_sec: int = 300,
+    attempts: int = 2,
+) -> subprocess.CompletedProcess[str]:
+    """Run a python snippet inside a venv with a generous timeout and one warm-cache retry.
+
+    A cold `import torch` right after a multi-GB install has to read thousands of freshly
+    written files; while the rest of the parallel boot stage saturates disk/CPU that can take
+    far longer than a minute, so a fixed 60s cut-off used to abort an otherwise healthy boot.
+    Each attempt gets `timeout_sec`; a timed-out attempt is retried with the page cache already
+    warm. Only a repeated timeout is fatal here (non-zero exits are returned to the caller).
+    """
+    last_elapsed = 0.0
+    for attempt in range(1, attempts + 1):
+        t0 = time.time()
         try:
-            _run_timed_pg(
-                [uv_bin, "pip", "install", "--python", str(venv_py), "--link-mode=copy", *pip_args],
-                timeout_sec=timeout_sec,
-                check=True,
+            proc = subprocess.run(
+                [str(venv_py), "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
             )
+        except subprocess.TimeoutExpired:
+            last_elapsed = time.time() - t0
+            log(
+                f"[boot_g4] WARNING: {label} check attempt {attempt}/{attempts} "
+                f"timed out after {last_elapsed:.0f}s (limit {timeout_sec}s); retrying with warm cache"
+            )
+            continue
+        elapsed = time.time() - t0
+        log(f"[boot_g4] {label} check completed in {elapsed:.1f}s (rc={proc.returncode})")
+        return proc
+    raise SystemExit(
+        f"[boot_g4] FATAL: {label} check timed out after {last_elapsed:.0f}s on all {attempts} attempts "
+        f"(limit {timeout_sec}s each) for {venv_py}"
+    )
+
+
+def _verify_venv_import(
+    venv_py: Path,
+    code: str,
+    *,
+    label: str,
+    timeout_sec: int = 300,
+    attempts: int = 2,
+) -> None:
+    """Fatal-on-failure verification import inside a freshly provisioned venv."""
+    proc = _probe_venv_python(
+        venv_py, code, label=label, timeout_sec=timeout_sec, attempts=attempts
+    )
+    if proc.returncode != 0:
+        tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-1200:]
+        raise SystemExit(
+            f"[boot_g4] FATAL: {label} failed (rc={proc.returncode}) for {venv_py}: {tail}"
+        )
+
+
+def _pip_install_system_site(
+    venv_py: Path,
+    pip_args: list[str],
+    *,
+    timeout_sec: int = 600,
+    prefer_uv: bool = True,
+) -> None:
+    """Install packages into a --system-site-packages venv, uv first by default with pip fallback.
+
+    uv deliberately ignores `--system-site-packages` (see astral-sh/uv docs / issue #7358), so
+    it re-downloads and re-copies everything Colab already provides — for an audio venv that
+    means a duplicate torch + CUDA stack (~3.5 GB) whose first cold import is what blew the old
+    60s check. pip treats inherited system packages as already satisfied, so callers that must
+    inherit Colab's CUDA PyTorch pass `prefer_uv=False` (pip first, uv as fallback).
+    """
+    uv_bin = _find_uv_binary()
+    uv_cmd = (
+        [uv_bin, "pip", "install", "--python", str(venv_py), "--link-mode=copy", *pip_args]
+        if uv_bin
+        else None
+    )
+    pip_cmd = [
+        str(venv_py),
+        "-m",
+        "pip",
+        "install",
+        "--no-input",
+        "--disable-pip-version-check",
+        "--upgrade-strategy",
+        "only-if-needed",
+        *pip_args,
+    ]
+    attempts: list[tuple[str, list[str]]] = []
+    if uv_cmd is not None and prefer_uv:
+        attempts.append(("uv pip install", uv_cmd))
+    attempts.append(("pip install", pip_cmd))
+    if uv_cmd is not None and not prefer_uv:
+        attempts.append(("uv pip install", uv_cmd))
+
+    last_exc: Optional[BaseException] = None
+    for label, cmd in attempts:
+        try:
+            _run_timed_pg(cmd, timeout_sec=timeout_sec, check=True)
             return
         except Exception as exc:  # noqa: BLE001
-            log(f"[boot_g4] WARNING: uv pip install failed for {venv_py.parent.parent} ({exc}); falling back to pip")
-    _run_timed_pg(
-        [
-            str(venv_py),
-            "-m",
-            "pip",
-            "install",
-            "--no-input",
-            "--disable-pip-version-check",
-            "--upgrade-strategy",
-            "only-if-needed",
-            *pip_args,
-        ],
-        timeout_sec=timeout_sec,
-        check=True,
+            last_exc = exc
+            log(f"[boot_g4] WARNING: {label} failed for {venv_py.parent.parent} ({exc})")
+    raise SystemExit(
+        f"[boot_g4] FATAL: package install failed for {venv_py.parent.parent} ({last_exc})"
     )
 
 
@@ -3345,8 +3428,19 @@ def ensure_comfyui_install() -> tuple[Path, str]:
         "print(json.dumps(present))"
     )
     present_torch_pkgs: dict[str, str] = {}
-    probe_proc = subprocess.run([str(venv_py), "-c", probe_py], capture_output=True, text=True, timeout=60)
+    probe_proc = _probe_venv_python(
+        venv_py,
+        probe_py,
+        label="comfyui system-CUDA-torch probe",
+        timeout_sec=300,
+        attempts=2,
+    )
     has_cuda_torch = probe_proc.returncode == 0
+    if not has_cuda_torch:
+        log(
+            "[boot_g4] comfyui system-CUDA-torch probe failed "
+            f"(rc={probe_proc.returncode}): {((probe_proc.stderr or '') + (probe_proc.stdout or '')).strip()[-400:]}"
+        )
     if has_cuda_torch:
         try:
             parsed = json.loads((probe_proc.stdout or "").strip().splitlines()[-1])
@@ -3379,9 +3473,10 @@ def ensure_comfyui_install() -> tuple[Path, str]:
             f"(reuse_system_cuda_torch={has_cuda_torch}, inherited={sorted(present_torch_pkgs.keys())})"
         )
         _pip_install_system_site(venv_py, ["-r", str(filtered_req)], timeout_sec=600)
-        subprocess.check_call(
-            [str(venv_py), "-c", "import torch, av, soundfile; assert torch.cuda.is_available()"],
-            timeout=60,
+        _verify_venv_import(
+            venv_py,
+            "import torch, av, soundfile; assert torch.cuda.is_available()",
+            label="comfyui install verify",
         )
         marker.write_text(f"{sha}\n", encoding="utf-8")
 
@@ -3395,12 +3490,15 @@ def _ensure_audio_venv(venv_dir: Path, pkg_name: str, extra_pkgs: tuple[str, ...
 
     if not marker.is_file() or os.environ.get("AUDIO_REINSTALL_DEPS", "0") == "1":
         pkgs = [pkg_name, *extra_pkgs]
-        log(f"[boot_g4] installing audio deps {pkgs} into {venv_dir} (reusing system CUDA torch)")
-        _pip_install_system_site(venv_py, pkgs, timeout_sec=600)
+        log(f"[boot_g4] installing audio deps {pkgs} into {venv_dir} (inheriting Colab system CUDA torch via pip)")
+        # prefer_uv=False: uv ignores --system-site-packages and would duplicate torch+CUDA (~3.5 GB)
+        # into this venv, which is exactly what made the post-install cold `import torch` exceed 60s.
+        _pip_install_system_site(venv_py, pkgs, timeout_sec=600, prefer_uv=False)
         mod_check = pkg_name.replace("-", "_")
-        subprocess.check_call(
-            [str(venv_py), "-c", f"import torch, soundfile, {mod_check}; assert torch.cuda.is_available()"],
-            timeout=60,
+        _verify_venv_import(
+            venv_py,
+            f"import torch, soundfile, {mod_check}; assert torch.cuda.is_available()",
+            label=f"audio {pkg_name} install verify",
         )
         marker.write_text(f"{pkg_name}\n", encoding="utf-8")
     return str(venv_py)
