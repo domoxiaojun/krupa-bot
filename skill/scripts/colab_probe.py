@@ -556,7 +556,7 @@ def probe_accounts(
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
         try:
             futs = [pool.submit(_probe_one_account, acc) for acc in accounts_list]
-            for acc, fut in zip(accounts_list, futs):
+            for acc, fut in zip(accounts_list, futs, strict=True):
                 try:
                     results.append(fut.result(timeout=_FUTURE_RESULT_TIMEOUT_SEC + 5.0))
                 except Exception as exc:  # noqa: BLE001
@@ -810,7 +810,8 @@ def run_self_test() -> int:
                         self.assertNotIn(leak, red)
 
                     # 7) Concurrent multi-account probe preserves ContextVar isolation & ordering.
-                    import contextvars, time as _time
+                    import contextvars
+                    import time as _time
                     active_var: contextvars.ContextVar[str] = contextvars.ContextVar("test_acct", default="")
 
                     @contextlib.contextmanager

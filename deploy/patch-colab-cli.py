@@ -449,9 +449,10 @@ def setup_logging(log_to_stderr: bool):
             )
 
         def test_alloc_trace(self) -> None:
-            import contextlib, io
-            from unittest.mock import Mock, patch
+            import contextlib
+            import io
             from datetime import timedelta
+            from unittest.mock import Mock, patch
             with tempfile.TemporaryDirectory() as tmp:
                 sp = Path(tmp)
                 self._make_fixture_tree(sp)

@@ -33,7 +33,6 @@ import urllib.parse
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-
 BENCH_VERSION = "1.0.0"
 
 
@@ -910,7 +909,7 @@ def split_reasoning_and_content(
         extracted_thoughts: List[str] = []
         cleaned_parts: List[str] = []
         cursor = 0
-        for om, cm in zip(open_matches, close_matches):
+        for om, cm in zip(open_matches, close_matches, strict=True):
             if om.start() < cursor or cm.start() < om.end():
                 issues.append("overlapping_or_inverted_think_tag")
                 return reasoning_field, content_field, "malformed_think_tags", issues
@@ -2630,14 +2629,20 @@ def run_burst_scenario(
         barrier = threading.Barrier(conc)
         m_before = scraper.scrape()
 
-        def worker(s_idx: int) -> Tuple[int, List[RequestMetrics], float, float]:
-            canary, uniq_repo, followup_ctx = session_payloads[s_idx]
+        def worker(
+            s_idx: int,
+            _payloads: List[Tuple[str, str, str]] = session_payloads,
+            _shared: str = shared_repo,
+            _barrier: threading.Barrier = barrier,
+            _conc: int = conc,
+        ) -> Tuple[int, List[RequestMetrics], float, float]:
+            canary, uniq_repo, followup_ctx = _payloads[s_idx]
             final_turn_inst = (
                 f"Start your final response with `[SESSION:{canary}]` verbatim, then provide "
                 "a concise 3-bullet patch recommendation without calling tools."
             )
             turn1_prompt = (
-                f"{shared_repo}\n{uniq_repo}\n\n"
+                f"{_shared}\n{uniq_repo}\n\n"
                 f"Session Marker: `{canary}`\n"
                 f"Subagent task #{s_idx + 1}: Inspect the assigned modules above. "
                 + (
@@ -2653,12 +2658,12 @@ def run_burst_scenario(
                 {"role": "system", "content": AGENT_SYSTEM_PROMPT},
                 {"role": "user", "content": turn1_prompt},
             ]
-            barrier.wait(timeout=30.0)
+            _barrier.wait(timeout=30.0)
             t0 = time.perf_counter()
             sess_metrics: List[RequestMetrics] = []
             for t_idx in range(turns_per_session):
                 res = client.stream_chat_completion(
-                    label=f"burst_c{conc}_s{s_idx + 1}_t{t_idx + 1}",
+                    label=f"burst_c{_conc}_s{s_idx + 1}_t{t_idx + 1}",
                     model=model,
                     messages=messages,
                     tools=AGENT_TOOLS,
@@ -3113,7 +3118,7 @@ class _PureRefundEvaluator:
             raise _UnsafePatchASTError("unsupported_boolop")
         if isinstance(expr, ast.Compare):
             left = self.eval_expr(expr.left, env)
-            for op, comp in zip(expr.ops, expr.comparators):
+            for op, comp in zip(expr.ops, expr.comparators, strict=True):
                 right = self.eval_expr(comp, env)
                 fn = _ALLOWED_PATCH_CMPOPS.get(type(op))
                 if fn is None:
@@ -3792,7 +3797,7 @@ def render_compare_markdown(reports: List[Dict[str, Any]]) -> str:
         "| :--- | :--- | :---: | :---: | :--- | ---: |",
     ]
 
-    for tag, r in zip(tags, reports):
+    for tag, r in zip(tags, reports, strict=True):
         meta = r.get("metadata", {})
         sc = r.get("scenarios", {})
         qual = sc.get("quality") or {}
@@ -3814,7 +3819,7 @@ def render_compare_markdown(reports: List[Dict[str, Any]]) -> str:
         if sc.get("trajectory"):
             hygiene += sc["trajectory"].get("summary", {}).get("hygiene_issue_count", 0)
         if sc.get("burst"):
-            hygiene += sum(l["summary"].get("hygiene_issue_count", 0) for l in sc["burst"].get("levels", []))
+            hygiene += sum(lvl["summary"].get("hygiene_issue_count", 0) for lvl in sc["burst"].get("levels", []))
         lines.append(
             f"| `{tag}` | `{meta.get('model', '-')}` | {gate} | {needle_str} | "
             f"{', '.join(r_modes) or '-'} | {hygiene} |"
@@ -3875,7 +3880,7 @@ def render_compare_markdown(reports: List[Dict[str, Any]]) -> str:
         lines.append("| Run Tag | Wall Clock (s) | Avg TTFT (ms) | Warm TTFT (ms) | Overall Decode TPS | MTP / Engine |")
         lines.append("| :--- | ---: | ---: | ---: | ---: | :--- |")
         base_trj = (base.get("scenarios", {}).get("trajectory") or {}).get("summary", {})
-        for i, (tag, r) in enumerate(zip(tags, reports)):
+        for i, (tag, r) in enumerate(zip(tags, reports, strict=True)):
             trj = r.get("scenarios", {}).get("trajectory")
             if not trj:
                 lines.append(f"| `{tag}` | - | - | - | - | - |")
@@ -3907,9 +3912,9 @@ def render_compare_markdown(reports: List[Dict[str, Any]]) -> str:
         for conc in all_concs:
             base_lvl = next(
                 (
-                    l
-                    for l in (base.get("scenarios", {}).get("burst") or {}).get("levels", [])
-                    if l["concurrency"] == conc
+                    lvl
+                    for lvl in (base.get("scenarios", {}).get("burst") or {}).get("levels", [])
+                    if lvl["concurrency"] == conc
                 ),
                 None,
             )
@@ -3918,9 +3923,9 @@ def render_compare_markdown(reports: List[Dict[str, Any]]) -> str:
             for i, r in enumerate(reports):
                 lvl = next(
                     (
-                        l
-                        for l in (r.get("scenarios", {}).get("burst") or {}).get("levels", [])
-                        if l["concurrency"] == conc
+                        item
+                        for item in (r.get("scenarios", {}).get("burst") or {}).get("levels", [])
+                        if item["concurrency"] == conc
                     ),
                     None,
                 )
