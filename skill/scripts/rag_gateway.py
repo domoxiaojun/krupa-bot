@@ -609,6 +609,8 @@ def _infer_ple_quant_from_filename(name: str) -> str:
 def _infer_model_variant(weight_file: str, hf_repo: str) -> str:
     combined = f"{weight_file} {hf_repo}".lower()
     if "heretic" in combined:
+        if "cyber" in combined:
+            return "swift-heretic-cyber" if "swift" in combined else "heretic-cyber"
         return "swift-heretic" if "swift" in combined else "heretic"
     if "unbound" in combined:
         return "unbound"
@@ -616,7 +618,10 @@ def _infer_model_variant(weight_file: str, hf_repo: str) -> str:
         return "uncensored"
     if "swift" in combined:
         return "swift"
-    if (hf_repo or "").strip().lower() == "jesdga/qwen4-35b-a3b-basalt":
+    if (hf_repo or "").strip().lower() in (
+        "jesdga/qwen4-35b-a3b-basalt",
+        "jesdga/muse-glimmer-1.5-basalt",
+    ):
         return "official"
     return ""
 

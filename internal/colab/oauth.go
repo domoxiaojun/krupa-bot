@@ -242,6 +242,14 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 			envMap["AUDIO_RESIDENCY"] = aRes
 		}
 	}
+	if ssb, ok := config.NormalizeSingleSlotBoost(st.SingleSlotBoost); ok {
+		envMap["BASALT_SINGLE_SLOT_BOOST"] = ssb
+		envMap["COLAB_BOT_SINGLE_SLOT_BOOST"] = ssb
+	} else if strings.TrimSpace(envMap["BASALT_SINGLE_SLOT_BOOST"]) == "" {
+		if ssb, ok := config.NormalizeSingleSlotBoost(eff.BasaltSingleSlotBoost); ok {
+			envMap["BASALT_SINGLE_SLOT_BOOST"] = ssb
+		}
+	}
 	for k, v := range extra {
 		envMap[k] = v
 	}

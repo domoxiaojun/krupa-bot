@@ -11,21 +11,23 @@ import (
 
 // Single source of truth for GPU VRAM and NVMe disk budgets (mirrors boot_g4.py).
 const (
-	gpuTotalVRAMGiB        = 95.6
-	usableDiskGiB          = 185.0 // Colab G4 /content overlay (~236G total, ~50G OS/CUDA/venvs)
-	llmNVFP4VRAMGiB        = 32.0
-	llmMXFP8VRAMGiB        = 57.6
-	llmMXFP8DiskGB         = 61.9
-	llmNVFP4Q8PLEDiskGB    = 44.6
-	llmNVFP4DiskGB         = 34.4
-	ragFullVRAMGiB         = 10.5
-	ragCompactVRAMGiB      = 7.5
-	ragFullDiskGB          = 8.7
-	ragCompactDiskGB       = 6.8
-	audioPerModelVRAMGiB   = 4.3
-	audioPerModelDiskGB    = 4.5
-	audioOnDemandVRAMGiB   = 6.0
-	audioWorkingVRAMMinGiB = 16.0
+	gpuTotalVRAMGiB            = 95.6
+	usableDiskGiB              = 185.0 // Colab G4 /content overlay (~236G total, ~50G OS/CUDA/venvs)
+	llmMuseGlimmerNVFP4VRAMGiB = 20.0
+	llmMuseGlimmerNVFP4DiskGB  = 19.3
+	llmNVFP4VRAMGiB            = 32.0
+	llmMXFP8VRAMGiB            = 57.6
+	llmMXFP8DiskGB             = 61.9
+	llmNVFP4Q8PLEDiskGB        = 44.6
+	llmNVFP4DiskGB             = 34.4
+	ragFullVRAMGiB             = 10.5
+	ragCompactVRAMGiB          = 7.5
+	ragFullDiskGB              = 8.7
+	ragCompactDiskGB           = 6.8
+	audioPerModelVRAMGiB       = 4.3
+	audioPerModelDiskGB        = 4.5
+	audioOnDemandVRAMGiB       = 6.0
+	audioWorkingVRAMMinGiB     = 16.0
 )
 
 var (
@@ -47,6 +49,16 @@ func instanceOutputInfo(snap colab.Snapshot) string {
 		return ""
 	}
 	return fmt.Sprintf("上下文窗口: <code>%d tokens</code>", snap.MaxContextTokens)
+}
+
+func activeSingleSlotBoost(snap colab.Snapshot, st config.BotStateData) bool {
+	if v, ok := config.NormalizeSingleSlotBoost(st.SingleSlotBoost); ok {
+		return v == "1"
+	}
+	if v, ok := config.NormalizeSingleSlotBoost(snap.Env.BasaltSingleSlotBoost); ok {
+		return v == "1"
+	}
+	return false
 }
 
 func activeKVDtype(snap colab.Snapshot, st config.BotStateData) string {
@@ -224,6 +236,7 @@ func audioResidencyShortLabel(r string) string {
 
 type vramBreakdown struct {
 	isMXFP8         bool
+	isMuseGlimmer   bool
 	ragOn           bool
 	comfyOn         bool
 	comfyPacks      string
@@ -234,22 +247,30 @@ type vramBreakdown struct {
 }
 
 func computeBaseVRAMBreakdown(snap colab.Snapshot, st config.BotStateData) vramBreakdown {
-	_, _, _, modelFile := resolvedModelDetail(snap, st)
-	isMXFP8 := config.IsMXFP8Model(modelFile, snap.Env.ModelHFRepo)
+	presetID, _, _, modelFile := resolvedModelDetail(snap, st)
+	hfRepo := snap.Env.ModelHFRepo
+	if p, ok := config.LookupPreset(presetID); ok && p.FileName == modelFile {
+		hfRepo = p.HFRepo
+	}
+	isMuse := config.IsMuseGlimmerModel(modelFile, hfRepo)
+	isMXFP8 := !isMuse && config.IsMXFP8Model(modelFile, hfRepo)
 	ragOn := activeRAGEnabled(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 	comfyPacks := activeComfyUIPacks(snap, st)
 	comfyTokens := comfyPackTokens(comfyPacks)
 
 	bd := vramBreakdown{
-		isMXFP8:     isMXFP8,
-		ragOn:       ragOn,
-		comfyOn:     comfyOn,
-		comfyPacks:  comfyPacks,
-		comfyTokens: comfyTokens,
-		llmVRAMGiB:  llmNVFP4VRAMGiB,
+		isMXFP8:       isMXFP8,
+		isMuseGlimmer: isMuse,
+		ragOn:         ragOn,
+		comfyOn:       comfyOn,
+		comfyPacks:    comfyPacks,
+		comfyTokens:   comfyTokens,
+		llmVRAMGiB:    llmNVFP4VRAMGiB,
 	}
-	if isMXFP8 {
+	if isMuse {
+		bd.llmVRAMGiB = llmMuseGlimmerNVFP4VRAMGiB
+	} else if isMXFP8 {
 		bd.llmVRAMGiB = llmMXFP8VRAMGiB
 	}
 	if ragOn {
@@ -350,7 +371,9 @@ func estimateComboResources(snap colab.Snapshot, st config.BotStateData) resourc
 	}
 
 	// 1. LLM Disk
-	if bd.isMXFP8 {
+	if bd.isMuseGlimmer {
+		est.DiskTotalGiB += llmMuseGlimmerNVFP4DiskGB
+	} else if bd.isMXFP8 {
 		est.DiskTotalGiB += llmMXFP8DiskGB
 	} else {
 		lowFile := strings.ToLower(modelFile)

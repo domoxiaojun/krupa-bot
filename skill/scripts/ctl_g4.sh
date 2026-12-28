@@ -1515,6 +1515,7 @@ if only in ("both", "basalt") and (work / "basalt_pkg" / "bin" / "basalt").is_fi
          "--out", str(out_dir),
          "--cuda-version", cuda_ver,
          "--min-driver", str(min_drv),
+         "--models", "auto",
          "--meta-out", str(out_dir / "basalt-meta.json")],
         text=True,
     ).strip()

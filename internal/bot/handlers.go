@@ -1667,7 +1667,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		if err := b.updateSettings(func(st *config.BotStateData) {
 			st.ModelPreset = preset.ID
 			st.ModelPresetSelected = true
-			if config.IsMXFP8Model(preset.FileName, preset.HFRepo) && (st.ComfyUIEnabled == "1" || (st.ComfyUIEnabled == "" && b.mgr.ComfyUIEnabled())) {
+			if !config.IsMuseGlimmerModel(preset.FileName, preset.HFRepo) && config.IsMXFP8Model(preset.FileName, preset.HFRepo) && (st.ComfyUIEnabled == "1" || (st.ComfyUIEnabled == "" && b.mgr.ComfyUIEnabled())) {
 				st.ComfyUIEnabled = "0"
 				autoDisabledComfy = true
 			}
@@ -1698,6 +1698,26 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsLLMCard(snap, b.state.Snapshot())
 		editCard("已切换 KV 精度为 "+kv+"，热重启 Basalt 后生效", body, kb)
+
+	case strings.HasPrefix(data, "single_slot:set:"):
+		val, ok := config.NormalizeSingleSlotBoost(strings.TrimPrefix(data, "single_slot:set:"))
+		if !ok {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "不支持的单槽提速开关值", true)
+			return
+		}
+		if err := b.updateSettings(func(st *config.BotStateData) {
+			st.SingleSlotBoost = val
+		}); err != nil {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存单槽提速设置失败: "+err.Error(), true)
+			return
+		}
+		snap := b.mgr.QuickSnapshot()
+		body, kb := RenderModelsLLMCard(snap, b.state.Snapshot())
+		msg := "已开启单槽极速模式（max-running=1 + 宽验证），热重启 Basalt 后生效"
+		if val == "0" {
+			msg = "已关闭单槽极速模式（恢复默认多槽并发），热重启 Basalt 后生效"
+		}
+		editCard(msg, body, kb)
 
 	case strings.HasPrefix(data, "rag:set:"):
 		rag, ok := config.NormalizeRAGEnabled(strings.TrimPrefix(data, "rag:set:"))

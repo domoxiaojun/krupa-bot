@@ -148,6 +148,29 @@ def _verify_basalt_tree(pkg_root: Path) -> None:
                 raise SystemExit(f"[package_prebuilt] FATAL: serve/doctor.py present but {req} missing under {pkg_root}")
 
 
+def _normalize_basalt_models(raw: str, default: str = "qwen4exp,museglimmer") -> str:
+    tokens = sorted({t.strip().lower() for t in re.split(r"[;,\s]+", raw or "") if t.strip()})
+    if not tokens:
+        return default
+    if "all" in tokens:
+        return "all"
+    # Preserve canonical qwen4exp-first ordering for readability.
+    if "qwen4exp" in tokens:
+        tokens = ["qwen4exp"] + [t for t in tokens if t != "qwen4exp"]
+    return ",".join(tokens)
+
+
+def _detect_basalt_models(root: Path, explicit: str = "") -> str:
+    if explicit.strip() and explicit.strip().lower() != "auto":
+        return _normalize_basalt_models(explicit)
+    marker = root / ".basalt_models"
+    if marker.is_file():
+        val = marker.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip()
+        if val:
+            return _normalize_basalt_models(val)
+    return "qwen4exp,museglimmer"
+
+
 def pack_basalt(
     src_or_pkg: Path,
     out_dir: Path,
@@ -156,7 +179,7 @@ def pack_basalt(
     version: str = "",
     cuda_version: str = "13.0",
     min_driver: int = 580,
-    models: str = "qwen4exp",
+    models: str = "auto",
     arch: str = "sm_120",
     meta_out: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -165,6 +188,7 @@ def pack_basalt(
 
     commit_id = _detect_basalt_commit(pkg_root, commit)
     ver_str = _detect_basalt_version(pkg_root, version)
+    models_norm = _detect_basalt_models(pkg_root, models)
     out_dir.mkdir(parents=True, exist_ok=True)
     archive_name = f"basalt-main-{commit_id}-{_sanitize_token(arch, 'sm120').replace('_', '')}.tar.gz"
     archive_path = out_dir / archive_name
@@ -204,6 +228,8 @@ def pack_basalt(
 
             _add_bytes_to_tar(tf, ".basalt_commit", f"{commit_id}\n".encode("utf-8"), mode=0o644)
             file_count += 1
+            _add_bytes_to_tar(tf, ".basalt_models", f"{models_norm}\n".encode("utf-8"), mode=0o644)
+            file_count += 1
         os.replace(tmp_path, archive_path)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -216,7 +242,7 @@ def pack_basalt(
         "size_bytes": archive_path.stat().st_size,
         "commit": commit_id,
         "version": ver_str,
-        "models": models,
+        "models": models_norm,
         "arch": arch,
         "cuda_version": cuda_version,
         "min_driver": int(min_driver),
@@ -517,13 +543,14 @@ def _run_self_test() -> int:
         b_meta = pack_basalt(b_src, dist, commit="abc1234567", meta_out=dist / "basalt.json")
         assert b_meta["version"] == "0.11.0"
         assert b_meta["commit"] == "abc1234567"
+        assert b_meta["models"] == "qwen4exp,museglimmer"
         assert b_meta["binaries"] == ["basalt", "basalt-vision"]
         with tarfile.open(b_meta["path"], "r:gz") as tf:
             names = set(tf.getnames())
         assert "bin/basalt" in names and "bin/basalt-vision" in names
         assert "bin/unrelated-test" not in names
         assert "serve/server.py" in names and "tools/model_file.py" in names and "uv.lock" in names
-        assert ".basalt_commit" in names
+        assert ".basalt_commit" in names and ".basalt_models" in names
         assert not any("__pycache__" in n or ".venv" in n or "tools/tests" in n for n in names)
 
         # 2. Build a fake llama.cpp bin dir with symlinks and extraneous tools that must be excluded.
@@ -573,7 +600,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_b.add_argument("--version", default="")
     p_b.add_argument("--cuda-version", default="13.0")
     p_b.add_argument("--min-driver", type=int, default=580)
-    p_b.add_argument("--models", default="qwen4exp")
+    p_b.add_argument("--models", default="auto")
     p_b.add_argument("--arch", default="sm_120")
     p_b.add_argument("--meta-out", type=Path, default=None)
 

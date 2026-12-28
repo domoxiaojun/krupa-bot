@@ -21,3 +21,6 @@ fi
 if [[ -n "${COLAB_BOT_COMFYUI_PACKS:-}" ]]; then
   export COMFYUI_PACKS="$COLAB_BOT_COMFYUI_PACKS"
 fi
+if [[ -n "${COLAB_BOT_SINGLE_SLOT_BOOST:-}" ]]; then
+  export BASALT_SINGLE_SLOT_BOOST="$COLAB_BOT_SINGLE_SLOT_BOOST"
+fi

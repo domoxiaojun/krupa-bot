@@ -253,25 +253,26 @@ type KeepaliveResult struct {
 
 // EnvStatus captures local/container runtime readiness and deployment prerequisites.
 type EnvStatus struct {
-	InDocker            bool
-	RuntimeLabel        string
-	BotMode             string
-	BotUptime           time.Duration
-	ColabCLIPath        string
-	HasColabExt         bool
-	ColabExtCheckFailed bool `json:",omitempty"`
-	TunnelMode          string
-	HasTunnelToken      bool
-	HasBasaltKey        bool
-	HasHFToken          bool
-	HFUsername          string
-	HFTokenSource       string
-	ManualStopLocked    bool
-	WorkEnvExists       bool
-	ModelSource         string
-	ModelHFRepo         string
-	ModelAlias          string
-	BasaltKVPool        string
+	InDocker              bool
+	RuntimeLabel          string
+	BotMode               string
+	BotUptime             time.Duration
+	ColabCLIPath          string
+	HasColabExt           bool
+	ColabExtCheckFailed   bool `json:",omitempty"`
+	TunnelMode            string
+	HasTunnelToken        bool
+	HasBasaltKey          bool
+	HasHFToken            bool
+	HFUsername            string
+	HFTokenSource         string
+	ManualStopLocked      bool
+	WorkEnvExists         bool
+	ModelSource           string
+	ModelHFRepo           string
+	ModelAlias            string
+	BasaltKVPool          string
+	BasaltSingleSlotBoost string
 }
 
 // AccountUsage summarizes colab usage & active sessions for one account.
@@ -386,23 +387,27 @@ type AudioHealthInfo struct {
 
 // BootReadyInfo mirrors remote /content/work/.boot_ready summary fields.
 type BootReadyInfo struct {
-	Alias          string `json:"alias"`
-	Model          string `json:"model"`
-	HFRepo         string `json:"hf_repo,omitempty"`
-	KVDtype        string `json:"kv_dtype,omitempty"`
-	KVPool         string `json:"kv_pool,omitempty"`
-	TunnelMode     string `json:"tunnel_mode"`
-	RAGEnabled     bool   `json:"rag_enabled,omitempty"`
-	RAGProfile     string `json:"rag_profile,omitempty"`
-	EmbedAlias     string `json:"embed_alias,omitempty"`
-	RerankAlias    string `json:"rerank_alias,omitempty"`
-	ComfyUIEnabled bool   `json:"comfyui_enabled,omitempty"`
-	ComfyUIPacks   string `json:"comfyui_packs,omitempty"`
-	AudioEnabled   bool   `json:"audio_enabled,omitempty"`
-	AudioPacks     string `json:"audio_packs,omitempty"`
-	AudioResidency string `json:"audio_residency,omitempty"`
-	Timestamp      string `json:"ts"`
-	Nonce          string `json:"nonce"`
+	Alias           string `json:"alias"`
+	Model           string `json:"model"`
+	ModelArch       string `json:"model_arch,omitempty"`
+	HFRepo          string `json:"hf_repo,omitempty"`
+	KVDtype         string `json:"kv_dtype,omitempty"`
+	KVPool          string `json:"kv_pool,omitempty"`
+	SingleSlotBoost bool   `json:"single_slot_boost,omitempty"`
+	MaxRunning      int    `json:"max_running,omitempty"`
+	Spec            int    `json:"spec,omitempty"`
+	TunnelMode      string `json:"tunnel_mode"`
+	RAGEnabled      bool   `json:"rag_enabled,omitempty"`
+	RAGProfile      string `json:"rag_profile,omitempty"`
+	EmbedAlias      string `json:"embed_alias,omitempty"`
+	RerankAlias     string `json:"rerank_alias,omitempty"`
+	ComfyUIEnabled  bool   `json:"comfyui_enabled,omitempty"`
+	ComfyUIPacks    string `json:"comfyui_packs,omitempty"`
+	AudioEnabled    bool   `json:"audio_enabled,omitempty"`
+	AudioPacks      string `json:"audio_packs,omitempty"`
+	AudioResidency  string `json:"audio_residency,omitempty"`
+	Timestamp       string `json:"ts"`
+	Nonce           string `json:"nonce"`
 }
 
 // ServiceMetrics captures remote tmux, local listening port, .boot_ready, and processes.

@@ -79,12 +79,33 @@ class CrossLangContractTests(unittest.TestCase):
                 f"rag_gateway._wan_portrait_720({combo!r}) mismatch",
             )
 
-        # Verify Go cards_resources.go uses unified single-source VRAM constants (no 32G vs 22G split).
+        # Verify Go cards_resources.go uses unified single-source VRAM constants (no 32G vs 22G split)
+        # and aligns with boot_g4.estimate_llm_vram_gib across Qwen4 MXFP8/NVFP4 and Muse Glimmer 1.5 NVFP4.
         res_go = (ROOT / "internal" / "bot" / "cards_resources.go").read_text(encoding="utf-8")
+        self.assertIn("20.0", res_go)
         self.assertIn("32.0", res_go)
         self.assertIn("57.6", res_go)
         self.assertNotIn("est.LLMVRAMGiB = 22.0", res_go)
         self.assertNotIn("est.LLMVRAMGiB = 41.0", res_go)
+        self.assertEqual(boot_g4.estimate_llm_vram_gib("Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt", ""), 20.0)
+        self.assertEqual(boot_g4.estimate_llm_vram_gib("Swift-Qwen4-35B-A3B-NVFP4.basalt", ""), 32.0)
+        self.assertEqual(boot_g4.estimate_llm_vram_gib("Swift-Qwen4-35B-A3B-Heretic-Cyber-MXFP8-Multilingual-Fix.basalt", ""), 57.6)
+
+        # Verify all 8 curated Go presets are covered by boot_g4 min-size & architecture checks and workflow BASALT_MODELS.
+        for preset_id in (
+            "cyber-mxfp8",
+            "cyber-nvfp4-q8ple",
+            "muse-glimmer-nvfp4",
+            "muse-glimmer-unbound-nvfp4",
+        ):
+            self.assertIn(f'"{preset_id}"', cfg_go, f"preset {preset_id} missing from internal/config/config.go")
+        wf_yml = (ROOT / ".github" / "workflows" / "build-prebuilt.yml").read_text(encoding="utf-8")
+        self.assertIn("qwen4exp;museglimmer", wf_yml)
+        self.assertIn(boot_g4.BASALT_MIN_COMMIT, wf_yml)
+        self.assertEqual(boot_g4.resolve_effective_spec("qwen4exp", max_running=1, raw_spec=""), "32")
+        self.assertEqual(boot_g4.resolve_effective_spec("museglimmer", max_running=1, raw_spec=""), "16")
+        self.assertEqual(rag_gateway._infer_model_variant("Swift-Qwen4-35B-A3B-Heretic-Cyber-MXFP8-Multilingual-Fix.basalt", ""), "swift-heretic-cyber")
+        self.assertEqual(rag_gateway._infer_model_variant("Muse-Glimmer-1.5-30B-NVFP4.basalt", "jesdga/Muse-Glimmer-1.5-Basalt"), "official")
 
         # Ensure boot_g4.py no longer misclassifies public LTX-2.5 uncensored as gated license error.
         boot_src = (SCRIPTS_DIR / "boot_g4.py").read_text(encoding="utf-8")

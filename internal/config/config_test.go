@@ -365,11 +365,39 @@ func TestKVDtypeNormalizationStateAndEngineDefaults(t *testing.T) {
 }
 
 func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
-	if len(BuiltinModelPresets) != 4 {
-		t.Fatalf("expected symmetric 2x2 (4) presets, got %d", len(BuiltinModelPresets))
+	if len(BuiltinModelPresets) != 8 {
+		t.Fatalf("expected 8 curated presets (Swift/Heretic/Cyber/MuseGlimmer), got %d", len(BuiltinModelPresets))
 	}
-	if _, ok := LookupPreset("unbound-nvfp4-q8ple"); !ok {
-		t.Fatal("missing unbound-nvfp4-q8ple preset")
+	for _, wantID := range []string{
+		"official-mxfp8", "official-nvfp4",
+		"unbound-mxfp8", "unbound-nvfp4-q8ple",
+		"cyber-mxfp8", "cyber-nvfp4-q8ple",
+		"muse-glimmer-nvfp4", "muse-glimmer-unbound-nvfp4",
+	} {
+		if _, ok := LookupPreset(wantID); !ok {
+			t.Fatalf("missing expected preset %q", wantID)
+		}
+	}
+	if !IsMuseGlimmerModel("Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt", "") || !IsMuseGlimmerModel("", "jesdga/Muse-Glimmer-1.5-Basalt") {
+		t.Fatal("expected IsMuseGlimmerModel true for Muse Glimmer presets")
+	}
+	if IsMuseGlimmerModel("Swift-Qwen4-35B-A3B-MXFP8.basalt", "ukisai/Swift-Qwen4-35B-A3B-Basalt") {
+		t.Fatal("expected IsMuseGlimmerModel false for Qwen4")
+	}
+	if !IsCyberModel("cyber-mxfp8", "", "") || !IsUnboundModel("cyber-mxfp8", "Swift-Qwen4-35B-A3B-Heretic-Cyber-MXFP8-Multilingual-Fix.basalt", "") {
+		t.Fatal("expected Cyber preset recognized as cyber + unbound")
+	}
+	if tid, _, needed := ResolveComfyModelCorrection("cyber-mxfp8", "", "", "all", true); !needed || tid != "cyber-nvfp4-q8ple" {
+		t.Fatalf("expected cyber-mxfp8 comfy correction -> cyber-nvfp4-q8ple, got (%q,%v)", tid, needed)
+	}
+	if _, _, needed := ResolveComfyModelCorrection("muse-glimmer-unbound-nvfp4", "", "", "adult_omni", true); needed {
+		t.Fatal("expected Muse Glimmer NVFP4 to co-reside with ComfyUI without correction")
+	}
+	if got, ok := NormalizeSingleSlotBoost("yes"); !ok || got != "1" {
+		t.Fatalf("expected NormalizeSingleSlotBoost(yes)=1, got %q ok=%v", got, ok)
+	}
+	if got, ok := NormalizeSingleSlotBoost("off"); !ok || got != "0" {
+		t.Fatalf("expected NormalizeSingleSlotBoost(off)=0, got %q ok=%v", got, ok)
 	}
 	if _, ok := LookupPreset("unbound-nvfp4"); ok {
 		t.Fatal("expected removed unbound-nvfp4 preset to be absent from LookupPreset")
@@ -377,14 +405,34 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 	if got, ok := MigrateLegacyPresetID("unbound-nvfp4"); !ok || got != "unbound-nvfp4-q8ple" {
 		t.Fatalf("expected MigrateLegacyPresetID(unbound-nvfp4)=(unbound-nvfp4-q8ple,true), got (%q,%v)", got, ok)
 	}
-	if _, ok := LookupPreset("official-nvfp4"); !ok {
-		t.Fatal("missing official-nvfp4 preset")
-	}
 	if !IsUnboundModel("unbound-nvfp4-q8ple", "", "") || !IsUnboundModel("", "Qwen4-35B-A3B-Unbound.basalt", "") {
 		t.Fatal("expected IsUnboundModel true for Unbound preset/file")
 	}
 	if IsUnboundModel("official-nvfp4", "Qwen4-35B-A3B-NVFP4.basalt", "jesdga/Qwen4-35B-A3B-Basalt") {
 		t.Fatal("expected IsUnboundModel false for official jesdga weights")
+	}
+	if IsUnboundModel("muse-glimmer-nvfp4", "Muse-Glimmer-1.5-30B-NVFP4.basalt", "jesdga/Muse-Glimmer-1.5-Basalt") {
+		t.Fatal("expected IsUnboundModel false for official Muse Glimmer weights")
+	}
+	if !IsUnboundModel("muse-glimmer-unbound-nvfp4", "Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt", "nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt") {
+		t.Fatal("expected IsUnboundModel true for Muse Glimmer Unbound weights")
+	}
+	effBoost := EffectiveEnv{
+		ModelName:             "Swift-Qwen4-35B-A3B-Heretic-Cyber-MXFP8-Multilingual-Fix.basalt",
+		BasaltSingleSlotBoost: "1",
+		LlamaRAGEnabled:       "0",
+	}
+	if sum := effBoost.EngineFeaturesSummary(); !strings.Contains(sum, "max-running 1") || !strings.Contains(sum, "spec 32") {
+		t.Fatalf("expected qwen4 single-slot boost summary to include max-running 1 + spec 32, got %q", sum)
+	}
+	effMuse := EffectiveEnv{
+		ModelName:             "Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt",
+		BasaltSingleSlotBoost: "1",
+		BasaltVision:          "0",
+		LlamaRAGEnabled:       "0",
+	}
+	if sum := effMuse.EngineFeaturesSummary(); !strings.Contains(sum, "--vision dynamic") || !strings.Contains(sum, "max-running 1") || !strings.Contains(sum, "spec 16") {
+		t.Fatalf("expected museglimmer single-slot summary to force --vision dynamic + spec 16, got %q", sum)
 	}
 	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "adult_omni", "omni_img", "anime", "photo", "qwen_image_unc", "noobai", "wan22_hq", "wan22_fp8", "chroma", "illustrious", "qwen_image,qwen_image_unc"} {
 		if !ComfyUIPacksIsAdult(adultPack) {

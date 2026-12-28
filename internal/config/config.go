@@ -93,6 +93,38 @@ var BuiltinModelPresets = []ModelPreset{
 		FileName: "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
 		Alias:    "qwen4",
 	},
+	{
+		ID:       "cyber-mxfp8",
+		Label:    "🛡️ 逆向安全 MXFP8 (61.9G)",
+		Desc:     "Swift-Heretic Dual-Cyber v4 · MXFP8 (61.9G · 逆向/反编译/红蓝队 · 纯推理)",
+		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Cyber-Multilingual-Fix-Basalt",
+		FileName: "Swift-Qwen4-35B-A3B-Heretic-Cyber-MXFP8-Multilingual-Fix.basalt",
+		Alias:    "qwen4",
+	},
+	{
+		ID:       "cyber-nvfp4-q8ple",
+		Label:    "🛡️ 逆向安全 NVFP4 (44.7G)",
+		Desc:     "Swift-Heretic Dual-Cyber v4 · NVFP4+Q8 PLE (44.7G · 逆向/反编译 · 可共卡)",
+		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Cyber-Multilingual-Fix-Basalt",
+		FileName: "Swift-Qwen4-35B-A3B-Heretic-Cyber-NVFP4-Q8PLE-Multilingual-Fix.basalt",
+		Alias:    "qwen4",
+	},
+	{
+		ID:       "muse-glimmer-nvfp4",
+		Label:    "💎 MuseGlimmer 原版 (19.3G)",
+		Desc:     "Meta Muse Glimmer 1.5 30B 稠密原版 · NVFP4 (19.3G · DeepSWE 74.1% · 1M · 可共卡)",
+		HFRepo:   "jesdga/Muse-Glimmer-1.5-Basalt",
+		FileName: "Muse-Glimmer-1.5-30B-NVFP4.basalt",
+		Alias:    "muse-glimmer",
+	},
+	{
+		ID:       "muse-glimmer-unbound-nvfp4",
+		Label:    "🔓 MuseGlimmer 无审查 (19.3G)",
+		Desc:     "Muse Glimmer 1.5 30B Unbound · NVFP4 (19.3G · 反编译/Vibe Coding · 1M · 可共卡)",
+		HFRepo:   "nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt",
+		FileName: "Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt",
+		Alias:    "muse-glimmer",
+	},
 }
 
 // KVDtypeOption defines a selectable KV cache precision for Basalt.
@@ -105,6 +137,20 @@ var BuiltinKVDtypes = []KVDtypeOption{
 	{ID: "int8", Label: "KV: int8"},
 	{ID: "fp16", Label: "KV: fp16"},
 	{ID: "nvfp4", Label: "KV: nvfp4"},
+}
+
+// IsMuseGlimmerModel reports whether the configured model weight/repo uses Meta's Muse Glimmer 1.5 dense architecture.
+func IsMuseGlimmerModel(modelName, hfRepo string) bool {
+	combined := strings.ToLower(modelName + " " + hfRepo)
+	return strings.Contains(combined, "muse-glimmer") ||
+		strings.Contains(combined, "museglimmer") ||
+		strings.Contains(combined, "glimmer-1.5")
+}
+
+// IsCyberModel reports whether the preset ID, model filename, or HF repo belongs to the Dual-Cyber security/reversing track.
+func IsCyberModel(presetID, modelName, hfRepo string) bool {
+	combined := strings.ToLower(presetID + " " + modelName + " " + hfRepo)
+	return strings.Contains(combined, "cyber")
 }
 
 // IsMXFP8Model reports whether the configured model weight/repo uses full 8-bit MXFP8.
@@ -163,6 +209,11 @@ func NormalizeComfyUIEnabled(raw string) (string, bool) {
 
 // NormalizeAudioEnabled validates and canonicalizes companion Audio (Qwen3-ASR/TTS) toggle options ('1' or '0').
 func NormalizeAudioEnabled(raw string) (string, bool) {
+	return NormalizeRAGEnabled(raw)
+}
+
+// NormalizeSingleSlotBoost validates and canonicalizes single-slot wide speculative boost ('1' or '0').
+func NormalizeSingleSlotBoost(raw string) (string, bool) {
 	return NormalizeRAGEnabled(raw)
 }
 
@@ -457,8 +508,12 @@ func ResolveComfyModelCorrection(presetID, modelName, hfRepo, comfyPacks string,
 	isMX8 := IsMXFP8Model(modelName, hfRepo) ||
 		(found && modelPresetSelected && IsMXFP8Model(preset.FileName, preset.HFRepo)) ||
 		(!modelPresetSelected && found && IsMXFP8Model(preset.FileName, preset.HFRepo))
-	if !isMX8 {
+	isMuse := IsMuseGlimmerModel(modelName, hfRepo) || (found && IsMuseGlimmerModel(preset.FileName, preset.HFRepo))
+	if !isMX8 || isMuse {
 		return "", "", false
+	}
+	if IsCyberModel(presetID, modelName, hfRepo) || (found && IsCyberModel(preset.ID, preset.FileName, preset.HFRepo)) {
+		return "cyber-nvfp4-q8ple", "逆向安全 NVFP4 (44.7G)", true
 	}
 	if ComfyUIPacksIsAdult(comfyPacks) || IsUnboundModel(presetID, modelName, hfRepo) || (found && IsUnboundModel(preset.ID, preset.FileName, preset.HFRepo)) {
 		return "unbound-nvfp4-q8ple", "无审查 NVFP4 (44.6G)", true
@@ -589,6 +644,7 @@ type BotStateData struct {
 	AudioEnabled         string  `json:"audio_enabled,omitempty"`
 	AudioPacks           string  `json:"audio_packs,omitempty"`
 	AudioResidency       string  `json:"audio_residency,omitempty"`
+	SingleSlotBoost      string  `json:"single_slot_boost,omitempty"`
 	KeepaliveEnabled     bool    `json:"keepalive_enabled"`
 	KeepaliveIntervalSec int     `json:"keepalive_interval_sec"`
 	AutoRegrab           bool    `json:"auto_regrab"`
@@ -703,6 +759,11 @@ func LoadState(workDir string) (*BotState, error) {
 	} else {
 		st.data.AudioResidency = ""
 	}
+	if ssb, ok := NormalizeSingleSlotBoost(st.data.SingleSlotBoost); ok {
+		st.data.SingleSlotBoost = ssb
+	} else {
+		st.data.SingleSlotBoost = ""
+	}
 	return st, nil
 }
 
@@ -800,6 +861,8 @@ type EffectiveEnv struct {
 	BasaltKVCache           string
 	BasaltDrafter           string
 	BasaltMaxRunning        string
+	BasaltSingleSlotBoost   string
+	BasaltSpec              string
 	BasaltConvCacheMiB      string
 	BasaltCheckpointPoolMiB string
 	BasaltVision            string
@@ -838,6 +901,11 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 		ragOn = false
 	}
 
+	isMuse := IsMuseGlimmerModel(e.ModelName, e.ModelHFRepo)
+	singleSlot := false
+	if v, ok := NormalizeSingleSlotBoost(e.BasaltSingleSlotBoost); ok && v == "1" {
+		singleSlot = true
+	}
 	kv := strings.TrimSpace(e.BasaltKVCache)
 	if kv == "" {
 		kv = "int8"
@@ -850,7 +918,7 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	wan720 := comfyOn && ComfyUIPacksIsWan720(e.ComfyUIPacks)
 	maxRun := strings.TrimSpace(e.BasaltMaxRunning)
 	if maxRun == "" {
-		if wan720 {
+		if singleSlot || wan720 {
 			maxRun = "1"
 		} else if heavyVideo {
 			maxRun = "2"
@@ -863,6 +931,9 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	defConv := "65536"
 	defCkpt := "32768"
 	defVision := "0"
+	if isMuse {
+		defVision = "dynamic"
+	}
 	if wan720 {
 		defConv = "12288"
 		defCkpt = "12288"
@@ -879,8 +950,16 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	convLabel := formatPoolMiB(e.BasaltConvCacheMiB, defConv, "会话缓存")
 	ckptLabel := formatPoolMiB(e.BasaltCheckpointPoolMiB, defCkpt, "检查点池")
 	vision := strings.TrimSpace(e.BasaltVision)
-	if vision == "" {
+	if vision == "" || (isMuse && vision != "dynamic" && vision != "off" && vision != "cpu") {
 		vision = defVision
+	}
+	spec := strings.TrimSpace(e.BasaltSpec)
+	if spec == "" && maxRun == "1" {
+		if isMuse {
+			spec = "16"
+		} else {
+			spec = "32"
+		}
 	}
 	ragTag := "RAG 关"
 	if ragOn {
@@ -902,10 +981,15 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 		kv + " KV",
 		drafter,
 		"max-running " + maxRun,
+	}
+	if spec != "" {
+		parts = append(parts, "spec "+spec)
+	}
+	parts = append(parts,
 		convLabel,
 		ckptLabel,
-		"--vision " + vision,
-	}
+		"--vision "+vision,
+	)
 	if comfyOn {
 		vramRes := strings.TrimSpace(e.BasaltVRAMReserveMiB)
 		if vramRes == "" || vramRes == "0" {
@@ -1324,6 +1408,8 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		BasaltKVCache:           getFirst("int8", "BASALT_KV_DTYPE", "BASALT_KV_CACHE"),
 		BasaltDrafter:           get("BASALT_DRAFTER", "dflash2"),
 		BasaltMaxRunning:        get("BASALT_MAX_RUNNING", ""),
+		BasaltSingleSlotBoost:   get("BASALT_SINGLE_SLOT_BOOST", "0"),
+		BasaltSpec:              get("BASALT_SPEC", ""),
 		BasaltConvCacheMiB:      getFirst("", "BASALT_CONVERSATION_CACHE_MIB", "BASALT_CONV_CACHE_MIB"),
 		BasaltCheckpointPoolMiB: get("BASALT_CHECKPOINT_POOL_MIB", ""),
 		BasaltVision:            get("BASALT_VISION", ""),

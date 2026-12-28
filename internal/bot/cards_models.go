@@ -257,6 +257,7 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 	wantAudio := activeAudioEnabled(snap, st)
 	wantAudioPacks := activeAudioPacks(snap, st)
 	wantAudioRes := activeAudioResidency(snap, st)
+	wantSingleSlot := activeSingleSlotBoost(snap, st)
 	_, _, _, wantModel := resolvedModelDetail(snap, st)
 
 	if snap.Hardware != nil && snap.Hardware.Services != nil && snap.Hardware.Services.BootReady != nil {
@@ -307,6 +308,9 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 		}
 		if br.Alias != "" && snap.Env.ModelAlias != "" && strings.TrimSpace(br.Alias) != strings.TrimSpace(snap.Env.ModelAlias) {
 			diffs = append(diffs, "模型别名")
+		}
+		if br.MaxRunning > 0 && wantSingleSlot != br.SingleSlotBoost {
+			diffs = append(diffs, "单槽提速")
 		}
 		if br.TunnelMode != "" && snap.Env.TunnelMode != "" {
 			wantT := strings.ToLower(strings.TrimSpace(snap.Env.TunnelMode))
@@ -586,9 +590,22 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *tgapi.InlineKeyboardMarkup) {
 	_, comboLabel := detectActiveCombo(snap, st)
 	applyStatus, _ := configApplyStatus(snap, st)
-	presetID, _, modelDesc, _ := resolvedModelDetail(snap, st)
+	presetID, _, modelDesc, modelFile := resolvedModelDetail(snap, st)
 	activeKV := activeKVDtype(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
+	singleSlot := activeSingleSlotBoost(snap, st)
+	isMuse := config.IsMuseGlimmerModel(modelFile, snap.Env.ModelHFRepo)
+	if p, ok := config.LookupPreset(presetID); ok && p.FileName == modelFile {
+		isMuse = config.IsMuseGlimmerModel(p.FileName, p.HFRepo)
+	}
+	boostModeLabel := "关闭 (默认多槽并发)"
+	if singleSlot {
+		if isMuse {
+			boostModeLabel = "已开启 (1槽 · --spec 16 解锁 32/64x 宽验证)"
+		} else {
+			boostModeLabel = "已开启 (1槽 · --spec 32 宽验证提速)"
+		}
+	}
 
 	var b strings.Builder
 	b.WriteString("<b>🧠 对话模型与上下文缓存 (KV)</b>\n\n")
@@ -599,10 +616,11 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 		fmt.Sprintf("生效状态: %s", tgapi.Escape(applyStatus)),
 		fmt.Sprintf("对话模型: %s", tgapi.Escape(modelDesc)),
 		fmt.Sprintf("KV 缓存: <code>%s</code> · 别名 <code>%s</code>", tgapi.Escape(activeKV), tgapi.Escape(displayModelAlias(snap))),
+		fmt.Sprintf("单槽提速: <code>%s</code>", tgapi.Escape(boostModeLabel)),
 		fmt.Sprintf("其他组件: %s", tgapi.Escape(modelOtherComponentsLine(snap, st, "llm"))),
 	}
 	if comfyOn {
-		infoLines = append(infoLines, "⚠️ 生图 (ComfyUI) 已开启，若切到 61.9G MXFP8 将自动关闭生图以防显存溢出。")
+		infoLines = append(infoLines, "⚠️ 生图 (ComfyUI) 已开启，若切到 61.9G MXFP8 将自动关闭生图以防显存溢出（MuseGlimmer 19.3G 支持共卡）。")
 	}
 	infoLines = append(infoLines, "")
 	infoLines = append(infoLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)
@@ -610,9 +628,12 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 
 	guideLines := []string{
 		"<b>📖 各模型特性对比</b>",
-		"• <b>⚡ Swift 正常版 (MXFP8 62G / NVFP4 34G)</b>：思考 token 减半(-54%)，编程/Agent 强，默认安全对齐",
-		"• <b>🔓 Swift-Heretic 无审查 (MXFP8 62G / NVFP4+Q8PLE 45G)</b>：无拒答 + 多语言防串码 + 思考减半，Q8PLE 提升记忆/细节",
-		fmt.Sprintf("• <b>左列 MXFP8</b> 占 ~%.1fG 显存（仅纯对话独享）· <b>右列 NVFP4</b> 占 ~%.0fG 显存（支持生图/视频共卡）", llmMXFP8VRAMGiB, llmNVFP4VRAMGiB),
+		"• <b>⚡ Swift 正常版 (MXFP8 62G / NVFP4 34G)</b>：思考 token 减半(-54%)，中文/编程均衡，默认安全对齐",
+		"• <b>🔓 Swift-Heretic 无审查 (MXFP8 62G / NVFP4+Q8PLE 45G)</b>：无拒答 + 多语言防串码 + 思考减半",
+		"• <b>🛡️ Heretic-Cyber v4 逆向安全 (62G / 45G)</b>：融合 Cyber-Frost-35B + rezraf v3，专为反编译/漏洞/红蓝队优化",
+		"• <b>💎/🔓 Muse Glimmer 1.5 30B 稠密 (19.3G)</b>：DeepSWE 74.1% · 1M 上下文 · 仅占 ~20G 显存可轻松共卡（原版安全对齐 / Unbound 无审查适合反编译）",
+		fmt.Sprintf("• <b>显存参考</b>：Qwen4 MXFP8 占 ~%.1fG（纯对话独享）· Qwen4 NVFP4 占 ~%.0fG · MuseGlimmer 占 ~%.0fG（均支持共卡）", llmMXFP8VRAMGiB, llmNVFP4VRAMGiB, llmMuseGlimmerNVFP4VRAMGiB),
+		"• <b>🚀 单槽提速</b>：切至 <code>max-running 1</code> 并启用 Basalt v0.11+ 宽验证（Qwen4 <code>--spec 32</code> +55%，MuseGlimmer 自动 32/64x +75%），适合单人 Vibe Coding/反编译",
 		"• <b>KV 缓存</b>：<code>nvfp4</code> 上下文最长(共卡推荐) · <code>int8</code> 均衡 · <code>fp16</code> 无损",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
@@ -631,6 +652,8 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 	}
 
 	rows := [][]tgapi.InlineKeyboardButton{
+		{presetBtn("muse-glimmer-unbound-nvfp4"), presetBtn("muse-glimmer-nvfp4")},
+		{presetBtn("cyber-mxfp8"), presetBtn("cyber-nvfp4-q8ple")},
 		{presetBtn("unbound-mxfp8"), presetBtn("unbound-nvfp4-q8ple")},
 		{presetBtn("official-mxfp8"), presetBtn("official-nvfp4")},
 	}
@@ -653,6 +676,18 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 		kvRow = append(kvRow, btn)
 	}
 	rows = append(rows, kvRow)
+	boostBtn := tgapi.InlineKeyboardButton{
+		Text:         "🚀 单槽提速: 关 (点此开启)",
+		CallbackData: "single_slot:set:1",
+	}
+	if singleSlot {
+		boostBtn = tgapi.InlineKeyboardButton{
+			Text:         "✅ 单槽提速: 开 (1槽宽验证)",
+			CallbackData: "single_slot:set:0",
+			Style:        "success",
+		}
+	}
+	rows = append(rows, []tgapi.InlineKeyboardButton{boostBtn})
 	return b.String(), appendModelSubNav(rows)
 }
 

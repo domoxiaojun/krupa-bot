@@ -333,6 +333,7 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	snap.Env.ModelHFRepo = modelHFRepo
 	snap.Env.ModelAlias = modelAlias
 	snap.Env.BasaltKVPool = eff.BasaltKVPool
+	snap.Env.BasaltSingleSlotBoost = eff.BasaltSingleSlotBoost
 	snap.Env.BotUptime = time.Since(m.startedAt)
 	_, manualStopErr := os.Stat(filepath.Join(m.cfg.WorkDir, "logs", "manual_stop"))
 	snap.Env.ManualStopLocked = manualStopErr == nil
@@ -743,23 +744,24 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		AudioResidency: audioResidency,
 		EngineFeatures: eff.EngineFeaturesSummary(),
 		Env: EnvStatus{
-			InDocker:         inDocker,
-			RuntimeLabel:     rtLabel,
-			BotMode:          botMode,
-			BotUptime:        time.Since(m.startedAt),
-			ColabCLIPath:     cliPath,
-			TunnelMode:       eff.TunnelMode,
-			HasTunnelToken:   hasTunnelToken,
-			HasBasaltKey:     eff.BasaltKey != "",
-			HasHFToken:       eff.HasHFToken,
-			HFUsername:       eff.HFUsername,
-			HFTokenSource:    eff.HFTokenSource,
-			ManualStopLocked: manualStopErr == nil,
-			WorkEnvExists:    nonEmptyFile(filepath.Join(m.cfg.WorkDir, ".env")),
-			ModelSource:      modelSource,
-			ModelHFRepo:      modelHFRepo,
-			ModelAlias:       modelAlias,
-			BasaltKVPool:     eff.BasaltKVPool,
+			InDocker:              inDocker,
+			RuntimeLabel:          rtLabel,
+			BotMode:               botMode,
+			BotUptime:             time.Since(m.startedAt),
+			ColabCLIPath:          cliPath,
+			TunnelMode:            eff.TunnelMode,
+			HasTunnelToken:        hasTunnelToken,
+			HasBasaltKey:          eff.BasaltKey != "",
+			HasHFToken:            eff.HasHFToken,
+			HFUsername:            eff.HFUsername,
+			HFTokenSource:         eff.HFTokenSource,
+			ManualStopLocked:      manualStopErr == nil,
+			WorkEnvExists:         nonEmptyFile(filepath.Join(m.cfg.WorkDir, ".env")),
+			ModelSource:           modelSource,
+			ModelHFRepo:           modelHFRepo,
+			ModelAlias:            modelAlias,
+			BasaltKVPool:          eff.BasaltKVPool,
+			BasaltSingleSlotBoost: eff.BasaltSingleSlotBoost,
 		},
 	}
 

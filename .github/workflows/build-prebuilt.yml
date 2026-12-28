@@ -19,7 +19,7 @@ on:
         default: "prebuilt-sm120"
         type: string
       build_basalt:
-        description: "Build Basalt (qwen4exp, sm_120)"
+        description: "Build Basalt (qwen4exp + museglimmer, sm_120)"
         required: false
         default: true
         type: boolean
@@ -50,7 +50,9 @@ env:
   CUDA_PKG_SUFFIX: "13-0"
   MIN_DRIVER: "580"
   BASALT_REPO: "https://github.com/jesdga95/basalt.git"
-  BASALT_MIN_COMMIT: "1a30e60d3"
+  BASALT_MIN_COMMIT: "0a7208ec7"
+  BASALT_MODELS_CMAKE: "qwen4exp;museglimmer"
+  BASALT_MODELS_LABEL: "qwen4exp,museglimmer"
   LLAMA_REPO: "https://github.com/ggml-org/llama.cpp.git"
 
 jobs:
@@ -91,15 +93,19 @@ jobs:
           llama_sha="$(resolve_sha "$LLAMA_REPO" "$IN_LLAMA_REF")"
 
           prev_basalt=""
+          prev_basalt_models=""
           prev_llama=""
           if gh release download "$IN_TAG" --repo "$GITHUB_REPOSITORY" -p prebuilt-manifest.json -O /tmp/prev-manifest.json >/dev/null 2>&1; then
             prev_basalt="$(python3 -c 'import json; d=json.load(open("/tmp/prev-manifest.json")); print(d.get("basalt",{}).get("commit",""))' 2>/dev/null || true)"
+            prev_basalt_models="$(python3 -c 'import json,re; d=json.load(open("/tmp/prev-manifest.json")); raw=str(d.get("basalt",{}).get("models","")); print(",".join(sorted(t for t in re.split(r"[;,\\s]+", raw.lower()) if t)))' 2>/dev/null || true)"
             prev_llama="$(python3 -c 'import json; d=json.load(open("/tmp/prev-manifest.json")); print(d.get("llama",{}).get("commit",""))' 2>/dev/null || true)"
           fi
 
+          want_basalt_models="$(python3 -c 'import re,sys; print(",".join(sorted(t for t in re.split(r"[;,\\s]+", sys.argv[1].lower()) if t)))' "$BASALT_MODELS_LABEL")"
+
           run_basalt="false"
           if [[ "$IN_BUILD_BASALT" == "true" ]]; then
-            if [[ "$IN_FORCE" == "true" || -z "$prev_basalt" || "$prev_basalt" != "$basalt_sha" ]]; then
+            if [[ "$IN_FORCE" == "true" || -z "$prev_basalt" || "$prev_basalt" != "$basalt_sha" || "$prev_basalt_models" != "$want_basalt_models" ]]; then
               run_basalt="true"
             fi
           fi
@@ -170,8 +176,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-basalt-${{ env.CUDA_VERSION }}-qwen4exp-${{ needs.plan.outputs.basalt_sha }}
+          key: ccache-basalt-${{ env.CUDA_VERSION }}-qwen4exp-museglimmer-${{ needs.plan.outputs.basalt_sha }}
           restore-keys: |
+            ccache-basalt-${{ env.CUDA_VERSION }}-qwen4exp-museglimmer-
             ccache-basalt-${{ env.CUDA_VERSION }}-qwen4exp-
       - name: Clone & verify Basalt source
         run: |
@@ -182,7 +189,7 @@ jobs:
           sha="$(git -C "$RUNNER_TEMP/basalt-src" rev-parse --short=10 HEAD)"
           echo "RESOLVED_BASALT_SHA=$sha" >> "$GITHUB_ENV"
           echo "Basalt HEAD: $sha"
-      - name: Configure & build Basalt (qwen4exp, sm_120)
+      - name: Configure & build Basalt (qwen4exp + museglimmer, sm_120)
         run: |
           set -euo pipefail
           ccache --set-config=max_size=2G
@@ -190,7 +197,7 @@ jobs:
           cmake -S "$RUNNER_TEMP/basalt-src" -B "$RUNNER_TEMP/basalt-src/build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
-            -DBASALT_MODELS=qwen4exp \
+            -DBASALT_MODELS="$BASALT_MODELS_CMAKE" \
             -DBASALT_PYTHON_ENV=OFF \
             -DBASALT_CUDA_RUNPATH=OFF \
             -DCMAKE_CUDA_ARCHITECTURES=120 \
@@ -220,7 +227,7 @@ jobs:
             --commit "$RESOLVED_BASALT_SHA" \
             --cuda-version "$CUDA_MINOR" \
             --min-driver "$MIN_DRIVER" \
-            --models qwen4exp \
+            --models "$BASALT_MODELS_LABEL" \
             --meta-out "$RUNNER_TEMP/dist-basalt/basalt-meta.json"
           ls -lh "$RUNNER_TEMP/dist-basalt"
       - uses: actions/upload-artifact@v7
