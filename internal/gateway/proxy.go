@@ -9,24 +9,32 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path"
-	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	maxJSONInspectBytes   = 2 << 20 // 2 MiB for JSON model/stream inspection
-	maxRespSniffBytes     = 1 << 20 // 1 MiB for non-SSE JSON response usage sniffing
-	maxSSELineBytes       = 256 << 10
-	maxMultipartPeekBytes = 64 << 10
-	proxyCopyBufSize      = 32 * 1024
-	upstreamHealthTTL     = 2 * time.Second
+	maxJSONInspectBytes         = 2 << 20  // 2 MiB for full JSON model/stream inspection
+	maxJSONPrefixPeekBytes      = 64 << 10 // 64 KiB prefix cap for >2 MiB JSON & initial read alloc
+	maxRespSniffBytes           = 1 << 20  // 1 MiB for non-SSE JSON response usage sniffing
+	maxSSELineBytes             = 256 << 10
+	maxMultipartMemBytes        = 2 << 20  // 2 MiB in-memory multipart spool before spilling to temp file
+	maxMultipartSpoolBytes      = 64 << 20 // 64 MiB max multipart inspection spool
+	maxMultipartModelFieldBytes = 256
+	proxyCopyBufSize            = 32 * 1024
+	upstreamHealthTTL           = 2 * time.Second
 )
 
 var (
@@ -37,15 +45,46 @@ var (
 	sseKeyError    = []byte(`"error"`)
 )
 
+// InstanceGPUInfo carries compact live GPU telemetry for the management panel.
+type InstanceGPUInfo struct {
+	Name        string  `json:"name,omitempty"`
+	MemUsedMiB  int     `json:"mem_used_mib,omitempty"`
+	MemTotalMiB int     `json:"mem_total_mib,omitempty"`
+	TempC       int     `json:"temp_c,omitempty"`
+	UtilGPUPct  int     `json:"util_gpu_pct,omitempty"`
+	PowerW      float64 `json:"power_w,omitempty"`
+	PowerLimitW float64 `json:"power_limit_w,omitempty"`
+}
+
+// InstanceHostInfo carries compact live host telemetry for the management panel.
+type InstanceHostInfo struct {
+	MemUsedBytes   int64   `json:"mem_used_bytes,omitempty"`
+	MemTotalBytes  int64   `json:"mem_total_bytes,omitempty"`
+	DiskUsedBytes  int64   `json:"disk_used_bytes,omitempty"`
+	DiskTotalBytes int64   `json:"disk_total_bytes,omitempty"`
+	DiskUsedPct    float64 `json:"disk_used_pct,omitempty"`
+	CPUCores       int     `json:"cpu_cores,omitempty"`
+	Load1m         float64 `json:"load_1m,omitempty"`
+	UptimeSec      int64   `json:"uptime_sec,omitempty"`
+}
+
 // InstanceTarget describes an upstream Colab instance reachable from g4bot.
 type InstanceTarget struct {
-	Name        string   `json:"name"`
-	Account     string   `json:"account"`
-	Route       string   `json:"route"`
-	UpstreamURL string   `json:"upstream_url"`
-	ParsedURL   *url.URL `json:"-"`
-	BasaltKey   string   `json:"-"`
-	Online      bool     `json:"online"`
+	Name            string            `json:"name"`
+	Account         string            `json:"account"`
+	Route           string            `json:"route"`
+	UpstreamURL     string            `json:"upstream_url"`
+	ParsedURL       *url.URL          `json:"-"`
+	BasaltKey       string            `json:"-"`
+	Online          bool              `json:"online"`
+	PublicURL       string            `json:"public_url,omitempty"`
+	ModelAlias      string            `json:"model_alias,omitempty"`
+	ModelLabel      string            `json:"model_label,omitempty"`
+	HealthLatencyMs int64             `json:"health_latency_ms,omitempty"`
+	CCUBalance      *float64          `json:"ccu_balance,omitempty"`
+	CCURatePerHr    *float64          `json:"ccu_rate_per_hr,omitempty"`
+	GPU             *InstanceGPUInfo  `json:"gpu,omitempty"`
+	Host            *InstanceHostInfo `json:"host,omitempty"`
 }
 
 // InstanceResolver resolves fleet instances and master BASALT_KEY bindings.
@@ -94,28 +133,43 @@ type healthCacheEntry struct {
 	checkedAt time.Time
 }
 
+type probeFlight struct {
+	done chan struct{}
+	ok   bool
+}
+
 type proxyCallStateKey struct{}
 
 type proxyCallState struct {
-	upstreamURL *url.URL
-	upstreamKey string
-	basaltKey   string
-	instance    string
-	cleanPath   string
-	plain       bool
-	mw          *meteringResponseWriter
+	upstreamURL  *url.URL
+	upstreamKey  string
+	basaltKey    string
+	instance     string
+	cleanPath    string
+	metered      bool
+	plain        bool
+	canFailover  bool
+	failoverDone bool
+	mw           *meteringResponseWriter
+	probeRW      *failoverProbeWriter
 }
 
-// Proxy handles /v1/* authentication, multi-instance routing, and usage metering.
+// Proxy handles /v1/* authentication, multi-instance adaptive routing, rate limiting, and usage metering.
 type Proxy struct {
 	store        *Store
 	resolver     InstanceResolver
 	transport    *http.Transport
+	client       *http.Client
 	bufPool      *proxyBufferPool
 	reverseProxy *httputil.ReverseProxy
+	limiter      *KeyLimiter
+	router       *RouterTelemetry
+	reqSeq       atomic.Uint64
 
-	healthMu    sync.RWMutex
-	healthCache map[string]healthCacheEntry
+	healthMu      sync.RWMutex
+	healthCache   map[string]healthCacheEntry
+	probeMu       sync.Mutex
+	probeInFlight map[string]*probeFlight
 }
 
 // NewProxy constructs a metering reverse proxy backed by store and resolver.
@@ -127,18 +181,23 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   32,
+		DisableCompression:    true, // keep upstream responses uncompressed when Accept-Encoding is stripped
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 		ResponseHeaderTimeout: 0, // long image/video generation can take minutes
 	}
 	p := &Proxy{
-		store:       store,
-		resolver:    resolver,
-		transport:   tr,
-		bufPool:     newProxyBufferPool(),
-		healthCache: make(map[string]healthCacheEntry),
+		store:         store,
+		resolver:      resolver,
+		transport:     tr,
+		client:        &http.Client{Transport: tr},
+		bufPool:       newProxyBufferPool(),
+		limiter:       NewKeyLimiter(),
+		router:        NewRouterTelemetry(),
+		healthCache:   make(map[string]healthCacheEntry),
+		probeInFlight: make(map[string]*probeFlight),
 	}
 	p.reverseProxy = &httputil.ReverseProxy{
 		Transport:     tr,
@@ -157,6 +216,11 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 			pr.Out.Header.Del("X-Comfy-Key")
 			pr.Out.Header.Del("X-G4-Instance")
 			pr.Out.Header.Del("Cookie")
+			if cs.metered {
+				// Prevent upstream from returning compressed responses that would defeat
+				// SSE/JSON usage sniffing and silently record 0 tokens.
+				pr.Out.Header.Del("Accept-Encoding")
+			}
 			if !cs.plain {
 				if cs.basaltKey != "" {
 					pr.Out.Header.Set("Authorization", "Bearer "+cs.basaltKey)
@@ -179,6 +243,11 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 				if cs.upstreamKey != "" {
 					p.invalidateUpstreamHealth(cs.upstreamKey)
 				}
+				if cs.canFailover && cs.probeRW != nil && !cs.probeRW.committed {
+					cs.probeRW.retryableErr = proxyErr
+					cs.probeRW.retryStatus = http.StatusBadGateway
+					return
+				}
 				if !cs.plain {
 					log.Printf("[gateway] upstream error instance=%s path=%s: %v", cs.instance, cs.cleanPath, proxyErr)
 				}
@@ -192,10 +261,52 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 	return p
 }
 
+// RouterSnapshot returns per-instance live routing telemetry for the panel.
+func (p *Proxy) RouterSnapshot() map[string]InstanceRouterStats {
+	if p == nil || p.router == nil {
+		return map[string]InstanceRouterStats{}
+	}
+	return p.router.Snapshot(time.Now())
+}
+
+// GlobalInFlight returns the current number of active proxied requests.
+func (p *Proxy) GlobalInFlight() int64 {
+	if p == nil || p.limiter == nil {
+		return 0
+	}
+	return p.limiter.GlobalInFlight()
+}
+
+// UpstreamClient returns the pooled HTTP client used to talk to loopback upstream tunnels.
+func (p *Proxy) UpstreamClient() *http.Client {
+	if p == nil || p.client == nil {
+		return http.DefaultClient
+	}
+	return p.client
+}
+
+// SelectTargetForPanel picks an instance for panel playground / model discovery calls.
+func (p *Proxy) SelectTargetForPanel(instanceHint string) (InstanceTarget, bool) {
+	if p == nil || p.resolver == nil {
+		return InstanceTarget{}, false
+	}
+	hint := strings.TrimSpace(instanceHint)
+	if hint != "" {
+		return p.resolver.ResolveInstance(hint)
+	}
+	candidates := orderMainFirst(p.resolver.ListInstances())
+	if len(candidates) == 0 {
+		return p.resolver.DefaultInstance()
+	}
+	ranked := p.rankCandidates(candidates)
+	return ranked[0], true
+}
+
 type routeInfo struct {
-	category string
-	metered  bool
-	public   bool
+	category    string
+	metered     bool
+	rateLimited bool
+	public      bool
 }
 
 func classifyRoute(method, cleanPath string) routeInfo {
@@ -209,33 +320,37 @@ func classifyRoute(method, cleanPath string) routeInfo {
 		return routeInfo{category: CatOther, metered: false, public: true}
 	}
 
-	// Non-billable metadata / polling endpoints (still authenticated).
+	// Non-billable metadata / polling endpoints (still authenticated & capability-checked).
 	if m == http.MethodGet || m == http.MethodHead {
-		if p == "/v1/models" || strings.HasPrefix(p, "/v1/models/") ||
-			p == "/v1/loras" || p == "/v1/audio/voices" ||
-			p == "/v1/videos/generations" || strings.HasPrefix(p, "/v1/videos/generations/") {
+		if p == "/v1/models" || strings.HasPrefix(p, "/v1/models/") || p == "/v1/loras" {
 			return routeInfo{category: CatOther, metered: false}
+		}
+		if p == "/v1/audio/voices" {
+			return routeInfo{category: CatAudio, metered: false}
+		}
+		if p == "/v1/videos/generations" || strings.HasPrefix(p, "/v1/videos/generations/") {
+			return routeInfo{category: CatVideo, metered: false}
 		}
 	}
 	if m == http.MethodDelete && strings.HasPrefix(p, "/v1/videos/generations/") {
-		return routeInfo{category: CatOther, metered: false}
+		return routeInfo{category: CatVideo, metered: false, rateLimited: true}
 	}
 	if m == http.MethodPost && strings.HasPrefix(p, "/v1/videos/generations/") && strings.HasSuffix(p, "/cancel") {
-		return routeInfo{category: CatOther, metered: false}
+		return routeInfo{category: CatVideo, metered: false, rateLimited: true}
 	}
 
 	if m == http.MethodPost {
 		switch p {
 		case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses":
-			return routeInfo{category: CatChat, metered: true}
+			return routeInfo{category: CatChat, metered: true, rateLimited: true}
 		case "/v1/embeddings", "/v1/rerank", "/v1/reranking":
-			return routeInfo{category: CatRAG, metered: true}
+			return routeInfo{category: CatRAG, metered: true, rateLimited: true}
 		case "/v1/images/generations", "/v1/images/edits":
-			return routeInfo{category: CatImage, metered: true}
+			return routeInfo{category: CatImage, metered: true, rateLimited: true}
 		case "/v1/videos/generations":
-			return routeInfo{category: CatVideo, metered: true}
+			return routeInfo{category: CatVideo, metered: true, rateLimited: true}
 		case "/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/translations":
-			return routeInfo{category: CatAudio, metered: true}
+			return routeInfo{category: CatAudio, metered: true, rateLimited: true}
 		}
 	}
 	return routeInfo{category: CatOther, metered: false}
@@ -380,7 +495,23 @@ func (p *Proxy) hostReachable(host string) bool {
 		return entry.ok
 	}
 
+	// Singleflight deduplication prevents concurrent 250ms dial storms on cache expiry.
+	p.probeMu.Lock()
+	if p.probeInFlight == nil {
+		p.probeInFlight = make(map[string]*probeFlight)
+	}
+	if flight, inFlight := p.probeInFlight[host]; inFlight {
+		p.probeMu.Unlock()
+		<-flight.done
+		return flight.ok
+	}
+	flight := &probeFlight{done: make(chan struct{})}
+	p.probeInFlight[host] = flight
+	p.probeMu.Unlock()
+
 	reachable := dialHostReachable(host)
+	flight.ok = reachable
+
 	p.healthMu.Lock()
 	if p.healthCache == nil {
 		p.healthCache = make(map[string]healthCacheEntry)
@@ -394,6 +525,12 @@ func (p *Proxy) hostReachable(host string) bool {
 	}
 	p.healthCache[host] = healthCacheEntry{ok: reachable, checkedAt: time.Now()}
 	p.healthMu.Unlock()
+
+	p.probeMu.Lock()
+	delete(p.probeInFlight, host)
+	close(flight.done)
+	p.probeMu.Unlock()
+
 	return reachable
 }
 
@@ -414,29 +551,127 @@ func (p *Proxy) upstreamReachable(raw string) bool {
 	return p.hostReachable(u.Host)
 }
 
+func (p *Proxy) rankCandidates(candidates []InstanceTarget) []InstanceTarget {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	now := time.Now()
+	type scored struct {
+		target InstanceTarget
+		tier   int // 0: reachable & circuit closed/half-open, 1: reachable & circuit open, 2: unreachable
+		score  float64
+		orig   int
+	}
+	list := make([]scored, len(candidates))
+	for i, t := range candidates {
+		reachable := p.hostReachable(targetHost(t))
+		score, circuitOpen := 0.0, false
+		if p.router != nil {
+			score, circuitOpen = p.router.RouteScore(t.Name, now)
+		}
+		tier := 0
+		if !reachable {
+			tier = 2
+		} else if circuitOpen {
+			tier = 1
+		}
+		list[i] = scored{target: t, tier: tier, score: score, orig: i}
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].tier != list[j].tier {
+			return list[i].tier < list[j].tier
+		}
+		if list[i].score != list[j].score {
+			return list[i].score < list[j].score
+		}
+		return list[i].orig < list[j].orig
+	})
+	out := make([]InstanceTarget, len(list))
+	for i := range list {
+		out[i] = list[i].target
+	}
+	return out
+}
+
 func (p *Proxy) pickReachableTarget(candidates []InstanceTarget) InstanceTarget {
 	if len(candidates) == 0 {
 		return InstanceTarget{}
 	}
-	if len(candidates) == 1 {
-		return candidates[0]
+	ranked := p.rankCandidates(candidates)
+	return ranked[0]
+}
+
+type failoverProbeWriter struct {
+	downstream   *meteringResponseWriter
+	hdr          http.Header
+	committed    bool
+	suppress     bool
+	retryStatus  int
+	retryableErr error
+	onCommit     func(h http.Header)
+}
+
+func newFailoverProbeWriter(mw *meteringResponseWriter, onCommit func(h http.Header)) *failoverProbeWriter {
+	return &failoverProbeWriter{
+		downstream: mw,
+		hdr:        make(http.Header),
+		onCommit:   onCommit,
 	}
-	for _, t := range candidates {
-		if p.hostReachable(targetHost(t)) {
-			return t
+}
+
+func (f *failoverProbeWriter) Header() http.Header {
+	if f.committed {
+		return f.downstream.Header()
+	}
+	return f.hdr
+}
+
+func (f *failoverProbeWriter) WriteHeader(code int) {
+	if f.committed || f.suppress {
+		return
+	}
+	if code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout {
+		f.suppress = true
+		f.retryStatus = code
+		return
+	}
+	f.committed = true
+	dst := f.downstream.Header()
+	for k, vals := range f.hdr {
+		dst[k] = append([]string(nil), vals...)
+	}
+	if f.onCommit != nil {
+		f.onCommit(dst)
+	}
+	f.downstream.WriteHeader(code)
+}
+
+func (f *failoverProbeWriter) Write(p []byte) (int, error) {
+	if f.suppress {
+		return len(p), nil
+	}
+	if !f.committed {
+		f.WriteHeader(http.StatusOK)
+		if f.suppress {
+			return len(p), nil
 		}
 	}
-	return candidates[0]
+	return f.downstream.Write(p)
+}
+
+func (f *failoverProbeWriter) Flush() {
+	if f.committed {
+		f.downstream.Flush()
+	}
+}
+
+func (p *Proxy) nextRequestID() string {
+	seq := p.reqSeq.Add(1)
+	return fmt.Sprintf("g4-%x-%x", time.Now().UnixMilli()&0xffffff, seq)
 }
 
 // ServeHTTP handles all /v1/* traffic.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Lift per-request read/write deadlines only on the proxy route so long SSE streams
-	// and media generations are never terminated by the HTTP server's default 15s/60s timeouts.
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Time{})
-	_ = rc.SetWriteDeadline(time.Time{})
-
 	if isForbiddenSysPath(r) {
 		writeJSONError(w, http.StatusForbidden, "permission_error", "access to /v1/sys/* is forbidden via gateway")
 		return
@@ -509,12 +744,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hint := strings.TrimSpace(r.Header.Get("X-G4-Instance"))
-	var target InstanceTarget
+	var ranked []InstanceTarget
 	if hint != "" {
 		found := false
 		for _, t := range candidates {
 			if strings.EqualFold(t.Name, hint) {
-				target = t
+				ranked = []InstanceTarget{t}
 				found = true
 				break
 			}
@@ -524,12 +759,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		target = p.pickReachableTarget(candidates)
+		ranked = p.rankCandidates(candidates)
 	}
-	if target.Name == "" {
+	if len(ranked) == 0 || ranked[0].Name == "" {
 		writeJSONError(w, http.StatusBadGateway, "upstream_error", "no reachable instance found")
 		return
 	}
+	target := ranked[0]
 	if vKey == nil {
 		keyID = "master:" + target.Name
 		keyName = "主密钥 (" + target.Name + ")"
@@ -540,15 +776,101 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce capability whitelist on virtual keys.
-	if vKey != nil && route.metered && !MatchesCapability(vKey, route.category) {
+	// Enforce capability whitelist on virtual keys across both metered and non-metered endpoints
+	// (e.g., video poll/delete/cancel, audio voices).
+	if vKey != nil && route.category != CatOther && !MatchesCapability(vKey, route.category) {
 		writeJSONError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("API key is not allowed to access %s endpoints", route.category))
 		return
 	}
 
-	// Inspect request body (model, stream, auto-inject stream_options.include_usage on chat/completions).
+	// Block write methods on unknown/unclassified endpoints for virtual keys so callers cannot
+	// piggyback on the real BASALT_KEY to hit unlisted upstream mutation endpoints.
+	isReadOnlyMethod := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
+	if vKey != nil && route.category == CatOther && !isReadOnlyMethod {
+		writeJSONError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("API key is not allowed to send %s requests to %s", r.Method, cleanPath))
+		return
+	}
+
+	// Enforce per-key RPM rate limit (metered + video control writes) and daily token quota.
+	var (
+		rateLimitRPM int
+		rateRemain   int
+	)
+	if vKey != nil && (route.metered || route.rateLimited) {
+		if vKey.RateLimitRPM > 0 {
+			allowed, rem, retryAfter := p.limiter.AllowRPM(vKey.ID, vKey.RateLimitRPM, now)
+			w.Header().Set("X-RateLimit-Limit-Requests", strconv.Itoa(vKey.RateLimitRPM))
+			w.Header().Set("X-RateLimit-Remaining-Requests", strconv.Itoa(rem))
+			if !allowed {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+				writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error",
+					fmt.Sprintf("API key RPM limit (%d/min) exceeded; retry after %ds", vKey.RateLimitRPM, retryAfter))
+				return
+			}
+			rateLimitRPM = vKey.RateLimitRPM
+			rateRemain = rem
+		}
+		if route.metered && vKey.DailyTokenLimit > 0 {
+			usedToday := p.store.TodayTokens(vKey.ID, now)
+			if usedToday >= vKey.DailyTokenLimit {
+				writeJSONError(w, http.StatusTooManyRequests, "quota_exceeded",
+					fmt.Sprintf("API key daily token quota (%d) exceeded (used %d today)", vKey.DailyTokenLimit, usedToday))
+				return
+			}
+		}
+	}
+
+	// Enforce per-key concurrency limit and track global in-flight counter.
+	maxConc := 0
+	if vKey != nil && route.metered {
+		maxConc = vKey.MaxConcurrent
+	}
+	releaseSlot, slotOK := p.limiter.AcquireSlot(keyID, maxConc)
+	if !slotOK {
+		w.Header().Set("Retry-After", "2")
+		writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error",
+			fmt.Sprintf("API key concurrency limit (%d) reached", maxConc))
+		return
+	}
+	defer releaseSlot()
+
+	// Inspect bounded request body BEFORE lifting the HTTP server's read deadline, so
+	// slow-loris / empty-body clients with forged Content-Length are bounded by ReadTimeout.
 	reqMeta, reqBody := inspectRequestBody(r, cleanPath, route.metered)
 	r.Body = reqBody
+	defer func() { _ = reqBody.Close() }()
+
+	if reqMeta.errStatus != 0 {
+		errType := reqMeta.errType
+		if errType == "" {
+			errType = "invalid_request_error"
+		}
+		writeJSONError(w, reqMeta.errStatus, errType, reqMeta.errMsg)
+		return
+	}
+
+	// Lift per-request read/write deadlines only after bounded inspection completes so long
+	// streaming bodies, SSE streams, and media generations are not killed by 15s/60s defaults.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	// If a quota-enforced virtual key sends a streaming /v1/chat/completions payload whose
+	// stream_options.include_usage could not be forced to true (e.g., >2 MiB body without it),
+	// reject with 400 to prevent bypassing daily token quotas.
+	if vKey != nil && vKey.DailyTokenLimit > 0 && cleanPath == "/v1/chat/completions" && reqMeta.stream && !reqMeta.includeUsageOK {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+			"streaming request must enable stream_options.include_usage=true when daily token quota is enforced")
+		return
+	}
+
+	// If a model-restricted virtual key sends a multipart upload exceeding the inspection spool
+	// cap, reject rather than allowing trailing conflicting model parts to bypass validation.
+	if vKey != nil && route.metered && len(vKey.AllowedModels) > 0 && reqMeta.multipartTruncated {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error",
+			"multipart payload exceeds maximum size for model whitelist verification")
+		return
+	}
 
 	// Enforce model whitelist on virtual keys for metered calls.
 	if vKey != nil && route.metered && !MatchesModel(vKey, reqMeta.model) {
@@ -556,23 +878,142 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamURL, err := resolveTargetURL(target)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "upstream_error", "invalid upstream URL")
-		return
+	reqID := p.nextRequestID()
+	canReplay := reqMeta.replayBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete
+	maxAttempts := 1
+	if hint == "" && len(ranked) > 1 && canReplay {
+		maxAttempts = min(len(ranked), 3)
 	}
 
 	start := time.Now()
 	mw := newMeteringResponseWriter(w, route.metered, route.category)
-	callState := &proxyCallState{
-		upstreamURL: upstreamURL,
-		upstreamKey: upstreamURL.Host,
-		basaltKey:   target.BasaltKey,
-		instance:    target.Name,
-		cleanPath:   cleanPath,
-		mw:          mw,
+	mw.startTime = start
+	var (
+		failedOver      bool
+		rethrowErrAbort bool
+	)
+	defer func() {
+		if rethrowErrAbort {
+			panic(http.ErrAbortHandler)
+		}
+	}()
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		cand := ranked[attempt]
+		upstreamURL, err := resolveTargetURL(cand)
+		if err != nil {
+			if attempt+1 < maxAttempts {
+				failedOver = true
+				continue
+			}
+			writeJSONError(w, http.StatusBadGateway, "upstream_error", "invalid upstream URL")
+			return
+		}
+		target = cand
+		if vKey == nil {
+			keyID = "master:" + target.Name
+			keyName = "主密钥 (" + target.Name + ")"
+		}
+		if attempt > 0 && reqMeta.replayBytes != nil {
+			r.Body = io.NopCloser(bytes.NewReader(reqMeta.replayBytes))
+			r.ContentLength = int64(len(reqMeta.replayBytes))
+		}
+
+		isLastAttempt := attempt+1 >= maxAttempts
+		applyObsHeaders := func(h http.Header) {
+			h.Set("X-G4-Instance", target.Name)
+			h.Set("X-G4-Request-Id", reqID)
+			if failedOver {
+				h.Set("X-G4-Failover", "1")
+			}
+			if rateLimitRPM > 0 {
+				h.Set("X-RateLimit-Limit-Requests", strconv.Itoa(rateLimitRPM))
+				h.Set("X-RateLimit-Remaining-Requests", strconv.Itoa(rateRemain))
+			}
+		}
+
+		shouldContinue := false
+		func() {
+			endFlight := p.router.BeginRequest(target.Name)
+			defer endFlight()
+			defer func() {
+				if rv := recover(); rv != nil {
+					if rv == http.ErrAbortHandler {
+						rethrowErrAbort = true
+						if r.Context().Err() != nil || mw.clientAborted {
+							mw.clientAborted = true
+							if mw.errMsg == "" {
+								mw.errMsg = "client disconnected"
+							}
+						} else {
+							mw.clientAborted = true
+							if mw.errMsg == "" {
+								mw.errMsg = "upstream stream aborted"
+							}
+							p.invalidateUpstreamHealth(upstreamURL.Host)
+							p.router.RecordFailure(target.Name, http.StatusBadGateway, mw.errMsg, time.Now())
+						}
+						return
+					}
+					panic(rv)
+				}
+			}()
+
+			attemptStart := time.Now()
+			callState := &proxyCallState{
+				upstreamURL: upstreamURL,
+				upstreamKey: upstreamURL.Host,
+				basaltKey:   target.BasaltKey,
+				instance:    target.Name,
+				cleanPath:   cleanPath,
+				metered:     route.metered,
+				canFailover: !isLastAttempt,
+				mw:          mw,
+			}
+
+			if !isLastAttempt {
+				probeRW := newFailoverProbeWriter(mw, applyObsHeaders)
+				callState.probeRW = probeRW
+				p.reverseProxy.ServeHTTP(probeRW, r.WithContext(context.WithValue(r.Context(), proxyCallStateKey{}, callState)))
+
+				if !probeRW.committed && (probeRW.suppress || probeRW.retryableErr != nil) {
+					errText := http.StatusText(probeRW.retryStatus)
+					if probeRW.retryableErr != nil {
+						errText = probeRW.retryableErr.Error()
+					}
+					p.router.RecordFailure(target.Name, probeRW.retryStatus, errText, time.Now())
+					p.router.RecordFailover(target.Name)
+					p.invalidateUpstreamHealth(upstreamURL.Host)
+					failedOver = true
+					log.Printf("[gateway] failover from instance=%s path=%s status=%d err=%s", target.Name, cleanPath, probeRW.retryStatus, errText)
+					shouldContinue = true
+					return
+				}
+			} else {
+				applyObsHeaders(mw.Header())
+				p.reverseProxy.ServeHTTP(mw, r.WithContext(context.WithValue(r.Context(), proxyCallStateKey{}, callState)))
+			}
+
+			// Record per-instance router telemetry for the completed attempt.
+			attemptStatus := mw.status
+			if attemptStatus == 0 {
+				if mw.clientAborted {
+					attemptStatus = 499
+				} else {
+					attemptStatus = http.StatusOK
+				}
+			}
+			if attemptStatus == http.StatusBadGateway || attemptStatus == http.StatusServiceUnavailable || attemptStatus == http.StatusGatewayTimeout {
+				p.router.RecordFailure(target.Name, attemptStatus, mw.errMsg, time.Now())
+			} else if !mw.clientAborted && attemptStatus != 499 && attemptStatus < 500 {
+				p.router.RecordSuccess(target.Name, attemptStatus, time.Since(attemptStart).Milliseconds(), time.Now())
+			}
+		}()
+		if shouldContinue {
+			continue
+		}
+		break
 	}
-	p.reverseProxy.ServeHTTP(mw, r.WithContext(context.WithValue(r.Context(), proxyCallStateKey{}, callState)))
 	mw.finalize()
 
 	if !route.metered {
@@ -636,6 +1077,7 @@ func (p *Proxy) forwardPlain(w http.ResponseWriter, r *http.Request, target Inst
 		writeJSONError(w, http.StatusBadGateway, "upstream_error", "invalid upstream URL")
 		return
 	}
+	w.Header().Set("X-G4-Instance", target.Name)
 	callState := &proxyCallState{
 		upstreamURL: upstreamURL,
 		upstreamKey: upstreamURL.Host,
@@ -646,10 +1088,16 @@ func (p *Proxy) forwardPlain(w http.ResponseWriter, r *http.Request, target Inst
 }
 
 type inspectedReq struct {
-	model     string
-	stream    bool
-	counter   *countingReadCloser
-	fixedSize int64
+	model              string
+	stream             bool
+	includeUsageOK     bool
+	multipartTruncated bool
+	errStatus          int
+	errType            string
+	errMsg             string
+	replayBytes        []byte
+	counter            *countingReadCloser
+	fixedSize          int64
 }
 
 func (ir *inspectedReq) bytesRead() int64 {
@@ -670,7 +1118,324 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
-var multipartModelRe = regexp.MustCompile(`(?i)name="model"[^\r\n]*\r?\n\r?\n([^\r\n]{1,120})`)
+func isJSONMeteredPath(cleanPath string) bool {
+	switch cleanPath {
+	case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses",
+		"/v1/embeddings", "/v1/rerank", "/v1/reranking",
+		"/v1/images/generations", "/v1/videos/generations", "/v1/audio/speech":
+		return true
+	}
+	return false
+}
+
+func readBoundedWithSlack(r io.Reader, contentLen int64, maxBytes, tailSlack int) ([]byte, bool, error) {
+	initCap := 4096
+	if contentLen > 0 {
+		capped := min(contentLen, int64(maxJSONPrefixPeekBytes))
+		if capped > int64(maxBytes) {
+			capped = int64(maxBytes)
+		}
+		initCap = int(capped) + tailSlack + 1
+	}
+	buf := make([]byte, 0, initCap)
+	limit := maxBytes + 1
+	for len(buf) < limit {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if nextCap > limit+tailSlack {
+				nextCap = limit + tailSlack
+			}
+			nb := make([]byte, len(buf), nextCap)
+			copy(nb, buf)
+			buf = nb
+		}
+		readCap := cap(buf)
+		if readCap > limit {
+			readCap = limit
+		}
+		n, err := r.Read(buf[len(buf):readCap])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, len(buf) > maxBytes, nil
+		}
+		if err != nil {
+			return buf, len(buf) > maxBytes, err
+		}
+	}
+	return buf, true, nil
+}
+
+// ensureStreamOptionsIncludeUsage enforces stream_options.include_usage=true on
+// streaming /v1/chat/completions requests, including rewriting explicit false/{}/null
+// or duplicate stream_options keys.
+func ensureStreamOptionsIncludeUsage(buf []byte, scanned scannedChatMeta) ([]byte, bool) {
+	if scanned.includeUsageTrue && scanned.streamOptionsCount == 1 {
+		return buf, true
+	}
+	if !scanned.hasStreamOptions {
+		if scanned.closingBraceIdx < 0 {
+			return buf, false
+		}
+		if scanned.fieldCount == 0 {
+			return []byte(`{"stream_options":{"include_usage":true}}`), true
+		}
+		return append(buf[:scanned.closingBraceIdx], streamOptionsPatch...), true
+	}
+	if scanned.streamOptionsCount == 1 && scanned.streamOptionsStart >= 0 && scanned.streamOptionsEnd > scanned.streamOptionsStart {
+		soRaw := buf[scanned.streamOptionsStart:scanned.streamOptionsEnd]
+		var replacement []byte
+		if len(soRaw) > 0 && soRaw[0] == '{' {
+			var soObj map[string]json.RawMessage
+			if json.Unmarshal(soRaw, &soObj) == nil && soObj != nil {
+				soObj["include_usage"] = json.RawMessage("true")
+				if marshaled, err := json.Marshal(soObj); err == nil {
+					replacement = marshaled
+				}
+			}
+		}
+		if replacement == nil {
+			replacement = []byte(`{"include_usage":true}`)
+		}
+		out := make([]byte, 0, len(buf)-(scanned.streamOptionsEnd-scanned.streamOptionsStart)+len(replacement))
+		out = append(out, buf[:scanned.streamOptionsStart]...)
+		out = append(out, replacement...)
+		out = append(out, buf[scanned.streamOptionsEnd:]...)
+		return out, true
+	}
+	// Duplicate top-level stream_options keys: normalize via map re-serialization.
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(buf, &top); err != nil || top == nil {
+		return buf, false
+	}
+	top["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	out, err := json.Marshal(top)
+	if err != nil {
+		return buf, false
+	}
+	return out, true
+}
+
+func startsWithJSONObject(buf []byte) bool {
+	i := skipJSONWS(buf, 0)
+	return i < len(buf) && buf[i] == '{'
+}
+
+type bodySpool struct {
+	mem      bytes.Buffer
+	tmpFile  *os.File
+	tmpPath  string
+	written  int64
+	memLimit int64
+}
+
+func (s *bodySpool) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if s.tmpFile == nil && s.written+int64(len(p)) > s.memLimit {
+		f, err := os.CreateTemp("", "g4-gw-mp-*")
+		if err == nil {
+			_ = f.Chmod(0o600)
+			if s.mem.Len() > 0 {
+				if _, werr := f.Write(s.mem.Bytes()); werr != nil {
+					_ = f.Close()
+					_ = os.Remove(f.Name())
+					return 0, werr
+				}
+				s.mem.Reset()
+			}
+			s.tmpFile = f
+			s.tmpPath = f.Name()
+		}
+	}
+	if s.tmpFile != nil {
+		n, err := s.tmpFile.Write(p)
+		s.written += int64(n)
+		return n, err
+	}
+	n, err := s.mem.Write(p)
+	s.written += int64(n)
+	return n, err
+}
+
+func (s *bodySpool) cleanup() {
+	if s.tmpFile != nil {
+		_ = s.tmpFile.Close()
+		_ = os.Remove(s.tmpPath)
+		s.tmpFile = nil
+		s.tmpPath = ""
+	}
+	s.mem.Reset()
+}
+
+type spoolFileReadCloser struct {
+	r    io.Reader
+	f    *os.File
+	path string
+	orig io.Closer
+	once sync.Once
+}
+
+func (s *spoolFileReadCloser) Read(p []byte) (int, error) { return s.r.Read(p) }
+
+func (s *spoolFileReadCloser) Close() error {
+	var err error
+	s.once.Do(func() {
+		if s.f != nil {
+			_ = s.f.Close()
+		}
+		if s.path != "" {
+			_ = os.Remove(s.path)
+		}
+		if s.orig != nil {
+			err = s.orig.Close()
+		}
+	})
+	return err
+}
+
+func inspectMultipartBody(r *http.Request, boundary string, meta *inspectedReq) io.ReadCloser {
+	if strings.TrimSpace(boundary) == "" {
+		meta.errStatus = http.StatusBadRequest
+		meta.errMsg = "missing multipart boundary"
+		return r.Body
+	}
+	spool := &bodySpool{memLimit: maxMultipartMemBytes}
+	lr := &io.LimitedReader{R: r.Body, N: maxMultipartSpoolBytes}
+	tee := io.TeeReader(lr, spool)
+	mr := multipart.NewReader(tee, boundary)
+
+	var (
+		foundModel string
+		hasModel   bool
+		sawEOF     bool
+	)
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			sawEOF = true
+			break
+		}
+		if err != nil {
+			if lr.N == 0 {
+				meta.multipartTruncated = true
+				break
+			}
+			spool.cleanup()
+			if os.IsTimeout(err) {
+				meta.errStatus = http.StatusRequestTimeout
+				meta.errMsg = "timeout reading multipart request body"
+			} else {
+				meta.errStatus = http.StatusBadRequest
+				meta.errMsg = "malformed multipart request body"
+			}
+			return r.Body
+		}
+		if part.FormName() == "model" {
+			if part.FileName() != "" {
+				_ = part.Close()
+				spool.cleanup()
+				meta.errStatus = http.StatusBadRequest
+				meta.errMsg = "model field must not be a file part"
+				return r.Body
+			}
+			valBytes, rerr := io.ReadAll(io.LimitReader(part, maxMultipartModelFieldBytes+1))
+			_ = part.Close()
+			if rerr != nil {
+				if lr.N == 0 {
+					meta.multipartTruncated = true
+					break
+				}
+				spool.cleanup()
+				meta.errStatus = http.StatusBadRequest
+				meta.errMsg = "failed reading multipart model field"
+				return r.Body
+			}
+			if len(valBytes) > maxMultipartModelFieldBytes {
+				spool.cleanup()
+				meta.errStatus = http.StatusBadRequest
+				meta.errMsg = "multipart model field exceeds maximum length"
+				return r.Body
+			}
+			val := strings.TrimSpace(string(valBytes))
+			if hasModel && val != foundModel {
+				spool.cleanup()
+				meta.errStatus = http.StatusBadRequest
+				meta.errMsg = "conflicting duplicate model fields in multipart request"
+				return r.Body
+			}
+			foundModel = val
+			hasModel = true
+			continue
+		}
+		if _, derr := io.Copy(io.Discard, part); derr != nil {
+			_ = part.Close()
+			if lr.N == 0 {
+				meta.multipartTruncated = true
+				break
+			}
+			spool.cleanup()
+			if os.IsTimeout(derr) {
+				meta.errStatus = http.StatusRequestTimeout
+				meta.errMsg = "timeout reading multipart request body"
+			} else {
+				meta.errStatus = http.StatusBadRequest
+				meta.errMsg = "malformed multipart request body"
+			}
+			return r.Body
+		}
+		_ = part.Close()
+	}
+
+	meta.model = foundModel
+
+	// Reconstruct the exact original byte stream for forwarding upstream.
+	if spool.tmpFile != nil {
+		if _, err := spool.tmpFile.Seek(0, io.SeekStart); err != nil {
+			spool.cleanup()
+			meta.errStatus = http.StatusInternalServerError
+			meta.errType = "server_error"
+			meta.errMsg = "failed rewinding multipart spool"
+			return r.Body
+		}
+		c := &countingReadCloser{
+			ReadCloser: &spoolFileReadCloser{
+				r:    io.MultiReader(spool.tmpFile, r.Body),
+				f:    spool.tmpFile,
+				path: spool.tmpPath,
+				orig: r.Body,
+			},
+		}
+		meta.counter = c
+		return c
+	}
+
+	// Still entirely in memory; if we reached EOF on the multipart stream, drain any
+	// tiny trailing CRLF so <=2 MiB requests can also replay cleanly on failover.
+	if sawEOF {
+		var tail [256]byte
+		n, terr := r.Body.Read(tail[:])
+		if n > 0 {
+			_, _ = spool.mem.Write(tail[:n])
+		}
+		if terr == io.EOF {
+			_ = r.Body.Close()
+			raw := append([]byte(nil), spool.mem.Bytes()...)
+			meta.fixedSize = int64(len(raw))
+			meta.replayBytes = raw
+			return io.NopCloser(bytes.NewReader(raw))
+		}
+	}
+	raw := append([]byte(nil), spool.mem.Bytes()...)
+	c := &countingReadCloser{
+		ReadCloser: &multiReadCloser{
+			r: io.MultiReader(bytes.NewReader(raw), r.Body),
+			c: r.Body,
+		},
+	}
+	meta.counter = c
+	return c
+}
 
 func inspectRequestBody(r *http.Request, cleanPath string, metered bool) (*inspectedReq, io.ReadCloser) {
 	meta := &inspectedReq{}
@@ -683,66 +1448,115 @@ func inspectRequestBody(r *http.Request, cleanPath string, metered bool) (*inspe
 		return meta, http.NoBody
 	}
 
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	if strings.Contains(ct, "application/json") && (r.ContentLength < 0 || r.ContentLength <= maxJSONInspectBytes) {
-		limited := io.LimitReader(r.Body, maxJSONInspectBytes+1)
-		var readBuf bytes.Buffer
-		if r.ContentLength > 0 && r.ContentLength <= maxJSONInspectBytes {
-			readBuf.Grow(int(r.ContentLength) + 1)
+	rawCT := strings.TrimSpace(r.Header.Get("Content-Type"))
+	var (
+		mediaType string
+		ctParams  map[string]string
+		ctErr     error
+	)
+	if rawCT != "" {
+		mediaType, ctParams, ctErr = mime.ParseMediaType(rawCT)
+		if ctErr == nil {
+			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 		}
-		_, err := readBuf.ReadFrom(limited)
-		buf := readBuf.Bytes()
-		if err == nil && len(buf) <= maxJSONInspectBytes {
+	}
+
+	if ctErr == nil && mediaType == "multipart/form-data" {
+		if isJSONMeteredPath(cleanPath) {
+			meta.errStatus = http.StatusUnsupportedMediaType
+			meta.errMsg = "multipart/form-data is not supported on JSON endpoints"
+			return meta, r.Body
+		}
+		return meta, inspectMultipartBody(r, ctParams["boundary"], meta)
+	}
+
+	isExplicitJSON := ctErr == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"))
+	jsonEndpoint := isJSONMeteredPath(cleanPath)
+
+	if isExplicitJSON || jsonEndpoint {
+		// Large known-length JSON (>2 MiB, e.g. 1M context): peek only the first 64 KiB
+		// to extract top-level "model"/"stream"/"stream_options" without buffering megabytes.
+		if r.ContentLength > maxJSONInspectBytes {
+			prefix, _, err := readBoundedWithSlack(r.Body, maxJSONPrefixPeekBytes, maxJSONPrefixPeekBytes, 0)
+			if err != nil && len(prefix) == 0 {
+				if os.IsTimeout(err) {
+					meta.errStatus = http.StatusRequestTimeout
+					meta.errMsg = "timeout reading request body"
+				} else {
+					meta.errStatus = http.StatusBadRequest
+					meta.errMsg = "failed reading request body"
+				}
+				return meta, r.Body
+			}
+			if startsWithJSONObject(prefix) {
+				scanned := scanTopLevelJSONPrefix(prefix)
+				meta.model = scanned.model
+				meta.stream = scanned.stream
+				meta.includeUsageOK = scanned.includeUsageTrue && scanned.streamOptionsCount == 1
+			} else if jsonEndpoint && !isExplicitJSON && rawCT != "" && mediaType != "text/plain" {
+				meta.errStatus = http.StatusUnsupportedMediaType
+				meta.errMsg = "Content-Type must be application/json"
+			}
+			c := &countingReadCloser{ReadCloser: &multiReadCloser{r: io.MultiReader(bytes.NewReader(prefix), r.Body), c: r.Body}}
+			meta.counter = c
+			return meta, c
+		}
+
+		buf, exceeded, err := readBoundedWithSlack(r.Body, r.ContentLength, maxJSONInspectBytes, len(streamOptionsPatch))
+		if err != nil {
+			if os.IsTimeout(err) {
+				meta.errStatus = http.StatusRequestTimeout
+				meta.errMsg = "timeout reading request body"
+			} else {
+				meta.errStatus = http.StatusBadRequest
+				meta.errMsg = "failed reading request body"
+			}
+			c := &countingReadCloser{ReadCloser: &multiReadCloser{r: io.MultiReader(bytes.NewReader(buf), r.Body), c: r.Body}}
+			meta.counter = c
+			return meta, c
+		}
+		if !exceeded {
 			_ = r.Body.Close()
-			var obj map[string]json.RawMessage
-			if json.Unmarshal(buf, &obj) == nil && obj != nil {
-				if rawModel, ok := obj["model"]; ok {
-					var m string
-					if json.Unmarshal(rawModel, &m) == nil {
-						meta.model = strings.TrimSpace(m)
-					}
-				}
-				if rawStream, ok := obj["stream"]; ok {
-					var st bool
-					if json.Unmarshal(rawStream, &st) == nil {
-						meta.stream = st
-					}
-				}
-				// Auto-request usage chunk on OpenAI chat/completions SSE streams if client omitted stream_options.
-				if cleanPath == "/v1/chat/completions" && meta.stream {
-					if _, hasSO := obj["stream_options"]; !hasSO {
-						if patched, ok := injectStreamOptionsRaw(buf, len(obj)); ok {
-							buf = patched
-							r.ContentLength = int64(len(buf))
-							r.Header.Del("Content-Length")
-						} else {
-							obj["stream_options"] = json.RawMessage(`{"include_usage":true}`)
-							if patched, perr := json.Marshal(obj); perr == nil {
+			if startsWithJSONObject(buf) {
+				if scanned, ok := scanTopLevelJSONMeta(buf); ok {
+					meta.model = scanned.model
+					meta.stream = scanned.stream
+					meta.includeUsageOK = scanned.includeUsageTrue && scanned.streamOptionsCount == 1
+					// Enforce stream_options.include_usage=true on OpenAI chat/completions SSE streams
+					// (both when omitted and when explicitly disabled or malformed).
+					if cleanPath == "/v1/chat/completions" && meta.stream {
+						if patched, pok := ensureStreamOptionsIncludeUsage(buf, scanned); pok {
+							if len(patched) != len(buf) || !bytes.Equal(patched, buf) {
 								buf = patched
 								r.ContentLength = int64(len(buf))
 								r.Header.Del("Content-Length")
 							}
+							meta.includeUsageOK = true
 						}
 					}
 				}
+			} else if jsonEndpoint && !isExplicitJSON && rawCT != "" && mediaType != "text/plain" {
+				meta.errStatus = http.StatusUnsupportedMediaType
+				meta.errMsg = "Content-Type must be application/json"
 			}
 			meta.fixedSize = int64(len(buf))
+			meta.replayBytes = buf
 			return meta, io.NopCloser(bytes.NewReader(buf))
 		}
-		// Exceeded 2 MiB: stitch already-read prefix back to streaming body.
-		c := &countingReadCloser{ReadCloser: &multiReadCloser{r: io.MultiReader(bytes.NewReader(buf), r.Body), c: r.Body}}
-		meta.counter = c
-		return meta, c
-	}
 
-	if strings.Contains(ct, "multipart/form-data") {
-		peekBuf := make([]byte, maxMultipartPeekBytes)
-		n, _ := io.ReadFull(r.Body, peekBuf)
-		peekBuf = peekBuf[:n]
-		if m := multipartModelRe.FindSubmatch(peekBuf); len(m) == 2 {
-			meta.model = strings.TrimSpace(string(m[1]))
+		// Chunked payload exceeded 2 MiB: extract top-level metadata from the first 64 KiB
+		// and stitch already-read prefix back to the streaming body.
+		peekLen := min(len(buf), maxJSONPrefixPeekBytes)
+		if startsWithJSONObject(buf[:peekLen]) {
+			scanned := scanTopLevelJSONPrefix(buf[:peekLen])
+			meta.model = scanned.model
+			meta.stream = scanned.stream
+			meta.includeUsageOK = scanned.includeUsageTrue && scanned.streamOptionsCount == 1
+		} else if jsonEndpoint && !isExplicitJSON && rawCT != "" && mediaType != "text/plain" {
+			meta.errStatus = http.StatusUnsupportedMediaType
+			meta.errMsg = "Content-Type must be application/json"
 		}
-		c := &countingReadCloser{ReadCloser: &multiReadCloser{r: io.MultiReader(bytes.NewReader(peekBuf), r.Body), c: r.Body}}
+		c := &countingReadCloser{ReadCloser: &multiReadCloser{r: io.MultiReader(bytes.NewReader(buf), r.Body), c: r.Body}}
 		meta.counter = c
 		return meta, c
 	}
@@ -762,36 +1576,11 @@ func (m *multiReadCloser) Close() error               { return m.c.Close() }
 
 const streamOptionsPatch = `,"stream_options":{"include_usage":true}}`
 
-// injectStreamOptionsRaw inserts stream_options before the closing '}' of a validated
-// non-empty JSON object without re-marshaling large nested fields like messages/tools.
-func injectStreamOptionsRaw(buf []byte, fieldCount int) ([]byte, bool) {
-	if fieldCount <= 0 {
-		return nil, false
-	}
-	end := len(buf)
-	for end > 0 {
-		switch buf[end-1] {
-		case ' ', '\t', '\r', '\n':
-			end--
-		default:
-			goto foundEnd
-		}
-	}
-foundEnd:
-	if end == 0 || buf[end-1] != '}' {
-		return nil, false
-	}
-	prefixLen := end - 1
-	out := make([]byte, prefixLen+len(streamOptionsPatch))
-	copy(out, buf[:prefixLen])
-	copy(out[prefixLen:], streamOptionsPatch)
-	return out, true
-}
-
 type meteringResponseWriter struct {
 	http.ResponseWriter
 	metered     bool
 	category    string
+	startTime   time.Time
 	status      int
 	wroteHeader bool
 	respBytes   int64
@@ -839,6 +1628,14 @@ func (m *meteringResponseWriter) WriteHeader(code int) {
 		ct := strings.ToLower(m.Header().Get("Content-Type"))
 		m.isSSE = strings.Contains(ct, "text/event-stream")
 		m.isJSON = strings.Contains(ct, "application/json")
+		if !m.startTime.IsZero() {
+			ttfb := time.Since(m.startTime).Milliseconds()
+			if ttfb < 0 {
+				ttfb = 0
+			}
+			m.Header().Set("X-G4-TTFB-Ms", strconv.FormatInt(ttfb, 10))
+			m.Header().Add("Server-Timing", "ttfb;dur="+strconv.FormatInt(ttfb, 10))
+		}
 	}
 	m.ResponseWriter.WriteHeader(code)
 }

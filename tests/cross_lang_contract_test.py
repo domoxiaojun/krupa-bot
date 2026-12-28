@@ -17,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import boot_g4  # noqa: E402
 import comfy_workflows  # noqa: E402
+import package_prebuilt  # noqa: E402
 import rag_gateway  # noqa: E402
 
 
@@ -110,6 +111,46 @@ class CrossLangContractTests(unittest.TestCase):
         # Ensure boot_g4.py no longer misclassifies public LTX-2.5 uncensored as gated license error.
         boot_src = (SCRIPTS_DIR / "boot_g4.py").read_text(encoding="utf-8")
         self.assertNotIn('"ltx-2.5" in repo.lower()', boot_src)
+
+        # Every COLAB_BOT_* env var emitted by Go oauth.go must be consumed by apply_model_preset.sh.
+        oauth_go = (ROOT / "internal" / "colab" / "oauth.go").read_text(encoding="utf-8")
+        apply_sh = (SCRIPTS_DIR / "apply_model_preset.sh").read_text(encoding="utf-8")
+        go_bot_vars = set(re.findall(r'envMap\["(COLAB_BOT_[A-Z0-9_]+)"\]', oauth_go))
+        self.assertTrue(go_bot_vars, "expected COLAB_BOT_* vars in internal/colab/oauth.go")
+        for var_name in sorted(go_bot_vars):
+            self.assertIn(var_name, apply_sh, f"{var_name} emitted by oauth.go is missing from apply_model_preset.sh")
+
+        # .boot_ready telemetry fields must be emitted by boot_g4.py and forwarded by both ctl_g4.sh and rag_gateway.py.
+        ctl_sh = (SCRIPTS_DIR / "ctl_g4.sh").read_text(encoding="utf-8")
+        rag_src = (SCRIPTS_DIR / "rag_gateway.py").read_text(encoding="utf-8")
+        for field in ("model_arch", "single_slot_boost", "max_running", "spec"):
+            self.assertIn(f'"{field}"', boot_src, f".boot_ready field {field} missing from boot_g4.py")
+            self.assertIn(f'"{field}"', ctl_sh, f".boot_ready field {field} missing from ctl_g4.sh")
+            self.assertIn(f'"{field}"', rag_src, f".boot_ready field {field} missing from rag_gateway.py")
+
+        # Wan 720p + RAG reserve parity (42.0 GiB) across Go cards_resources.go and Python boot_g4.py.
+        self.assertIn("42.0", res_go, "cards_resources.go must align wan720+RAG reserve to 42.0 GiB")
+        self.assertIn("42.0", boot_src, "boot_g4.py must align wan720+RAG reserve to 42.0 GiB")
+
+        # Architecture-specific safety guards (Muse Glimmer vision/KV, single-slot override & --spec clamp).
+        self.assertEqual(boot_g4.resolve_vision_mode("0", model_arch="museglimmer"), "dynamic")
+        self.assertEqual(boot_g4.resolve_vision_mode("cpu", model_arch="museglimmer"), "dynamic")
+        self.assertEqual(boot_g4.resolve_vision_mode("off", model_arch="museglimmer"), "off")
+        self.assertEqual(boot_g4.resolve_kv_dtype("k8v5", "museglimmer"), "int8")
+        self.assertEqual(boot_g4.resolve_kv_dtype("fp8", "museglimmer"), "fp8")
+        self.assertEqual(boot_g4.resolve_kv_dtype("fp8", "qwen4exp"), "int8")
+        self.assertEqual(boot_g4.resolve_effective_max_running(raw_max_running="16", single_slot_boost=True, warn=False), 1)
+        self.assertEqual(boot_g4.resolve_effective_spec("qwen4exp", max_running=1, raw_spec="64"), "32")
+        self.assertEqual(boot_g4.resolve_effective_spec("museglimmer", max_running=1, raw_spec="32"), "16")
+
+        # Legacy prebuilt without .basalt_models marker must conservatively report qwen4exp only.
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(package_prebuilt._detect_basalt_models(Path(td)), "qwen4exp")
+
+        # Dockerfile HEALTHCHECK must use JSON exec form so single-quoted --noproxy '*' is never glob-expanded.
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn('HEALTHCHECK', dockerfile)
+        self.assertIn('CMD ["sh", "-c",', dockerfile)
 
     def test_eval07_shell_fixtures_no_uv_python3_recursion(self) -> None:
         """No shell test fixture may shadow python3 on PATH with `uv run` (68/68 CI failure root cause)."""

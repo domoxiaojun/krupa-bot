@@ -2,7 +2,7 @@
 
 基于 **Go（纯标准库、零第三方依赖、静态单二进制常驻 ~10 MB 内存）** 与 **Docker Compose** 部署的高性能、低占用 Colab G4 Basalt 运维与交互 Telegram Bot。
 
-完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= 1a30e60d3 (v0.9.0+ --kv-pool & DFlash 2 CUDA Graphs)` + 1M 上下文 + `--vision 0`（GPU 0 视觉常驻）+ `llama.cpp` RAG (`Qwen3-Embedding-4B` / `Qwen3-Reranker-4B` 统一 `18060` 入口) + ComfyUI 媒体 + Qwen3-ASR/TTS 语音 + 三模式隧道（CF / 反向 SSH / `both`），明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互与嵌入式 **Web UI / TG Mini App 网关控制台**。
+完整整合了 `colab-g4-basalt-skill`（**HuggingFace `hf_xet` 并行冷启动 + Basalt `main >= 0a7208ec7` (`v0.11.0+` 含 `qwen4exp;museglimmer` 多架构、PR `#4057` 核融合、单槽宽验证提速、`--kv-pool` 预留底限与 `prebuilt-sm120` 预编译秒启闭环) + 1M 原生上下文 + `--vision 0`/`dynamic` + `llama.cpp` RAG (`Qwen3-Embedding-4B` / `Qwen3-Reranker-4B` 统一 `18060` 入口) + ComfyUI 媒体 + Qwen3-ASR/TTS 语音 + 三模式隧道（CF / 反向 SSH / `both`），明确不启用 `--image-remote-only`**）以及最新 **Telegram Bot API 7.x–10.x** 原生交互与嵌入式 **Web UI / TG Mini App 网关控制台**。
 
 ---
 
@@ -164,8 +164,9 @@ docker compose logs -f g4bot
    - 视频同样是 `wan2.2-hq` / `720x1280`，配额与方案 C 相同。
 4. **🏛 方案 A · 正常全套**
    - `Swift` 正常 NVFP4 (34.4G) + `nvfp4` KV + `vram-reserve-mib: 28672`（100% 10,240 专家 + 4M KV 池）+ 精简 Q6_K RAG 常驻 + ComfyUI（`qwen-image-2.1` BF16 + `ltx-2.5-uncensored` FP8 音视频同步，免 HF 授权）。
-5. **🔓 纯推理 · 无审查 / 🏛 纯推理 · 官方**
-   - 分别为 `Swift-Heretic` 无审查 MXFP8 (61.9G) 与 `Swift` 官方 MXFP8 (61.9G) + `int8` KV + RAG Q8_0 + 16 并发高吞吐（自动关闭 ComfyUI）。
+5. **🔓 纯推理 · 无审查 / 🏛 纯推理 · 官方 / 🛡️ 逆向安全 / 💎 Muse Glimmer 1.5**
+   - 8 套内置 LLM 预设均公开免 HF 授权：Swift 正常（MXFP8 61.9G / NVFP4 34.4G）、Swift-Heretic 无审查（MXFP8 61.9G / NVFP4+Q8PLE 44.6G）、**Swift-Heretic Dual-Cyber v4 逆向安全**（MXFP8 61.9G / NVFP4+Q8PLE 44.7G，融合 Cyber-Frost-35B + rezraf v3，专为反编译/红蓝队优化）、**Meta Muse Glimmer 1.5 30B 稠密**（原版 / Unbound 无审查 NVFP4 仅 19.3G，~20G 显存支持共卡，DeepSWE 74.1% + 1M 上下文 + 自动 `--vision dynamic`）。
+   - **🚀 单槽提速 & 预编译秒启**：支持在「🧠 对话模型与 KV」一键开关 `BASALT_SINGLE_SLOT_BOOST=1`（`max-running=1`，自动为 Qwen4 下发 `--spec 32`、为 Muse Glimmer 下发 `--spec 16` 解锁 32/64x 宽验证），并默认启用 `BASALT_PREBUILT=auto` 自动拉取 `prebuilt-sm120` 预编译包秒启（可由 `.github/workflows/build-prebuilt.yml` 或 `ctl_g4.sh export-prebuilt --publish` 刷新）。
 - **显存与安全硬隔离**：ComfyUI 视频跑完立刻 `/free unload_models=true` 释放显存，图片空闲 **300 秒**（`COMFYUI_IDLE_UNLOAD_SEC=300`）自动卸载回主机内存，并内置视频停滞看门狗（300s）与僵尸软重启自愈及 `ComfyUI/output/` 4 GiB LRU 清理；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。
 - **同域 OpenAI 兼容媒体接口**（严格 `Bearer` / `x-api-key` 鉴权，自动合并当前方案模型至 `/v1/models`）：
   - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `qwen-image-2.1-uncensored` / `qwen-image-2.1` / `noobai-xl` / 语义别名 `realistic` / `anime`，支持 `loras`、`size` 比例预设）

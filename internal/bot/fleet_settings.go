@@ -269,9 +269,13 @@ func (f *Fleet) askSetupValue(ctx context.Context, cq *tgapi.CallbackQuery, acto
 			} else {
 				portStr := strconv.FormatUint(port, 10)
 				current.port = portStr
+				routeForCheck := current.route()
+				if current.mode == "both" && current.host == "" {
+					routeForCheck = "ssh:" + portStr
+				}
 				if ports, bundled := f.availableSSHPorts(); bundled && !slices.Contains(ports, portStr) {
 					validation = fmt.Errorf("端口 %s 已被占用或未在 SSH_TUNNEL_LISTEN_PORTS 中开放", portStr)
-				} else if boundCfg, bindErr := f.root.cfg.Bind(config.Instance{Name: current.name, Account: current.account, Route: current.route(), Key: "pending"}); bindErr != nil {
+				} else if boundCfg, bindErr := f.root.cfg.Bind(config.Instance{Name: current.name, Account: current.account, Route: routeForCheck, Key: "pending"}); bindErr != nil {
 					validation = bindErr
 				} else {
 					f.mu.RLock()

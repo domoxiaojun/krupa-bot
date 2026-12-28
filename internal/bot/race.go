@@ -39,6 +39,7 @@ type raceMember struct {
 	g4Reused      bool
 	g4GPUName     string
 	keptG4        bool
+	releaseRisk   bool
 	finished      bool
 	finalLines    []string
 }
@@ -77,6 +78,12 @@ func (r *fleetRace) stopLoop() {
 	r.closeOnce.Do(func() {
 		close(r.stopCh)
 	})
+}
+
+// shouldReleaseOnCancelLocked reports whether cancelling member must write the GPU release marker.
+// Non-winners (or any member when no winner exists) are always released; the winner follows r.userRelease.
+func (r *fleetRace) shouldReleaseOnCancelLocked(memberName string) bool {
+	return (r.winner == "" || r.winner != memberName) || r.userRelease
 }
 
 func (f *Fleet) activeRaceSummary() *FleetRaceSummary {
@@ -131,6 +138,7 @@ func (f *Fleet) onInstanceG4Allocated(instName, _ string) {
 	type cancelTarget struct {
 		bot           *Bot
 		startedAtNano int64
+		release       bool
 	}
 	var toCancel []cancelTarget
 
@@ -146,17 +154,22 @@ func (f *Fleet) onInstanceG4Allocated(instName, _ string) {
 	}
 	m.g4Allocated = true
 	if r.userCanceled {
-		// User already cancelled the race before this allocation landed; release if userRelease is set.
-		if r.userRelease && !m.cancelSent {
+		// User already cancelled the race before this allocation landed:
+		// losers are always force-released; the winner follows r.userRelease.
+		release := r.shouldReleaseOnCancelLocked(m.name)
+		if !m.cancelSent {
 			m.pendingCancel = true
+			if r.winner == "" || r.winner != m.name {
+				m.status = raceStatusCancelled
+			}
 			if m.launched && m.startedAtNano > 0 {
 				m.cancelSent = true
-				toCancel = append(toCancel, cancelTarget{bot: m.bot, startedAtNano: m.startedAtNano})
+				toCancel = append(toCancel, cancelTarget{bot: m.bot, startedAtNano: m.startedAtNano, release: release})
 			}
 		}
 		r.mu.Unlock()
 		for _, t := range toCancel {
-			t.bot.mgr.CancelTaskStartedAtWithMode(t.startedAtNano, true)
+			t.bot.mgr.CancelTaskStartedAtWithMode(t.startedAtNano, t.release)
 		}
 		return
 	}
@@ -172,7 +185,11 @@ func (f *Fleet) onInstanceG4Allocated(instName, _ string) {
 			other.pendingCancel = true
 			if other.launched && other.startedAtNano > 0 && !other.cancelSent {
 				other.cancelSent = true
-				toCancel = append(toCancel, cancelTarget{bot: other.bot, startedAtNano: other.startedAtNano})
+				toCancel = append(toCancel, cancelTarget{
+					bot:           other.bot,
+					startedAtNano: other.startedAtNano,
+					release:       r.shouldReleaseOnCancelLocked(other.name),
+				})
 			}
 		}
 	} else if r.winner != instName {
@@ -181,13 +198,17 @@ func (f *Fleet) onInstanceG4Allocated(instName, _ string) {
 		m.pendingCancel = true
 		if m.launched && m.startedAtNano > 0 && !m.cancelSent {
 			m.cancelSent = true
-			toCancel = append(toCancel, cancelTarget{bot: m.bot, startedAtNano: m.startedAtNano})
+			toCancel = append(toCancel, cancelTarget{
+				bot:           m.bot,
+				startedAtNano: m.startedAtNano,
+				release:       r.shouldReleaseOnCancelLocked(m.name),
+			})
 		}
 	}
 	r.mu.Unlock()
 
 	for _, t := range toCancel {
-		t.bot.mgr.CancelTaskStartedAtWithMode(t.startedAtNano, true)
+		t.bot.mgr.CancelTaskStartedAtWithMode(t.startedAtNano, t.release)
 	}
 	if len(toCancel) > 0 {
 		f.pushRaceProgress(r)
@@ -418,22 +439,37 @@ func (f *Fleet) startRace(
 		launchedAny = true
 		ts := member.bot.mgr.TaskState()
 		tsNano := ts.StartedAt.UnixNano()
-		var needImmediateCancel bool
+		var (
+			needImmediateCancel bool
+			cancelRelease       bool
+		)
 		r.mu.Lock()
 		member.launched = true
 		member.startedAtNano = tsNano
-		if (member.pendingCancel || (r.winner != "" && r.winner != member.name) || (r.userCanceled && r.userRelease)) && !member.cancelSent && tsNano > 0 {
+		if !member.finished && (member.pendingCancel || (r.winner != "" && r.winner != member.name) || r.userCanceled) && !member.cancelSent && tsNano > 0 {
 			member.cancelSent = true
-			member.status = raceStatusCancelled
+			cancelRelease = r.shouldReleaseOnCancelLocked(member.name)
+			if r.winner == "" || r.winner != member.name {
+				member.status = raceStatusCancelled
+			}
 			needImmediateCancel = true
 		}
 		r.mu.Unlock()
 		if needImmediateCancel {
-			member.bot.mgr.CancelTaskStartedAtWithMode(tsNano, true)
+			member.bot.mgr.CancelTaskStartedAtWithMode(tsNano, cancelRelease)
 		}
 	}
 
-	if !launchedAny {
+	allFinished := true
+	r.mu.Lock()
+	for _, m := range r.members {
+		if !m.finished {
+			allFinished = false
+			break
+		}
+	}
+	r.mu.Unlock()
+	if !launchedAny || allFinished {
 		f.finalizeRace(r, skipped, autoSwitched)
 		return true, ""
 	}
@@ -523,9 +559,14 @@ func (f *Fleet) onRaceMemberDone(
 			member.status = raceStatusDone
 			member.lastStage = "部署完成"
 		} else {
-			member.status = raceStatusCancelled
+			member.status = raceStatusFailed
+			member.g4Allocated = true
+			member.keptG4 = true
+			member.releaseRisk = true
+			member.lastErr = "双活风险：落选实例已部署成功（可能仍在计费），请立即检查并停机释放"
+			member.lastStage = "双活告警（未释放）"
 		}
-	case member.status == raceStatusCancelled || errors.Is(taskErr, context.Canceled):
+	case errors.Is(taskErr, context.Canceled):
 		member.status = raceStatusCancelled
 		if tgapi.HasKeptG4Session(lines) {
 			member.keptG4 = true
@@ -535,11 +576,16 @@ func (f *Fleet) onRaceMemberDone(
 		}
 	default:
 		member.status = raceStatusFailed
-		diag := tgapi.TaskFailure(lines, taskErr)
-		if diag != "" {
-			member.lastErr = diag
-		} else {
+		if strings.Contains(taskErr.Error(), "GPU 释放未确认") {
+			member.releaseRisk = true
 			member.lastErr = taskErr.Error()
+		} else {
+			diag := tgapi.TaskFailure(lines, taskErr)
+			if diag != "" {
+				member.lastErr = diag
+			} else {
+				member.lastErr = taskErr.Error()
+			}
 		}
 		if tgapi.HasKeptG4Session(lines) {
 			member.keptG4 = true
@@ -658,10 +704,7 @@ func (f *Fleet) cancelActiveRace(raceID int64, mode string) (stopped bool, keptW
 			continue
 		}
 		isWin := hasWinner && m.name == r.winner
-		rel := true
-		if isWin {
-			rel = releaseWinner
-		}
+		rel := r.shouldReleaseOnCancelLocked(m.name)
 		m.pendingCancel = true
 		if !isWin {
 			m.status = raceStatusCancelled
@@ -685,7 +728,20 @@ func (f *Fleet) cancelActiveRace(raceID int64, mode string) (stopped bool, keptW
 	default:
 		toast = "正在取消全部参赛账号排队并执行安全清理"
 	}
-	r.updater.MarkCancelling(context.Background(), fmt.Sprintf("⏳ <b>正在取消多账号竞速...</b>\n<i>%s</i>", tgapi.Escape(toast)))
+	cancelNotice := fmt.Sprintf("⏳ <b>正在取消多账号竞速...</b>\n<i>%s</i>", tgapi.Escape(toast))
+	if f.root != nil {
+		f.root.goBg(func() {
+			mCtx, mCancel := context.WithTimeout(tgapi.WithNo429Retry(f.root.bgContext(f.ctx)), 10*time.Second)
+			defer mCancel()
+			r.updater.MarkCancelling(mCtx, cancelNotice)
+		})
+	} else {
+		go func() {
+			mCtx, mCancel := context.WithTimeout(tgapi.WithNo429Retry(context.Background()), 10*time.Second)
+			defer mCancel()
+			r.updater.MarkCancelling(mCtx, cancelNotice)
+		}()
+	}
 	return true, keptWinnerG4, toast
 }
 
@@ -823,6 +879,7 @@ func renderRaceFinalCard(r *fleetRace, skipped, autoSwitched []string) (string, 
 		winPublicURL string
 	)
 	var memberLines []string
+	var riskMembers []string
 	totalAttempts := 0
 	for _, m := range r.members {
 		totalAttempts += m.attempts
@@ -835,6 +892,9 @@ func renderRaceFinalCard(r *fleetRace, skipped, autoSwitched []string) (string, 
 			if m.bot != nil && m.bot.cfg != nil {
 				winPublicURL = strings.TrimSpace(m.bot.cfg.EffectiveDeployment().PublicURL)
 			}
+		}
+		if m.releaseRisk || (m.status == raceStatusFailed && (strings.Contains(m.lastErr, "GPU 释放未确认") || strings.Contains(m.lastErr, "双活"))) {
+			riskMembers = append(riskMembers, m.name)
 		}
 		roundStr := ""
 		if m.attempts > 0 {
@@ -903,8 +963,13 @@ func renderRaceFinalCard(r *fleetRace, skipped, autoSwitched []string) (string, 
 			},
 		)
 	case userCanceled:
-		b.WriteString(fmt.Sprintf("⏹ <b>多账号竞速已取消</b> · <code>耗时 %s</code>\n", elapsed))
-		b.WriteString("<i>已对所有参赛账号执行安全清理与防孤儿复查。</i>\n\n")
+		if len(riskMembers) > 0 {
+			b.WriteString(fmt.Sprintf("⚠️ <b>多账号竞速已取消（存在未释放风险）</b> · <code>耗时 %s</code>\n", elapsed))
+			b.WriteString("<i>部分参赛账号未确认释放 GPU，请立即检查或手动停机以防持续计费。</i>\n\n")
+		} else {
+			b.WriteString(fmt.Sprintf("⏹ <b>多账号竞速已取消</b> · <code>耗时 %s</code>\n", elapsed))
+			b.WriteString("<i>已对所有参赛账号执行安全清理与防孤儿复查。</i>\n\n")
+		}
 		b.WriteString(tgapi.QuoteBlock(strings.Join(memberLines, "\n")))
 		rows = append(rows, []tgapi.InlineKeyboardButton{
 			{Text: "🏁 重新竞速抢 G4", CallbackData: "fleet:race", Style: "success"},
@@ -917,6 +982,18 @@ func renderRaceFinalCard(r *fleetRace, skipped, autoSwitched []string) (string, 
 			{Text: "💳 全局账号池", CallbackData: "fleet:accounts", Style: "primary"},
 			{Text: "🗂 实例控制台", CallbackData: "fleet:list"},
 		})
+	}
+	if len(riskMembers) > 0 {
+		b.WriteString("\n" + tgapi.QuoteBlock(fmt.Sprintf(
+			"⚠️ <b>双活 / 未释放风险告警</b>\n实例 <code>%s</code> 未确认释放或已同时部署成功，可能仍在计费；请立即点下方按钮检查或停机释放。",
+			tgapi.Escape(strings.Join(riskMembers, ", ")),
+		)))
+		for _, rn := range riskMembers {
+			rows = append(rows, []tgapi.InlineKeyboardButton{
+				{Text: "🛑 停机释放 " + rn, CallbackData: "i:" + rn + ":confirm:stop", Style: "danger"},
+				{Text: "🎛 检查 " + rn, CallbackData: "fleet:use:" + rn},
+			})
+		}
 	}
 	if len(autoSwitched) > 0 {
 		b.WriteString("\n<i>ℹ️ 自动校准：" + tgapi.Escape(strings.Join(autoSwitched, "；")) + "</i>")

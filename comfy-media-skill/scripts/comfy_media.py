@@ -780,6 +780,58 @@ def _extract_history_outputs(entry: dict[str, Any]) -> list[dict[str, str]]:
     return found
 
 
+_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504, 520, 521, 522, 523, 524})
+_POLL_MAX_CONSECUTIVE_TRANSIENT_ERRORS = 8
+_POLL_MAX_CONSECUTIVE_TRANSIENT_SEC = 60.0
+
+
+def _is_transient_poll_error(exc: Exception) -> bool:
+    if isinstance(exc, _HTTPErrorResponse):
+        return exc.status in _TRANSIENT_HTTP_STATUSES
+    if isinstance(exc, (TimeoutError, OSError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        return msg.startswith("Network error contacting ") or msg.startswith("Invalid JSON from ")
+    return False
+
+
+def _substitute_workflow_placeholders(obj: Any, mapping: dict[str, str]) -> Any:
+    """Recursively replace exact placeholder strings in workflow dicts/lists without raw JSON text replace."""
+    if not mapping:
+        return obj
+    if isinstance(obj, str):
+        return mapping.get(obj, obj)
+    if isinstance(obj, list):
+        return [_substitute_workflow_placeholders(v, mapping) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _substitute_workflow_placeholders(v, mapping) for k, v in obj.items()}
+    return obj
+
+
+def _parse_fps_value(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        v = float(raw)
+        return v if 0.0 < v <= 240.0 else None
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if "/" in s:
+        num_s, den_s = s.split("/", 1)
+        try:
+            num, den = float(num_s), float(den_s)
+            if den > 0 and num > 0:
+                v = num / den
+                return v if 0.0 < v <= 240.0 else None
+        except ValueError:
+            return None
+    try:
+        v = float(s)
+        return v if 0.0 < v <= 240.0 else None
+    except ValueError:
+        return None
+
+
 def _compact_video_item(item: dict[str, Any]) -> dict[str, Any]:
     out = dict(item)
     prompt = out.get("prompt")
@@ -1232,16 +1284,47 @@ class ComfyMediaClient:
         deadline = time.monotonic() + float(timeout_sec)
         last_prog_sig: tuple[Any, ...] | None = None
         res: dict[str, Any] | None = None
+        transient_errors = 0
+        transient_since: float | None = None
 
         try:
             with _install_interrupt_signals(True):
                 while time.monotonic() < deadline:
-                    polled = _http_json(
-                        "GET",
-                        f"{self.base_url}{poll_path}?response_format=url",
-                        api_key=self.api_key,
-                        timeout=60.0,
-                    )
+                    try:
+                        polled = _http_json(
+                            "GET",
+                            f"{self.base_url}{poll_path}?response_format=url",
+                            api_key=self.api_key,
+                            timeout=60.0,
+                        )
+                    except Exception as poll_exc:
+                        if not _is_transient_poll_error(poll_exc):
+                            raise
+                        now_m = time.monotonic()
+                        if transient_since is None:
+                            transient_since = now_m
+                        transient_errors += 1
+                        if (
+                            transient_errors > _POLL_MAX_CONSECUTIVE_TRANSIENT_ERRORS
+                            or (now_m - transient_since) >= _POLL_MAX_CONSECUTIVE_TRANSIENT_SEC
+                            or now_m >= deadline
+                        ):
+                            raise
+                        backoff = min(
+                            15.0,
+                            poll_sec * (2 ** min(transient_errors - 1, 3)),
+                            max(0.05, deadline - now_m),
+                        )
+                        print(
+                            f"[comfy-media] transient poll error on {jid} ({poll_exc}); "
+                            f"retrying in {backoff:.1f}s ({transient_errors}/{_POLL_MAX_CONSECUTIVE_TRANSIENT_ERRORS})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        time.sleep(backoff)
+                        continue
+                    transient_errors = 0
+                    transient_since = None
                     st = str(polled.get("status") or "").lower()
                     if st == "failed":
                         err_msg = (
@@ -1600,6 +1683,7 @@ class ComfyMediaClient:
                     res = {
                         "seed": seg_rec.get("seed", seg_seed),
                         "duration_sec": seg_rec.get("duration_sec", segment_duration),
+                        "fps": seg_rec.get("fps", fps),
                         "files": [{"path": str(seg_out.resolve()), "bytes": seg_out.stat().st_size}],
                     }
                 elif persistent and seg_rec.get("active_job_id"):
@@ -1676,6 +1760,7 @@ class ComfyMediaClient:
                 seg_rec.pop("active_job_id", None)
                 seg_rec["seed"] = res.get("seed")
                 seg_rec["duration_sec"] = res.get("duration_sec")
+                seg_rec["fps"] = res.get("fps", fps)
                 seg_rec["path"] = str(seg_path.resolve())
                 state["segments"][seg_key] = seg_rec
                 _save_state()
@@ -1687,6 +1772,7 @@ class ComfyMediaClient:
                         "prompt": seg_prompt,
                         "seed": res.get("seed"),
                         "duration_sec": res.get("duration_sec"),
+                        "fps": res.get("fps", fps),
                     }
                 )
                 if idx < len(clean_prompts) - 1:
@@ -1698,14 +1784,14 @@ class ComfyMediaClient:
                             subprocess.run(
                                 [ffmpeg_bin, "-y", "-v", "error", "-sseof", "-1", "-i", str(seg_path),
                                  "-map", "0:v:0", "-update", "1", str(tmp_frame)],
-                                check=False, capture_output=True,
+                                check=False, capture_output=True, timeout=60,
                             )
                             if not tmp_frame.is_file() or tmp_frame.stat().st_size == 0:
                                 tmp_frame.unlink(missing_ok=True)
                                 subprocess.run(
                                     [ffmpeg_bin, "-y", "-v", "error", "-i", str(seg_path),
                                      "-map", "0:v:0", "-update", "1", str(tmp_frame)],
-                                    check=False, capture_output=True,
+                                    check=False, capture_output=True, timeout=60,
                                 )
                             if not tmp_frame.is_file() or tmp_frame.stat().st_size == 0:
                                 raise RuntimeError(f"failed to extract final frame from segment {idx + 1}")
@@ -1729,22 +1815,44 @@ class ComfyMediaClient:
                     if ffprobe_bin:
                         probe = subprocess.run(
                             [ffprobe_bin, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(seg_path)],
-                            check=False, capture_output=True, text=True,
+                            check=False, capture_output=True, text=True, timeout=15,
                         )
                         return bool(probe.stdout.strip())
                     probe = subprocess.run(
                         [ffmpeg_bin, "-hide_banner", "-i", str(seg_path)],
-                        check=False, capture_output=True, text=True,
+                        check=False, capture_output=True, text=True, timeout=15,
                     )
                     return "Stream #" in probe.stderr and "Audio:" in probe.stderr
 
+                def _segment_fps(seg_path: Path, recorded_fps: Any) -> float:
+                    if ffprobe_bin:
+                        probe = subprocess.run(
+                            [
+                                ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                                "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+                                "-of", "csv=p=0", str(seg_path),
+                            ],
+                            check=False, capture_output=True, text=True, timeout=15,
+                        )
+                        for line in (probe.stdout or "").splitlines():
+                            for tok in line.split(","):
+                                parsed = _parse_fps_value(tok)
+                                if parsed is not None:
+                                    return parsed
+                    rec_val = _parse_fps_value(recorded_fps)
+                    if rec_val is not None:
+                        return rec_val
+                    req_val = _parse_fps_value(fps)
+                    return req_val if req_val is not None else 16.0
+
                 has_audio = all(_segment_has_audio(sf) for sf in seg_files)
-                eff_fps = float(fps or 16)
-                audio_trim = 1.0 / max(1.0, eff_fps)
                 inputs: list[str] = []
                 filters: list[str] = []
                 concat_refs: list[str] = []
                 for idx, sf in enumerate(seg_files):
+                    seg_fps = _segment_fps(sf, seg_meta[idx].get("fps"))
+                    seg_meta[idx]["fps"] = seg_fps
+                    audio_trim = 1.0 / max(1.0, seg_fps)
                     inputs += ["-i", str(sf)]
                     if idx == 0:
                         filters.append(f"[{idx}:v]setpts=PTS-STARTPTS[v{idx}]")
@@ -1765,6 +1873,7 @@ class ComfyMediaClient:
                 else:
                     filters.append(f"{''.join(concat_refs)}concat=n={n_seg}:v=1:a=0[vout]")
                     map_args = ["-map", "[vout]"]
+                stitch_timeout = min(1800, max(300, 120 * n_seg))
                 try:
                     subprocess.check_call(
                         [
@@ -1774,7 +1883,8 @@ class ComfyMediaClient:
                             *map_args,
                             "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                             str(tmp_dst),
-                        ]
+                        ],
+                        timeout=stitch_timeout,
                     )
                     os.replace(tmp_dst, dst)
                 except Exception:
@@ -1820,13 +1930,10 @@ class ComfyMediaClient:
         output_dir: str | None = None,
         timeout_sec: float = 600.0,
     ) -> dict[str, Any]:
-        wf_text = json.dumps(workflow, ensure_ascii=False)
         uploaded_map: dict[str, str] = {}
         for placeholder, local_path in (upload_images or {}).items():
-            remote_name = self.upload_image(local_path)
-            uploaded_map[placeholder] = remote_name
-            wf_text = wf_text.replace(placeholder, remote_name)
-        wf_final = json.loads(wf_text)
+            uploaded_map[placeholder] = self.upload_image(local_path)
+        wf_final = _substitute_workflow_placeholders(workflow, uploaded_map)
 
         res = _http_json(
             "POST",
@@ -1843,9 +1950,33 @@ class ComfyMediaClient:
 
         deadline = time.monotonic() + timeout_sec
         entry: dict[str, Any] | None = None
+        transient_errors = 0
+        transient_since: float | None = None
         while time.monotonic() < deadline:
-            time.sleep(0.75)
-            hist = _http_json("GET", f"{self.base_url}/history/{prompt_id}", api_key=self.comfy_key, timeout=15.0)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(0.75, rem))
+            try:
+                hist = _http_json("GET", f"{self.base_url}/history/{prompt_id}", api_key=self.comfy_key, timeout=15.0)
+            except Exception as poll_exc:
+                if not _is_transient_poll_error(poll_exc):
+                    raise
+                now_m = time.monotonic()
+                if transient_since is None:
+                    transient_since = now_m
+                transient_errors += 1
+                if (
+                    transient_errors > _POLL_MAX_CONSECUTIVE_TRANSIENT_ERRORS
+                    or (now_m - transient_since) >= _POLL_MAX_CONSECUTIVE_TRANSIENT_SEC
+                    or now_m >= deadline
+                ):
+                    raise
+                backoff = min(15.0, 0.75 * (2 ** min(transient_errors - 1, 4)), max(0.05, deadline - now_m))
+                time.sleep(backoff)
+                continue
+            transient_errors = 0
+            transient_since = None
             if prompt_id in hist and isinstance(hist[prompt_id], dict):
                 cand = hist[prompt_id]
                 st_obj = cand.get("status") if isinstance(cand.get("status"), dict) else {}
@@ -1987,33 +2118,24 @@ class ComfyMediaClient:
         if not src.is_file():
             raise FileNotFoundError(f"audio file not found: {audio_path}")
         endpoint = "/v1/audio/transcriptions"
-        boundary = f"----QwenAudioBoundary{secrets.token_hex(8)}"
         mime = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
-        parts: list[bytes] = []
-
-        def add_field(k: str, v: str) -> None:
-            parts.append(
-                f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
-            )
-
         fmt = response_format or "json"
-        add_field("model", model or "qwen3-asr")
-        add_field("response_format", fmt)
+        fields: dict[str, str] = {
+            "model": model or "qwen3-asr",
+            "response_format": fmt,
+        }
         if language:
-            add_field("language", language)
-        parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{src.name}"\r\n'
-            f"Content-Type: {mime}\r\n\r\n".encode()
-            + src.read_bytes()
-            + f"\r\n--{boundary}--\r\n".encode()
+            fields["language"] = language
+        mp_body, content_type = _build_multipart_body(
+            fields,
+            {"file": (src.name, src.read_bytes(), mime)},
         )
-        mp_body = b"".join(parts)
         status, body, ctype = _http_request(
             "POST",
             f"{self.base_url}{endpoint}",
             headers={
                 "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Type": content_type,
             },
             body=mp_body,
             timeout=timeout_sec,
@@ -3563,17 +3685,29 @@ def run_self_test() -> int:
                 watched_jids.append(jid)
                 assert output_path is not None
                 Path(output_path).write_bytes(b"FAKE_MP4_SEG1")
-                return {"id": jid, "seed": 101, "duration_sec": 5.0, "files": [{"path": str(Path(output_path).resolve()), "bytes": 13}]}
+                return {"id": jid, "seed": 101, "duration_sec": 5.0, "fps": 24, "files": [{"path": str(Path(output_path).resolve()), "bytes": 13}]}
 
             test_client.watch_video = _mock_watch  # type: ignore[method-assign]
             orig_sub_call = subprocess.check_call
             orig_sub_run = subprocess.run
             orig_which = shutil.which
+            recorded_ffmpeg_cmds: list[tuple[list[str], Any]] = []
             try:
                 shutil.which = lambda name: "/usr/bin/fake_ffmpeg" if name in ("ffmpeg", "ffprobe") else None  # type: ignore[assignment]
-                subprocess.run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="")  # type: ignore[assignment]
 
-                def _fake_ffmpeg(cmd: list[str], *_a: Any, **_kw: Any) -> int:
+                def _fake_probe(cmd: list[str], *_a: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+                    assert "timeout" in kw and kw["timeout"] > 0, f"missing subprocess timeout: {cmd}"
+                    if "-select_streams" in cmd and "a" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+                    if "avg_frame_rate,r_frame_rate" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="24/1,24/1\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                subprocess.run = _fake_probe  # type: ignore[assignment]
+
+                def _fake_ffmpeg(cmd: list[str], *_a: Any, **kw: Any) -> int:
+                    assert "timeout" in kw and kw["timeout"] >= 300, f"missing stitch timeout: {kw}"
+                    recorded_ffmpeg_cmds.append((list(cmd), kw.get("timeout")))
                     Path(cmd[-1]).write_bytes(b"STITCHED_MP4")
                     return 0
 
@@ -3582,11 +3716,60 @@ def run_self_test() -> int:
                 ext_res = test_client.extend_video(["p0", "p1"], resume_dir=str(rdir), output_path=str(ext_out))
                 assert watched_jids == ["vid_seg1_inflight"]
                 assert ext_res["total_segments"] == 2 and ext_out.read_bytes() == b"STITCHED_MP4"
+                assert recorded_ffmpeg_cmds
+                fc_idx = recorded_ffmpeg_cmds[0][0].index("-filter_complex")
+                fc_str = recorded_ffmpeg_cmds[0][0][fc_idx + 1]
+                # 24fps audio trim = 1/24 = 0.041667s (not hardcoded 1/16 = 0.062500s)
+                assert "atrim=start=0.041667" in fc_str, fc_str
             finally:
                 shutil.which = orig_which  # type: ignore[assignment]
                 subprocess.run = orig_sub_run  # type: ignore[assignment]
                 subprocess.check_call = orig_sub_call  # type: ignore[assignment]
                 test_client.watch_video = orig_watch  # type: ignore[method-assign]
+
+            # 10b) Transient poll retries (502/524/network) succeed while 4xx fails immediately; exact workflow placeholder substitution.
+            poll_attempts = {"n": 0}
+            orig_dl = test_client._download_video_outputs
+            try:
+                test_client._download_video_outputs = lambda *_a, **_kw: [{"path": "/tmp/ok.mp4", "bytes": 4}]  # type: ignore[method-assign]
+
+                def _mock_transient_watch(method: str, url: str, **_kw: Any) -> dict[str, Any]:
+                    poll_attempts["n"] += 1
+                    if poll_attempts["n"] == 1:
+                        raise _HTTPErrorResponse(524, url, b"cf timeout")
+                    if poll_attempts["n"] == 2:
+                        raise RuntimeError(f"Network error contacting {url}: reset")
+                    return {"id": "vid_retry", "status": "completed", "data": [{"url": "/view?filename=ok.mp4"}]}
+
+                globals()["_http_json"] = _mock_transient_watch
+                w_ok = test_client.watch_video("vid_retry", poll_interval=0.1, timeout_sec=10.0)
+                assert w_ok["id"] == "vid_retry" and poll_attempts["n"] == 3
+
+                poll_attempts["n"] = 0
+
+                def _mock_404_watch(method: str, url: str, **_kw: Any) -> dict[str, Any]:
+                    poll_attempts["n"] += 1
+                    raise _HTTPErrorResponse(404, url, b'{"error":"not found"}')
+
+                globals()["_http_json"] = _mock_404_watch
+                try:
+                    test_client.watch_video("vid_404", poll_interval=0.1, timeout_sec=10.0)
+                    raise AssertionError("expected 404 to fail immediately")
+                except _HTTPErrorResponse as e404:
+                    assert e404.status == 404 and poll_attempts["n"] == 1
+            finally:
+                test_client._download_video_outputs = orig_dl  # type: ignore[method-assign]
+
+            # Exact placeholder substitution never touches substrings or breaks quotes/backslashes.
+            wf_in = {
+                "1": {"class_type": "LoadImage", "inputs": {"image": "IMG_1"}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "keep IMG_1_SUBSTRING untouched", "items": ["IMG_1", "prefix_IMG_1"]}},
+            }
+            wf_out = _substitute_workflow_placeholders(wf_in, {"IMG_1": 'sub/a"b\\c.png'})
+            assert wf_out["1"]["inputs"]["image"] == 'sub/a"b\\c.png'
+            assert wf_out["2"]["inputs"]["text"] == "keep IMG_1_SUBSTRING untouched"
+            assert wf_out["2"]["inputs"]["items"] == ['sub/a"b\\c.png', "prefix_IMG_1"]
+            assert wf_in["1"]["inputs"]["image"] == "IMG_1"
         finally:
             globals()["_http_json"] = orig_http_json
             test_client.cancel_video = orig_cancel  # type: ignore[method-assign]

@@ -64,7 +64,9 @@ jobs:
       basalt_ref: ${{ steps.resolve.outputs.basalt_ref }}
       llama_ref: ${{ steps.resolve.outputs.llama_ref }}
       basalt_sha: ${{ steps.resolve.outputs.basalt_sha }}
+      basalt_full_sha: ${{ steps.resolve.outputs.basalt_full_sha }}
       llama_sha: ${{ steps.resolve.outputs.llama_sha }}
+      llama_full_sha: ${{ steps.resolve.outputs.llama_full_sha }}
       run_basalt: ${{ steps.resolve.outputs.run_basalt }}
       run_llama: ${{ steps.resolve.outputs.run_llama }}
     steps:
@@ -80,17 +82,30 @@ jobs:
           IN_FORCE: ${{ inputs.force_rebuild == true }}
         run: |
           set -euo pipefail
-          resolve_sha() {
+          validate_ref() {
+            local r="$1"
+            if [[ ! "$r" =~ ^[A-Za-z0-9._/-]{1,128}$ || "$r" == -* || "$r" == *".."* ]]; then
+              echo "ERROR: invalid git ref: $r" >&2
+              exit 2
+            fi
+          }
+          validate_ref "$IN_BASALT_REF"
+          validate_ref "$IN_LLAMA_REF"
+
+          resolve_full_sha() {
             local repo="$1" ref="$2" full=""
-            full="$(git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref^{}" "refs/tags/$ref" | awk 'NR==1{print $1}')"
+            # Prefer peeled commit SHA (^{}) for annotated tags; fall back to direct ref SHA.
+            full="$(git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref^{}" "refs/tags/$ref" | awk '$2 ~ /\^\{\}$/{peeled=$1} !first{first=$1} END{print (peeled ? peeled : first)}')"
             if [[ -z "$full" ]]; then
               full="$ref"
             fi
-            printf '%s' "${full:0:10}"
+            printf '%s' "$full"
           }
 
-          basalt_sha="$(resolve_sha "$BASALT_REPO" "$IN_BASALT_REF")"
-          llama_sha="$(resolve_sha "$LLAMA_REPO" "$IN_LLAMA_REF")"
+          basalt_full_sha="$(resolve_full_sha "$BASALT_REPO" "$IN_BASALT_REF")"
+          llama_full_sha="$(resolve_full_sha "$LLAMA_REPO" "$IN_LLAMA_REF")"
+          basalt_sha="${basalt_full_sha:0:10}"
+          llama_sha="${llama_full_sha:0:10}"
 
           prev_basalt=""
           prev_basalt_models=""
@@ -121,7 +136,9 @@ jobs:
           echo "basalt_ref=$IN_BASALT_REF" >> "$GITHUB_OUTPUT"
           echo "llama_ref=$IN_LLAMA_REF" >> "$GITHUB_OUTPUT"
           echo "basalt_sha=$basalt_sha" >> "$GITHUB_OUTPUT"
+          echo "basalt_full_sha=$basalt_full_sha" >> "$GITHUB_OUTPUT"
           echo "llama_sha=$llama_sha" >> "$GITHUB_OUTPUT"
+          echo "llama_full_sha=$llama_full_sha" >> "$GITHUB_OUTPUT"
           echo "run_basalt=$run_basalt" >> "$GITHUB_OUTPUT"
           echo "run_llama=$run_llama" >> "$GITHUB_OUTPUT"
           echo "Plan: tag=$IN_TAG basalt=$basalt_sha (prev=${prev_basalt:-none}, build=$run_basalt) llama=$llama_sha (prev=${prev_llama:-none}, build=$run_llama)"
@@ -142,7 +159,10 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /usr/local/cuda-13.0
-          key: cuda-linux-x64-${{ env.CUDA_VERSION }}-v2
+          key: cuda-linux-x64-basalt-${{ env.CUDA_VERSION }}-v3
+          restore-keys: |
+            cuda-linux-x64-basalt-${{ env.CUDA_VERSION }}-
+            cuda-linux-x64-${{ env.CUDA_VERSION }}-v2
       - name: Install CUDA ${{ env.CUDA_VERSION }} toolkit and build tools
         run: |
           set -euo pipefail
@@ -181,10 +201,12 @@ jobs:
             ccache-basalt-${{ env.CUDA_VERSION }}-qwen4exp-museglimmer-
             ccache-basalt-${{ env.CUDA_VERSION }}-qwen4exp-
       - name: Clone & verify Basalt source
+        env:
+          TARGET_REF: ${{ needs.plan.outputs.basalt_full_sha }}
         run: |
           set -euo pipefail
           git clone --filter=blob:none "$BASALT_REPO" "$RUNNER_TEMP/basalt-src"
-          git -C "$RUNNER_TEMP/basalt-src" checkout "${{ needs.plan.outputs.basalt_ref }}"
+          git -C "$RUNNER_TEMP/basalt-src" checkout "$TARGET_REF"
           git -C "$RUNNER_TEMP/basalt-src" merge-base --is-ancestor "$BASALT_MIN_COMMIT" HEAD
           sha="$(git -C "$RUNNER_TEMP/basalt-src" rev-parse --short=10 HEAD)"
           echo "RESOLVED_BASALT_SHA=$sha" >> "$GITHUB_ENV"
@@ -253,7 +275,10 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /usr/local/cuda-13.0
-          key: cuda-linux-x64-${{ env.CUDA_VERSION }}-v2
+          key: cuda-linux-x64-llama-${{ env.CUDA_VERSION }}-v3
+          restore-keys: |
+            cuda-linux-x64-llama-${{ env.CUDA_VERSION }}-
+            cuda-linux-x64-${{ env.CUDA_VERSION }}-v2
       - name: Install CUDA ${{ env.CUDA_VERSION }} toolkit and build tools
         run: |
           set -euo pipefail
@@ -291,11 +316,13 @@ jobs:
           restore-keys: |
             ccache-llama-${{ env.CUDA_VERSION }}-sm120-
       - name: Clone llama.cpp source
+        env:
+          TARGET_REF: ${{ needs.plan.outputs.llama_full_sha }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "${{ needs.plan.outputs.llama_ref }}" "$LLAMA_REPO" "$RUNNER_TEMP/llama-src" \
+          git clone --depth 1 --branch "$TARGET_REF" "$LLAMA_REPO" "$RUNNER_TEMP/llama-src" \
             || (git clone --depth 1 "$LLAMA_REPO" "$RUNNER_TEMP/llama-src" \
-                && git -C "$RUNNER_TEMP/llama-src" fetch --depth 1 origin "${{ needs.plan.outputs.llama_ref }}" \
+                && git -C "$RUNNER_TEMP/llama-src" fetch --depth 1 origin "$TARGET_REF" \
                 && git -C "$RUNNER_TEMP/llama-src" checkout FETCH_HEAD)
           sha="$(git -C "$RUNNER_TEMP/llama-src" rev-parse --short=10 HEAD)"
           echo "RESOLVED_LLAMA_SHA=$sha" >> "$GITHUB_ENV"
@@ -303,7 +330,10 @@ jobs:
       - name: Configure & build llama-server (CUDA sm_120)
         run: |
           set -euo pipefail
-          stubs_dir="/usr/local/cuda-${CUDA_MINOR}/lib64/stubs"
+          stubs_src="/usr/local/cuda-${CUDA_MINOR}/lib64/stubs"
+          stubs_dir="$RUNNER_TEMP/cuda-stubs"
+          mkdir -p "$stubs_dir"
+          cp -a "$stubs_src"/. "$stubs_dir"/
           if [[ -f "$stubs_dir/libcuda.so" && ! -e "$stubs_dir/libcuda.so.1" ]]; then
             ln -sf libcuda.so "$stubs_dir/libcuda.so.1"
           fi

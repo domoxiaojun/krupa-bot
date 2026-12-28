@@ -509,6 +509,7 @@ _QUANT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|[-_.])MXFP8(?:$|[-_.])", re.IGNORECASE), "MXFP8"),
     (re.compile(r"(?:^|[-_.])NVFP4(?:$|[-_.])", re.IGNORECASE), "NVFP4"),
     (re.compile(r"(?:^|[-_.])MXFP4(?:$|[-_.])", re.IGNORECASE), "MXFP4"),
+    (re.compile(r"(?:^|[-_.])STQ(?:$|[-_.])", re.IGNORECASE), "STQ"),
     (re.compile(r"(?:^|[-_.])FP8[-_.]SCALED(?:$|[-_.])", re.IGNORECASE), "FP8_SCALED"),
     (re.compile(r"(?:^|[-_.])BF16(?:$|[-_.])", re.IGNORECASE), "BF16"),
     (re.compile(r"(?:^|[-_.])FP16(?:$|[-_.])", re.IGNORECASE), "FP16"),
@@ -683,11 +684,21 @@ def read_basalt_file_meta(model_path: str) -> dict[str, Any]:
     arch = str(gguf_kv.get("general.architecture") or "").strip()
     model_name = str(meta_obj.get("name") or gguf_kv.get("general.name") or "").strip()
 
+    has_vision_kv = (
+        _positive_int(gguf_kv.get("vision.block_count")) is not None
+        or any(str(k).startswith("museglimmer.vision.") for k in gguf_kv)
+        or (bool(arch) and any(str(k).startswith(f"{arch}.vision.") for k in gguf_kv))
+    )
+    has_dflash2_kv = (
+        _positive_int(gguf_kv.get("museglimmer.dflash.block_count")) is not None
+        or (bool(arch) and _positive_int(gguf_kv.get(f"{arch}.dflash.block_count")) is not None)
+    )
+
     out: dict[str, Any] = {
         "file_size_bytes": int(st.st_size),
         "format_version": _BASALT_FILE_VERSION,
-        "has_vision_mmproj": any(s.startswith("vision/") for s in sections),
-        "has_dflash2": "dflash2" in sections,
+        "has_vision_mmproj": any(s.startswith("vision/") for s in sections) or has_vision_kv,
+        "has_dflash2": ("dflash2" in sections) or has_dflash2_kv,
         "has_dmtp": "dmtp" in sections,
         "has_mtp": any(s.startswith("mtp/") for s in sections),
     }
@@ -1255,11 +1266,19 @@ def enrich_basalt_model_entry(
     eng_commit = str(e_obj.get("commit") or "").strip()
     if eng_commit:
         b_block["commit"] = eng_commit
+    if m_obj.get("model_arch"):
+        b_block["model_arch"] = str(m_obj["model_arch"])
+    if "single_slot_boost" in m_obj:
+        b_block["single_slot_boost"] = bool(m_obj["single_slot_boost"])
     if m_obj.get("vision_mode"):
         b_block["vision_mode"] = str(m_obj["vision_mode"])
     if m_obj.get("drafter"):
         b_block["drafter"] = str(m_obj["drafter"])
-    spec_val = _positive_int(e_obj.get("spec")) or _positive_int(e_obj.get("mtp_max"))
+    spec_val = (
+        _positive_int(e_obj.get("spec"))
+        or _positive_int(e_obj.get("mtp_max"))
+        or _positive_int(m_obj.get("spec"))
+    )
     if spec_val is not None:
         b_block["spec_max_tokens"] = spec_val
     if elastic_kv is not None:
@@ -1730,6 +1749,38 @@ def _comfy_queue_prompt_state(qdata: Any, prompt_id: str) -> tuple[bool, bool, i
     return (in_running, in_pending, pending_idx)
 
 
+_VIDEO_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _is_valid_video_job_id(job_id: str) -> bool:
+    return bool(job_id) and job_id not in (".", "..") and bool(_VIDEO_JOB_ID_RE.fullmatch(job_id))
+
+
+def _validate_and_rebuild_view_query(raw_query: str) -> Optional[str]:
+    """Validate cross-key /view query against HPP & path traversal, returning canonical query or None."""
+    pairs = urllib.parse.parse_qsl(raw_query or "", keep_blank_values=True)
+    counts: dict[str, int] = {"type": 0, "filename": 0, "subfolder": 0}
+    vals: dict[str, str] = {"type": "output", "filename": "", "subfolder": ""}
+    for k, v in pairs:
+        if k in counts:
+            counts[k] += 1
+            if counts[k] > 1:
+                return None
+            vals[k] = v
+    if counts["filename"] != 1:
+        return None
+    v_type = (vals["type"] or "output").strip().lower()
+    v_file = vals["filename"]
+    v_sub = vals["subfolder"]
+    if v_type != "output":
+        return None
+    if not v_file or "/" in v_file or "\\" in v_file or ".." in v_file or "\x00" in v_file:
+        return None
+    if "\\" in v_sub or ".." in v_sub or "\x00" in v_sub or v_sub.startswith("/"):
+        return None
+    return urllib.parse.urlencode({"filename": v_file, "subfolder": v_sub, "type": "output"})
+
+
 def _parse_comfy_ws_event(
     raw_text: str,
     *,
@@ -1756,21 +1807,21 @@ def _parse_comfy_ws_event(
             state["active_prompt_id"] = pid
         node = data.get("node")
         state["active_node"] = str(node) if node is not None else ""
-        if node is None and (not target_prompt_id or pid == target_prompt_id):
+        if node is None and target_prompt_id and pid == target_prompt_id:
             state["done"] = True
         return None
 
     if ev_type in ("execution_success", "execution_error", "execution_interrupted"):
         pid = str(data.get("prompt_id") or state.get("active_prompt_id") or "")
-        if not target_prompt_id or (pid and pid == target_prompt_id):
+        if target_prompt_id and pid and pid == target_prompt_id:
             state["done"] = True
         return None
 
     if ev_type == "progress":
-        pid = str(data.get("prompt_id") or state.get("active_prompt_id") or "")
-        if target_prompt_id and pid and pid != target_prompt_id:
+        if not target_prompt_id:
             return None
-        if target_prompt_id and not pid:
+        pid = str(data.get("prompt_id") or state.get("active_prompt_id") or "")
+        if not pid or pid != target_prompt_id:
             return None
         try:
             step = int(data.get("value") or 0)
@@ -1789,8 +1840,10 @@ def _parse_comfy_ws_event(
         }
 
     if ev_type == "progress_state":
+        if not target_prompt_id:
+            return None
         pid = str(data.get("prompt_id") or "")
-        if target_prompt_id and pid != target_prompt_id:
+        if pid != target_prompt_id:
             return None
         nodes = data.get("nodes")
         if not isinstance(nodes, dict):
@@ -2700,9 +2753,13 @@ def collect_sys_hw(
             boot_ready = {
                 "alias": br.get("alias", ""),
                 "model": br.get("model", ""),
+                "model_arch": br.get("model_arch", ""),
                 "hf_repo": br.get("hf_repo", ""),
                 "kv_dtype": br.get("kv_dtype", ""),
                 "kv_pool": br.get("kv_pool", ""),
+                "single_slot_boost": bool(br.get("single_slot_boost", False)),
+                "max_running": to_int(br.get("max_running", 0)),
+                "spec": to_int(br.get("spec", 0)),
                 "tunnel_mode": br.get("tunnel_mode", ""),
                 "rag_enabled": bool(br.get("rag_enabled", False)),
                 "rag_profile": br.get("rag_profile", ""),
@@ -3700,52 +3757,66 @@ def build_web_app(args: argparse.Namespace) -> Any:
             last_sig: Any = None
             last_node: str = ""
             last_log_mono = 0.0
-            try:
-                async with session.ws_connect(ws_url, autoping=True, heartbeat=30.0, timeout=10.0) as ws:
+            backoff = 0.5
+            while True:
+                try:
+                    async with session.ws_connect(ws_url, autoping=True, heartbeat=30.0, timeout=10.0) as ws:
+                        backoff = 0.5
+                        if ws_connected_event is not None:
+                            ws_connected_event.set()
+                        async for msg in ws:
+                            if msg.type != aiohttp.WSMsgType.TEXT:
+                                continue
+                            target_pid = target_ref.get("prompt_id", "")
+                            prog = _parse_comfy_ws_event(
+                                msg.data,
+                                target_prompt_id=target_pid,
+                                state=ws_state,
+                            )
+                            if ws_state.get("done") and done_event is not None:
+                                done_event.set()
+                            if job_record is None:
+                                continue
+                            cur_node = str(ws_state.get("active_node") or "")
+                            active_pid = str(ws_state.get("active_prompt_id") or "")
+                            if (
+                                target_pid
+                                and active_pid == target_pid
+                                and cur_node
+                                and cur_node != last_node
+                            ):
+                                last_node = cur_node
+                                job_record["active_node"] = cur_node
+                                job_record["last_activity_mono"] = time.monotonic()
+                            if prog is not None:
+                                job_record["progress"] = prog
+                                job_record["last_activity_mono"] = time.monotonic()
+                                sig = (prog.get("node"), prog.get("step"), prog.get("max_steps"))
+                                now_mono = time.monotonic()
+                                if sig != last_sig or (now_mono - last_log_mono) >= 5.0:
+                                    last_sig = sig
+                                    last_log_mono = now_mono
+                                    video_job_log(
+                                        "progress",
+                                        job_id=str(job_record.get("id") or ""),
+                                        stage=stage or "video",
+                                        prompt_id=str(target_pid or job_record.get("prompt_id") or ""),
+                                        node=prog.get("node"),
+                                        step=prog.get("step"),
+                                        max_steps=prog.get("max_steps"),
+                                        pct=prog.get("percent"),
+                                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
                     if ws_connected_event is not None:
-                        ws_connected_event.set()
-                    async for msg in ws:
-                        if msg.type != aiohttp.WSMsgType.TEXT:
-                            continue
-                        prog = _parse_comfy_ws_event(
-                            msg.data,
-                            target_prompt_id=target_ref.get("prompt_id", ""),
-                            state=ws_state,
-                        )
-                        if ws_state.get("done") and done_event is not None:
-                            done_event.set()
-                        if job_record is None:
-                            continue
-                        cur_node = str(ws_state.get("active_node") or "")
-                        if cur_node and cur_node != last_node:
-                            last_node = cur_node
-                            job_record["active_node"] = cur_node
-                            job_record["last_activity_mono"] = time.monotonic()
-                        if prog is not None:
-                            job_record["progress"] = prog
-                            job_record["last_activity_mono"] = time.monotonic()
-                            sig = (prog.get("node"), prog.get("step"), prog.get("max_steps"))
-                            now_mono = time.monotonic()
-                            if sig != last_sig or (now_mono - last_log_mono) >= 5.0:
-                                last_sig = sig
-                                last_log_mono = now_mono
-                                video_job_log(
-                                    "progress",
-                                    job_id=str(job_record.get("id") or ""),
-                                    stage=stage or "video",
-                                    prompt_id=str(target_ref.get("prompt_id") or job_record.get("prompt_id") or ""),
-                                    node=prog.get("node"),
-                                    step=prog.get("step"),
-                                    max_steps=prog.get("max_steps"),
-                                    pct=prog.get("percent"),
-                                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001
-                return
-            finally:
-                if ws_connected_event is not None:
-                    ws_connected_event.clear()
+                        ws_connected_event.clear()
+                if ws_state.get("done"):
+                    return
+                await asyncio.sleep(backoff)
+                backoff = min(15.0, backoff * 2.0)
 
         return asyncio.create_task(_watch())
 
@@ -3786,6 +3857,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         last_queue_probe = 0.0
         last_seen_mono: Optional[float] = None
         running_since_mono: Optional[float] = None
+        ws_connected_since_mono: Optional[float] = None
         first_missing_mono: Optional[float] = None
         unreachable_since: Optional[float] = None
         in_running = False
@@ -3876,9 +3948,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     )
                     _vwait("lost_prompt", grace_s=int(grace), elapsed_s=round(now_mono - wait_start, 1), error=err_msg)
                     raise RuntimeError(err_msg)
-                if eff_stall > 0 and in_running and running_since_mono is not None:
+                ws_connected_now = ws_connected_event is not None and ws_connected_event.is_set()
+                if not ws_connected_now:
+                    ws_connected_since_mono = None
+                elif ws_connected_since_mono is None:
+                    ws_connected_since_mono = now_mono
+                if eff_stall > 0 and in_running and running_since_mono is not None and ws_connected_now:
                     last_act = float(job_record.get("last_activity_mono") or 0.0) if isinstance(job_record, dict) else 0.0
-                    stalled, idle_s = _check_comfy_stall(now_mono, running_since_mono, last_act or None, eff_stall)
+                    effective_anchor = max(running_since_mono, ws_connected_since_mono or running_since_mono)
+                    stalled, idle_s = _check_comfy_stall(now_mono, effective_anchor, last_act or None, eff_stall)
                     if stalled:
                         active_node = str(job_record.get("active_node") or "") if isinstance(job_record, dict) else ""
                         _vwait(
@@ -3958,6 +4036,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
         ws_task: Optional[asyncio.Task[None]] = None
         async with sem:
             reaper_state.note_activity()
+            if job_record is not None and job_record.get("cancel_requested"):
+                raise asyncio.CancelledError
             try:
                 if job_record is not None:
                     job_record["status"] = "running"
@@ -4340,18 +4420,21 @@ def build_web_app(args: argparse.Namespace) -> Any:
             if family == "noobai":
                 steps = _opt_int(fields, "steps", 30) or 30
                 cfg_val = _opt_float(fields, "cfg", 4.5)
+                effective_denoise = max(0.05, min(1.0, float(denoise)))
                 wf, used_seed = comfy_workflows.build_noobai_edit_workflow(
                     prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
-                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
+                    denoise=effective_denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg, loras=loras,
                 )
             else:
                 is_unc = family == "qwen_image_unc"
                 def_steps = 4 if is_unc else 8
                 steps = _opt_int(fields, "steps", def_steps) or def_steps
                 cfg_val = _opt_float(fields, "cfg", 1.0)
+                # Qwen-Image 2.1 native edit without a mask runs full-sequence reference conditioning (denoise=1.0).
+                effective_denoise = max(0.05, min(1.0, float(denoise))) if uploaded_mask else 1.0
                 wf, used_seed = comfy_workflows.build_qwen_image_edit_workflow(
                     prompt, uploaded_img, mask_filename=uploaded_mask, mask_from_alpha=mask_from_alpha,
-                    denoise=denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg,
+                    denoise=effective_denoise, steps=steps, cfg=cfg_val, seed=seed, negative_prompt=neg,
                     loras=loras, uncensored=is_unc,
                 )
 
@@ -4363,7 +4446,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 item: dict[str, Any] = {
                     "revised_prompt": prompt,
                     "seed": used_seed,
-                    "denoise": denoise,
+                    "denoise": effective_denoise,
                     "filename": desc["filename"],
                     "url": _output_view_url(request, desc),
                 }
@@ -4377,7 +4460,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "created": int(time.time()),
                     "model": model_id,
                     "seed": used_seed,
-                    "denoise": denoise,
+                    "denoise": effective_denoise,
                     "data": data_items,
                 },
                 status=200,
@@ -5065,6 +5148,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     image_sha256=img_sha256,
                 )
             else:
+                if loras:
+                    raise ValueError("LoRAs are not supported for ltx-2.5-uncensored video generation")
                 w, h = comfy_workflows.parse_size(
                     fields.get("size"),
                     width=_opt_int(fields, "width"),
@@ -5391,7 +5476,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         t0: int,
     ) -> "web.StreamResponse":
         prompt_id = clean_path.split("/v1/videos/generations/", 1)[1].strip("/")
-        if not prompt_id or "/" in prompt_id:
+        if not _is_valid_video_job_id(prompt_id):
             return web.json_response({"error": {"message": "invalid job id"}}, status=400)
         jobs: dict[str, dict[str, Any]] = app["video_jobs"]
         tracked = prompt_id in jobs
@@ -5555,7 +5640,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         if raw_tail.endswith("/cancel"):
             raw_tail = raw_tail[: -len("/cancel")].strip("/")
         job_id = raw_tail
-        if not job_id or "/" in job_id:
+        if not _is_valid_video_job_id(job_id):
             return web.json_response({"error": {"message": "invalid job id"}}, status=400)
         jobs: dict[str, dict[str, Any]] = app["video_jobs"]
         job_meta = jobs.get(job_id)
@@ -5589,32 +5674,19 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 if isinstance(task, asyncio.Task) and not task.done():
                     if not already_cancelling:
                         task.cancel()
-                    log_access(request.method, request.path, "videos_cancel", 200, t0)
-                    return web.json_response(
-                        {
-                            "id": job_id,
-                            "status": "cancelling",
-                            "cancelled": True,
-                            "prompt_id": job_meta.get("prompt_id"),
-                        },
-                        status=200,
-                    )
-                comfy_pid = str(job_meta.get("prompt_id") or "")
-                if comfy_pid:
-                    await comfy_cancel_prompt(session, comfy_pid, reason="api_cancel", wait_sec=15.0)
-                job_meta["status"] = "cancelled"
-                job_meta["phase"] = "cancelled"
-                job_meta["error"] = "Cancelled by request"
-                job_meta["finished_at"] = time.time()
-                video_job_log(
-                    "cancelled",
-                    job_id=job_id,
-                    model=job_meta.get("model"),
-                    elapsed_s=_video_job_elapsed_sec(job_meta),
-                    source="api_cancel",
-                )
+                # When task is None (synchronous request coroutine owns comfy_wait_prompt),
+                # setting cancel_requested + wake_ev lets that coroutine cancel & finalize once
+                # without double-calling comfy_cancel_prompt.
                 log_access(request.method, request.path, "videos_cancel", 200, t0)
-                return web.json_response({"id": job_id, "status": "cancelled", "cancelled": True}, status=200)
+                return web.json_response(
+                    {
+                        "id": job_id,
+                        "status": "cancelling",
+                        "cancelled": True,
+                        "prompt_id": job_meta.get("prompt_id"),
+                    },
+                    status=200,
+                )
 
             # Fallback: allow cancelling a raw ComfyUI prompt_id currently in /queue.
             st, qdata = await probe_json(session, f"{comfy_base}/queue", timeout_sec=5.0)
@@ -5693,13 +5765,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
 
-        if (
-            route in ("embed", "rerank", "images_gen", "images_edit", "videos_gen")
-            or (route == "audio" and method.upper() == "POST")
-            or (route == "basalt" and path.startswith("/v1/") and method.upper() == "POST")
-        ):
+        if route in ("images_gen", "images_edit", "videos_gen"):
             activity_state["last_business_activity_ts"] = time.time()
             activity_state["business_requests"] = int(activity_state.get("business_requests") or 0) + 1
+
+        is_proxied_business_req = (
+            route in ("embed", "rerank")
+            or (route == "audio" and method.upper() == "POST")
+            or (route == "basalt" and path.startswith("/v1/") and method.upper() == "POST")
+        )
 
         if route in ("sys_hw", "sys_logs"):
             if not is_local_sys_request(request.headers):
@@ -5746,27 +5820,19 @@ def build_web_app(args: argparse.Namespace) -> Any:
         if route == "videos_cancel":
             return await handle_videos_cancel(request, session, upstream_path, t0)
 
+        rebuilt_view_query: Optional[str] = None
         if route == "comfyui":
             ok, auth_kind = check_comfy_auth(request.headers, comfy_key)
             if not ok and method.upper() in ("GET", "HEAD") and upstream_path == "/view":
-                v_type = (request.query.get("type", "output") or "output").strip().lower()
-                v_file = request.query.get("filename", "")
-                v_sub = request.query.get("subfolder", "")
-                safe_view = (
-                    v_type == "output"
-                    and bool(v_file)
-                    and ".." not in v_file
-                    and ".." not in v_sub
-                    and not v_file.startswith(("/", "\\"))
-                    and not v_sub.startswith(("/", "\\"))
-                )
+                cand_query = _validate_and_rebuild_view_query(request.query_string)
                 x_comfy = _header_get_ci(request.headers, "x-comfy-key").strip()
-                if safe_view and (
+                if cand_query is not None and (
                     check_auth(request.headers, expected_key)
                     or (bool(comfy_key) and bool(x_comfy) and _const_time_str_eq(x_comfy, comfy_key))
                 ):
                     ok = True
                     auth_kind = "header"
+                    rebuilt_view_query = cand_query
             if not ok:
                 if is_browser_html_request(method, path, request.headers):
                     next_q = urllib.parse.quote(request.rel_url.path_qs, safe="")
@@ -6057,8 +6123,9 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 del fwd_headers[hkey]
 
         target_url = f"{target_base}{upstream_path}"
-        if request.query_string:
-            target_url = f"{target_url}?{request.query_string}"
+        effective_query = rebuilt_view_query if rebuilt_view_query is not None else request.query_string
+        if effective_query:
+            target_url = f"{target_url}?{effective_query}"
 
         req_body: Any = None
         if method.upper() not in ("GET", "HEAD"):
@@ -6086,6 +6153,9 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 data=req_body,
                 allow_redirects=False,
             ) as upstream:
+                if is_proxied_business_req and upstream.status not in (401, 403):
+                    activity_state["last_business_activity_ts"] = time.time()
+                    activity_state["business_requests"] = int(activity_state.get("business_requests") or 0) + 1
                 resp_headers = filter_hop_by_hop_headers(
                     upstream.headers, keep_host=True, drop_content_length=False
                 )
@@ -6121,7 +6191,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 _schedule_idle_unload(session)
 
     async def on_startup(app: "web.Application") -> None:
-        connector = aiohttp.TCPConnector(limit=128)
+        connector = aiohttp.TCPConnector(
+            limit=256,
+            limit_per_host=128,
+            keepalive_timeout=20,
+            ttl_dns_cache=300,
+            enable_cleanup_closed=True,
+        )
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=None)
         app["http_client"] = aiohttp.ClientSession(
             connector=connector,
@@ -7047,11 +7123,74 @@ def run_self_test() -> int:
     ws_done_st: dict[str, Any] = {}
     assert _parse_comfy_ws_event(json.dumps({"type": "executing", "data": {"prompt_id": "p1", "node": None}}), target_prompt_id="p1", state=ws_done_st, now=200) is None
     assert ws_done_st.get("done") is True
+    # Empty target_prompt_id window must NOT mark done=True or emit progress from unrelated tasks.
+    ws_empty_st: dict[str, Any] = {}
+    assert _parse_comfy_ws_event(json.dumps({"type": "executing", "data": {"prompt_id": "p_other", "node": None}}), target_prompt_id="", state=ws_empty_st, now=200) is None
+    assert not ws_empty_st.get("done")
+    assert _parse_comfy_ws_event(json.dumps({"type": "execution_success", "data": {"prompt_id": "p_other"}}), target_prompt_id="", state=ws_empty_st, now=200) is None
+    assert not ws_empty_st.get("done")
+    assert _parse_comfy_ws_event(json.dumps({"type": "progress", "data": {"prompt_id": "p_other", "value": 1, "max": 5}}), target_prompt_id="", state=ws_empty_st, now=200) is None
     ws_done_st2: dict[str, Any] = {}
     assert _parse_comfy_ws_event(json.dumps({"type": "execution_success", "data": {"prompt_id": "p2"}}), target_prompt_id="p1", state=ws_done_st2, now=201) is None
     assert not ws_done_st2.get("done")
     assert _parse_comfy_ws_event(json.dumps({"type": "execution_success", "data": {"prompt_id": "p1"}}), target_prompt_id="p1", state=ws_done_st2, now=202) is None
     assert ws_done_st2.get("done") is True
+
+    # STQ quantization, Muse Glimmer GGUF KV vision/dflash2 detection, enrich model_arch/single_slot_boost/spec fallback.
+    assert _infer_quant_from_filename("Muse-Glimmer-1.5-30B-STQ.basalt") == "STQ"
+    with _vlog_tf.TemporaryDirectory(prefix="rag_gw_mg_meta_") as _mg_td:
+        mg_file = Path(_mg_td) / "Muse-Glimmer-1.5-30B-STQ.basalt"
+        mg_meta_bytes = json.dumps({
+            "name": "Muse-Glimmer-1.5-30B",
+            "gguf_kv": {
+                "general.architecture": "museglimmer",
+                "museglimmer.vision.block_count": 24,
+                "museglimmer.dflash.block_count": 4,
+                "museglimmer.context_length": 262144,
+            },
+        }).encode("utf-8")
+        mg_hdr = bytearray(_BASALT_HEADER_BYTES)
+        _BASALT_HEADER_STRUCT.pack_into(mg_hdr, 0, _BASALT_FILE_MAGIC, _BASALT_FILE_VERSION, 1, _BASALT_HEADER_BYTES + len(mg_meta_bytes), b"\x00" * 40)
+        _BASALT_ENTRY_STRUCT.pack_into(mg_hdr, _BASALT_HEADER_STRUCT.size, b"meta", _BASALT_HEADER_BYTES, len(mg_meta_bytes), b"\x00" * 32, b"\x00" * 16)
+        mg_file.write_bytes(bytes(mg_hdr) + mg_meta_bytes)
+        mg_fmeta = read_basalt_file_meta(str(mg_file))
+        assert mg_fmeta.get("has_vision_mmproj") is True and mg_fmeta.get("has_dflash2") is True, mg_fmeta
+        mg_row = enrich_basalt_model_entry(
+            {"id": "glimmer", "object": "model"},
+            instance_meta={"basalt": {"alias": "glimmer", "model_arch": "museglimmer", "single_slot_boost": True, "spec": 16, "weight_file": "Muse-Glimmer-1.5-30B-STQ.basalt"}},
+            file_meta=mg_fmeta,
+        )
+        assert mg_row["basalt"]["model_arch"] == "museglimmer"
+        assert mg_row["basalt"]["single_slot_boost"] is True
+        assert mg_row["basalt"]["spec_max_tokens"] == 16
+        assert mg_row["weights"]["quantization"] == "STQ"
+
+    # /v1/sys/hw boot_ready forwards model_arch, single_slot_boost, max_running, spec.
+    with _vlog_tf.TemporaryDirectory(prefix="rag_gw_syshw_") as _hw_td:
+        (Path(_hw_td) / ".boot_ready").write_text(
+            json.dumps({
+                "alias": "glimmer", "model": "Muse-Glimmer-1.5-30B-NVFP4.basalt",
+                "model_arch": "museglimmer", "single_slot_boost": True, "max_running": 1, "spec": 16,
+            }),
+            encoding="utf-8",
+        )
+        hw_snap = collect_sys_hw(work_dir=Path(_hw_td), default_port=18060)
+        br_out = hw_snap["services"]["boot_ready"]
+        assert br_out["model_arch"] == "museglimmer"
+        assert br_out["single_slot_boost"] is True
+        assert br_out["max_running"] == 1
+        assert br_out["spec"] == 16
+
+    # /view HPP & path traversal guard + video job ID regex guard.
+    assert _validate_and_rebuild_view_query("filename=ok.mp4&subfolder=video&type=output") == "filename=ok.mp4&subfolder=video&type=output"
+    assert _validate_and_rebuild_view_query("filename=ok.mp4&extra=1") == "filename=ok.mp4&subfolder=&type=output"
+    assert _validate_and_rebuild_view_query("type=output&type=input&filename=ok.mp4") is None
+    assert _validate_and_rebuild_view_query("filename=a.mp4&filename=b.mp4&type=output") is None
+    assert _validate_and_rebuild_view_query("filename=sub/ok.mp4&type=output") is None
+    assert _validate_and_rebuild_view_query("filename=sub\\ok.mp4&type=output") is None
+    assert _validate_and_rebuild_view_query("filename=ok.mp4&subfolder=a&subfolder=b") is None
+    assert _is_valid_video_job_id("vid_abc-123.ok")
+    assert not _is_valid_video_job_id(".") and not _is_valid_video_job_id("..") and not _is_valid_video_job_id("vid/bad") and not _is_valid_video_job_id("vid?x=1")
 
     # Health payload business activity & idle_sec reporting
     now_t = time.time()

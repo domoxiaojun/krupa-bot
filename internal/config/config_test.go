@@ -566,3 +566,103 @@ func TestSaveInstanceReusesMainBasaltKey(t *testing.T) {
 		t.Fatalf("expected 64-char random hex fallback key, got len=%d (%q)", len(got), got)
 	}
 }
+
+func TestResolveComfyModelCorrectionPreservesCustomNVFP4(t *testing.T) {
+	t.Parallel()
+	// Custom NVFP4 via .env (unselected default preset is official-mxfp8) must NOT be hijacked.
+	if tid, _, needed := ResolveComfyModelCorrection("official-mxfp8", "My-Custom-NVFP4.basalt", "org/custom-nvfp4", "adult", false); needed || tid != "" {
+		t.Fatalf("custom NVFP4 must not be hijacked by unselected official-mxfp8, got (%q, %v)", tid, needed)
+	}
+	// Custom MXFP8 via .env must NOT inherit unselected cyber-mxfp8 track when packs are official.
+	if tid, _, needed := ResolveComfyModelCorrection("cyber-mxfp8", "Custom-MXFP8.basalt", "org/custom", "all", false); !needed || tid != "official-nvfp4" {
+		t.Fatalf("expected custom MXFP8 + official packs -> official-nvfp4, got (%q, %v)", tid, needed)
+	}
+	// When no custom modelName/hfRepo is provided and unselected, fallback to preset still applies.
+	if tid, _, needed := ResolveComfyModelCorrection("official-mxfp8", "", "", "all", false); !needed || tid != "official-nvfp4" {
+		t.Fatalf("expected empty custom model to inspect preset official-mxfp8, got (%q, %v)", tid, needed)
+	}
+}
+
+func TestSaveInstanceComfyEnvFallback(t *testing.T) {
+	t.Setenv("G4BOT_SSH_RECEIVER", "1")
+	t.Setenv("SSH_TUNNEL_LISTEN_PORTS", "18090,18095")
+	t.Setenv("COMFYUI_ENABLED", "true")
+	t.Setenv("COMFYUI_PACKS", "adult")
+
+	root := &Config{WorkDir: t.TempDir()}
+	_, st, err := root.SaveInstance(Instance{
+		Name:    "envcomfy",
+		Account: "acc2",
+		Route:   "ssh:18095",
+	}, "official-mxfp8")
+	if err != nil {
+		t.Fatalf("SaveInstance with Docker COMFYUI_ENABLED=true: %v", err)
+	}
+	if got := st.Snapshot().ModelPreset; got != "unbound-nvfp4-q8ple" {
+		t.Fatalf("expected MXFP8 auto-corrected to unbound-nvfp4-q8ple under COMFYUI_ENABLED=true, got %q", got)
+	}
+}
+
+func TestEngineFeaturesSummaryMuseAndAudioAndKVPoolHelpers(t *testing.T) {
+	t.Parallel()
+
+	effMuse := EffectiveEnv{
+		ModelName:             "Muse-Glimmer-1.5-30B-NVFP4.basalt",
+		ModelHFRepo:           "jesdga/Muse-Glimmer-1.5-Basalt",
+		BasaltDrafter:         "dflash2",
+		BasaltSingleSlotBoost: "1",
+		LlamaRAGEnabled:       "0",
+	}
+	museSum := effMuse.EngineFeaturesSummary()
+	if !strings.Contains(museSum, "内置DFlash2") || strings.Contains(museSum, "dflash2") {
+		t.Fatalf("MuseGlimmer summary should show 内置DFlash2 without raw dflash2 flag, got %q", museSum)
+	}
+
+	effAudioOnDemand := EffectiveEnv{
+		ModelName:       "Swift-Qwen4-35B-A3B-MXFP8.basalt",
+		BasaltKVCache:   "int8",
+		ComfyUIEnabled:  "0",
+		AudioEnabled:    "1",
+		AudioPacks:      "standard",
+		AudioResidency:  "ondemand",
+		LlamaRAGEnabled: "1",
+	}
+	audioSum := effAudioOnDemand.EngineFeaturesSummary()
+	for _, want := range []string{"6G VRAM预留", "--kv-pool 1048576", "Audio(standard/ondemand)"} {
+		if !strings.Contains(audioSum, want) {
+			t.Fatalf("pure LLM + ondemand audio summary missing %q: %q", want, audioSum)
+		}
+	}
+
+	effAudioFP16 := effAudioOnDemand
+	effAudioFP16.BasaltKVCache = "fp16"
+	if sum := effAudioFP16.EngineFeaturesSummary(); !strings.Contains(sum, "--kv-pool 524288") {
+		t.Fatalf("pure LLM + ondemand audio (fp16) expected --kv-pool 524288, got %q", sum)
+	}
+
+	effAudioRes := effAudioOnDemand
+	effAudioRes.AudioResidency = "resident"
+	if sum := effAudioRes.EngineFeaturesSummary(); strings.Contains(sum, "6G VRAM预留") || strings.Contains(sum, "--kv-pool") {
+		t.Fatalf("resident audio should not add 6G VRAM reserve or --kv-pool floor, got %q", sum)
+	}
+
+	for _, tc := range []struct{ in, want string }{
+		{"512k", "524288"},
+		{"512K", "524288"},
+		{"1M", "1048576"},
+		{"1m", "1048576"},
+		{"524288", "524288"},
+		{"ON", "on"},
+		{"auto", "auto"},
+	} {
+		if got := NormalizeKVPoolValue(tc.in); got != tc.want {
+			t.Fatalf("NormalizeKVPoolValue(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if got := ResolveDefaultKVPool(false, false, false, true, false, "int8"); got != "on" {
+		t.Fatalf("pure LLM default kv-pool = %q, want on", got)
+	}
+	if got := ResolveDefaultKVPool(true, true, true, false, false, "nvfp4"); got != "524288" {
+		t.Fatalf("Plan C default kv-pool = %q, want 524288", got)
+	}
+}

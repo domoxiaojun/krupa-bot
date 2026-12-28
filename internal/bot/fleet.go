@@ -460,7 +460,14 @@ func (f *Fleet) rename(oldName, newName string) error {
 	if err := os.Rename(oldDir, newDir); err != nil {
 		return fmt.Errorf("重命名实例目录失败: %w", err)
 	}
+	var (
+		st           *config.BotState
+		stateUpdated bool
+	)
 	rollback := func(cause error) error {
+		if stateUpdated && st != nil {
+			_ = st.Update(func(s *config.BotStateData) { s.SessionName = "g4_" + oldName })
+		}
 		_ = os.WriteFile(filepath.Join(newDir, "instance.json"), raw, 0o600)
 		_ = os.Rename(newDir, oldDir)
 		return cause
@@ -468,13 +475,14 @@ func (f *Fleet) rename(oldName, newName string) error {
 	if err := os.WriteFile(filepath.Join(newDir, "instance.json"), updatedJSON, 0o600); err != nil {
 		return rollback(fmt.Errorf("保存实例配置失败: %w", err))
 	}
-	st, err := config.LoadState(newDir)
+	st, err = config.LoadState(newDir)
 	if err != nil {
 		return rollback(err)
 	}
 	if err := st.Update(func(s *config.BotStateData) { s.SessionName = "g4_" + newName }); err != nil {
 		return rollback(err)
 	}
+	stateUpdated = true
 
 	// Atomically swap in-memory routing under short write lock.
 	var (
@@ -482,13 +490,20 @@ func (f *Fleet) rename(oldName, newName string) error {
 		oldMgr    *colab.Manager
 	)
 	f.mu.Lock()
-	if cur, exists := f.bots[oldName]; !exists || cur != child {
+	cur, exists := f.bots[oldName]
+	if !exists || cur != child {
 		f.mu.Unlock()
 		return rollback(fmt.Errorf("实例 %s 状态已变更，请重试", oldName))
 	}
-	if cur := f.bots[oldName]; cur != nil {
-		oldMgr = cur.mgr
+	if cur.mgr != nil && cur.mgr.HasActiveTask() {
+		f.mu.Unlock()
+		return rollback(fmt.Errorf("实例 %s 有任务正在运行，请先取消或等待完成", oldName))
 	}
+	if cur.mgr != nil && instanceInUse(cur.mgr.QuickSnapshot(), cur.state.Snapshot().ActiveAccount) {
+		f.mu.Unlock()
+		return rollback(fmt.Errorf("实例 %s 仍在线或持有 G4 会话，请先停机释放后再重命名", oldName))
+	}
+	oldMgr = cur.mgr
 	if cancel := f.cancels[oldName]; cancel != nil {
 		oldCancel = cancel
 		delete(f.cancels, oldName)
@@ -1157,17 +1172,17 @@ func (f *Fleet) route(ctx context.Context, u tgapi.Update) bool {
 		case strings.HasPrefix(data, "fleet:race:cancel:"):
 			raceID := parseRaceCallbackID("fleet:race:cancel:", data)
 			_, _, cToast := f.cancelActiveRace(raceID, "auto")
-			_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, cToast, false)
+			_ = f.root.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, cToast, false)
 			return true
 		case strings.HasPrefix(data, "fleet:race:keep:"):
 			raceID := parseRaceCallbackID("fleet:race:keep:", data)
 			_, _, cToast := f.cancelActiveRace(raceID, "keep")
-			_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, cToast, false)
+			_ = f.root.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, cToast, false)
 			return true
 		case strings.HasPrefix(data, "fleet:race:release:"):
 			raceID := parseRaceCallbackID("fleet:race:release:", data)
 			_, _, cToast := f.cancelActiveRace(raceID, "release")
-			_ = f.root.tg.AnswerCallbackQuery(ctx, cq.ID, cToast, false)
+			_ = f.root.tg.AnswerCallbackQuery(tgapi.WithNo429Retry(ctx), cq.ID, cToast, false)
 			return true
 		case strings.HasPrefix(data, "fleet:rename:"):
 			f.askInstanceRename(ctx, cq, strings.TrimPrefix(data, "fleet:rename:"))

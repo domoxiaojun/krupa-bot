@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import os
 import subprocess
 import sys
@@ -63,13 +64,16 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         os.environ["COMFYUI_IDLE_UNLOAD_SEC"] = "1"
 
         self.comfy_state: dict[str, Any] = {
-            "mode": "fast_complete",  # fast_complete | ws_keepalive_sync | stall_zombie
+            "mode": "fast_complete",  # fast_complete | ws_keepalive_sync | stall_zombie | ws_drop_complete | cancel_sync
             "prompts": [],
             "history": {},
             "queue_running": [],
             "free_calls": [],
             "interrupt_calls": 0,
             "ws_clients": [],
+            "ws_connect_attempts": 0,
+            "ws_reject": False,
+            "view_queries": [],
             "stats_fail_once": False,
             "stats_calls": 0,
             "torch_reserved_bytes": 4 * 1024**3,
@@ -97,8 +101,14 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         async def models(_req: web.Request) -> web.Response:
             return web.json_response({"object": "list", "data": [{"id": "qwen4", "object": "model"}]})
 
+        async def chat(req: web.Request) -> web.Response:
+            if req.headers.get("Authorization") != f"Bearer {self.api_key}":
+                return web.json_response({"error": "unauthorized"}, status=401)
+            return web.json_response({"id": "chat-ok", "choices": []})
+
         app.router.add_get("/health", health)
         app.router.add_get("/v1/models", models)
+        app.router.add_post("/v1/chat/completions", chat)
         runner, url = await _start_app(app)
         self._runners.append(runner)
         return url
@@ -107,7 +117,10 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         st = self.comfy_state
         app = web.Application()
 
-        async def ws_handler(req: web.Request) -> web.WebSocketResponse:
+        async def ws_handler(req: web.Request) -> web.StreamResponse:
+            st["ws_connect_attempts"] += 1
+            if st["ws_reject"]:
+                return web.Response(status=503, text="ws temporarily down")
             ws = web.WebSocketResponse()
             await ws.prepare(req)
             st["ws_clients"].append(ws)
@@ -173,6 +186,34 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
             elif mode == "stall_zombie":
                 # Prompt stays stuck in running queue even after /interrupt, simulating a CUDA zombie.
                 st["queue_running"] = [[0, pid, {}, {}, []]]
+            elif mode == "ws_drop_complete":
+                # Keep prompt running past stall_timeout while WS is unavailable, then finish cleanly.
+                st["queue_running"] = [[0, pid, {}, {}, []]]
+
+                async def _finish_without_ws() -> None:
+                    await asyncio.sleep(0.65)
+                    st["queue_running"] = []
+                    st["history"][pid] = {
+                        "status": {"completed": True, "status_str": "success"},
+                        "outputs": {
+                            "99": {
+                                "videos": [{"filename": "ws_lost_healthy.mp4", "subfolder": "video", "type": "output"}]
+                            }
+                        },
+                    }
+
+                asyncio.create_task(_finish_without_ws())
+            elif mode == "cancel_sync":
+                st["queue_running"] = [[0, pid, {}, {}, []]]
+            elif mode == "image_fast":
+                st["history"][pid] = {
+                    "status": {"completed": True, "status_str": "success"},
+                    "outputs": {
+                        "29": {
+                            "images": [{"filename": "edited.png", "subfolder": "", "type": "output"}]
+                        }
+                    },
+                }
             return web.json_response({"prompt_id": pid})
 
         async def get_history(req: web.Request) -> web.Response:
@@ -192,10 +233,16 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         async def post_interrupt(_req: web.Request) -> web.Response:
             st["interrupt_calls"] += 1
+            if st["mode"] == "cancel_sync":
+                st["queue_running"] = []
             return web.json_response({"ok": True})
 
-        async def get_view(_req: web.Request) -> web.Response:
+        async def get_view(req: web.Request) -> web.Response:
+            st["view_queries"].append(req.query_string)
             return web.Response(body=b"\x00\x00\x00\x18ftypmp42mock-video", content_type="video/mp4")
+
+        async def post_upload_image(_req: web.Request) -> web.Response:
+            return web.json_response({"name": "uploaded_ref.png", "subfolder": "", "type": "input"})
 
         async def get_system_stats(_req: web.Request) -> web.Response:
             st["stats_calls"] += 1
@@ -223,13 +270,14 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_get("/queue", get_queue)
         app.router.add_post("/free", post_free)
         app.router.add_post("/interrupt", post_interrupt)
+        app.router.add_post("/upload/image", post_upload_image)
         app.router.add_get("/view", get_view)
         app.router.add_get("/system_stats", get_system_stats)
         runner, url = await _start_app(app)
         self._runners.append(runner)
         return url
 
-    async def _start_gateway(self, packs: str = "all") -> tuple[web.Application, str]:
+    async def _start_gateway(self, packs: str = "all", comfy_key_file: str = "") -> tuple[web.Application, str]:
         args = argparse.Namespace(
             host="127.0.0.1",
             port=0,
@@ -241,7 +289,7 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
             disable_rag=True,
             comfy_url=self.comfy_url,
             comfy_packs=packs,
-            comfy_key_file="",
+            comfy_key_file=comfy_key_file,
             instance_meta_file="",
             api_key_file=str(self.key_file),
             allowed_hosts="127.0.0.1,localhost",
@@ -402,6 +450,137 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
             any(c.get("unload_models") for c in self.comfy_state["free_calls"]),
             f"expected idle reaper to invoke /free unload_models=True, got {self.comfy_state['free_calls']}",
         )
+
+    async def test_ws_disconnected_does_not_false_kill_video_and_reconnects(self) -> None:
+        self.comfy_state["mode"] = "ws_drop_complete"
+        self.comfy_state["ws_reject"] = True
+        os.environ["COMFYUI_VIDEO_STALL_TIMEOUT_SEC"] = "0.25"
+        _, gw_url = await self._start_gateway("all")
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        async with aiohttp.ClientSession() as sess:
+            async with sess.post(
+                f"{gw_url}/v1/videos/generations",
+                headers=headers,
+                json={
+                    "model": "ltx-2.5-uncensored",
+                    "prompt": "healthy long video while ws reconnects",
+                    "async": False,
+                    "response_format": "url",
+                },
+            ) as resp:
+                body = await resp.json()
+                self.assertEqual(resp.status, 200, body)
+                self.assertIn("ws_lost_healthy.mp4", body["data"][0]["url"])
+        self.assertEqual(self.comfy_state["interrupt_calls"], 0)
+        self.assertGreaterEqual(self.comfy_state["ws_connect_attempts"], 2)
+
+    async def test_sync_video_cancel_avoids_double_cancel(self) -> None:
+        self.comfy_state["mode"] = "cancel_sync"
+        os.environ["COMFYUI_VIDEO_STALL_TIMEOUT_SEC"] = "30"
+        app, gw_url = await self._start_gateway("all")
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        async with aiohttp.ClientSession() as sess:
+            sync_req = asyncio.create_task(
+                sess.post(
+                    f"{gw_url}/v1/videos/generations",
+                    headers=headers,
+                    json={"model": "ltx-2.5-uncensored", "prompt": "sync cancel target", "async": False},
+                )
+            )
+            # Wait until job is registered and submitted to ComfyUI.
+            job_id = ""
+            for _ in range(50):
+                if app["video_jobs"]:
+                    jid, rec = next(iter(app["video_jobs"].items()))
+                    if rec.get("prompt_id"):
+                        job_id = jid
+                        break
+                await asyncio.sleep(0.02)
+            self.assertTrue(job_id, "sync video job was not registered")
+            async with sess.delete(f"{gw_url}/v1/videos/generations/{job_id}", headers=headers) as cresp:
+                cdata = await cresp.json()
+                self.assertEqual(cresp.status, 200, cdata)
+                self.assertEqual(cdata["status"], "cancelling")
+            try:
+                await asyncio.wait_for(sync_req, timeout=5.0)
+            except Exception:
+                pass
+            # Let handler finalize cancellation.
+            await asyncio.sleep(0.1)
+        self.assertEqual(self.comfy_state["interrupt_calls"], 1)
+        self.assertEqual(app["video_jobs"][job_id]["status"], "cancelled")
+
+    async def test_ltx25_loras_rejected_invalid_ids_hpp_view_unauth_activity_and_qwen_edit_denoise(self) -> None:
+        comfy_key_file = self.work / ".comfy_key"
+        comfy_key_file.write_text("separate-comfy-secret\n", encoding="utf-8")
+        _, gw_url = await self._start_gateway("all", comfy_key_file=str(comfy_key_file))
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        async with aiohttp.ClientSession() as sess:
+            # 1. ltx25_unc rejects non-empty loras with 400.
+            async with sess.post(
+                f"{gw_url}/v1/videos/generations",
+                headers=headers,
+                json={"model": "ltx-2.5-uncensored", "prompt": "test", "loras": ["style.safetensors:0.8"]},
+            ) as resp:
+                self.assertEqual(resp.status, 400)
+
+            # 2. Invalid job IDs rejected with 400.
+            for bad_id in ("bad$id", "a%20b"):
+                async with sess.get(f"{gw_url}/v1/videos/generations/{bad_id}", headers=headers) as resp:
+                    self.assertEqual(resp.status, 400, bad_id)
+                async with sess.delete(f"{gw_url}/v1/videos/generations/{bad_id}", headers=headers) as resp:
+                    self.assertEqual(resp.status, 400, bad_id)
+
+            # 3. Cross-key /view blocks HPP / path traversal and rebuilds canonical query.
+            async with sess.get(f"{gw_url}/view?type=output&type=input&filename=ok.mp4", headers=headers) as resp:
+                self.assertEqual(resp.status, 401)
+            async with sess.get(f"{gw_url}/view?type=output&filename=sub/ok.mp4", headers=headers) as resp:
+                self.assertEqual(resp.status, 401)
+            async with sess.get(f"{gw_url}/view?filename=ok.mp4&subfolder=video&type=output&junk=1", headers=headers) as resp:
+                self.assertEqual(resp.status, 200)
+            self.assertEqual(self.comfy_state["view_queries"][-1], "filename=ok.mp4&subfolder=video&type=output")
+
+            # 4. Unauthenticated POST /v1/chat/completions (upstream 401) does NOT refresh last_business_activity_ts.
+            async with sess.get(f"{gw_url}/health") as hr0:
+                ts0 = (await hr0.json())["last_business_activity_ts"]
+            await asyncio.sleep(0.05)
+            async with sess.post(
+                f"{gw_url}/v1/chat/completions",
+                headers={"Authorization": "Bearer wrong-key"},
+                json={"model": "qwen4", "messages": []},
+            ) as r_unauth:
+                self.assertEqual(r_unauth.status, 401)
+            async with sess.get(f"{gw_url}/health") as hr1:
+                ts1 = (await hr1.json())["last_business_activity_ts"]
+            self.assertEqual(ts0, ts1)
+            async with sess.post(
+                f"{gw_url}/v1/chat/completions",
+                headers=headers,
+                json={"model": "qwen4", "messages": []},
+            ) as r_ok:
+                self.assertEqual(r_ok.status, 200)
+            async with sess.get(f"{gw_url}/health") as hr2:
+                ts2 = (await hr2.json())["last_business_activity_ts"]
+            self.assertGreater(ts2, ts1)
+
+            # 5. Qwen native image edit without mask reports actual effective denoise=1.0.
+            self.comfy_state["mode"] = "image_fast"
+            tiny_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+            async with sess.post(
+                f"{gw_url}/v1/images/edits",
+                headers=headers,
+                json={
+                    "model": "qwen-image-2.1",
+                    "prompt": "make sky golden",
+                    "image_b64": tiny_png_b64,
+                    "denoise": 0.45,
+                    "response_format": "url",
+                },
+            ) as eresp:
+                ebody = await eresp.json()
+                self.assertEqual(eresp.status, 200, ebody)
+                self.assertEqual(ebody["denoise"], 1.0)
+                self.assertEqual(ebody["data"][0]["denoise"], 1.0)
 
 
 if __name__ == "__main__":

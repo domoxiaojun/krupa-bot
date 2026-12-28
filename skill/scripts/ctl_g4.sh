@@ -268,6 +268,15 @@ verify_both_endpoints() {
   return "$result"
 }
 
+_CTL_TEMP_BUNDLES=()
+_ctl_cleanup_temp_bundles() {
+  local f
+  for f in "${_CTL_TEMP_BUNDLES[@]}"; do
+    [[ -n "$f" ]] && rm -f "$f" 2>/dev/null || true
+  done
+}
+trap _ctl_cleanup_temp_bundles EXIT
+
 cmd_attach_ssh() {
   local acc="${1:-$DEFAULT_ACCOUNT}" sess="${2:-$DEFAULT_SESSION}"
   local key="${SSH_TUNNEL_KEY_FILE:-$WORKDIR/ssh-tunnel.key}"
@@ -275,6 +284,7 @@ cmd_attach_ssh() {
   [[ "$TUNNEL_MODE" == both && -s "$key" && -s "$hosts" ]] || { echo 'attach-ssh requires both mode, tunnel key and pinned host key' >&2; return 1; }
   build_remote_env "attach-$(date +%s)-$$"
   local bundle="$LOG_DIR/.attach_bundle_$$.tar.gz"
+  _CTL_TEMP_BUNDLES+=("$bundle")
   BUNDLE_OUT="$bundle" BUNDLE_BOOT_PY="$SCRIPTS_ROOT/boot_g4.py" \
     BUNDLE_REMOTE_ENV="$LOG_DIR/remote.env" BUNDLE_HOSTS="$hosts" BUNDLE_KEY="$key" \
     python3 -B - <<'PY'
@@ -451,6 +461,7 @@ cmd_restart_basalt() {
 
   echo "[ctl_g4] bundling & uploading remote.env + boot_g4.py + rag_gateway.py + comfy_workflows.py + audio_server.py to $acc/$sess (nonce=$nonce)"
   local bundle="$LOG_DIR/.restart_bundle_$$.tar.gz"
+  _CTL_TEMP_BUNDLES+=("$bundle")
   BUNDLE_OUT="$bundle" BUNDLE_SCRIPTS_ROOT="$SCRIPTS_ROOT" BUNDLE_REMOTE_ENV="$LOG_DIR/remote.env" \
     python3 -B - <<'PY'
 import os, tarfile, tempfile
@@ -1108,9 +1119,13 @@ if br_path.is_file():
         boot_ready = {
             "alias": br.get("alias", ""),
             "model": br.get("model", ""),
+            "model_arch": br.get("model_arch", ""),
             "hf_repo": br.get("hf_repo", ""),
             "kv_dtype": br.get("kv_dtype", ""),
             "kv_pool": br.get("kv_pool", ""),
+            "single_slot_boost": bool(br.get("single_slot_boost", False)),
+            "max_running": to_int(br.get("max_running", 0)),
+            "spec": to_int(br.get("spec", 0)),
             "tunnel_mode": br.get("tunnel_mode", ""),
             "rag_enabled": bool(br.get("rag_enabled", False)),
             "rag_profile": br.get("rag_profile", ""),

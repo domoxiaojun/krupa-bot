@@ -152,9 +152,9 @@ if [[ -d "$PARENT/colab-g4-basalt" && -f "$SSOT/resources/env.example" ]]; then
   cp "$SSOT/resources/env.example" "$PARENT/colab-g4-basalt/.env.example"
 fi
 
-# 4. Rebuild clean zero-secret distributable zip from SSOT
+# 4. Rebuild clean zero-secret distributable zip from SSOT (atomic write via temp file)
 run_py - "$SSOT" "$PARENT/colab-g4-basalt-skill.zip" <<'ZIPPY'
-import sys, zipfile
+import os, sys, tempfile, zipfile
 from pathlib import Path
 src, dst = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
 exclude_parts = {"__pycache__", ".DS_Store", "logs"}
@@ -167,10 +167,18 @@ def keep(p: Path) -> bool:
     if name.startswith("ssh-tunnel."):
         return False
     return p.is_file()
-with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for f in sorted(src.rglob("*")):
-        if keep(f):
-            zf.write(f, Path("colab-g4-basalt-skill") / f.relative_to(src))
+fd, tmp_name = tempfile.mkstemp(prefix=".skill_zip_", suffix=".tmp", dir=str(dst.parent))
+os.close(fd)
+tmp_path = Path(tmp_name)
+try:
+    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for f in sorted(src.rglob("*")):
+            if keep(f):
+                zf.write(f, Path("colab-g4-basalt-skill") / f.relative_to(src))
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, dst)
+finally:
+    tmp_path.unlink(missing_ok=True)
 print(f"[sync-skill] rebuilt {dst}")
 ZIPPY
 

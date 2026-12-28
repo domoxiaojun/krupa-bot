@@ -52,9 +52,9 @@ RUN COLAB_PY="$(head -n1 /root/.local/bin/colab | sed -n 's/^#![[:space:]]*//p' 
     colab ext doctor
 
 WORKDIR /app
-COPY --from=builder /out/g4bot /app/g4bot
 COPY skill /app/skill
 COPY --chmod=755 deploy/tunnel-receiver.sh /app/tunnel-receiver
+COPY --from=builder /out/g4bot /app/g4bot
 
 RUN chmod +x /app/g4bot /app/skill/scripts/*.sh /app/skill/scripts/*.py && \
     mkdir -p -m 700 /data/workdir /root/.config/colab-cli
@@ -62,6 +62,6 @@ RUN chmod +x /app/g4bot /app/skill/scripts/*.sh /app/skill/scripts/*.py && \
 EXPOSE 18092
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD sh -c 'port="${HTTP_LISTEN##*:}"; case "$port" in ""|*[!0-9]*) port=18092;; esac; curl --noproxy '*' -fsS "http://127.0.0.1:${port}/healthz" || exit 1'
+  CMD ["sh", "-c", "port=\"${HTTP_LISTEN##*:}\"; case \"$port\" in \"\"|*[!0-9]*) port=18092;; esac; curl --noproxy '*' -fsS \"http://127.0.0.1:${port}/healthz\" || exit 1"]
 
 ENTRYPOINT ["/app/g4bot"]

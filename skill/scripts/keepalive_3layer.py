@@ -230,8 +230,13 @@ def _ping_tfe(
             headers=req_headers,
             timeout=timeout,
         )
-        code = str(resp.status_code)
-        return code, 200 <= int(resp.status_code) < 300
+        try:
+            status_int = int(resp.status_code)
+            return str(status_int), 200 <= status_int < 300
+        finally:
+            if callable(getattr(resp, "close", None)):
+                with contextlib.suppress(Exception):
+                    resp.close()
     except Exception as exc:  # noqa: BLE001
         return f"err:{type(exc).__name__}", False
 
@@ -259,7 +264,11 @@ def _ping_kernel(
             timeout=timeout,
         )
         try:
-            k_info = k_resp.json() if k_resp.status_code == 200 else {}
+            k_status = int(k_resp.status_code)
+            if k_status != 200:
+                return f"http_{k_status}", False
+            raw_info = k_resp.json()
+            k_info = raw_info if isinstance(raw_info, dict) else {}
         finally:
             if callable(getattr(k_resp, "close", None)):
                 with contextlib.suppress(Exception):
@@ -437,6 +446,18 @@ def run_keepalive_cycle(
             tfe_status, tfe_ok = _ping_tfe(
                 auth_sess, prod.domain, tun_ep, sess_obj.endpoint, common_headers, timeout
             )
+            if tfe_status in ("401", "403"):
+                return 4, {
+                    "ok": False,
+                    "status": "unauthenticated",
+                    "reason": "auth_expired_or_denied",
+                    "account": resolved_acct,
+                    "session": session_name,
+                    "token": token_state,
+                    "tfe": tfe_status,
+                    "tfe_ok": False,
+                    "error": f"TFE keep-alive rejected authentication (HTTP {tfe_status}); run /login",
+                }
             kernel_status, kernel_ok = _ping_kernel(
                 sess_obj, ColabRuntime, http_sess, timeout
             )
@@ -626,6 +647,19 @@ def run_self_test() -> int:
                 self.assertTrue(p_tfe["partial"])
                 self.assertEqual(sorted(closed_flags), ["auth", "http"])
 
+                # TFE HTTP 401/403 must classify as rc=4 unauthenticated and close response.
+                tfe_closed: list[int] = []
+                for auth_code in (401, 403):
+                    auth_sess.get.return_value = types.SimpleNamespace(
+                        status_code=auth_code,
+                        close=lambda c=auth_code: tfe_closed.append(c),
+                    )
+                    rc_auth, p_auth = run_keepalive_cycle(account="acc1", session_name="g4_unbound")
+                    self.assertEqual(rc_auth, 4)
+                    self.assertEqual(p_auth["status"], "unauthenticated")
+                    self.assertEqual(p_auth["tfe"], str(auth_code))
+                self.assertEqual(tfe_closed, [401, 403])
+
                 # Healthy TFE + healthy kernel + non-200 health_url sets partial=True while keeping rc=0.
                 auth_sess.get.return_value = types.SimpleNamespace(status_code=200)
                 with mock.patch(f"{__name__}._probe_health", return_value="502"):
@@ -727,6 +761,30 @@ def run_self_test() -> int:
             self.assertEqual((kst3, kok3), ("ws_not_ready", False))
             ws_unready.execute.assert_not_called()
             rt_unready.stop.assert_called_once_with(shutdown_kernel=False)
+
+            # Non-200 kernel GET must short-circuit without attempting WS connection and still close response.
+            k_closed: list[bool] = []
+            req_404 = mock.MagicMock()
+            req_404.get.return_value = types.SimpleNamespace(
+                status_code=404,
+                json=lambda: {},
+                close=lambda: k_closed.append(True),
+            )
+            rt_cls_404 = mock.MagicMock()
+            kst4, kok4 = _ping_kernel(sess, rt_cls_404, req_404, 5.0)
+            self.assertEqual((kst4, kok4), ("http_404", False))
+            rt_cls_404.assert_not_called()
+            self.assertEqual(k_closed, [True])
+
+            # _ping_tfe always closes response even on success.
+            tfe_resp_closed: list[bool] = []
+            auth_sess_c = mock.MagicMock()
+            auth_sess_c.get.return_value = types.SimpleNamespace(
+                status_code=200, close=lambda: tfe_resp_closed.append(True)
+            )
+            c_ok, b_ok = _ping_tfe(auth_sess_c, "https://colab.research.google.com", "/tun/m", "ep-1", {}, 5.0)
+            self.assertEqual((c_ok, b_ok), ("200", True))
+            self.assertEqual(tfe_resp_closed, [True])
 
         def test_full_cycle_missing_returns_2(self) -> None:
             with tempfile.TemporaryDirectory() as td:

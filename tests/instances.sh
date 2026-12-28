@@ -164,15 +164,27 @@ unset FIXTURE_EXEC_LOG
   export PUBLIC_URL="https://kv.example.invalid" COLAB_BOT_PRESET_FILE="Qwen4-35B-A3B-MXFP8.basalt"
   export COLAB_BOT_KV_DTYPE=fp16
   export COLAB_BOT_RAG_ENABLED=0
+  export COLAB_BOT_AUDIO_ENABLED=1
+  export COLAB_BOT_AUDIO_PACKS=full
+  export COLAB_BOT_AUDIO_RESIDENCY=resident
+  export COLAB_BOT_SINGLE_SLOT_BOOST=1
   mkdir -p "$COLAB_WORKDIR"
   echo fixture >"$COLAB_WORKDIR/cf-tunnel.token"
-  printf 'MODEL_SOURCE=drive\nBASALT_KV_DTYPE=int8\nLLAMA_RAG_ENABLED=1\n' >"$COLAB_WORKDIR/.env"
+  printf 'MODEL_SOURCE=drive\nBASALT_KV_DTYPE=int8\nLLAMA_RAG_ENABLED=1\nAUDIO_ENABLED=0\nAUDIO_PACKS=asr\nAUDIO_RESIDENCY=ondemand\nBASALT_SINGLE_SLOT_BOOST=0\n' >"$COLAB_WORKDIR/.env"
   "$scripts/start_g4.sh" >"$COLAB_WORKDIR/log" 2>&1 || { cat "$COLAB_WORKDIR/log"; exit 1; }
   grep -Fxq "BASALT_KV_DTYPE=fp16" "$COLAB_WORKDIR/logs/remote.env"
   grep -Fxq "LLAMA_RAG_ENABLED=0" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "AUDIO_ENABLED=1" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "AUDIO_PACKS=full" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "AUDIO_RESIDENCY=resident" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "BASALT_SINGLE_SLOT_BOOST=1" "$COLAB_WORKDIR/logs/remote.env"
   "$scripts/ctl_g4.sh" restart-basalt "$COLAB_ACCOUNT" "$COLAB_SESSION" >>"$COLAB_WORKDIR/log" 2>&1
   grep -Fxq "BASALT_KV_DTYPE=fp16" "$COLAB_WORKDIR/logs/remote.env"
   grep -Fxq "LLAMA_RAG_ENABLED=0" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "AUDIO_ENABLED=1" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "AUDIO_PACKS=full" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "AUDIO_RESIDENCY=resident" "$COLAB_WORKDIR/logs/remote.env"
+  grep -Fxq "BASALT_SINGLE_SLOT_BOOST=1" "$COLAB_WORKDIR/logs/remote.env"
   "$scripts/stop_g4.sh" "$COLAB_ACCOUNT" "$COLAB_SESSION" >/dev/null
 )
 echo 'CF/NVFP4 and SSH/MXFP8 deployed concurrently; restart, targeted stop and foreign-session protection passed.'

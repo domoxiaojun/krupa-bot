@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 const (
 	defaultRetentionDays = 90
 	maxRecentEvents      = 2000
+	maxRecentAudit       = 300
 	maxRetainedEvents    = 100000
 	retainedEventsSlack  = 4096
 	maxAuditFileBytes    = 8 << 20 // 8 MiB
@@ -57,6 +59,9 @@ type APIKey struct {
 	Instances           []string   `json:"instances,omitempty"` // empty => all instances
 	AllowedModels       []string   `json:"allowed_models,omitempty"`
 	AllowedCapabilities []string   `json:"allowed_capabilities,omitempty"`
+	RateLimitRPM        int        `json:"rate_limit_rpm,omitempty"`    // 0 => unlimited
+	MaxConcurrent       int        `json:"max_concurrent,omitempty"`    // 0 => unlimited
+	DailyTokenLimit     int64      `json:"daily_token_limit,omitempty"` // 0 => unlimited
 	Enabled             bool       `json:"enabled"`
 	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
 	CreatedAt           time.Time  `json:"created_at"`
@@ -73,6 +78,10 @@ type PublicAPIKey struct {
 	Instances           []string   `json:"instances"`
 	AllowedModels       []string   `json:"allowed_models"`
 	AllowedCapabilities []string   `json:"allowed_capabilities"`
+	RateLimitRPM        int        `json:"rate_limit_rpm"`
+	MaxConcurrent       int        `json:"max_concurrent"`
+	DailyTokenLimit     int64      `json:"daily_token_limit"`
+	TodayTokens         int64      `json:"today_tokens"`
 	Enabled             bool       `json:"enabled"`
 	Expired             bool       `json:"expired"`
 	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
@@ -101,6 +110,9 @@ type CreateKeyInput struct {
 	Instances           []string   `json:"instances"`          // empty => all instances
 	AllowedModels       []string   `json:"allowed_models"`
 	AllowedCapabilities []string   `json:"allowed_capabilities"`
+	RateLimitRPM        int        `json:"rate_limit_rpm"`
+	MaxConcurrent       int        `json:"max_concurrent"`
+	DailyTokenLimit     int64      `json:"daily_token_limit"`
 	ExpiresAt           *time.Time `json:"expires_at"`
 	Note                string     `json:"note"`
 }
@@ -112,6 +124,9 @@ type UpdateKeyInput struct {
 	Instances           *[]string  `json:"instances,omitempty"` // nil = unchanged; empty slice = all instances
 	AllowedModels       *[]string  `json:"allowed_models,omitempty"`
 	AllowedCapabilities *[]string  `json:"allowed_capabilities,omitempty"`
+	RateLimitRPM        *int       `json:"rate_limit_rpm,omitempty"`
+	MaxConcurrent       *int       `json:"max_concurrent,omitempty"`
+	DailyTokenLimit     *int64     `json:"daily_token_limit,omitempty"`
 	Enabled             *bool      `json:"enabled,omitempty"`
 	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
 	ClearExpiry         bool       `json:"clear_expiry,omitempty"`
@@ -202,12 +217,15 @@ type AggregateRow struct {
 
 // TimeBucket holds one time-series point.
 type TimeBucket struct {
-	Label       string `json:"label"`
-	Start       string `json:"start"`
-	Requests    int64  `json:"requests"`
-	Errors      int64  `json:"errors"`
-	TotalTokens int64  `json:"total_tokens"`
-	MediaCount  int64  `json:"media_count"`
+	Label          string `json:"label"`
+	Start          string `json:"start"`
+	Requests       int64  `json:"requests"`
+	Errors         int64  `json:"errors"`
+	TotalTokens    int64  `json:"total_tokens"`
+	CachedTokens   int64  `json:"cached_tokens,omitempty"`
+	MediaCount     int64  `json:"media_count"`
+	AvgLatencyMs   int64  `json:"avg_latency_ms"`
+	totalLatencyMs int64
 }
 
 // OverviewTotals holds top-level KPI metrics.
@@ -218,9 +236,12 @@ type OverviewTotals struct {
 	PromptTokens     int64   `json:"prompt_tokens"`
 	CompletionTokens int64   `json:"completion_tokens"`
 	CachedTokens     int64   `json:"cached_tokens"`
+	CacheHitRate     float64 `json:"cache_hit_rate"`
 	TotalTokens      int64   `json:"total_tokens"`
 	MediaCount       int64   `json:"media_count"`
 	AvgLatencyMs     int64   `json:"avg_latency_ms"`
+	P50LatencyMs     int64   `json:"p50_latency_ms"`
+	P95LatencyMs     int64   `json:"p95_latency_ms"`
 	ReqBytes         int64   `json:"req_bytes"`
 	RespBytes        int64   `json:"resp_bytes"`
 	ActiveKeys       int     `json:"active_keys"`
@@ -271,17 +292,25 @@ type Store struct {
 	auditMaxBytes int64
 	maxEvents     int
 
-	mu            sync.RWMutex
-	keys          map[string]*APIKey // id -> key
-	hashIndex     map[string]string  // sha256(raw) -> id
-	events        []UsageEvent       // bounded retained events (for boundary-hour precision)
-	eventsSorted  bool               // true if events are non-decreasing by Timestamp
-	eventsTrimmed bool               // true if older events were dropped due to maxEvents cap
-	recent        []UsageEvent       // ring-capped tail (chronological)
-	hourlyRollup  map[int64]*hourlyBucket
-	keyTotals     map[string]*KeyStats
-	lastKeySync   time.Time
-	keySyncing    bool
+	mu             sync.RWMutex
+	keys           map[string]*APIKey // id -> key
+	hashIndex      map[string]string  // sha256(raw) -> id
+	events         []UsageEvent       // bounded retained events (for boundary-hour precision)
+	eventsSorted   bool               // true if events are non-decreasing by Timestamp
+	eventsTrimmed  bool               // true if older events were dropped due to maxEvents cap
+	recent         []UsageEvent       // ring-capped tail (chronological)
+	recentAudit    []AuditEvent       // ring-capped recent audit entries (chronological)
+	hourlyRollup   map[int64]*hourlyBucket
+	dailyRollup    map[int64]*hourlyBucket
+	dailyKeyTokens map[int64]map[string]int64
+	maxHourUnix    int64
+	keyTotals      map[string]*KeyStats
+	lastKeySync    time.Time
+	keySyncing     bool
+
+	subMu     sync.RWMutex
+	nextSubID uint64
+	eventSubs map[uint64]chan UsageEvent
 
 	keyWriteMu sync.Mutex // serializes keys.json atomic writes outside s.mu
 
@@ -307,15 +336,18 @@ func NewStore(dir string, retentionDays int) (*Store, error) {
 		return nil, fmt.Errorf("create gateway dir %s: %w", dir, err)
 	}
 	s := &Store{
-		dir:           dir,
-		retentionDays: retentionDays,
-		auditMaxBytes: maxAuditFileBytes,
-		maxEvents:     maxRetainedEvents,
-		keys:          make(map[string]*APIKey),
-		hashIndex:     make(map[string]string),
-		eventsSorted:  true,
-		hourlyRollup:  make(map[int64]*hourlyBucket),
-		keyTotals:     make(map[string]*KeyStats),
+		dir:            dir,
+		retentionDays:  retentionDays,
+		auditMaxBytes:  maxAuditFileBytes,
+		maxEvents:      maxRetainedEvents,
+		keys:           make(map[string]*APIKey),
+		hashIndex:      make(map[string]string),
+		eventsSorted:   true,
+		hourlyRollup:   make(map[int64]*hourlyBucket),
+		dailyRollup:    make(map[int64]*hourlyBucket),
+		dailyKeyTokens: make(map[int64]map[string]int64),
+		keyTotals:      make(map[string]*KeyStats),
+		eventSubs:      make(map[uint64]chan UsageEvent),
 	}
 	if err := s.loadKeys(); err != nil {
 		return nil, err
@@ -324,6 +356,7 @@ func NewStore(dir string, retentionDays int) (*Store, error) {
 	if err := s.loadUsageFiles(); err != nil {
 		log.Printf("[gateway] warn loading usage history: %v", err)
 	}
+	s.loadAuditHistory()
 	return s, nil
 }
 
@@ -467,41 +500,68 @@ func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
 func (s *Store) addToRollupLocked(ev UsageEvent) {
 	ts := ev.Timestamp.UTC()
 	hourUnix := ts.Truncate(time.Hour).Unix()
-	bucket := s.hourlyRollup[hourUnix]
-	if bucket == nil {
-		bucket = &hourlyBucket{
-			HourUnix: hourUnix,
-			Rows:     make(map[rollupDimKey]*rollupMetrics),
-		}
-		s.hourlyRollup[hourUnix] = bucket
-	}
+	dayUnix := utcDayStartUnix(hourUnix)
 	dim := rollupDimKey{
 		Instance: ev.Instance,
 		KeyID:    ev.KeyID,
 		Category: ev.Category,
 		Model:    ev.Model,
 	}
-	rm := bucket.Rows[dim]
-	if rm == nil {
-		rm = &rollupMetrics{KeyName: ev.KeyName}
-		bucket.Rows[dim] = rm
-	} else if ev.KeyName != "" && rm.KeyName == "" {
-		rm.KeyName = ev.KeyName
+	isErr := ev.StatusCode >= 400 || ev.StatusCode == 0
+
+	addBucket := func(m map[int64]*hourlyBucket, key int64) {
+		bucket := m[key]
+		if bucket == nil {
+			bucket = &hourlyBucket{
+				HourUnix: key,
+				Rows:     make(map[rollupDimKey]*rollupMetrics),
+			}
+			m[key] = bucket
+		}
+		rm := bucket.Rows[dim]
+		if rm == nil {
+			rm = &rollupMetrics{KeyName: ev.KeyName}
+			bucket.Rows[dim] = rm
+		} else if ev.KeyName != "" && rm.KeyName == "" {
+			rm.KeyName = ev.KeyName
+		}
+		rm.Requests++
+		if isErr {
+			rm.Errors++
+		}
+		rm.PromptTokens += ev.PromptTokens
+		rm.CompletionTokens += ev.CompletionTokens
+		rm.CachedTokens += ev.CachedTokens
+		rm.TotalTokens += ev.TotalTokens
+		rm.MediaCount += int64(ev.MediaCount)
+		rm.ReqBytes += ev.ReqBytes
+		rm.RespBytes += ev.RespBytes
+		rm.TotalLatencyMs += ev.DurationMs
 	}
 
-	isErr := ev.StatusCode >= 400 || ev.StatusCode == 0
-	rm.Requests++
-	if isErr {
-		rm.Errors++
+	if s.hourlyRollup == nil {
+		s.hourlyRollup = make(map[int64]*hourlyBucket)
 	}
-	rm.PromptTokens += ev.PromptTokens
-	rm.CompletionTokens += ev.CompletionTokens
-	rm.CachedTokens += ev.CachedTokens
-	rm.TotalTokens += ev.TotalTokens
-	rm.MediaCount += int64(ev.MediaCount)
-	rm.ReqBytes += ev.ReqBytes
-	rm.RespBytes += ev.RespBytes
-	rm.TotalLatencyMs += ev.DurationMs
+	if s.dailyRollup == nil {
+		s.dailyRollup = make(map[int64]*hourlyBucket)
+	}
+	if s.dailyKeyTokens == nil {
+		s.dailyKeyTokens = make(map[int64]map[string]int64)
+	}
+	addBucket(s.hourlyRollup, hourUnix)
+	addBucket(s.dailyRollup, dayUnix)
+	if hourUnix > s.maxHourUnix {
+		s.maxHourUnix = hourUnix
+	}
+
+	if ev.TotalTokens > 0 {
+		dk := s.dailyKeyTokens[dayUnix]
+		if dk == nil {
+			dk = make(map[string]int64)
+			s.dailyKeyTokens[dayUnix] = dk
+		}
+		dk[ev.KeyID] += ev.TotalTokens
+	}
 
 	kt := s.keyTotals[ev.KeyID]
 	if kt == nil {
@@ -519,9 +579,24 @@ func (s *Store) addToRollupLocked(ev UsageEvent) {
 	kt.MediaCount += int64(ev.MediaCount)
 }
 
-func (s *Store) rebuildKeyTotalsLocked() {
+func (s *Store) rebuildDerivedRollupsLocked() {
 	totals := make(map[string]*KeyStats, len(s.keyTotals))
-	for _, bucket := range s.hourlyRollup {
+	daily := make(map[int64]*hourlyBucket)
+	dailyTok := make(map[int64]map[string]int64)
+	var maxHour int64
+	for hourUnix, bucket := range s.hourlyRollup {
+		if hourUnix > maxHour {
+			maxHour = hourUnix
+		}
+		dayUnix := utcDayStartUnix(hourUnix)
+		db := daily[dayUnix]
+		if db == nil {
+			db = &hourlyBucket{
+				HourUnix: dayUnix,
+				Rows:     make(map[rollupDimKey]*rollupMetrics),
+			}
+			daily[dayUnix] = db
+		}
 		for dim, rm := range bucket.Rows {
 			kt := totals[dim.KeyID]
 			if kt == nil {
@@ -535,9 +610,39 @@ func (s *Store) rebuildKeyTotalsLocked() {
 			kt.CachedTokens += rm.CachedTokens
 			kt.TotalTokens += rm.TotalTokens
 			kt.MediaCount += rm.MediaCount
+
+			dm := db.Rows[dim]
+			if dm == nil {
+				dm = &rollupMetrics{KeyName: rm.KeyName}
+				db.Rows[dim] = dm
+			} else if dm.KeyName == "" && rm.KeyName != "" {
+				dm.KeyName = rm.KeyName
+			}
+			dm.Requests += rm.Requests
+			dm.Errors += rm.Errors
+			dm.PromptTokens += rm.PromptTokens
+			dm.CompletionTokens += rm.CompletionTokens
+			dm.CachedTokens += rm.CachedTokens
+			dm.TotalTokens += rm.TotalTokens
+			dm.MediaCount += rm.MediaCount
+			dm.ReqBytes += rm.ReqBytes
+			dm.RespBytes += rm.RespBytes
+			dm.TotalLatencyMs += rm.TotalLatencyMs
+
+			if rm.TotalTokens > 0 {
+				dk := dailyTok[dayUnix]
+				if dk == nil {
+					dk = make(map[string]int64)
+					dailyTok[dayUnix] = dk
+				}
+				dk[dim.KeyID] += rm.TotalTokens
+			}
 		}
 	}
 	s.keyTotals = totals
+	s.dailyRollup = daily
+	s.dailyKeyTokens = dailyTok
+	s.maxHourUnix = maxHour
 }
 
 func (s *Store) appendEventLocked(ev UsageEvent) {
@@ -600,6 +705,9 @@ func (s *Store) loadUsageFiles() error {
 	s.eventsSorted = true
 	s.eventsTrimmed = false
 	s.hourlyRollup = make(map[int64]*hourlyBucket)
+	s.dailyRollup = make(map[int64]*hourlyBucket)
+	s.dailyKeyTokens = make(map[int64]map[string]int64)
+	s.maxHourUnix = 0
 	s.keyTotals = make(map[string]*KeyStats)
 
 	for _, name := range names {
@@ -733,6 +841,20 @@ func (s *Store) PruneOldFiles(now time.Time) {
 		}
 	}
 
+	if len(s.recent) > 0 {
+		w := 0
+		for _, ev := range s.recent {
+			if !ev.Timestamp.Before(cutoffTime) {
+				s.recent[w] = ev
+				w++
+			}
+		}
+		if w < len(s.recent) {
+			clear(s.recent[w:])
+			s.recent = s.recent[:w]
+		}
+	}
+
 	rollupChanged := false
 	for hourUnix := range s.hourlyRollup {
 		if hourUnix < cutoffHourUnix {
@@ -800,7 +922,7 @@ func (s *Store) PruneOldFiles(now time.Time) {
 	}
 
 	if rollupChanged {
-		s.rebuildKeyTotalsLocked()
+		s.rebuildDerivedRollupsLocked()
 	}
 }
 
@@ -900,6 +1022,9 @@ func (s *Store) CreateKey(in CreateKeyInput) (*APIKey, string, error) {
 	if len(name) > 80 {
 		return nil, "", errors.New("Key 名称不能超过 80 个字符")
 	}
+	if in.RateLimitRPM < 0 || in.MaxConcurrent < 0 || in.DailyTokenLimit < 0 {
+		return nil, "", errors.New("限流与配额参数不能为负数")
+	}
 	caps, err := sanitizeCapabilities(in.AllowedCapabilities)
 	if err != nil {
 		return nil, "", err
@@ -928,6 +1053,9 @@ func (s *Store) CreateKey(in CreateKeyInput) (*APIKey, string, error) {
 		Instances:           instances,
 		AllowedModels:       sanitizeStringSlice(in.AllowedModels),
 		AllowedCapabilities: caps,
+		RateLimitRPM:        in.RateLimitRPM,
+		MaxConcurrent:       in.MaxConcurrent,
+		DailyTokenLimit:     in.DailyTokenLimit,
 		Enabled:             true,
 		ExpiresAt:           exp,
 		CreatedAt:           now,
@@ -1003,6 +1131,27 @@ func (s *Store) UpdateKey(id string, in UpdateKeyInput) (*APIKey, error) {
 		}
 		next.AllowedCapabilities = caps
 	}
+	if in.RateLimitRPM != nil {
+		if *in.RateLimitRPM < 0 {
+			s.mu.Unlock()
+			return nil, errors.New("RPM 限流不能为负数")
+		}
+		next.RateLimitRPM = *in.RateLimitRPM
+	}
+	if in.MaxConcurrent != nil {
+		if *in.MaxConcurrent < 0 {
+			s.mu.Unlock()
+			return nil, errors.New("并发上限不能为负数")
+		}
+		next.MaxConcurrent = *in.MaxConcurrent
+	}
+	if in.DailyTokenLimit != nil {
+		if *in.DailyTokenLimit < 0 {
+			s.mu.Unlock()
+			return nil, errors.New("日 Token 配额不能为负数")
+		}
+		next.DailyTokenLimit = *in.DailyTokenLimit
+	}
 	if in.Enabled != nil {
 		next.Enabled = *in.Enabled
 	}
@@ -1073,6 +1222,72 @@ func (s *Store) DeleteKey(id string) error {
 	return nil
 }
 
+// RotateKey replaces the secret value of an existing key while preserving its ID, policies, and usage history.
+func (s *Store) RotateKey(id string) (*APIKey, string, error) {
+	secHex, err := generateRandomHex(24)
+	if err != nil {
+		return nil, "", err
+	}
+	plaintext := keyPrefixLiteral + secHex
+	newHash := HashKey(plaintext)
+	newPrefix := maskKey(plaintext)
+
+	s.keyWriteMu.Lock()
+	defer s.keyWriteMu.Unlock()
+
+	s.mu.Lock()
+	orig, ok := s.keys[id]
+	if !ok {
+		s.mu.Unlock()
+		return nil, "", os.ErrNotExist
+	}
+	next := cloneKey(orig)
+	next.KeyHash = newHash
+	next.Prefix = newPrefix
+	next.UpdatedAt = time.Now().UTC()
+
+	delete(s.hashIndex, orig.KeyHash)
+	s.keys[id] = next
+	s.hashIndex[newHash] = id
+	data, err := s.marshalKeysLocked()
+	if err != nil {
+		delete(s.hashIndex, newHash)
+		s.keys[id] = orig
+		s.hashIndex[orig.KeyHash] = id
+		s.mu.Unlock()
+		return nil, "", err
+	}
+	cp := cloneKey(next)
+	s.mu.Unlock()
+
+	if err := atomicWriteFile(s.keysPath(), data, 0o600); err != nil {
+		s.mu.Lock()
+		delete(s.hashIndex, newHash)
+		s.keys[id] = orig
+		s.hashIndex[orig.KeyHash] = id
+		s.mu.Unlock()
+		return nil, "", err
+	}
+	s.mu.Lock()
+	s.lastKeySync = time.Now().UTC()
+	s.mu.Unlock()
+	return cp, plaintext, nil
+}
+
+// TodayTokens returns the total tokens consumed by keyID during the current UTC day in O(1).
+func (s *Store) TodayTokens(keyID string, now time.Time) int64 {
+	if keyID == "" {
+		return 0
+	}
+	dayUnix := utcDayStartUnix(now.UTC().Unix())
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if dk := s.dailyKeyTokens[dayUnix]; dk != nil {
+		return dk[keyID]
+	}
+	return 0
+}
+
 // GetKey returns a copy of one API key by ID.
 func (s *Store) GetKey(id string) (*APIKey, bool) {
 	s.mu.RLock()
@@ -1123,6 +1338,9 @@ func (s *Store) ListPublicKeys(now time.Time) []PublicAPIKey {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	todayUnix := utcDayStartUnix(now.UTC().Unix())
+	todayMap := s.dailyKeyTokens[todayUnix]
+
 	out := make([]PublicAPIKey, 0, len(s.keys))
 	for _, k := range s.keys {
 		instances := k.Instances
@@ -1142,6 +1360,10 @@ func (s *Store) ListPublicKeys(now time.Time) []PublicAPIKey {
 		if kt := s.keyTotals[k.ID]; kt != nil {
 			stats = *kt
 		}
+		var todayTok int64
+		if todayMap != nil {
+			todayTok = todayMap[k.ID]
+		}
 		out = append(out, PublicAPIKey{
 			ID:                  k.ID,
 			Name:                k.Name,
@@ -1149,6 +1371,10 @@ func (s *Store) ListPublicKeys(now time.Time) []PublicAPIKey {
 			Instances:           instances,
 			AllowedModels:       models,
 			AllowedCapabilities: caps,
+			RateLimitRPM:        k.RateLimitRPM,
+			MaxConcurrent:       k.MaxConcurrent,
+			DailyTokenLimit:     k.DailyTokenLimit,
+			TodayTokens:         todayTok,
 			Enabled:             k.Enabled,
 			Expired:             expired,
 			ExpiresAt:           k.ExpiresAt,
@@ -1241,6 +1467,91 @@ func (s *Store) appendUsageLine(day string, line []byte) {
 	}
 }
 
+// SubscribeEvents registers a non-blocking live subscriber for newly recorded usage events.
+func (s *Store) SubscribeEvents(bufSize int) (uint64, <-chan UsageEvent) {
+	if bufSize <= 0 {
+		bufSize = 64
+	}
+	ch := make(chan UsageEvent, bufSize)
+	s.subMu.Lock()
+	if s.eventSubs == nil {
+		s.eventSubs = make(map[uint64]chan UsageEvent)
+	}
+	s.nextSubID++
+	id := s.nextSubID
+	s.eventSubs[id] = ch
+	s.subMu.Unlock()
+	return id, ch
+}
+
+// UnsubscribeEvents removes a live subscriber without blocking producers.
+func (s *Store) UnsubscribeEvents(id uint64) {
+	s.subMu.Lock()
+	delete(s.eventSubs, id)
+	s.subMu.Unlock()
+}
+
+func (s *Store) broadcastEvent(ev UsageEvent) {
+	s.subMu.RLock()
+	if len(s.eventSubs) == 0 {
+		s.subMu.RUnlock()
+		return
+	}
+	for _, ch := range s.eventSubs {
+		select {
+		case ch <- ev:
+		default:
+			// Slow subscriber: drop rather than stall proxy path.
+		}
+	}
+	s.subMu.RUnlock()
+}
+
+func (s *Store) loadAuditHistory() {
+	var list []AuditEvent
+	for _, name := range []string{"audit.jsonl.1", "audit.jsonl"} {
+		auditFile := filepath.Join(s.dir, name)
+		f, err := os.Open(auditFile)
+		if err != nil {
+			continue
+		}
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			var ev AuditEvent
+			if json.Unmarshal([]byte(line), &ev) == nil {
+				list = append(list, ev)
+			}
+		}
+		_ = f.Close()
+	}
+	if len(list) > maxRecentAudit {
+		list = list[len(list)-maxRecentAudit:]
+	}
+	s.mu.Lock()
+	s.recentAudit = list
+	s.mu.Unlock()
+}
+
+// QueryAudit returns recent admin audit events, newest first.
+func (s *Store) QueryAudit(limit int) []AuditEvent {
+	if limit <= 0 || limit > maxRecentAudit {
+		limit = 80
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := min(limit, len(s.recentAudit))
+	out := make([]AuditEvent, 0, n)
+	for i := len(s.recentAudit) - 1; i >= 0 && len(out) < n; i-- {
+		out = append(out, s.recentAudit[i])
+	}
+	return out
+}
+
 // RecordUsage persists a usage event to the daily JSONL file and updates in-memory state.
 func (s *Store) RecordUsage(ev UsageEvent) {
 	if ev.Timestamp.IsZero() {
@@ -1272,6 +1583,8 @@ func (s *Store) RecordUsage(ev UsageEvent) {
 	}
 	s.mu.Unlock()
 
+	s.broadcastEvent(ev)
+
 	if needKeySync {
 		s.flushKeysSnapshot()
 	}
@@ -1286,6 +1599,16 @@ func (s *Store) RecordAudit(actor, action, target, detail string) {
 		Target:    target,
 		Detail:    detail,
 	}
+	s.mu.Lock()
+	s.recentAudit = append(s.recentAudit, ev)
+	if len(s.recentAudit) > maxRecentAudit {
+		drop := len(s.recentAudit) - maxRecentAudit
+		copy(s.recentAudit, s.recentAudit[drop:])
+		clear(s.recentAudit[maxRecentAudit:])
+		s.recentAudit = s.recentAudit[:maxRecentAudit]
+	}
+	s.mu.Unlock()
+
 	line, err := json.Marshal(ev)
 	if err != nil {
 		return
@@ -1408,22 +1731,26 @@ func (s *Store) QueryOverview(f StatsFilter) OverviewStats {
 		return true
 	}
 
-	addSeriesBucket := func(bKey int64, reqs, errs, tokens, media int64) {
+	addSeriesBucket := func(bKey int64, reqs, errs, tokens, cached, media, latencyMs int64) {
 		if idx, ok := bucketIdx[bKey]; ok {
 			series[idx].Requests += reqs
 			series[idx].Errors += errs
 			series[idx].TotalTokens += tokens
+			series[idx].CachedTokens += cached
 			series[idx].MediaCount += media
+			series[idx].totalLatencyMs += latencyMs
 		} else if rng == "all" {
 			t := time.Unix(bKey, 0).UTC()
 			bucketIdx[bKey] = len(series)
 			series = append(series, TimeBucket{
-				Label:       t.Format("01-02"),
-				Start:       t.Format(time.RFC3339),
-				Requests:    reqs,
-				Errors:      errs,
-				TotalTokens: tokens,
-				MediaCount:  media,
+				Label:          t.Format("01-02"),
+				Start:          t.Format(time.RFC3339),
+				Requests:       reqs,
+				Errors:         errs,
+				TotalTokens:    tokens,
+				CachedTokens:   cached,
+				MediaCount:     media,
+				totalLatencyMs: latencyMs,
 			})
 		}
 	}
@@ -1440,7 +1767,7 @@ func (s *Store) QueryOverview(f StatsFilter) OverviewStats {
 		totals.RespBytes += rm.RespBytes
 		totalLatency += rm.TotalLatencyMs
 
-		addSeriesBucket(bKey, rm.Requests, rm.Errors, rm.TotalTokens, rm.MediaCount)
+		addSeriesBucket(bKey, rm.Requests, rm.Errors, rm.TotalTokens, rm.CachedTokens, rm.MediaCount, rm.TotalLatencyMs)
 
 		modelName := dim.Model
 		if modelName == "" {
@@ -1535,18 +1862,9 @@ func (s *Store) QueryOverview(f StatsFilter) OverviewStats {
 		}
 	}
 
-	for hourUnix, bucket := range s.hourlyRollup {
-		if !since.IsZero() {
-			if hourUnix < sinceHourUnix {
-				continue
-			}
-			if hourUnix == sinceHourUnix && skipBoundaryRollup {
-				continue
-			}
-		}
-		bKey := utcDayStartUnix(hourUnix)
-		if hourly {
-			bKey = hourUnix
+	accumulateBucket := func(bKey int64, bucket *hourlyBucket) {
+		if bucket == nil {
+			return
 		}
 		for dim, rm := range bucket.Rows {
 			if !matchesDim(dim.Instance, dim.KeyID, dim.Category, dim.Model) {
@@ -1556,9 +1874,103 @@ func (s *Store) QueryOverview(f StatsFilter) OverviewStats {
 		}
 	}
 
+	switch {
+	case since.IsZero():
+		// "all" range: iterate O(days) dailyRollup instead of O(hours) hourlyRollup (~24x fewer buckets).
+		for dayUnix, bucket := range s.dailyRollup {
+			accumulateBucket(dayUnix, bucket)
+		}
+	case hourly:
+		// "24h" range: direct O(25) hourly lookups when the span to maxHourUnix is bounded.
+		maxHour := s.maxHourUnix
+		if maxHour >= sinceHourUnix && (maxHour-sinceHourUnix)/3600 <= 72 {
+			startH := sinceHourUnix
+			if skipBoundaryRollup {
+				startH += 3600
+			}
+			for h := startH; h <= maxHour; h += 3600 {
+				accumulateBucket(h, s.hourlyRollup[h])
+			}
+		} else {
+			for hourUnix, bucket := range s.hourlyRollup {
+				if hourUnix < sinceHourUnix {
+					continue
+				}
+				if hourUnix == sinceHourUnix && skipBoundaryRollup {
+					continue
+				}
+				accumulateBucket(hourUnix, bucket)
+			}
+		}
+	default:
+		// "7d" / "30d" range: combine boundary-day hourly buckets + full-day dailyRollup buckets (~20x speedup).
+		sinceDayUnix := utcDayStartUnix(since.Unix())
+		if since.Unix() == sinceDayUnix && !skipBoundaryRollup {
+			for dayUnix, bucket := range s.dailyRollup {
+				if dayUnix < sinceDayUnix {
+					continue
+				}
+				accumulateBucket(dayUnix, bucket)
+			}
+		} else {
+			sinceDayEnd := sinceDayUnix + 86400
+			startH := sinceHourUnix
+			if skipBoundaryRollup {
+				startH += 3600
+			}
+			for h := startH; h < sinceDayEnd; h += 3600 {
+				accumulateBucket(sinceDayUnix, s.hourlyRollup[h])
+			}
+			for dayUnix, bucket := range s.dailyRollup {
+				if dayUnix < sinceDayEnd {
+					continue
+				}
+				accumulateBucket(dayUnix, bucket)
+			}
+		}
+	}
+
 	if totals.Requests > 0 {
 		totals.SuccessRate = float64(totals.Requests-totals.Errors) * 100.0 / float64(totals.Requests)
 		totals.AvgLatencyMs = totalLatency / totals.Requests
+	}
+	if totals.PromptTokens > 0 && totals.CachedTokens > 0 {
+		hit := float64(totals.CachedTokens) * 100.0 / float64(totals.PromptTokens)
+		if hit > 100.0 {
+			hit = 100.0
+		}
+		totals.CacheHitRate = hit
+	}
+
+	// Zero-allocation recent latency percentile sample (P50 / P95) over stack buffer.
+	if totals.Requests > 0 && len(s.recent) > 0 {
+		var latBuf [256]int64
+		latCount := 0
+		scanned := 0
+		for i := len(s.recent) - 1; i >= 0 && latCount < len(latBuf) && scanned < 512; i-- {
+			scanned++
+			ev := s.recent[i]
+			if !since.IsZero() && ev.Timestamp.Before(since) {
+				continue
+			}
+			if !matchesDim(ev.Instance, ev.KeyID, ev.Category, ev.Model) {
+				continue
+			}
+			latBuf[latCount] = ev.DurationMs
+			latCount++
+		}
+		if latCount > 0 {
+			sample := latBuf[:latCount]
+			slices.Sort(sample)
+			totals.P50LatencyMs = sample[(latCount-1)*50/100]
+			totals.P95LatencyMs = sample[(latCount-1)*95/100]
+		}
+	}
+
+	for i := range series {
+		if series[i].Requests > 0 {
+			series[i].AvgLatencyMs = series[i].totalLatencyMs / series[i].Requests
+		}
 	}
 
 	if rng == "all" {

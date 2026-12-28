@@ -46,14 +46,16 @@ fi
 
 old_ifs=$IFS
 IFS=','
+set -f
 listen_addresses=''
 for raw_p in $PORTS_RAW; do
     p="$(printf '%s' "$raw_p" | tr -d '[:space:]')"
-    [ -n "$p" ] || { echo "[tunnel-receiver] ERROR: empty port in SSH_TUNNEL_LISTEN_PORTS='$PORTS_RAW'" >&2; IFS=$old_ifs; exit 2; }
-    case "$p" in *[!0-9]*|'') echo "[tunnel-receiver] ERROR: invalid port '$p'" >&2; IFS=$old_ifs; exit 2;; esac
-    [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || { echo "[tunnel-receiver] ERROR: port out of range '$p'" >&2; IFS=$old_ifs; exit 2; }
+    [ -n "$p" ] || { echo "[tunnel-receiver] ERROR: empty port in SSH_TUNNEL_LISTEN_PORTS='$PORTS_RAW'" >&2; set +f; IFS=$old_ifs; exit 2; }
+    case "$p" in *[!0-9]*|'') echo "[tunnel-receiver] ERROR: invalid port '$p'" >&2; set +f; IFS=$old_ifs; exit 2;; esac
+    [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || { echo "[tunnel-receiver] ERROR: port out of range '$p'" >&2; set +f; IFS=$old_ifs; exit 2; }
     listen_addresses="${listen_addresses}${listen_addresses:+ }0.0.0.0:${p}"
 done
+set +f
 IFS=$old_ifs
 [ -n "$listen_addresses" ] || exit 2
 

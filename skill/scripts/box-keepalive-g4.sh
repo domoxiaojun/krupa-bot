@@ -292,7 +292,8 @@ check_keep_g4_deadline() {
     write_status "keep_deadline_stop $(now_utc)"
     rm -f "$KEEP_G4_DEADLINE_FILE" 2>/dev/null || true
     if [[ -x "$SCRIPTS_ROOT/stop_g4.sh" ]]; then
-      STOP_NO_MANUAL_MARK=1 COLAB_WORKDIR="$WORKDIR" "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" >> "$LOG_FILE" 2>&1 || true
+      STOP_NO_MANUAL_MARK=1 STOP_SKIP_LOCAL_KEEPALIVE=1 COLAB_WORKDIR="$WORKDIR" \
+        "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" 9>&- >> "$LOG_FILE" 2>&1 || true
     fi
     exit 0
   fi
@@ -303,7 +304,8 @@ trigger_guard_stop() {
   log "auto-stop triggered (${reason}) — stopping ${ACCOUNT}/${SESSION}"
   write_status "auto_stop_${reason} $(now_utc)"
   if [[ -x "$SCRIPTS_ROOT/stop_g4.sh" ]]; then
-    COLAB_WORKDIR="$WORKDIR" "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" >> "$LOG_FILE" 2>&1 || true
+    STOP_SKIP_LOCAL_KEEPALIVE=1 COLAB_WORKDIR="$WORKDIR" \
+      "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" 9>&- >> "$LOG_FILE" 2>&1 || true
   fi
   exit 0
 }

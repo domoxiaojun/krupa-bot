@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 import re
 import sys
 import tempfile
+from collections.abc import Iterator
 from typing import Any, Optional
 
 _ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
@@ -97,8 +99,40 @@ def _load_sessions(path: str) -> dict[str, dict[str, Any]]:
         return {}
 
 
+@contextlib.contextmanager
+def _sessions_lock(sessions_file: str) -> Iterator[None]:
+    """Acquire an exclusive flock on a sidecar `.lock` file so atomic os.replace() never breaks locking."""
+    parent = os.path.dirname(sessions_file) or "."
+    os.makedirs(parent, exist_ok=True)
+    lock_path = f"{sessions_file}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    with contextlib.suppress(OSError):
+        os.chmod(lock_path, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _save_sessions(path: str, data: dict[str, dict[str, Any]]) -> None:
     _atomic_write_private(path, json.dumps(data, indent=2) + "\n")
+
+
+def _norm_ep(ep: str) -> str:
+    return (ep or "").strip().rstrip("/")
+
+
+def _accelerator_value(assignment: Any) -> str:
+    accel = getattr(assignment, "accelerator", None)
+    if accel is None:
+        return ""
+    val = getattr(accel, "value", accel)
+    return str(val) if val is not None else ""
 
 
 def adopt(*, account: str, session: str, endpoint: Optional[str], dry_run: bool) -> tuple[int, str]:
@@ -111,68 +145,74 @@ def adopt(*, account: str, session: str, endpoint: Optional[str], dry_run: bool)
     creds = _load_credentials(account)
     client = Client(Prod(), AuthorizedSession(creds))
     assignments = client.list_assignments()
-    live_endpoints = {str(a.endpoint) for a in assignments}
+    live_endpoints = {_norm_ep(str(a.endpoint)) for a in assignments}
     sessions_file = _sessions_path(account)
-    local = _load_sessions(sessions_file)
-    # Prune stale local records (their assignment is gone server-side).
-    local = {
-        name: rec
-        for name, rec in local.items()
-        if isinstance(rec, dict) and str(rec.get("endpoint") or "") in live_endpoints
-    }
-    tracked_endpoints = {str(rec.get("endpoint") or "") for rec in local.values()}
-    wants_endpoint = (endpoint or "").strip()
+    wants_endpoint = _norm_ep(endpoint or "")
 
-    def norm_ep(ep: str) -> str:
-        return ep.rstrip("/")
+    def _select_and_maybe_write() -> tuple[int, str]:
+        local = _load_sessions(sessions_file)
+        # Prune stale local records (their assignment is gone server-side).
+        local = {
+            name: rec
+            for name, rec in local.items()
+            if isinstance(rec, dict) and _norm_ep(str(rec.get("endpoint") or "")) in live_endpoints
+        }
+        tracked_endpoints = {_norm_ep(str(rec.get("endpoint") or "")) for rec in local.values()}
 
-    target = None
-    for a in assignments:
-        if a.accelerator.value != "G4":
-            continue
-        ep = norm_ep(str(a.endpoint))
-        if wants_endpoint and ep != norm_ep(wants_endpoint):
-            continue
-        if ep in {norm_ep(x) for x in tracked_endpoints}:
-            # Already tracked by a local session record; only accept if it is
-            # the same name we're asked to adopt.
-            local_name = next(
-                (n for n, rec in local.items() if norm_ep(str(rec.get("endpoint") or "")) == ep),
-                None,
-            )
-            if local_name == session:
-                return 0, f"already adopted: {session} -> {ep}"
-            continue
-        if session in local:
-            # Session name is used by a different live assignment.
-            continue
-        target = a
-        break
+        target = None
+        for a in assignments:
+            if _accelerator_value(a) != "G4":
+                continue
+            ep = _norm_ep(str(a.endpoint))
+            if wants_endpoint and ep != wants_endpoint:
+                continue
+            if ep in tracked_endpoints:
+                # Already tracked by a local session record; only accept if it is
+                # the same name we're asked to adopt.
+                local_name = next(
+                    (n for n, rec in local.items() if _norm_ep(str(rec.get("endpoint") or "")) == ep),
+                    None,
+                )
+                if local_name == session:
+                    return 0, f"already adopted: {session} -> {ep}"
+                continue
+            if session in local:
+                # Session name is used by a different live assignment.
+                continue
+            target = a
+            break
 
-    if target is None:
-        return 1, "no untracked G4 assignment to adopt"
+        if target is None:
+            return 1, "no untracked G4 assignment to adopt"
 
-    ep = str(target.endpoint)
-    info = target.runtime_proxy_info
-    record = {
-        "name": session,
-        "token": info.token,
-        "url": info.url,
-        "endpoint": ep,
-        "token_expires_at": info.expires_at().isoformat(),
-        "variant": target.variant.name,
-        "accelerator": target.accelerator.value,
-        "machine_shape": target.machine_shape.name,
-        "kernel_id": None,
-        "session_id": None,
-        "last_execution": None,
-        "running": None,
-    }
+        ep = str(target.endpoint)
+        info = target.runtime_proxy_info
+        variant_obj = getattr(target, "variant", None)
+        shape_obj = getattr(target, "machine_shape", None)
+        record = {
+            "name": session,
+            "token": info.token,
+            "url": info.url,
+            "endpoint": ep,
+            "token_expires_at": info.expires_at().isoformat(),
+            "variant": getattr(variant_obj, "name", str(variant_obj)) if variant_obj is not None else "",
+            "accelerator": _accelerator_value(target),
+            "machine_shape": getattr(shape_obj, "name", str(shape_obj)) if shape_obj is not None else "",
+            "kernel_id": None,
+            "session_id": None,
+            "last_execution": None,
+            "running": None,
+        }
+        if dry_run:
+            return 0, f"would adopt G4 endpoint {ep} as {session}"
+        local[session] = record
+        _save_sessions(sessions_file, local)
+        return 0, f"adopted G4 endpoint {ep} as {session}"
+
     if dry_run:
-        return 0, f"would adopt G4 endpoint {ep} as {session}"
-    local[session] = record
-    _save_sessions(sessions_file, local)
-    return 0, f"adopted G4 endpoint {ep} as {session}"
+        return _select_and_maybe_write()
+    with _sessions_lock(sessions_file):
+        return _select_and_maybe_write()
 
 
 def main(argv: Optional[list[str]] = None) -> int:

@@ -276,7 +276,11 @@ func (m *Manager) resolveModelDeployment(st config.BotStateData, eff config.Effe
 		return strings.TrimSpace(workEnv[k]) != "" || strings.TrimSpace(os.Getenv(k)) != ""
 	}
 	if st.ModelPresetSelected || (!hasCustom("MODEL_HF_REPO") && !hasCustom("MODEL_NAME")) {
-		return preset, "hf", preset.HFRepo, preset.FileName, preset.Alias
+		alias = preset.Alias
+		if !st.ModelPresetSelected && hasCustom("MODEL_ALIAS") && strings.TrimSpace(eff.ModelAlias) != "" {
+			alias = strings.TrimSpace(eff.ModelAlias)
+		}
+		return preset, "hf", preset.HFRepo, preset.FileName, alias
 	}
 	return preset, eff.ModelSource, eff.ModelHFRepo, eff.ModelName, eff.ModelAlias
 }
@@ -392,4 +396,19 @@ func (m *Manager) resolveAudioResidency(st config.BotStateData, eff config.Effec
 // AudioResidency returns the effective Audio VRAM residency mode ('ondemand'|'resident').
 func (m *Manager) AudioResidency() string {
 	return m.resolveAudioResidency(m.state.Snapshot(), m.cfg.EffectiveDeployment())
+}
+
+func (m *Manager) resolveSingleSlotBoost(st config.BotStateData, eff config.EffectiveEnv) bool {
+	if v, ok := config.NormalizeSingleSlotBoost(st.SingleSlotBoost); ok {
+		return v == "1"
+	}
+	if v, ok := config.NormalizeSingleSlotBoost(eff.BasaltSingleSlotBoost); ok {
+		return v == "1"
+	}
+	return false
+}
+
+// SingleSlotBoost reports whether single-slot wide speculative boost is enabled.
+func (m *Manager) SingleSlotBoost() bool {
+	return m.resolveSingleSlotBoost(m.state.Snapshot(), m.cfg.EffectiveDeployment())
 }

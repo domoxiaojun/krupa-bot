@@ -400,6 +400,13 @@ func displayModelAlias(snap colab.Snapshot) string {
 	return "qwen4"
 }
 
+func displayModelAliasForState(snap colab.Snapshot, st config.BotStateData) string {
+	if _, alias := resolvedModelIdentity(snap, st); alias != "" {
+		return alias
+	}
+	return displayModelAlias(snap)
+}
+
 func findAccountInSnapshot(snap colab.Snapshot, name string) (colab.AccountUsage, bool) {
 	for _, acc := range snap.Accounts {
 		if strings.EqualFold(acc.Account, name) {
@@ -757,7 +764,7 @@ func RenderHomeCardForInstance(snap colab.Snapshot, st config.BotStateData, inst
 	if tunnelMode == "" {
 		tunnelMode = "cf"
 	}
-	alias := displayModelAlias(snap)
+	alias := displayModelAliasForState(snap, st)
 	_, _, modelDesc, _ := resolvedModelDetail(snap, st)
 	_, activeComboLabel := detectActiveCombo(snap, st)
 	applyStatus, hasDrift := configApplyStatus(snap, st)

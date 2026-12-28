@@ -2115,7 +2115,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 				originText = cq.Message.Text
 			}
 			isHWCard := strings.Contains(originText, "硬件监控")
-			isLogCard := strings.Contains(originText, "服务日志") || strings.Contains(originText, "任务:")
+			isLogCard := strings.Contains(originText, "运行日志")
 			isFleetCard := b.fleet != nil && strings.Contains(originText, "实例控制台")
 			if stopped {
 				cleanNote := "已发送终止信号，正在执行安全清理，完成后将自动更新结果。"
@@ -2157,7 +2157,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 						if !b.isCardSeqCurrent(chatID, msgID, seq) || newBody == "" {
 							return
 						}
-						_ = b.tg.EditMessageText(waitCtx, tgapi.EditMessageTextReq{
+						editClient := b.tg
+						if isFleetCard && b.fleet != nil && b.fleet.root != nil && b.fleet.root.tg != nil {
+							editClient = b.fleet.root.tg
+						}
+						_ = editClient.EditMessageText(waitCtx, tgapi.EditMessageTextReq{
 							ChatID:      chatID,
 							MessageID:   msgID,
 							Text:        newBody,
@@ -2180,7 +2184,11 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			default:
 				body, kb = b.renderHomeCard(b.mgr.CollectSnapshotCached(ctx, false))
 			}
-			editCard("该任务已结束，已刷新当前面板", body, kb)
+			if isFleetCard && b.fleet != nil && b.fleet.root != nil && b.fleet.root.tg != nil {
+				b.fleet.root.ackAndEditCard(ctx, cq, answered, "该任务已结束，已刷新当前面板", body, kb)
+			} else {
+				editCard("该任务已结束，已刷新当前面板", body, kb)
+			}
 			return
 		}
 		toast := "此按钮已失效，请刷新面板"
@@ -2450,10 +2458,15 @@ func (b *Bot) launchStreamTaskWithEnv(
 		taskStartedMu.Lock()
 		tsNano := taskStartedNano
 		taskStartedMu.Unlock()
-		if scriptRel == "start_g4.sh" && tsNano > 0 {
+		if scriptRel == "start_g4.sh" {
 			// Check g4Allocated atomically under taskMu so a cancel click arriving right after
-			// G4 allocation never silently destroys a freshly grabbed GPU.
-			_, _ = b.mgr.CancelTaskStartedAtAuto(tsNano)
+			// G4 allocation never silently destroys a freshly grabbed GPU; fall back to
+			// CancelTaskAuto when tsNano == 0 (startup window before taskStartedNano is stored).
+			if tsNano > 0 {
+				_, _ = b.mgr.CancelTaskStartedAtAuto(tsNano)
+			} else {
+				_, _, _ = b.mgr.CancelTaskAuto()
+			}
 		}
 		cancelTask()
 		markCancelling()

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"colab-g4-tgbot/internal/colab"
@@ -212,6 +213,55 @@ func resolvedModelDetail(snap colab.Snapshot, st config.BotStateData) (presetID,
 	return presetID, shortLabel, detailDesc, fileName
 }
 
+// resolvedModelIdentity resolves the desired (hfRepo, alias) consistently from (snap, st),
+// prioritizing st.ModelPreset so UI cards and configApplyStatus reflect preset switches immediately
+// while preserving custom .env MODEL_NAME / MODEL_HF_REPO / MODEL_ALIAS overrides when unselected.
+func resolvedModelIdentity(snap colab.Snapshot, st config.BotStateData) (hfRepo, alias string) {
+	snapRepo := strings.TrimSpace(snap.ModelHFRepo)
+	if snapRepo == "" {
+		snapRepo = strings.TrimSpace(snap.Env.ModelHFRepo)
+	}
+	snapAlias := strings.TrimSpace(snap.ModelAlias)
+	if snapAlias == "" {
+		snapAlias = strings.TrimSpace(snap.Env.ModelAlias)
+	}
+	if hasCustomModelOverride(snap, st) {
+		if snapAlias == "" {
+			snapAlias = displayModelAlias(snap)
+		}
+		return snapRepo, snapAlias
+	}
+	presetID := resolvedModelPresetID(snap, st)
+	preset, ok := config.LookupPreset(presetID)
+	if !ok && snap.Preset.ID != "" {
+		preset = snap.Preset
+		ok = true
+	}
+	if ok {
+		if st.ModelPresetSelected {
+			return preset.HFRepo, preset.Alias
+		}
+		snapMatchesPreset := (snap.Preset.ID == preset.ID && (snap.ModelName == "" || snap.ModelName == preset.FileName)) ||
+			(st.ModelPreset == "" && snap.Preset.ID == "")
+		if snapMatchesPreset {
+			repo := preset.HFRepo
+			if snapRepo != "" {
+				repo = snapRepo
+			}
+			al := preset.Alias
+			if snapAlias != "" {
+				al = snapAlias
+			}
+			return repo, al
+		}
+		return preset.HFRepo, preset.Alias
+	}
+	if snapAlias == "" {
+		snapAlias = displayModelAlias(snap)
+	}
+	return snapRepo, snapAlias
+}
+
 // detectActiveCombo returns the exact matching combo ID and concise Chinese label.
 func detectActiveCombo(snap colab.Snapshot, st config.BotStateData) (id string, label string) {
 	if hasCustomModelOverride(snap, st) {
@@ -259,6 +309,8 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 	wantAudioRes := activeAudioResidency(snap, st)
 	wantSingleSlot := activeSingleSlotBoost(snap, st)
 	_, _, _, wantModel := resolvedModelDetail(snap, st)
+	wantHFRepo, wantAlias := resolvedModelIdentity(snap, st)
+	wan720Active := wantComfy && config.ComfyUIPacksIsWan720(wantPacks)
 
 	if snap.Hardware != nil && snap.Hardware.Services != nil && snap.Hardware.Services.BootReady != nil {
 		br := snap.Hardware.Services.BootReady
@@ -302,14 +354,18 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 				diffs = append(diffs, "语音驻留")
 			}
 		}
-		if br.HFRepo != "" && strings.EqualFold(snap.Env.ModelSource, "hf") && snap.Env.ModelHFRepo != "" &&
-			!strings.EqualFold(strings.TrimSpace(br.HFRepo), strings.TrimSpace(snap.Env.ModelHFRepo)) {
+		modelSrc := strings.TrimSpace(snap.Env.ModelSource)
+		if modelSrc == "" {
+			modelSrc = strings.TrimSpace(snap.ModelSource)
+		}
+		if br.HFRepo != "" && (modelSrc == "" || strings.EqualFold(modelSrc, "hf")) && wantHFRepo != "" &&
+			!strings.EqualFold(strings.TrimSpace(br.HFRepo), wantHFRepo) {
 			diffs = append(diffs, "权重仓库")
 		}
-		if br.Alias != "" && snap.Env.ModelAlias != "" && strings.TrimSpace(br.Alias) != strings.TrimSpace(snap.Env.ModelAlias) {
+		if br.Alias != "" && wantAlias != "" && strings.TrimSpace(br.Alias) != wantAlias {
 			diffs = append(diffs, "模型别名")
 		}
-		if br.MaxRunning > 0 && wantSingleSlot != br.SingleSlotBoost {
+		if br.MaxRunning > 0 && wantSingleSlot != br.SingleSlotBoost && !(wan720Active && br.MaxRunning == 1) {
 			diffs = append(diffs, "单槽提速")
 		}
 		if br.TunnelMode != "" && snap.Env.TunnelMode != "" {
@@ -321,15 +377,31 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 		}
 		if brPool := strings.TrimSpace(br.KVPool); brPool != "" {
 			wantPool := strings.TrimSpace(snap.Env.BasaltKVPool)
-			if wantPool == "" {
-				if idx := strings.Index(snap.EngineFeatures, "--kv-pool "); idx >= 0 {
-					rest := strings.TrimSpace(snap.EngineFeatures[idx+len("--kv-pool "):])
-					if fields := strings.Fields(rest); len(fields) > 0 {
-						wantPool = fields[0]
+			isAuto := wantPool == "" || strings.EqualFold(wantPool, "auto")
+			if isAuto {
+				audioOnDemand := wantAudio && wantAudioRes != "resident"
+				heavyVideo := wantComfy && config.ComfyUIPacksHasHeavyVideo(wantPacks)
+				wantPool = config.ResolveDefaultKVPool(wantComfy, heavyVideo, wan720Active, wantRAG, audioOnDemand, wantKV)
+				if snap.MaxContextTokens > 0 && br.MaxRunning > 0 {
+					if targetN, err := strconv.ParseInt(wantPool, 10, 64); err == nil && targetN > 0 {
+						capN := int64(br.MaxRunning) * int64(snap.MaxContextTokens)
+						if capN > 0 && targetN > capN {
+							aligned := (capN / 256) * 256
+							if aligned < 256 {
+								aligned = 256
+							}
+							wantPool = strconv.FormatInt(aligned, 10)
+						}
 					}
 				}
+			} else if strings.EqualFold(wantPool, "full") && wantComfy {
+				audioOnDemand := wantAudio && wantAudioRes != "resident"
+				heavyVideo := config.ComfyUIPacksHasHeavyVideo(wantPacks)
+				wantPool = config.ResolveDefaultKVPool(wantComfy, heavyVideo, wan720Active, wantRAG, audioOnDemand, wantKV)
 			}
-			if wantPool != "" && brPool != wantPool {
+			normBr := config.NormalizeKVPoolValue(brPool)
+			normWant := config.NormalizeKVPoolValue(wantPool)
+			if normWant != "" && normBr != normWant {
 				diffs = append(diffs, "KV底限")
 			}
 		}
@@ -339,10 +411,10 @@ func configApplyStatus(snap colab.Snapshot, st config.BotStateData) (text string
 		return "🟢 运行中且配置一致", false
 	}
 
-	if snap.ModelAlias != "" && len(snap.Models) > 0 {
+	if wantAlias != "" && len(snap.Models) > 0 {
 		found := false
 		for _, m := range snap.Models {
-			if m == snap.ModelAlias {
+			if m == wantAlias {
 				found = true
 				break
 			}
@@ -512,7 +584,7 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 		fmt.Sprintf("总方案: <b>%s</b>", tgapi.Escape(comboLabel)),
 		fmt.Sprintf("生效状态: %s", tgapi.Escape(applyStatus)),
 		fmt.Sprintf("🧠 对话: %s · <code>%s KV</code> · <code>%s</code>",
-			tgapi.Escape(modelDesc), tgapi.Escape(activeKV), tgapi.Escape(displayModelAlias(snap))),
+			tgapi.Escape(modelDesc), tgapi.Escape(activeKV), tgapi.Escape(displayModelAliasForState(snap, st))),
 		fmt.Sprintf("🎨 媒体: %s", tgapi.Escape(comfyText)),
 		fmt.Sprintf("🎙 语音: %s", tgapi.Escape(audioText)),
 		fmt.Sprintf("🔎 RAG: %s", tgapi.Escape(ragText)),
@@ -594,10 +666,8 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 	activeKV := activeKVDtype(snap, st)
 	comfyOn := activeComfyUIEnabled(snap, st)
 	singleSlot := activeSingleSlotBoost(snap, st)
-	isMuse := config.IsMuseGlimmerModel(modelFile, snap.Env.ModelHFRepo)
-	if p, ok := config.LookupPreset(presetID); ok && p.FileName == modelFile {
-		isMuse = config.IsMuseGlimmerModel(p.FileName, p.HFRepo)
-	}
+	wantHFRepo, wantAlias := resolvedModelIdentity(snap, st)
+	isMuse := config.IsMuseGlimmerModel(modelFile, wantHFRepo)
 	boostModeLabel := "关闭 (默认多槽并发)"
 	if singleSlot {
 		if isMuse {
@@ -615,7 +685,7 @@ func RenderModelsLLMCard(snap colab.Snapshot, st config.BotStateData) (string, *
 		fmt.Sprintf("总方案: <b>%s</b>", tgapi.Escape(comboLabel)),
 		fmt.Sprintf("生效状态: %s", tgapi.Escape(applyStatus)),
 		fmt.Sprintf("对话模型: %s", tgapi.Escape(modelDesc)),
-		fmt.Sprintf("KV 缓存: <code>%s</code> · 别名 <code>%s</code>", tgapi.Escape(activeKV), tgapi.Escape(displayModelAlias(snap))),
+		fmt.Sprintf("KV 缓存: <code>%s</code> · 别名 <code>%s</code>", tgapi.Escape(activeKV), tgapi.Escape(wantAlias)),
 		fmt.Sprintf("单槽提速: <code>%s</code>", tgapi.Escape(boostModeLabel)),
 		fmt.Sprintf("其他组件: %s", tgapi.Escape(modelOtherComponentsLine(snap, st, "llm"))),
 	}
@@ -1017,9 +1087,6 @@ func RenderModelsAudioCard(snap colab.Snapshot, st config.BotStateData) (string,
 		"显存策略: " + tgapi.Escape(resLine),
 		fmt.Sprintf("其他组件: %s", tgapi.Escape(modelOtherComponentsLine(snap, st, "audio"))),
 		"API 路径: <code>/v1/audio/speech</code> · <code>/v1/audio/transcriptions</code>",
-	}
-	if warn := audioResidencyConflictWarning(snap, st); warn != "" {
-		infoLines = append(infoLines, warn)
 	}
 	infoLines = append(infoLines, "")
 	infoLines = append(infoLines, formatResourceBudgetBlock(estimateComboResources(snap, st))...)

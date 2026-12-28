@@ -202,9 +202,9 @@ func (c *Config) SaveInstance(i Instance, preset string) (*Config, *BotState, er
 		return nil, nil, err
 	}
 	defer os.RemoveAll(tmp)
-	if rawComfy := strings.TrimSpace(child.DeploymentVars()["COMFYUI_ENABLED"]); rawComfy == "1" {
-		packs := child.DeploymentVars()["COMFYUI_PACKS"]
-		if targetID, _, needed := ResolveComfyModelCorrection(preset, "", "", packs, true); needed {
+	eff := child.EffectiveDeployment()
+	if comfyOn, ok := NormalizeComfyUIEnabled(eff.ComfyUIEnabled); ok && comfyOn == "1" {
+		if targetID, _, needed := ResolveComfyModelCorrection(preset, "", "", eff.ComfyUIPacks, true); needed {
 			preset = targetID
 		}
 	}

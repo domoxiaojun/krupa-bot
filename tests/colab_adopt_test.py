@@ -8,11 +8,14 @@ writes, stale-session pruning, dry-run safety, and non-G4 / foreign-session isol
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import json
 import os
 import stat
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -41,9 +44,9 @@ class _FakeProxyInfo:
 
 
 class _FakeAssignment:
-    def __init__(self, endpoint: str, accel: str = "G4", token: str = "tok-1", url: str = "https://rt.test") -> None:
+    def __init__(self, endpoint: str, accel: str | None = "G4", token: str = "tok-1", url: str = "https://rt.test") -> None:
         self.endpoint = endpoint
-        self.accelerator = _FakeEnum(accel, accel)
+        self.accelerator = _FakeEnum(accel, accel) if accel is not None else None
         self.variant = _FakeEnum("GPU", "GPU")
         self.machine_shape = _FakeEnum("STANDARD", "Standard")
         self.runtime_proxy_info = _FakeProxyInfo(token, url)
@@ -237,6 +240,67 @@ class ColabAdoptTests(unittest.TestCase):
         self.assertEqual(rc_empty, 2)
         with self.assertRaises(ValueError):
             colab_adopt.adopt(account="../escape", session="g4", endpoint=None, dry_run=True)
+
+    def test_none_accelerator_and_trailing_slash_endpoint_normalization(self) -> None:
+        acct_dir = self._seed_account(
+            "acc1",
+            sessions={
+                "g4_existing": {"name": "g4_existing", "endpoint": "m-s-g4-1/"},
+            },
+        )
+        assignments = [
+            _FakeAssignment("m-s-cpu", accel=None),
+            _FakeAssignment("m-s-g4-1", accel="G4"),
+            _FakeAssignment("m-s-g4-2/", accel="G4", token="tok-2"),
+        ]
+        _, saved = _install_fake_colab_modules(assignments)
+        try:
+            rc_keep, msg_keep = colab_adopt.adopt(account="acc1", session="g4_existing", endpoint="m-s-g4-1/", dry_run=False)
+            rc_new, msg_new = colab_adopt.adopt(account="acc1", session="g4_second", endpoint=None, dry_run=False)
+        finally:
+            _restore_modules(saved)
+        self.assertEqual(rc_keep, 0, msg_keep)
+        self.assertIn("already adopted", msg_keep)
+        self.assertEqual(rc_new, 0, msg_new)
+        data = json.loads((acct_dir / "sessions.json").read_text(encoding="utf-8"))
+        # Existing record with trailing slash must NOT be pruned when server omits slash.
+        self.assertIn("g4_existing", data)
+        self.assertIn("g4_second", data)
+
+    def test_sessions_lock_serializes_write_across_atomic_replace(self) -> None:
+        acct_dir = self._seed_account("acc1")
+        lock_path = acct_dir / "sessions.json.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        events: list[tuple[str, float]] = []
+        _, saved = _install_fake_colab_modules([_FakeAssignment("m-s-g4-lock", accel="G4")])
+
+        def _worker() -> None:
+            rc, _ = colab_adopt.adopt(account="acc1", session="g4_lock", endpoint=None, dry_run=False)
+            events.append((f"done:{rc}", time.monotonic()))
+
+        try:
+            t = threading.Thread(target=_worker)
+            t.start()
+            time.sleep(0.12)
+            # Worker must block on sessions.json.lock until we unlock.
+            self.assertEqual(events, [])
+            events.append(("unlock", time.monotonic()))
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            fd = -1
+            t.join(timeout=5.0)
+        finally:
+            if fd >= 0:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            _restore_modules(saved)
+
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0][0], "unlock")
+        self.assertEqual(events[1][0], "done:0")
+        self.assertGreaterEqual(events[1][1], events[0][1])
+        self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

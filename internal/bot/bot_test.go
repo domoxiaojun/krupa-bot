@@ -1403,3 +1403,638 @@ func TestBroadcastSuppressesRepeatedPermanentDeliveryErrors(t *testing.T) {
 		t.Fatalf("expected user interaction to clear unreachedBroadcast suppression")
 	}
 }
+
+func TestColabStartTaskOver512KiBLineDoesNotDeadlockAndEmitsG4Allocated(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	skill := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(filepath.Join(skill, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Emit a 1 MiB single line without newline, followed by G4_ALLOCATED line.
+	script := "#!/bin/sh\n" +
+		"dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\\0' 'A'\n" +
+		"printf '\\n[start_g4] G4 allocated on attempt 1\\n'\n" +
+		"exit 0\n"
+	if err := os.WriteFile(filepath.Join(skill, "scripts", "start_g4.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{WorkDir: dir, SkillDir: skill, Location: time.UTC}
+	st, err := config.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := colab.NewManager(cfg, st)
+
+	var (
+		mu          sync.Mutex
+		gotAllocEvt bool
+	)
+	mgr.SetTaskEventHook(func(event, _ string) {
+		if event == "G4_ALLOCATED" {
+			mu.Lock()
+			gotAllocEvt = true
+			mu.Unlock()
+		}
+	})
+
+	doneCh := make(chan error, 1)
+	var doneLines []string
+	if err := mgr.StartTask(context.Background(), "超长行回归", "start_g4.sh", nil, nil, nil, func(err error, lines []string) {
+		doneLines = lines
+		doneCh <- err
+	}); err != nil {
+		t.Fatalf("StartTask failed: %v", err)
+	}
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("StartTask returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartTask deadlocked on >512KiB stdout line")
+	}
+
+	mu.Lock()
+	allocEvt := gotAllocEvt
+	mu.Unlock()
+	if !allocEvt || !mgr.TaskState().G4Allocated {
+		t.Fatalf("expected G4_ALLOCATED after >512KiB line, evt=%v state=%+v", allocEvt, mgr.TaskState())
+	}
+	if len(doneLines) < 2 {
+		t.Fatalf("expected at least 2 output lines, got %d", len(doneLines))
+	}
+	if len(doneLines[0]) > 512*1024 {
+		t.Fatalf("oversized line was not capped to 512KiB: got %d bytes", len(doneLines[0]))
+	}
+}
+
+func TestSnapshotOverlayMuseSingleSlotCustomAliasAndBothRouteDrift(t *testing.T) {
+	// 1. Custom MODEL_ALIAS in .env preserved when !ModelPresetSelected (P1-4).
+	dirCustom := t.TempDir()
+	t.Setenv("MODEL_HF_REPO", "")
+	t.Setenv("MODEL_NAME", "")
+	t.Setenv("MODEL_ALIAS", "")
+	if err := os.WriteFile(filepath.Join(dirCustom, ".env"), []byte("MODEL_ALIAS=my-custom-alias\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgCustom := &config.Config{WorkDir: dirCustom, SkillDir: dirCustom, Location: time.UTC}
+	stCustom, _ := config.LoadState(dirCustom)
+	mgrCustom := colab.NewManager(cfgCustom, stCustom)
+	_, _, _, _, gotAlias := mgrCustom.ModelDeployment()
+	if gotAlias != "my-custom-alias" {
+		t.Fatalf("expected custom .env MODEL_ALIAS preserved when unselected, got %q", gotAlias)
+	}
+
+	// 2. QuickSnapshot & CollectSnapshot reflect MuseGlimmer + SingleSlotBoost in real time (P1-4)
+	//    AND TUNNEL_MODE=both stays online while live server serves old alias qwen4 (P1-8 + P2-14).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok","max_context":1048576}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TUNNEL_MODE", "both")
+	t.Setenv("BASALT_KEY", "test-key-123456")
+	t.Setenv("PUBLIC_URL", srv.URL)
+	t.Setenv("SSH_TUNNEL_URL", srv.URL)
+
+	cfg := &config.Config{WorkDir: dir, SkillDir: dir, Location: time.UTC}
+	st, _ := config.LoadState(dir)
+	if err := st.Update(func(d *config.BotStateData) {
+		d.ModelPreset = "muse-glimmer-nvfp4"
+		d.ModelPresetSelected = true
+		d.SingleSlotBoost = "1"
+		d.RAGEnabled = "0"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := colab.NewManager(cfg, st)
+
+	qSnap := mgr.QuickSnapshot()
+	if qSnap.Env.BasaltSingleSlotBoost != "1" {
+		t.Fatalf("QuickSnapshot missing BasaltSingleSlotBoost=1: %q", qSnap.Env.BasaltSingleSlotBoost)
+	}
+	for _, want := range []string{"内置DFlash2", "max-running 1", "spec 16", "--vision dynamic"} {
+		if !strings.Contains(qSnap.EngineFeatures, want) {
+			t.Fatalf("QuickSnapshot EngineFeatures missing %q: %q", want, qSnap.EngineFeatures)
+		}
+	}
+
+	liveSnap := mgr.CollectSnapshot(context.Background())
+	if !liveSnap.HealthOK || !liveSnap.ModelsOK || liveSnap.SSHRoute == nil || !liveSnap.SSHRoute.OK {
+		t.Fatalf("TUNNEL_MODE=both must stay online when pre-selecting muse-glimmer before hot restart: health=%v models=%v (%s) ssh=%+v",
+			liveSnap.HealthOK, liveSnap.ModelsOK, liveSnap.ModelsErr, liveSnap.SSHRoute)
+	}
+	if liveSnap.Env.BasaltSingleSlotBoost != "1" || !strings.Contains(liveSnap.EngineFeatures, "spec 16") {
+		t.Fatalf("CollectSnapshot overlay mismatch: ssb=%q feat=%q", liveSnap.Env.BasaltSingleSlotBoost, liveSnap.EngineFeatures)
+	}
+
+	stSnap := st.Snapshot()
+	statusTxt, drift := configApplyStatus(liveSnap, stSnap)
+	if !drift || !strings.Contains(statusTxt, "模型/别名") {
+		t.Fatalf("expected alias drift against live qwen4, got status=%q drift=%v", statusTxt, drift)
+	}
+	homeBody, homeKB := RenderHomeCard(liveSnap, stSnap)
+	if !strings.Contains(homeBody, "<code>muse-glimmer</code>") {
+		t.Fatalf("expected RenderHomeCard to show muse-glimmer alias:\n%s", homeBody)
+	}
+	foundHotRestart := false
+	for _, row := range homeKB.InlineKeyboard {
+		for _, btn := range row {
+			if btn.CallbackData == "act:restart_basalt" {
+				foundHotRestart = true
+			}
+		}
+	}
+	if !foundHotRestart {
+		t.Fatalf("expected hot restart button to remain visible on online TUNNEL_MODE=both card: %+v", homeKB.InlineKeyboard)
+	}
+}
+
+func TestStartAccountPoolProbeSurvivesShortCallerCancel(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	scriptsDir := filepath.Join(dir, "scripts")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Dummy colab binary so exec.LookPath("colab") succeeds.
+	if err := os.WriteFile(filepath.Join(binDir, "colab"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scriptsDir, "colab_probe.py"), []byte("# stub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	probeStub := filepath.Join(dir, "probe_stub.sh")
+	if err := os.WriteFile(probeStub, []byte("#!/bin/sh\nsleep 0.15\nprintf '{\"has_ext\":true,\"accounts\":[{\"account\":\"acc1\",\"auth_state\":\"ok\",\"has_balance\":true,\"balance\":123.4,\"sessions\":[]}]}\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1")
+	t.Setenv("COLAB_CLI_CONFIG_DIR", filepath.Join(dir, "cli-cfg"))
+
+	cfg := &config.Config{WorkDir: dir, SkillDir: dir, ColabPython: probeStub, Location: time.UTC}
+	st, _ := config.LoadState(dir)
+	mgr := colab.NewManager(cfg, st)
+	mgr.SetAccountProbeCache(colab.NewAccountProbeCache(30 * time.Second))
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortCancel()
+	wait1 := mgr.StartAccountPoolProbe(shortCtx, true)
+	wait2 := mgr.StartAccountPoolProbe(context.Background(), false)
+
+	// Caller 1 times out early; caller 2 must still receive complete result from shared flight.
+	accs1, _ := wait1(shortCtx)
+	if len(accs1) != 0 {
+		t.Fatalf("expected caller 1 short ctx to time out early, got %+v", accs1)
+	}
+	longCtx, longCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer longCancel()
+	accs2, hasExt := wait2(longCtx)
+	if !hasExt || len(accs2) != 1 || accs2[0].Account != "acc1" || !accs2[0].HasBalance {
+		t.Fatalf("caller 2 failed after caller 1 cancelled short ctx: hasExt=%v accs=%+v", hasExt, accs2)
+	}
+}
+
+func TestConfigApplyStatusWan720SingleSlotKVPoolUnitsAndStaleMusePreset(t *testing.T) {
+	t.Parallel()
+	// 1. Wan720 + MaxRunning=1 must not falsely flag single-slot boost drift.
+	//    KVPool units 512k/1M/auto must match resolved numeric values without false drift.
+	snapWan := colab.Snapshot{
+		HealthOK: true,
+		Env:      colab.EnvStatus{BasaltKVPool: "512k"},
+		Hardware: &colab.HardwareTelemetry{
+			OK: true,
+			Services: &colab.ServiceMetrics{
+				BootReady: &colab.BootReadyInfo{
+					Model:           "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
+					KVDtype:         "nvfp4",
+					RAGEnabled:      false,
+					ComfyUIEnabled:  true,
+					ComfyUIPacks:    "anime",
+					MaxRunning:      1,
+					SingleSlotBoost: false,
+					KVPool:          "524288",
+				},
+			},
+		},
+	}
+	stWan := config.BotStateData{
+		ModelPreset:         "unbound-nvfp4-q8ple",
+		ModelPresetSelected: true,
+		KVDtype:             "nvfp4",
+		RAGEnabled:          "0",
+		ComfyUIEnabled:      "1",
+		ComfyUIPacks:        "anime",
+		SingleSlotBoost:     "1",
+	}
+	if txt, drift := configApplyStatus(snapWan, stWan); drift {
+		t.Fatalf("expected no drift for Wan720(MaxRunning=1)+512k==524288, got (%q, %v)", txt, drift)
+	}
+
+	// BASALT_KV_POOL=auto matches Plan C calibrated default 524288.
+	snapWan.Env.BasaltKVPool = "auto"
+	if txt, drift := configApplyStatus(snapWan, stWan); drift {
+		t.Fatalf("expected no drift for BASALT_KV_POOL=auto matching Plan C 524288, got (%q, %v)", txt, drift)
+	}
+
+	// BASALT_KV_POOL=1M matches 1048576.
+	snapWan.Env.BasaltKVPool = "1M"
+	snapWan.Hardware.Services.BootReady.KVPool = "1048576"
+	if txt, drift := configApplyStatus(snapWan, stWan); drift {
+		t.Fatalf("expected no drift for BASALT_KV_POOL=1M matching 1048576, got (%q, %v)", txt, drift)
+	}
+
+	// 2. Stale snapshot (qwen4) + switched st.ModelPreset (muse-glimmer-nvfp4) updates cards & drift immediately (P2-14).
+	staleSnap := colab.Snapshot{
+		HealthOK:   true,
+		ModelAlias: "qwen4",
+		Env: colab.EnvStatus{
+			ModelSource: "hf",
+			ModelHFRepo: "ukisai/Swift-Qwen4-35B-A3B-Basalt",
+			ModelAlias:  "qwen4",
+		},
+		Hardware: &colab.HardwareTelemetry{
+			OK: true,
+			Services: &colab.ServiceMetrics{
+				BootReady: &colab.BootReadyInfo{
+					Model:      "Swift-Qwen4-35B-A3B-MXFP8.basalt",
+					HFRepo:     "ukisai/Swift-Qwen4-35B-A3B-Basalt",
+					Alias:      "qwen4",
+					KVDtype:    "int8",
+					RAGEnabled: true,
+				},
+			},
+		},
+	}
+	stMuse := config.BotStateData{
+		ModelPreset:         "muse-glimmer-nvfp4",
+		ModelPresetSelected: true,
+		KVDtype:             "int8",
+		RAGEnabled:          "1",
+		ComfyUIEnabled:      "0",
+	}
+	txt, drift := configApplyStatus(staleSnap, stMuse)
+	if !drift || !strings.Contains(txt, "权重仓库") || !strings.Contains(txt, "模型别名") {
+		t.Fatalf("expected HFRepo & Alias drift when switching to muse-glimmer, got (%q, %v)", txt, drift)
+	}
+	for name, body := range map[string]string{
+		"home":   func() string { s, _ := RenderHomeCard(staleSnap, stMuse); return s }(),
+		"models": func() string { s, _ := RenderModelsCard(staleSnap, stMuse); return s }(),
+		"llm":    func() string { s, _ := RenderModelsLLMCard(staleSnap, stMuse); return s }(),
+	} {
+		if !strings.Contains(body, "<code>muse-glimmer</code>") {
+			t.Fatalf("%s card failed to display updated muse-glimmer alias:\n%s", name, body)
+		}
+	}
+}
+
+func TestFleetWizardBothModeManualPortEntrySucceedsBeforeHost(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("G4BOT_SSH_RECEIVER", "")
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1")
+	t.Setenv("COLAB_CLI_CONFIG_DIR", filepath.Join(dir, "cli-cfg"))
+
+	var (
+		mu       sync.Mutex
+		lastEdit tgapi.EditMessageTextReq
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "sendMessage"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":77}}`))
+		case strings.HasSuffix(r.URL.Path, "editMessageText"):
+			var req tgapi.EditMessageTextReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastEdit = req
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer api.Close()
+
+	cfg := &config.Config{WorkDir: dir, AllowedUsers: map[int64]bool{10: true}, Location: time.UTC}
+	st, _ := config.LoadState(dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := New(cfg, st, tgapi.NewClient(api.URL, "tok"), colab.NewManager(cfg, st))
+	if err := root.EnableFleet(ctx); err != nil {
+		t.Fatal(err)
+	}
+	actor := cardActor{user: 10, chat: 10}
+	draft := instanceSetup{
+		id:      "setup1",
+		name:    "model-1",
+		account: "acc1",
+		preset:  "official-nvfp4",
+		mode:    "both",
+		expires: time.Now().Add(time.Minute),
+	}
+	root.fleet.setupMu.Lock()
+	root.fleet.setups[actor] = draft
+	root.fleet.setupMu.Unlock()
+
+	// Trigger manual port prompt, then reply with port "18097" before entering host.
+	root.fleet.handleInstanceSetup(ctx, &tgapi.CallbackQuery{
+		ID:      "cq-port",
+		From:    tgapi.User{ID: 10},
+		Message: &tgapi.Message{MessageID: 70, Chat: tgapi.Chat{ID: 10, Type: "private"}},
+	}, "setup1:input:port")
+
+	root.handleUpdate(ctx, tgapi.Update{Message: &tgapi.Message{
+		From:           &tgapi.User{ID: 10},
+		Chat:           tgapi.Chat{ID: 10, Type: "private"},
+		ReplyToMessage: &tgapi.Message{MessageID: 77},
+		Text:           "18097",
+	}})
+
+	root.fleet.setupMu.Lock()
+	after := root.fleet.setups[actor]
+	root.fleet.setupMu.Unlock()
+	if after.port != "18097" || after.stage() != "host" {
+		t.Fatalf("expected both mode manual port accepted and advanced to host stage, got %+v (stage=%s)", after, after.stage())
+	}
+	mu.Lock()
+	editTxt := lastEdit.Text
+	mu.Unlock()
+	if strings.Contains(editTxt, "⚠️") || !strings.Contains(editTxt, "Cloudflare") {
+		t.Fatalf("unexpected wizard edit after valid both-mode port input:\n%s", editTxt)
+	}
+}
+
+func TestCancelCardClassificationAndFleetRootClientAndRenameRollback(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("COLAB_KEEPALIVE_PEERS", "acc1 acc2 acc3 acc4 acc5 acc6 acc7")
+	t.Setenv("COLAB_CLI_CONFIG_DIR", filepath.Join(dir, "cli-cfg"))
+
+	var (
+		mu    sync.Mutex
+		edits []tgapi.EditMessageTextReq
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "editMessageText") {
+			var req tgapi.EditMessageTextReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			edits = append(edits, req)
+			mu.Unlock()
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+	}))
+	defer api.Close()
+
+	cfg := &config.Config{WorkDir: dir, SkillDir: dir, AllowedUsers: map[int64]bool{10: true}, Location: time.UTC}
+	st, _ := config.LoadState(dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := New(cfg, st, tgapi.NewClient(api.URL, "tok"), colab.NewManager(cfg, st))
+	if err := root.EnableFleet(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Create 6 instances so Fleet console renders a page:instances:1 pagination button.
+	for i := 1; i <= 6; i++ {
+		if err := root.fleet.add([]string{
+			fmt.Sprintf("node%d", i),
+			fmt.Sprintf("acc%d", i),
+			"official-nvfp4",
+			fmt.Sprintf("ssh:%d", 18100+i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Stale cancel button on Home card containing "任务:" must refresh Home card, NOT Log card (P2-10).
+	node1 := root.fleet.get("node1")
+	node1.handleCallback(ctx, &tgapi.CallbackQuery{
+		ID:      "cq-home",
+		From:    tgapi.User{ID: 10},
+		Message: &tgapi.Message{MessageID: 81, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: "🖥 实例总览\n任务: 🔄 部署模型"},
+		Data:    "cancel:task:999",
+	})
+	mu.Lock()
+	homeEdit := edits[len(edits)-1]
+	mu.Unlock()
+	if !strings.Contains(homeEdit.Text, "实例总览") || strings.Contains(homeEdit.Text, "运行日志") {
+		t.Fatalf("Home card with '任务:' was misclassified as log card:\n%s", homeEdit.Text)
+	}
+
+	// 2. Stale cancel button on Fleet Console routed to child bot must edit via root.tg (no i:node1:page:instances:* pollution).
+	node1.handleCallback(ctx, &tgapi.CallbackQuery{
+		ID:      "cq-fleet",
+		From:    tgapi.User{ID: 10},
+		Message: &tgapi.Message{MessageID: 82, Chat: tgapi.Chat{ID: 10, Type: "private"}, Text: "🗂 实例控制台\nnode1"},
+		Data:    "cancel:task:999",
+	})
+	mu.Lock()
+	fleetEdit := edits[len(edits)-1]
+	mu.Unlock()
+	if !strings.Contains(fleetEdit.Text, "实例控制台") || fleetEdit.ReplyMarkup == nil {
+		t.Fatalf("expected Fleet console card edit, got:\n%s", fleetEdit.Text)
+	}
+	foundCleanPage := false
+	for _, row := range fleetEdit.ReplyMarkup.InlineKeyboard {
+		for _, btn := range row {
+			if strings.Contains(btn.CallbackData, "page:instances:") {
+				if strings.HasPrefix(btn.CallbackData, "i:") {
+					t.Fatalf("Fleet pagination button polluted with child scope prefix: %q", btn.CallbackData)
+				}
+				foundCleanPage = true
+			}
+		}
+	}
+	if !foundCleanPage {
+		t.Fatalf("expected clean page:instances:* button on Fleet console: %+v", fleetEdit.ReplyMarkup.InlineKeyboard)
+	}
+
+	// 3. Fleet.rename refuses active task and preserves SessionName = "g4_" + oldName (P2-11).
+	scriptsDir := filepath.Join(dir, "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scriptsDir, "ctl_g4.sh"), []byte("#!/bin/sh\nsleep 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := node1.mgr.StartTask(ctx, "busy", "ctl_g4.sh", []string{"noop"}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.fleet.rename("node1", "node1x"); err == nil {
+		t.Fatal("expected Fleet.rename to reject instance with active task")
+	}
+	_, _ = node1.mgr.CancelTaskWithMode(false)
+	_ = node1.mgr.WaitTaskDone(ctx)
+	stCheck, err := config.LoadState(filepath.Join(dir, "instances", "node1"))
+	if err != nil {
+		t.Fatalf("LoadState after rejected rename: %v", err)
+	}
+	if stCheck.Snapshot().SessionName != "g4_node1" {
+		t.Fatalf("expected preserved session g4_node1, got %q", stCheck.Snapshot().SessionName)
+	}
+}
+
+func TestCardsResourcesWan720RAG42GiBAndPlainTextAudioConflict(t *testing.T) {
+	t.Parallel()
+	if got := comfyReserveGiB("photo", true); got != 42.0 {
+		t.Fatalf("expected wan720 && ragOn reserve 42.0 GiB (43008 MiB), got %.1f", got)
+	}
+	if got := comfyReserveGiB("anime", true); got != 42.0 {
+		t.Fatalf("expected anime && ragOn reserve 42.0 GiB (43008 MiB), got %.1f", got)
+	}
+
+	snap := colab.Snapshot{
+		HealthOK:       true,
+		AudioEnabled:   true,
+		AudioPacks:     "standard",
+		AudioResidency: "resident",
+		Env:            colab.EnvStatus{ModelHFRepo: "ukisai/Swift-Qwen4-35B-A3B-Basalt"},
+	}
+	st := config.BotStateData{
+		ModelPreset:         "official-mxfp8",
+		ModelPresetSelected: true,
+		RAGEnabled:          "1",
+		AudioEnabled:        "1",
+		AudioPacks:          "standard",
+		AudioResidency:      "resident",
+	}
+	reason := audioResidentBudgetConflict(snap, st, "standard")
+	if !strings.Contains(reason, "< 16G") || strings.Contains(reason, "&lt;") {
+		t.Fatalf("audioResidentBudgetConflict must output plain-text '< 16G' without '&lt;', got %q", reason)
+	}
+
+	audioCard, _ := RenderModelsAudioCard(snap, st)
+	if err := validateTelegramHTML(audioCard); err != nil {
+		t.Fatalf("RenderModelsAudioCard invalid HTML: %v\n%s", err, audioCard)
+	}
+	if !strings.Contains(audioCard, "&lt; 16G") {
+		t.Fatalf("expected HTML-escaped '&lt; 16G' in RenderModelsAudioCard:\n%s", audioCard)
+	}
+	if strings.Count(audioCard, "显存预算不足") != 1 {
+		t.Fatalf("expected audio conflict warning rendered once (not duplicated), got %d occurrences:\n%s", strings.Count(audioCard, "显存预算不足"), audioCard)
+	}
+	if strings.Contains(audioCard, "🟡 ⚠️") || strings.Contains(audioCard, "保留常驻显存") {
+		t.Fatalf("audio card still contains duplicate emoji or contradictory wording:\n%s", audioCard)
+	}
+}
+
+func TestLaunchStreamTaskDraftCancelWritesReleaseMarker(t *testing.T) {
+	dir := t.TempDir()
+	skill := filepath.Join(dir, "skill")
+	if err := os.MkdirAll(filepath.Join(skill, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+set -u
+LOG_DIR="$COLAB_WORKDIR/logs"
+mkdir -p "$LOG_DIR"
+on_term() {
+  if ls "$LOG_DIR"/cancel_release_* >/dev/null 2>&1; then
+    echo "RELEASED" > "$LOG_DIR/draft_cancel_outcome.txt"
+  else
+    echo "MISSING_MARKER" > "$LOG_DIR/draft_cancel_outcome.txt"
+  fi
+  exit 143
+}
+trap on_term TERM INT
+touch "$LOG_DIR/started"
+i=0
+while [ "$i" -lt 100 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(skill, "scripts", "start_g4.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	draftCBCh := make(chan string, 2)
+	finalizedCh := make(chan struct{}, 2)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "sendMessage") {
+			var req tgapi.SendMessageReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if strings.Contains(req.Text, "已取消") {
+				select {
+				case finalizedCh <- struct{}{}:
+				default:
+				}
+			}
+			if req.ReplyMarkup != nil {
+				for _, row := range req.ReplyMarkup.InlineKeyboard {
+					for _, btn := range row {
+						if strings.HasPrefix(btn.CallbackData, "cancel:draft:") {
+							select {
+							case draftCBCh <- btn.CallbackData:
+							default:
+							}
+						}
+					}
+				}
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":91}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer api.Close()
+
+	cfg := &config.Config{WorkDir: dir, SkillDir: skill, AllowedUsers: map[int64]bool{10: true}, Location: time.UTC}
+	st, _ := config.LoadState(dir)
+	b := New(cfg, st, tgapi.NewClient(api.URL, "tok"), colab.NewManager(cfg, st))
+	b.streamMinGap = 20 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b.launchStreamTask(ctx, 10, 0, true, "部署模型", "start_g4.sh", nil)
+
+	var draftCB string
+	select {
+	case draftCB = <-draftCBCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for cancel:draft callback button")
+	}
+	// Wait for start_g4.sh to install trap before clicking draft cancel.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(dir, "logs", "started")); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	b.handleCallback(ctx, &tgapi.CallbackQuery{
+		ID:      "cq-draft-cancel",
+		From:    tgapi.User{ID: 10},
+		Message: &tgapi.Message{MessageID: 91, Chat: tgapi.Chat{ID: 10, Type: "private"}},
+		Data:    draftCB,
+	})
+	if err := b.mgr.WaitTaskDone(ctx); err != nil {
+		t.Fatalf("WaitTaskDone: %v", err)
+	}
+	select {
+	case <-finalizedCh:
+	case <-ctx.Done():
+	}
+	b.bgWG.Wait()
+	raw, err := os.ReadFile(filepath.Join(dir, "logs", "draft_cancel_outcome.txt"))
+	if err != nil {
+		t.Fatalf("read outcome: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) != "RELEASED" {
+		t.Fatalf("expected cancel_release marker written on draft cancel, got %q", strings.TrimSpace(string(raw)))
+	}
+}

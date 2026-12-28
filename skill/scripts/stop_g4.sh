@@ -77,9 +77,11 @@ fi
 trap release_stop_lock EXIT
 
 PID_FILE="$KA_RUN_DIR/keepalive-${ACCOUNT}-${SESSION}.pid"
-if [[ -f "$PID_FILE" ]]; then
+if [[ "${STOP_SKIP_LOCAL_KEEPALIVE:-0}" != "1" && -f "$PID_FILE" ]]; then
   ka_pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-  if [[ -n "$ka_pid" && "$ka_pid" =~ ^[0-9]+$ ]] && kill -0 "$ka_pid" 2>/dev/null; then
+  if [[ "$ka_pid" == "$$" || "$ka_pid" == "$PPID" ]]; then
+    echo "[stop_g4] skipping self/parent keepalive pid=$ka_pid"
+  elif [[ -n "$ka_pid" && "$ka_pid" =~ ^[0-9]+$ ]] && kill -0 "$ka_pid" 2>/dev/null; then
     ka_cmd="$(ps -p "$ka_pid" -o command= 2>/dev/null || true)"
     if [[ "$ka_cmd" == *"box-keepalive-g4.sh"* ]]; then
       echo "[stop_g4] stopping local keepalive pid=$ka_pid"
@@ -89,7 +91,9 @@ if [[ -f "$PID_FILE" ]]; then
       echo "[stop_g4] ignoring stale keepalive pid=$ka_pid (cmdline mismatch)"
     fi
   fi
-  rm -f "$PID_FILE"
+  if [[ "$ka_pid" != "$$" && "$ka_pid" != "$PPID" ]]; then
+    rm -f "$PID_FILE"
+  fi
 fi
 
 # Remember the endpoint as well as the name. An orphaned assignment can lose

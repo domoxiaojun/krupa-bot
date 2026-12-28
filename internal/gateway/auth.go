@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,7 @@ const (
 	sessionCookieName = "g4_panel_session"
 	sessionTTL        = 7 * 24 * time.Hour
 	tgInitDataMaxAge  = 15 * time.Minute
+	revokedStateFile  = "session_revoked.json"
 )
 
 // PanelAuthConfig holds credentials used to authenticate Web UI and TG Mini App sessions.
@@ -48,27 +50,128 @@ type SessionClaims struct {
 
 // PanelAuth verifies Web UI logins, TG Mini App initData, and signed session tokens.
 type PanelAuth struct {
-	cfg    PanelAuthConfig
-	secret []byte
+	cfg         PanelAuthConfig
+	secret      []byte
+	revokedFile string
 
 	mu          sync.Mutex
 	revoked     map[string]time.Time // jti -> exp
-	usedTGHash  map[string]time.Time // sha256(initData) -> exp
+	usedTGHash  map[string]time.Time // sha256(expectedHash) -> exp
 	nowOverride func() time.Time
+	writeMu     sync.Mutex // serializes atomic writes to session_revoked.json outside mu
 }
 
-// NewPanelAuth initializes PanelAuth and loads/creates the persistent HMAC session secret.
+type revokedStatePayload struct {
+	Version    int              `json:"version"`
+	Revoked    map[string]int64 `json:"revoked,omitempty"`
+	UsedTGHash map[string]int64 `json:"used_tg_hash,omitempty"`
+}
+
+// NewPanelAuth initializes PanelAuth and loads/creates the persistent HMAC session secret
+// as well as any persisted session revocations / TG anti-replay hashes.
 func NewPanelAuth(cfg PanelAuthConfig) (*PanelAuth, error) {
 	secret, err := loadOrCreateSessionSecret(cfg.StoreDir)
 	if err != nil {
 		return nil, err
 	}
-	return &PanelAuth{
-		cfg:        cfg,
-		secret:     secret,
-		revoked:    make(map[string]time.Time),
-		usedTGHash: make(map[string]time.Time),
-	}, nil
+	revFile := ""
+	if dir := strings.TrimSpace(cfg.StoreDir); dir != "" {
+		revFile = filepath.Join(dir, revokedStateFile)
+	}
+	a := &PanelAuth{
+		cfg:         cfg,
+		secret:      secret,
+		revokedFile: revFile,
+		revoked:     make(map[string]time.Time),
+		usedTGHash:  make(map[string]time.Time),
+	}
+	a.loadRevokedState()
+	return a, nil
+}
+
+func (a *PanelAuth) loadRevokedState() {
+	if a.revokedFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(a.revokedFile)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("[panel] warn read %s: %v", revokedStateFile, err)
+		}
+		return
+	}
+	var payload revokedStatePayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		log.Printf("[panel] warn parse %s: %v", revokedStateFile, err)
+		return
+	}
+	now := a.now()
+	nowUnix := now.Unix()
+	pruned := false
+
+	a.mu.Lock()
+	for jti, expSec := range payload.Revoked {
+		if jti == "" || expSec <= nowUnix {
+			pruned = true
+			continue
+		}
+		a.revoked[jti] = time.Unix(expSec, 0).UTC()
+	}
+	for h, expSec := range payload.UsedTGHash {
+		if h == "" || expSec <= nowUnix {
+			pruned = true
+			continue
+		}
+		a.usedTGHash[h] = time.Unix(expSec, 0).UTC()
+	}
+	a.mu.Unlock()
+
+	if pruned {
+		a.persistRevokedState()
+	}
+}
+
+func (a *PanelAuth) persistRevokedState() {
+	if a.revokedFile == "" {
+		return
+	}
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+
+	now := a.now()
+	a.mu.Lock()
+	for k, exp := range a.revoked {
+		if !now.Before(exp) {
+			delete(a.revoked, k)
+		}
+	}
+	for k, exp := range a.usedTGHash {
+		if !now.Before(exp) {
+			delete(a.usedTGHash, k)
+		}
+	}
+	payload := revokedStatePayload{
+		Version:    1,
+		Revoked:    make(map[string]int64, len(a.revoked)),
+		UsedTGHash: make(map[string]int64, len(a.usedTGHash)),
+	}
+	for k, exp := range a.revoked {
+		payload.Revoked[k] = exp.Unix()
+	}
+	for k, exp := range a.usedTGHash {
+		payload.UsedTGHash[k] = exp.Unix()
+	}
+	a.mu.Unlock()
+
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		log.Printf("[panel] warn marshal %s: %v", revokedStateFile, err)
+		return
+	}
+	data = append(data, '\n')
+	if err := atomicWriteFile(a.revokedFile, data, 0o600); err != nil {
+		log.Printf("[panel] warn persist %s: %v", revokedStateFile, err)
+	}
 }
 
 func loadOrCreateSessionSecret(dir string) ([]byte, error) {
@@ -206,8 +309,9 @@ func (a *PanelAuth) VerifyTGInitData(initData string) (*TGUser, error) {
 		return nil, fmt.Errorf("telegram user %d is not in TG_ALLOWED_USERS", user.ID)
 	}
 
-	// Anti-replay check for this exact initData payload within the validity window.
-	digest := HashKey(raw)
+	// Anti-replay check keyed by the canonical HMAC digest (expectedHash) so
+	// parameter reordering, hash case changes, or trailing '&' cannot bypass replay protection.
+	digest := HashKey(expectedHash)
 	a.mu.Lock()
 	for k, exp := range a.usedTGHash {
 		if now.After(exp) {
@@ -220,6 +324,7 @@ func (a *PanelAuth) VerifyTGInitData(initData string) (*TGUser, error) {
 	}
 	a.usedTGHash[digest] = authTime.Add(tgInitDataMaxAge + time.Minute)
 	a.mu.Unlock()
+	a.persistRevokedState()
 
 	return &user, nil
 }
@@ -300,6 +405,7 @@ func (a *PanelAuth) RevokeSession(claims *SessionClaims) {
 	}
 	a.revoked[claims.JTI] = time.Unix(claims.Exp, 0).UTC()
 	a.mu.Unlock()
+	a.persistRevokedState()
 }
 
 // AuthenticateRequest extracts and validates a session from X-Panel-Token or the HttpOnly cookie.

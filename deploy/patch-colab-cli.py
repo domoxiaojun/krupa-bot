@@ -12,7 +12,6 @@ import importlib.util
 import os
 import py_compile
 import site
-import sys
 import tempfile
 import unittest
 from pathlib import Path

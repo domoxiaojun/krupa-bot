@@ -23,9 +23,44 @@ var (
 )
 
 const (
-	maxTaskLogFiles = 10
-	maxTaskLogBytes = 10 << 20 // 10 MiB per task log file cap
+	maxTaskLogFiles  = 10
+	maxTaskLogBytes  = 10 << 20 // 10 MiB per task log file cap
+	maxTaskLineBytes = 512 * 1024
 )
+
+// readPipeLine reads one newline-delimited line from r, keeping at most maxBytes
+// while draining any remainder through '\n' or EOF so child stdout can never deadlock on a full pipe.
+func readPipeLine(r *bufio.Reader, buf []byte, maxBytes int) (line string, nextBuf []byte, ok bool, done bool) {
+	buf = buf[:0]
+	hasBytes := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			hasBytes = true
+			if rem := maxBytes - len(buf); rem > 0 {
+				if len(frag) > rem {
+					buf = append(buf, frag[:rem]...)
+				} else {
+					buf = append(buf, frag...)
+				}
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			if !hasBytes {
+				return "", buf, false, true
+			}
+			line = strings.TrimSuffix(string(buf), "\n")
+			line = strings.TrimSuffix(line, "\r")
+			return line, buf, true, true
+		}
+		line = strings.TrimSuffix(string(buf), "\n")
+		line = strings.TrimSuffix(line, "\r")
+		return line, buf, true, false
+	}
+}
 
 func taskLogSafeName(name string) string {
 	var b strings.Builder
@@ -563,30 +598,37 @@ func (m *Manager) StartTask(
 			}()
 		}
 
-		scanner := bufio.NewScanner(stdoutPipe)
-		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
+		var lineBuf []byte
 		var writtenBytes int64
 		logTruncated := false
-		for scanner.Scan() {
-			line := RedactSecrets(scanner.Text(), redactSecrets...)
-			ring.Append(line)
-			if logFile != nil && !logTruncated {
-				entry := line + "\n"
-				if writtenBytes+int64(len(entry)) <= maxTaskLogBytes {
-					n, _ := logFile.WriteString(entry)
-					writtenBytes += int64(n)
-				} else {
-					_, _ = logFile.WriteString("[log truncated: exceeded 10 MiB limit]\n")
-					logTruncated = true
+		for {
+			rawLine, nextBuf, ok, done := readPipeLine(reader, lineBuf, maxTaskLineBytes)
+			lineBuf = nextBuf
+			if ok {
+				line := RedactSecrets(rawLine, redactSecrets...)
+				ring.Append(line)
+				if logFile != nil && !logTruncated {
+					entry := line + "\n"
+					if writtenBytes+int64(len(entry)) <= maxTaskLogBytes {
+						n, _ := logFile.WriteString(entry)
+						writtenBytes += int64(n)
+					} else {
+						_, _ = logFile.WriteString("[log truncated: exceeded 10 MiB limit]\n")
+						logTruncated = true
+					}
+				}
+				if scriptRel == "start_g4.sh" {
+					if m.observeDeployLine(cur, line) {
+						m.InvalidateAllCaches()
+						acct := m.state.Snapshot().ActiveAccount
+						m.emitTaskEvent("G4_ALLOCATED", acct)
+						m.activateGrabKeepalive(cur, acct)
+					}
 				}
 			}
-			if scriptRel == "start_g4.sh" {
-				if m.observeDeployLine(cur, line) {
-					m.InvalidateAllCaches()
-					acct := m.state.Snapshot().ActiveAccount
-					m.emitTaskEvent("G4_ALLOCATED", acct)
-					m.activateGrabKeepalive(cur, acct)
-				}
+			if done {
+				break
 			}
 		}
 

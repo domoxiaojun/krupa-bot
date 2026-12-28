@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   go-test:
     runs-on: ubuntu-latest
@@ -24,8 +27,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/go-build
-          key: ${{ runner.os }}-go-build-1.24-${{ hashFiles('go.mod', '**/*.go') }}
+          key: ${{ runner.os }}-go-build-1.24-${{ hashFiles('go.mod') }}-${{ github.sha }}
           restore-keys: |
+            ${{ runner.os }}-go-build-1.24-${{ hashFiles('go.mod') }}-
             ${{ runner.os }}-go-build-1.24-
       - name: Check Go formatting and static analysis
         run: |
@@ -55,13 +59,21 @@ jobs:
         run: |
           uv venv .ci-venv
           uv pip install --python .ci-venv/bin/python -r tests/requirements-ci.txt
-      - name: Static checks (Shell, Python, JS, Skill mirrors)
+      - name: Static checks (Shell, Python, JS, Dockerfile, Skill mirrors)
         run: |
           bash -n sync-skill.sh skill/scripts/*.sh deploy/*.sh tests/*.sh
           sh -n deploy/tunnel-receiver.sh
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S error skill/scripts/*.sh
-          fi
+          shellcheck -S error sync-skill.sh skill/scripts/*.sh deploy/tunnel-receiver.sh tests/*.sh
+          # Guard Dockerfile HEALTHCHECK syntax (exec JSON form, no broken single-quote glob expansion).
+          python3 -B - <<'PY'
+          import json, re
+          from pathlib import Path
+          txt = Path("Dockerfile").read_text(encoding="utf-8")
+          m = re.search(r"HEALTHCHECK[^\n]*\\\n\s*CMD\s+(\[.*\])", txt)
+          assert m, "Dockerfile HEALTHCHECK must use JSON exec form CMD [...]"
+          argv = json.loads(m.group(1))
+          assert argv[:2] == ["sh", "-c"] and "--noproxy '*'" in argv[2], f"unexpected HEALTHCHECK CMD: {argv!r}"
+          PY
           .ci-venv/bin/ruff check --select F,E4,E7,E9,B,W,I \
             skill/scripts/rag_gateway.py \
             skill/scripts/audio_server.py \
@@ -69,10 +81,17 @@ jobs:
             skill/scripts/package_prebuilt.py \
             skill/scripts/comfy_workflows.py \
             skill/scripts/colab_adopt.py \
+            skill/scripts/keepalive_3layer.py \
+            skill/scripts/colab_probe.py \
+            skill/scripts/check_smoke_reply.py \
+            skill/scripts/bench_agent.py \
             comfy-media-skill/scripts/comfy_media.py \
+            deploy/patch-colab-cli.py \
             tests/colab_adopt_test.py \
             tests/rag_gateway_async_test.py \
             tests/cross_lang_contract_test.py \
+            tests/models_enrichment_test.py \
+            tests/tunnel_lifecycle.py \
             tests/evals_runner.py
           node --check internal/gateway/ui/app.js
           bash sync-skill.sh --check --ci

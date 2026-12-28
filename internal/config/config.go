@@ -504,18 +504,26 @@ func ResolveComfyModelCorrection(presetID, modelName, hfRepo, comfyPacks string,
 	if migrated, ok := MigrateLegacyPresetID(presetID); ok {
 		presetID = migrated
 	}
-	preset, found := LookupPreset(presetID)
-	isMX8 := IsMXFP8Model(modelName, hfRepo) ||
-		(found && modelPresetSelected && IsMXFP8Model(preset.FileName, preset.HFRepo)) ||
-		(!modelPresetSelected && found && IsMXFP8Model(preset.FileName, preset.HFRepo))
+	hasCustomModel := !modelPresetSelected && (strings.TrimSpace(modelName) != "" || strings.TrimSpace(hfRepo) != "")
+	var (
+		preset ModelPreset
+		found  bool
+	)
+	effPresetID := presetID
+	if hasCustomModel {
+		effPresetID = ""
+	} else {
+		preset, found = LookupPreset(presetID)
+	}
+	isMX8 := IsMXFP8Model(modelName, hfRepo) || (found && IsMXFP8Model(preset.FileName, preset.HFRepo))
 	isMuse := IsMuseGlimmerModel(modelName, hfRepo) || (found && IsMuseGlimmerModel(preset.FileName, preset.HFRepo))
 	if !isMX8 || isMuse {
 		return "", "", false
 	}
-	if IsCyberModel(presetID, modelName, hfRepo) || (found && IsCyberModel(preset.ID, preset.FileName, preset.HFRepo)) {
+	if IsCyberModel(effPresetID, modelName, hfRepo) || (found && IsCyberModel(preset.ID, preset.FileName, preset.HFRepo)) {
 		return "cyber-nvfp4-q8ple", "逆向安全 NVFP4 (44.7G)", true
 	}
-	if ComfyUIPacksIsAdult(comfyPacks) || IsUnboundModel(presetID, modelName, hfRepo) || (found && IsUnboundModel(preset.ID, preset.FileName, preset.HFRepo)) {
+	if ComfyUIPacksIsAdult(comfyPacks) || IsUnboundModel(effPresetID, modelName, hfRepo) || (found && IsUnboundModel(preset.ID, preset.FileName, preset.HFRepo)) {
 		return "unbound-nvfp4-q8ple", "无审查 NVFP4 (44.6G)", true
 	}
 	return "official-nvfp4", "Swift NVFP4 (34.4G)", true
@@ -890,6 +898,69 @@ func formatPoolMiB(raw, defRaw, suffix string) string {
 	return val + " MiB " + suffix
 }
 
+// ResolveDefaultKVPool mirrors boot_g4.resolve_default_kv_pool for co-residency safety.
+func ResolveDefaultKVPool(comfyOn, heavyVideo, wan720, ragOn, audioOnDemand bool, kvDtype string) string {
+	if !comfyOn && !audioOnDemand {
+		return "on"
+	}
+	kvTier := "fp16"
+	lowKv := strings.ToLower(strings.TrimSpace(kvDtype))
+	switch {
+	case lowKv == "nvfp4" || lowKv == "q4_0":
+		kvTier = "q4"
+	case lowKv == "k8v4" || lowKv == "k8v5":
+		kvTier = "k8v"
+	case lowKv == "int8" || lowKv == "":
+		kvTier = "int8"
+	}
+	var table map[string]int
+	switch {
+	case !comfyOn && audioOnDemand:
+		table = map[string]int{"q4": 1048576, "k8v": 1048576, "int8": 1048576, "fp16": 524288}
+	case heavyVideo && wan720 && ragOn:
+		table = map[string]int{"q4": 393216, "k8v": 262144, "int8": 196608, "fp16": 131072}
+	case heavyVideo && wan720:
+		table = map[string]int{"q4": 524288, "k8v": 393216, "int8": 262144, "fp16": 131072}
+	case heavyVideo && ragOn:
+		table = map[string]int{"q4": 786432, "k8v": 524288, "int8": 393216, "fp16": 196608}
+	case heavyVideo:
+		table = map[string]int{"q4": 1048576, "k8v": 786432, "int8": 524288, "fp16": 262144}
+	case ragOn:
+		table = map[string]int{"q4": 1048576, "k8v": 1048576, "int8": 786432, "fp16": 393216}
+	default:
+		table = map[string]int{"q4": 1048576, "k8v": 1048576, "int8": 1048576, "fp16": 524288}
+	}
+	return strconv.Itoa(table[kvTier])
+}
+
+// NormalizeKVPoolValue canonicalizes BASALT_KV_POOL values (e.g. "512k" -> "524288", "1M" -> "1048576").
+func NormalizeKVPoolValue(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	switch s {
+	case "on", "off", "full", "auto":
+		return s
+	}
+	mult := int64(1)
+	numPart := s
+	switch {
+	case strings.HasSuffix(s, "k"):
+		mult = 1024
+		numPart = s[:len(s)-1]
+	case strings.HasSuffix(s, "m"):
+		mult = 1024 * 1024
+		numPart = s[:len(s)-1]
+	}
+	if numPart != "" {
+		if n, err := strconv.ParseInt(numPart, 10, 64); err == nil && n > 0 {
+			return strconv.FormatInt(n*mult, 10)
+		}
+	}
+	return s
+}
+
 // EngineFeaturesSummary formats active Basalt engine tuning flags concisely for UI cards.
 func (e EffectiveEnv) EngineFeaturesSummary() string {
 	comfyOn := false
@@ -900,6 +971,15 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 	if ragVal, ok := NormalizeRAGEnabled(e.LlamaRAGEnabled); ok && ragVal == "0" {
 		ragOn = false
 	}
+	audioOn := false
+	if v, ok := NormalizeAudioEnabled(e.AudioEnabled); ok && v == "1" {
+		audioOn = true
+	}
+	audioRes := "ondemand"
+	if r, ok := NormalizeAudioResidency(e.AudioResidency); ok {
+		audioRes = r
+	}
+	audioOnDemand := audioOn && audioRes != "resident"
 
 	isMuse := IsMuseGlimmerModel(e.ModelName, e.ModelHFRepo)
 	singleSlot := false
@@ -911,7 +991,9 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 		kv = "int8"
 	}
 	drafter := strings.TrimSpace(e.BasaltDrafter)
-	if drafter == "" {
+	if isMuse {
+		drafter = "内置DFlash2"
+	} else if drafter == "" {
 		drafter = "dflash2"
 	}
 	heavyVideo := comfyOn && ComfyUIPacksHasHeavyVideo(e.ComfyUIPacks)
@@ -1012,6 +1094,14 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 			}
 		}
 		parts = append(parts, formatPoolMiB(vramRes, vramRes, "VRAM预留"))
+	} else if audioOnDemand {
+		vramRes := strings.TrimSpace(e.BasaltVRAMReserveMiB)
+		if vramRes == "" || vramRes == "0" {
+			vramRes = "6144"
+		}
+		parts = append(parts, formatPoolMiB(vramRes, vramRes, "VRAM预留"))
+	} else if vramRes := strings.TrimSpace(e.BasaltVRAMReserveMiB); vramRes != "" && vramRes != "0" {
+		parts = append(parts, formatPoolMiB(vramRes, vramRes, "VRAM预留"))
 	}
 	parts = append(parts, ragTag)
 	if comfyOn {
@@ -1020,49 +1110,24 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 			packs = "all"
 		}
 		parts = append(parts, fmt.Sprintf("ComfyUI(%s)", packs))
-		kvPool := strings.TrimSpace(e.BasaltKVPool)
-		if kvPool == "" {
-			kvTier := "fp16"
-			lowKv := strings.ToLower(kv)
-			switch {
-			case lowKv == "nvfp4" || lowKv == "q4_0":
-				kvTier = "q4"
-			case lowKv == "k8v4" || lowKv == "k8v5":
-				kvTier = "k8v"
-			case lowKv == "int8":
-				kvTier = "int8"
-			}
-			var table map[string]int
-			switch {
-			case wan720 && ragOn:
-				table = map[string]int{"q4": 393216, "k8v": 262144, "int8": 196608, "fp16": 131072}
-			case wan720:
-				table = map[string]int{"q4": 524288, "k8v": 393216, "int8": 262144, "fp16": 131072}
-			case heavyVideo && ragOn:
-				table = map[string]int{"q4": 786432, "k8v": 524288, "int8": 393216, "fp16": 196608}
-			case heavyVideo:
-				table = map[string]int{"q4": 1048576, "k8v": 786432, "int8": 524288, "fp16": 262144}
-			case ragOn:
-				table = map[string]int{"q4": 1048576, "k8v": 1048576, "int8": 786432, "fp16": 393216}
-			default:
-				table = map[string]int{"q4": 1048576, "k8v": 1048576, "int8": 1048576, "fp16": 524288}
-			}
-			kvPool = strconv.Itoa(table[kvTier])
+	}
+	kvPool := strings.TrimSpace(e.BasaltKVPool)
+	if comfyOn || audioOnDemand {
+		if kvPool == "" || strings.EqualFold(kvPool, "auto") || (comfyOn && strings.EqualFold(kvPool, "full")) {
+			kvPool = ResolveDefaultKVPool(comfyOn, heavyVideo, wan720, ragOn, audioOnDemand, kv)
 		}
-		parts = append(parts, "--kv-pool "+kvPool)
-	} else if kvPool := strings.TrimSpace(e.BasaltKVPool); kvPool != "" {
+		if kvPool != "" && kvPool != "on" {
+			parts = append(parts, "--kv-pool "+kvPool)
+		}
+	} else if kvPool != "" && !strings.EqualFold(kvPool, "auto") && !strings.EqualFold(kvPool, "on") {
 		parts = append(parts, "--kv-pool "+kvPool)
 	}
-	if v, ok := NormalizeAudioEnabled(e.AudioEnabled); ok && v == "1" {
+	if audioOn {
 		aPacks := strings.TrimSpace(e.AudioPacks)
 		if aPacks == "" {
 			aPacks = "standard"
 		}
-		aRes := strings.TrimSpace(e.AudioResidency)
-		if aRes == "" {
-			aRes = "ondemand"
-		}
-		parts = append(parts, fmt.Sprintf("Audio(%s/%s)", aPacks, aRes))
+		parts = append(parts, fmt.Sprintf("Audio(%s/%s)", aPacks, audioRes))
 	}
 	return strings.Join(parts, " · ")
 }

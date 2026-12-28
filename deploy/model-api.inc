@@ -15,6 +15,39 @@ location = /panel {
     return 302 /panel/;
 }
 
+# SSE 实时遥测流与流式测速台：关闭缓冲并放宽读超时，确保实时脉冲与打字机零延迟
+location = /panel/api/stream {
+    proxy_pass http://127.0.0.1:18092;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    gzip off;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+
+location ^~ /panel/api/playground/ {
+    proxy_pass http://127.0.0.1:18092;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    gzip off;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+}
+
 location ^~ /panel/ {
     proxy_pass http://127.0.0.1:18092;
     proxy_http_version 1.1;
@@ -26,6 +59,23 @@ location ^~ /panel/ {
     proxy_connect_timeout 5s;
     proxy_read_timeout 60s;
     proxy_send_timeout 30s;
+}
+
+# 0.5 g4bot 状态查询 JSON API（精确匹配优先于下方 /api/.* 正则，防止劫持管理接口并泄露 BOT_API_KEY 到 18090）
+location = /api/v1/status {
+    limit_except GET {
+        deny all;
+    }
+    proxy_pass http://127.0.0.1:18092;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 60s;
+    proxy_send_timeout 15s;
 }
 
 # 1. OpenAI / Anthropic / RAG / OpenAI 兼容图片与视频生成 API（经 18092 g4bot 网关多 Key 鉴权与用量计量）
@@ -93,8 +143,8 @@ location = /ws {
     proxy_send_timeout 3600s;
 }
 
-# 4. ComfyUI 程序化接口与媒体读取（供 comfy_media.py workflow、/view 下载与浏览器登录页使用）
-location ~ ^/(?:_comfy_auth(?:/.*)?|system_stats|prompt|queue|free|interrupt|view|view_metadata|embeddings|extensions|object_info(?:/.*)?|history(?:/.*)?|upload/.*|models(?:/.*)?|api/.*|rerank|reranking|embedding|props|slots|tokenize|detokenize|userdata(?:/.*)?|internal(?:/.*)?|users(?:/.*)?)$ {
+# 4. ComfyUI 程序化接口与媒体读取（供 comfy_media.py workflow、/view 下载与浏览器登录页使用；显式排除 /api/v1/status）
+location ~ ^/(?:_comfy_auth(?:/.*)?|system_stats|prompt|queue|free|interrupt|view|view_metadata|embeddings|extensions|object_info(?:/.*)?|history(?:/.*)?|upload/.*|models(?:/.*)?|api/(?!v1/status(?:/|$)).*|rerank|reranking|embedding|props|slots|tokenize|detokenize|userdata(?:/.*)?|internal(?:/.*)?|users(?:/.*)?)$ {
     proxy_pass http://127.0.0.1:18090;
     proxy_http_version 1.1;
     proxy_set_header Host 127.0.0.1;

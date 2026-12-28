@@ -298,15 +298,19 @@ func audioResidentBudgetConflict(snap colab.Snapshot, st config.BotStateData, pa
 	if remaining >= audioWorkingVRAMMinGiB {
 		return ""
 	}
-	tag := ""
+	var tags []string
 	if bd.isMXFP8 {
-		tag += " MXFP8"
+		tags = append(tags, "MXFP8")
 	}
 	if bd.comfyOn && bd.comfyReserveGiB > 0 {
-		tag += fmt.Sprintf(" ComfyUI预留%.0fG", bd.comfyReserveGiB)
+		tags = append(tags, fmt.Sprintf("ComfyUI预留%.0fG", bd.comfyReserveGiB))
 	}
-	return fmt.Sprintf("%s显存预算不足：模型%.1fG + RAG%.1fG + 常驻语音%.1fG(%d模型) 仅剩%.1fG &lt; 16G 工作区",
-		tag, bd.llmVRAMGiB, bd.ragVRAMGiB, audioGiB, models, remaining)
+	prefix := ""
+	if len(tags) > 0 {
+		prefix = strings.Join(tags, "+") + " "
+	}
+	return fmt.Sprintf("%s显存预算不足：模型%.1fG + RAG%.1fG + 常驻语音%.1fG(%d模型) 仅剩%.1fG < 16G 工作区",
+		prefix, bd.llmVRAMGiB, bd.ragVRAMGiB, audioGiB, models, remaining)
 }
 
 func audioResidencyConflictWarning(snap colab.Snapshot, st config.BotStateData) string {
@@ -317,7 +321,7 @@ func audioResidencyConflictWarning(snap colab.Snapshot, st config.BotStateData) 
 	if reason == "" {
 		return ""
 	}
-	return "⚠️ " + reason + "（已按你的选择保留常驻显存，如遇 OOM 可切回按需加载）"
+	return "⚠️ " + reason + "（启动时将自动降级为按需加载；也可手动切回按需）"
 }
 
 // comfyPackDiskGiB computes deduplicated download size in GB across selected ComfyUI packs.
@@ -442,7 +446,7 @@ func estimateComboResources(snap colab.Snapshot, st config.BotStateData) resourc
 	}
 
 	if warn := audioResidencyConflictWarning(snap, st); warn != "" {
-		est.Warnings = append(est.Warnings, "🟡 "+strings.TrimSpace(warn)+"（启动时会自动降级为按需加载）")
+		est.Warnings = append(est.Warnings, tgapi.Escape(strings.TrimSpace(warn)))
 	}
 	return est
 }
@@ -565,7 +569,7 @@ func comfyReserveGiB(packs string, ragOn bool) float64 {
 	switch {
 	case wan720:
 		if ragOn {
-			return 43.0
+			return 42.0
 		}
 		return 52.0
 	case heavy:

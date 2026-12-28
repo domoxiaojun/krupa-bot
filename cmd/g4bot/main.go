@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -186,6 +187,7 @@ func buildHTTPMuxWithLifecycle(
 				log.Printf("[gateway] warn init panel auth: %v", aerr)
 			} else {
 				gwPanel := gateway.NewPanelHandler(gwStore, gwResolver, gwAuth)
+				gwPanel.SetProxy(gwProxy)
 				mux.Handle("/panel", gwPanel)
 				mux.Handle("/panel/", gwPanel)
 			}
@@ -253,6 +255,7 @@ func main() {
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTPListen,
 		Handler:           mux,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      60 * time.Second,

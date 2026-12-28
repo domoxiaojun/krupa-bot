@@ -274,8 +274,18 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	st := m.state.Snapshot()
 	eff := m.cfg.EffectiveDeployment()
 	preset, modelSource, modelHFRepo, modelName, modelAlias := m.resolveModelDeployment(st, eff)
+	eff.ModelSource = modelSource
+	eff.ModelHFRepo = modelHFRepo
+	eff.ModelName = modelName
+	eff.ModelAlias = modelAlias
 	kvDtype := m.resolveKVDtype(st, eff)
 	eff.BasaltKVCache = kvDtype
+	singleSlotBoost := m.resolveSingleSlotBoost(st, eff)
+	if singleSlotBoost {
+		eff.BasaltSingleSlotBoost = "1"
+	} else {
+		eff.BasaltSingleSlotBoost = "0"
+	}
 	ragEnabled := m.resolveRAGEnabled(st, eff)
 	if ragEnabled {
 		eff.LlamaRAGEnabled = "1"
@@ -485,7 +495,7 @@ func (m *Manager) StartAccountPoolProbe(ctx context.Context, forceRefresh bool) 
 		}
 	}
 	wait := m.acctCache.StartFlight(eff.KeepalivePeers, st.SessionName, forceRefresh, func() (bool, []AccountUsage, bool) {
-		pCtx, pCancel := context.WithTimeout(ctx, 22*time.Second)
+		pCtx, pCancel := context.WithTimeout(m.baseContext(), 22*time.Second)
 		defer pCancel()
 		accs, ext, errFail := m.probeAccountsUncached(pCtx, eff.KeepalivePeers, st.SessionName, st.ActiveAccount)
 		return ext, accs, !errFail && len(accs) == len(eff.KeepalivePeers)
@@ -664,8 +674,18 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 	st := m.state.Snapshot()
 	eff := m.cfg.EffectiveDeployment()
 	preset, modelSource, modelHFRepo, modelName, modelAlias := m.resolveModelDeployment(st, eff)
+	eff.ModelSource = modelSource
+	eff.ModelHFRepo = modelHFRepo
+	eff.ModelName = modelName
+	eff.ModelAlias = modelAlias
 	kvDtype := m.resolveKVDtype(st, eff)
 	eff.BasaltKVCache = kvDtype
+	singleSlotBoost := m.resolveSingleSlotBoost(st, eff)
+	if singleSlotBoost {
+		eff.BasaltSingleSlotBoost = "1"
+	} else {
+		eff.BasaltSingleSlotBoost = "0"
+	}
 	ragEnabled := m.resolveRAGEnabled(st, eff)
 	if ragEnabled {
 		eff.LlamaRAGEnabled = "1"
@@ -807,19 +827,20 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 			snap.HealthErr = "HTTP 200，健康状态异常"
 		}
 	}()
-	var expected string
+	var sshModels []string
 	if eff.TunnelMode == "both" {
-		expected = modelAlias
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, status, detail := m.probeModels(ctx, eff.SSHTunnelURL, eff.BasaltKey, expected)
+			var status int
+			var detail string
+			sshModels, status, detail = m.probeModels(ctx, eff.SSHTunnelURL, eff.BasaltKey, "")
 			snap.SSHRoute = &ModelRoute{URL: eff.SSHTunnelURL, Status: status, OK: detail == "", Err: detail}
 		}()
 	}
 	go func() {
 		defer wg.Done()
-		snap.Models, snap.ModelsStatus, snap.ModelsErr = m.probeModels(ctx, eff.PublicURL, eff.BasaltKey, expected)
+		snap.Models, snap.ModelsStatus, snap.ModelsErr = m.probeModels(ctx, eff.PublicURL, eff.BasaltKey, "")
 		snap.ModelsOK = snap.ModelsErr == ""
 	}()
 
@@ -865,6 +886,12 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 	}()
 
 	wg.Wait()
+	if eff.TunnelMode == "both" && snap.ModelsOK && snap.SSHRoute != nil && snap.SSHRoute.OK &&
+		len(snap.Models) > 0 && len(sshModels) > 0 &&
+		(!slices.Contains(sshModels, snap.Models[0]) || !slices.Contains(snap.Models, sshModels[0])) {
+		snap.SSHRoute.OK = false
+		snap.SSHRoute.Err = "HTTP 200，SSH 回源模型列表与主入口不一致"
+	}
 	enrichAccountsMetadata(accounts, m.cfg.RootDir())
 	snap.Accounts = accounts
 	snap.Bench = LoadBenchSummary(m.cfg.WorkDir)

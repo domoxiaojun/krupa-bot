@@ -199,7 +199,11 @@ sessions_query() {
 
 # Path to the Colab CLI interpreter (used for small helpers that need colab_cli's packages).
 colab_python_bin() {
-  local colab_bin shebang py
+  if [[ -n "${COLAB_CLI_PYTHON:-}" && -x "${COLAB_CLI_PYTHON}" ]]; then
+    printf '%s' "$COLAB_CLI_PYTHON"
+    return 0
+  fi
+  local colab_bin shebang py arg2 resolved
   colab_bin="$(command -v colab 2>/dev/null || true)"
   [[ -n "$colab_bin" ]] || return 1
   shebang="$(head -n 1 "$colab_bin" 2>/dev/null || true)"
@@ -207,7 +211,14 @@ colab_python_bin() {
     '#!'*)
       shebang="${shebang#\#!}"
       py="$(printf '%s' "$shebang" | awk '{print $1}')"
-      if [[ -n "$py" && -x "$py" ]]; then
+      arg2="$(printf '%s' "$shebang" | awk '{print $2}')"
+      if [[ "$py" == */env && -n "$arg2" ]]; then
+        resolved="$(command -v "$arg2" 2>/dev/null || true)"
+        if [[ -n "$resolved" && -x "$resolved" ]]; then
+          printf '%s' "$resolved"
+          return 0
+        fi
+      elif [[ -n "$py" && -x "$py" ]]; then
         printf '%s' "$py"
         return 0
       fi

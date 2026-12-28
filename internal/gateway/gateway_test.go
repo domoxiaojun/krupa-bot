@@ -2,17 +2,22 @@ package gateway
 
 import (
 	"bytes"
+	"compress/gzip"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -878,15 +883,58 @@ func TestInspectRequestBodyInjectsStreamOptionsPreservesAllFields(t *testing.T) 
 		}
 	}
 
-	// 2. Existing stream_options is NOT overwritten.
-	withSO := `{"model":"qwen4","stream":true,"stream_options":{"include_usage":false},"messages":[]}`
-	req2 := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(withSO))
-	req2.Header.Set("Content-Type", "application/json")
-	_, body2 := inspectRequestBody(req2, "/v1/chat/completions", true)
-	out2, _ := io.ReadAll(body2)
-	_ = body2.Close()
-	if string(out2) != withSO {
-		t.Fatalf("existing stream_options should stay untouched, got %s", string(out2))
+	// 2. Existing stream_options with include_usage=false / {} / null MUST be rewritten to include_usage=true.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"explicit_false", `{"model":"qwen4","stream":true,"stream_options":{"include_usage":false,"extra":1},"messages":[]}`},
+		{"empty_object", `{"model":"qwen4","stream":true,"stream_options":{},"messages":[]}`},
+		{"null_value", `{"model":"qwen4","stream":true,"stream_options":null,"messages":[]}`},
+		{"duplicate_keys", `{"model":"qwen4","stream":true,"stream_options":{"include_usage":true},"stream_options":{"include_usage":false},"messages":[]}`},
+	} {
+		req2 := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(tc.body))
+		req2.Header.Set("Content-Type", "application/json")
+		meta2, body2 := inspectRequestBody(req2, "/v1/chat/completions", true)
+		out2, _ := io.ReadAll(body2)
+		_ = body2.Close()
+		var parsed2 map[string]json.RawMessage
+		if err := json.Unmarshal(out2, &parsed2); err != nil {
+			t.Fatalf("%s: invalid rewritten JSON: %v (%s)", tc.name, err, string(out2))
+		}
+		var so2 map[string]any
+		if err := json.Unmarshal(parsed2["stream_options"], &so2); err != nil || so2["include_usage"] != true || !meta2.includeUsageOK {
+			t.Fatalf("%s: expected include_usage=true, got so=%s meta=%+v", tc.name, string(parsed2["stream_options"]), meta2)
+		}
+		if tc.name == "explicit_false" && so2["extra"] != float64(1) {
+			t.Fatalf("explicit_false: lost extra stream_options field: %v", so2)
+		}
+	}
+
+	// 2b. Existing stream_options with include_usage=true stays untouched.
+	withSOTrue := `{"model":"qwen4","stream":true,"stream_options":{"include_usage":true},"messages":[]}`
+	req2b := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(withSOTrue))
+	req2b.Header.Set("Content-Type", "application/json")
+	meta2b, body2b := inspectRequestBody(req2b, "/v1/chat/completions", true)
+	out2b, _ := io.ReadAll(body2b)
+	_ = body2b.Close()
+	if string(out2b) != withSOTrue || !meta2b.includeUsageOK {
+		t.Fatalf("include_usage=true should stay untouched, got %s meta=%+v", string(out2b), meta2b)
+	}
+
+	// 2c. Empty or text/plain Content-Type with JSON object body is still scanned & injected.
+	for _, ct := range []string{"", "text/plain"} {
+		rawBody := `{"model":"qwen4-plain","stream":true,"messages":[]}`
+		reqPlain := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(rawBody))
+		if ct != "" {
+			reqPlain.Header.Set("Content-Type", ct)
+		}
+		mPlain, bPlain := inspectRequestBody(reqPlain, "/v1/chat/completions", true)
+		outPlain, _ := io.ReadAll(bPlain)
+		_ = bPlain.Close()
+		if mPlain.model != "qwen4-plain" || !mPlain.stream || !mPlain.includeUsageOK || !strings.Contains(string(outPlain), `"include_usage":true`) {
+			t.Fatalf("ct=%q not scanned/injected: meta=%+v body=%s", ct, mPlain, string(outPlain))
+		}
 	}
 
 	// 3. Non-streaming chat/completions does not inject stream_options.
@@ -900,16 +948,35 @@ func TestInspectRequestBodyInjectsStreamOptionsPreservesAllFields(t *testing.T) 
 		t.Fatalf("non-stream request unexpectedly modified: stream=%v body=%s", meta3.stream, string(out3))
 	}
 
-	// 4. Payload exceeding 2 MiB is streamed intact without truncation.
-	bigPayload := `{"model":"big","stream":true,"blob":"` + strings.Repeat("Z", maxJSONInspectBytes+1024) + `"}`
+	// 4. Payload exceeding 2 MiB is streamed intact without truncation AND extracts top-level model from prefix.
+	bigPayload := `{"model":"big-1m-model","stream":true,"blob":"` + strings.Repeat("Z", maxJSONInspectBytes+1024) + `"}`
 	req4 := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(bigPayload))
 	req4.Header.Set("Content-Type", "application/json")
 	req4.ContentLength = -1 // simulate chunked transfer exceeding cap
-	_, body4 := inspectRequestBody(req4, "/v1/chat/completions", true)
+	meta4, body4 := inspectRequestBody(req4, "/v1/chat/completions", true)
 	out4, _ := io.ReadAll(body4)
 	_ = body4.Close()
 	if len(out4) != len(bigPayload) || string(out4) != bigPayload {
 		t.Fatalf("oversized JSON payload corrupted: got len=%d want len=%d", len(out4), len(bigPayload))
+	}
+	if meta4.model != "big-1m-model" || !meta4.stream || meta4.includeUsageOK {
+		t.Fatalf("expected prefix scan to extract model/stream on >2MiB chunked JSON, got %+v", meta4)
+	}
+
+	// 4b. Known-length >2 MiB JSON also extracts top-level model from first 64 KiB.
+	req4b := httptest.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(bigPayload))
+	req4b.Header.Set("Content-Type", "application/json")
+	meta4b, body4b := inspectRequestBody(req4b, "/v1/chat/completions", true)
+	out4b, _ := io.ReadAll(body4b)
+	_ = body4b.Close()
+	if len(out4b) != len(bigPayload) || meta4b.model != "big-1m-model" {
+		t.Fatalf("known-length >2MiB JSON failed: len=%d model=%q", len(out4b), meta4b.model)
+	}
+
+	// 5. readBoundedWithSlack caps initial preallocation to 64 KiB even when Content-Length claims 2 MiB.
+	smallBuf, exceeded, err := readBoundedWithSlack(strings.NewReader(`{"model":"tiny"}`), 2<<20, maxJSONInspectBytes, len(streamOptionsPatch))
+	if err != nil || exceeded || cap(smallBuf) > maxJSONPrefixPeekBytes+len(streamOptionsPatch)+16 {
+		t.Fatalf("readBoundedWithSlack over-allocated: cap=%d exceeded=%v err=%v", cap(smallBuf), exceeded, err)
 	}
 }
 
@@ -1057,6 +1124,7 @@ func referenceOverview(events []UsageEvent, keys map[string]*APIKey, f StatsFilt
 	byInstance := make(map[string]*AggregateRow)
 	byKey := make(map[string]*AggregateRow)
 	var totalLatency int64
+	var latSamples []int64
 
 	for _, ev := range events {
 		if !since.IsZero() && ev.Timestamp.Before(since) {
@@ -1100,6 +1168,7 @@ func referenceOverview(events []UsageEvent, keys map[string]*APIKey, f StatsFilt
 		totals.ReqBytes += ev.ReqBytes
 		totals.RespBytes += ev.RespBytes
 		totalLatency += ev.DurationMs
+		latSamples = append(latSamples, ev.DurationMs)
 
 		bKey := ev.Timestamp.UTC().Format("2006-01-02")
 		if hourly {
@@ -1109,13 +1178,16 @@ func referenceOverview(events []UsageEvent, keys map[string]*APIKey, f StatsFilt
 			series[idx].Requests++
 			series[idx].Errors += errs
 			series[idx].TotalTokens += ev.TotalTokens
+			series[idx].CachedTokens += ev.CachedTokens
 			series[idx].MediaCount += int64(ev.MediaCount)
+			series[idx].totalLatencyMs += ev.DurationMs
 		} else if rng == "all" {
 			t := time.Date(ev.Timestamp.UTC().Year(), ev.Timestamp.UTC().Month(), ev.Timestamp.UTC().Day(), 0, 0, 0, 0, time.UTC)
 			bucketIdx[bKey] = len(series)
 			series = append(series, TimeBucket{
 				Label: t.Format("01-02"), Start: t.Format(time.RFC3339),
-				Requests: 1, Errors: errs, TotalTokens: ev.TotalTokens, MediaCount: int64(ev.MediaCount),
+				Requests: 1, Errors: errs, TotalTokens: ev.TotalTokens, CachedTokens: ev.CachedTokens,
+				MediaCount: int64(ev.MediaCount), totalLatencyMs: ev.DurationMs,
 			})
 		}
 
@@ -1146,6 +1218,23 @@ func referenceOverview(events []UsageEvent, keys map[string]*APIKey, f StatsFilt
 	if totals.Requests > 0 {
 		totals.SuccessRate = float64(totals.Requests-totals.Errors) * 100.0 / float64(totals.Requests)
 		totals.AvgLatencyMs = totalLatency / totals.Requests
+	}
+	if totals.PromptTokens > 0 && totals.CachedTokens > 0 {
+		hit := float64(totals.CachedTokens) * 100.0 / float64(totals.PromptTokens)
+		if hit > 100.0 {
+			hit = 100.0
+		}
+		totals.CacheHitRate = hit
+	}
+	if len(latSamples) > 0 {
+		slices.Sort(latSamples)
+		totals.P50LatencyMs = latSamples[(len(latSamples)-1)*50/100]
+		totals.P95LatencyMs = latSamples[(len(latSamples)-1)*95/100]
+	}
+	for i := range series {
+		if series[i].Requests > 0 {
+			series[i].AvgLatencyMs = series[i].totalLatencyMs / series[i].Requests
+		}
 	}
 	if rng == "all" {
 		sort.Slice(series, func(i, j int) bool { return series[i].Start < series[j].Start })
@@ -1347,6 +1436,22 @@ func TestStoreAuditLogRotation(t *testing.T) {
 	}
 	if !strings.Contains(string(curBytes), `"k_19"`) {
 		t.Fatalf("latest audit entry k_19 missing from current audit.jsonl")
+	}
+
+	// Reopening store after rotation must load audit.jsonl.1 followed by audit.jsonl so history is not lost.
+	reloaded, err := NewStore(dir, 30)
+	if err != nil {
+		t.Fatalf("reload NewStore after audit rotation: %v", err)
+	}
+	defer func() { _ = reloaded.Close() }()
+	loadedAudit := reloaded.QueryAudit(100)
+	curLines := len(strings.Split(strings.TrimSpace(string(curBytes)), "\n"))
+	rotLines := len(strings.Split(strings.TrimSpace(string(rotBytes)), "\n"))
+	if len(loadedAudit) != curLines+rotLines {
+		t.Fatalf("expected reloaded audit to merge .1 (%d) + current (%d), got %d", rotLines, curLines, len(loadedAudit))
+	}
+	if loadedAudit[0].Target != "k_19" {
+		t.Fatalf("expected newest reloaded audit target k_19, got %q", loadedAudit[0].Target)
 	}
 }
 
@@ -1570,5 +1675,702 @@ func BenchmarkStoreQueryOverview(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestProxyErrAbortHandlerNoInFlightLeakAndRecordsUsage(t *testing.T) {
+	// Upstream emits 200 SSE headers + one usage chunk, then abruptly hijacks & closes
+	// the TCP connection mid-chunked-stream so httputil.ReverseProxy panics with http.ErrAbortHandler.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("upstream ResponseWriter not hijackable")
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack failed: %v", err)
+			return
+		}
+		chunk := "data: {\"id\":\"abort-1\",\"model\":\"qwen4-abort\",\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":12,\"total_tokens\":42}}\n\n"
+		resp := fmt.Sprintf(
+			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %d\r\n\r\n%s",
+			len(chunk)+1024, // declare more bytes than we will send so ReverseProxy sees unexpected EOF mid-body
+			chunk,
+		)
+		_, _ = rw.WriteString(resp)
+		_ = rw.Flush()
+		_ = conn.Close()
+	}))
+	defer upstream.Close()
+
+	store, err := NewStore(t.TempDir(), 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	res := &stubResolver{
+		order: []string{"main"},
+		instances: map[string]InstanceTarget{
+			"main": {Name: "main", UpstreamURL: upstream.URL, BasaltKey: "secret", Online: true},
+		},
+	}
+	proxy := NewProxy(store, res)
+	srv := httptest.NewServer(proxy)
+	defer srv.Close()
+
+	_, rawKey, err := store.CreateKey(CreateKeyInput{Name: "Abort Test"})
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"qwen4-abort","stream":true,"messages":[]}`))
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err == nil {
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+
+	// Wait briefly for server handler defer & RecordUsage to finish.
+	deadline := time.Now().Add(2 * time.Second)
+	var logs []UsageEvent
+	for time.Now().Before(deadline) {
+		logs = store.QueryLogs(LogFilter{Limit: 10})
+		if len(logs) > 0 && proxy.GlobalInFlight() == 0 && proxy.RouterSnapshot()["main"].InFlight == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	snap := proxy.RouterSnapshot()["main"]
+	if snap.InFlight != 0 {
+		t.Fatalf("RouterTelemetry.InFlight leaked after ErrAbortHandler: %d", snap.InFlight)
+	}
+	if proxy.GlobalInFlight() != 0 {
+		t.Fatalf("KeyLimiter.GlobalInFlight leaked after ErrAbortHandler: %d", proxy.GlobalInFlight())
+	}
+	if snap.Errors == 0 {
+		t.Fatalf("expected upstream mid-stream abort to RecordFailure, got %+v", snap)
+	}
+	if len(logs) != 1 || !logs[0].ClientAborted || logs[0].TotalTokens != 42 || !logs[0].UsageKnown {
+		t.Fatalf("expected usage to be finalized and recorded on ErrAbortHandler, got %+v", logs)
+	}
+}
+
+func TestTGInitDataCanonicalAntiReplayAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	const botToken = "999888:SECRET-BOT-TOKEN-XYZ"
+	auth, err := NewPanelAuth(PanelAuthConfig{
+		StoreDir:     dir,
+		TGBotToken:   botToken,
+		AllowedUsers: map[int64]bool{77: true},
+	})
+	if err != nil {
+		t.Fatalf("NewPanelAuth: %v", err)
+	}
+
+	valid := buildSignedTGInitData(botToken, TGUser{ID: 77, Username: "bob"}, time.Now().UTC())
+	if _, err := auth.VerifyTGInitData(valid); err != nil {
+		t.Fatalf("initial VerifyTGInitData failed: %v", err)
+	}
+
+	// Mutate query representation: reordered params, uppercase hash, trailing '&'.
+	vals, _ := url.ParseQuery(valid)
+	upperHash := strings.ToUpper(vals.Get("hash"))
+	reordered := fmt.Sprintf("user=%s&hash=%s&query_id=%s&auth_date=%s&",
+		url.QueryEscape(vals.Get("user")),
+		upperHash,
+		url.QueryEscape(vals.Get("query_id")),
+		url.QueryEscape(vals.Get("auth_date")),
+	)
+	if _, err := auth.VerifyTGInitData(reordered); err == nil {
+		t.Fatalf("expected canonical anti-replay to reject reordered/uppercase/trailing-& initData")
+	}
+
+	// Issue & revoke a session, then reload PanelAuth from disk to verify persistence across restarts.
+	tok, claims, err := auth.IssueSession("web:admin", "web", 0, "")
+	if err != nil {
+		t.Fatalf("IssueSession: %v", err)
+	}
+	auth.RevokeSession(&claims)
+
+	revPath := filepath.Join(dir, revokedStateFile)
+	info, err := os.Stat(revPath)
+	if err != nil {
+		t.Fatalf("expected %s to be persisted: %v", revokedStateFile, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 perms on %s, got %o", revokedStateFile, info.Mode().Perm())
+	}
+
+	// Inject an expired entry directly into session_revoked.json and verify startup prunes it.
+	rawState, _ := os.ReadFile(revPath)
+	var persisted revokedStatePayload
+	if err := json.Unmarshal(rawState, &persisted); err != nil {
+		t.Fatalf("unmarshal persisted revoked state: %v", err)
+	}
+	persisted.Revoked["expired_jti"] = time.Now().UTC().Add(-time.Hour).Unix()
+	updatedRaw, _ := json.Marshal(persisted)
+	if err := os.WriteFile(revPath, updatedRaw, 0o600); err != nil {
+		t.Fatalf("write injected expired jti: %v", err)
+	}
+
+	reloaded, err := NewPanelAuth(PanelAuthConfig{
+		StoreDir:     dir,
+		TGBotToken:   botToken,
+		AllowedUsers: map[int64]bool{77: true},
+	})
+	if err != nil {
+		t.Fatalf("reload NewPanelAuth: %v", err)
+	}
+	if _, ok := reloaded.VerifySession(tok); ok {
+		t.Fatalf("revoked session revived after PanelAuth restart")
+	}
+	if _, err := reloaded.VerifyTGInitData(valid); err == nil {
+		t.Fatalf("consumed TG initData accepted after PanelAuth restart")
+	}
+	reloaded.mu.Lock()
+	_, hasExpired := reloaded.revoked["expired_jti"]
+	reloaded.mu.Unlock()
+	if hasExpired {
+		t.Fatalf("expected expired JTI to be pruned on startup load")
+	}
+}
+
+func TestProxyStreamOptionsForceAndAcceptEncodingStripped(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		sawAcceptEnc   string
+		sawIncludeTrue bool
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ae := r.Header.Get("Accept-Encoding")
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		incTrue := false
+		if so, ok := req["stream_options"].(map[string]any); ok {
+			incTrue, _ = so["include_usage"].(bool)
+		}
+		mu.Lock()
+		sawAcceptEnc = ae
+		sawIncludeTrue = incTrue
+		mu.Unlock()
+
+		if strings.Contains(ae, "gzip") {
+			// Simulate compressed upstream response that would defeat metering if Accept-Encoding leaked.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write([]byte(`{"id":"gz","model":"qwen4","usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+			_ = gz.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"model\":\"qwen4\",\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":15,\"total_tokens\":40}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer upstream.Close()
+
+	store, err := NewStore(t.TempDir(), 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	res := &stubResolver{
+		order: []string{"main"},
+		instances: map[string]InstanceTarget{
+			"main": {Name: "main", UpstreamURL: upstream.URL, BasaltKey: "k", Online: true},
+		},
+	}
+	proxy := NewProxy(store, res)
+	srv := httptest.NewServer(proxy)
+	defer srv.Close()
+
+	_, rawKey, err := store.CreateKey(CreateKeyInput{
+		Name:            "Quota Strict",
+		AllowedModels:   []string{"qwen4"},
+		DailyTokenLimit: 1000,
+	})
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+
+	// 1. Explicit stream_options.include_usage=false + Accept-Encoding: gzip, br + Content-Type: text/plain.
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"qwen4","stream":true,"stream_options":{"include_usage":false},"messages":[]}`))
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("Accept-Encoding", "gzip, br")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST chat: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	mu.Lock()
+	gotAE, gotInc := sawAcceptEnc, sawIncludeTrue
+	mu.Unlock()
+	if gotAE != "" {
+		t.Fatalf("expected Accept-Encoding to be stripped on metered request, got %q", gotAE)
+	}
+	if !gotInc {
+		t.Fatalf("expected stream_options.include_usage=false to be rewritten to true")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var logs []UsageEvent
+	for time.Now().Before(deadline) {
+		logs = store.QueryLogs(LogFilter{Limit: 10})
+		if len(logs) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(logs) != 1 || logs[0].TotalTokens != 40 || !logs[0].UsageKnown {
+		t.Fatalf("expected 40 metered tokens, got %+v", logs)
+	}
+
+	// 2. Explicit non-JSON Content-Type with non-JSON body on JSON endpoint -> 415.
+	req415, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`<xml/>`))
+	req415.Header.Set("Authorization", "Bearer "+rawKey)
+	req415.Header.Set("Content-Type", "application/xml")
+	resp415, err := http.DefaultClient.Do(req415)
+	if err != nil {
+		t.Fatalf("POST xml: %v", err)
+	}
+	_ = resp415.Body.Close()
+	if resp415.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for application/xml on JSON endpoint, got %d", resp415.StatusCode)
+	}
+
+	// 3. >2 MiB streaming payload without include_usage=true on DailyTokenLimit>0 key -> 400.
+	oversized := `{"model":"qwen4","stream":true,"blob":"` + strings.Repeat("A", maxJSONInspectBytes+512) + `"}`
+	reqBig, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(oversized))
+	reqBig.Header.Set("Authorization", "Bearer "+rawKey)
+	reqBig.Header.Set("Content-Type", "application/json")
+	respBig, err := http.DefaultClient.Do(reqBig)
+	if err != nil {
+		t.Fatalf("POST oversized: %v", err)
+	}
+	_ = respBig.Body.Close()
+	if respBig.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >2MiB streaming without include_usage on quota key, got %d", respBig.StatusCode)
+	}
+
+	// 4. >2 MiB non-streaming payload with whitelisted model in prefix -> 200 (1M context not falsely rejected).
+	oversizedOK := `{"model":"qwen4","stream":false,"blob":"` + strings.Repeat("B", maxJSONInspectBytes+512) + `"}`
+	reqBigOK, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(oversizedOK))
+	reqBigOK.Header.Set("Authorization", "Bearer "+rawKey)
+	reqBigOK.Header.Set("Content-Type", "application/json")
+	respBigOK, err := http.DefaultClient.Do(reqBigOK)
+	if err != nil {
+		t.Fatalf("POST oversized non-stream: %v", err)
+	}
+	_, _ = io.ReadAll(respBigOK.Body)
+	_ = respBigOK.Body.Close()
+	if respBigOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for >2MiB whitelisted model request, got %d", respBigOK.StatusCode)
+	}
+}
+
+func TestProxyVideoAndAudioCapabilityWhitelistRPMAndWriteGuard(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	store, err := NewStore(t.TempDir(), 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	res := &stubResolver{
+		order: []string{"main"},
+		instances: map[string]InstanceTarget{
+			"main": {Name: "main", UpstreamURL: upstream.URL, BasaltKey: "master-secret", Online: true},
+		},
+	}
+	proxy := NewProxy(store, res)
+	srv := httptest.NewServer(proxy)
+	defer srv.Close()
+
+	_, chatOnlyKey, err := store.CreateKey(CreateKeyInput{
+		Name:                "Chat Only",
+		AllowedCapabilities: []string{CatChat},
+	})
+	if err != nil {
+		t.Fatalf("CreateKey chatOnly: %v", err)
+	}
+	_, videoRPMKey, err := store.CreateKey(CreateKeyInput{
+		Name:                "Video RPM 1",
+		AllowedCapabilities: []string{CatVideo},
+		RateLimitRPM:        1,
+	})
+	if err != nil {
+		t.Fatalf("CreateKey videoRPM: %v", err)
+	}
+
+	doReq := func(method, p, key string) int {
+		req, _ := http.NewRequest(method, srv.URL+p, nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, p, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Chat-only virtual key must be denied on non-metered video & audio endpoints.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/videos/generations/job-1"},
+		{http.MethodDelete, "/v1/videos/generations/job-1"},
+		{http.MethodPost, "/v1/videos/generations/job-1/cancel"},
+		{http.MethodGet, "/v1/audio/voices"},
+	} {
+		if code := doReq(tc.method, tc.path, chatOnlyKey); code != http.StatusForbidden {
+			t.Fatalf("chat-only key expected 403 on %s %s, got %d", tc.method, tc.path, code)
+		}
+	}
+	// GET /v1/models stays allowed for chat-only virtual key.
+	if code := doReq(http.MethodGet, "/v1/models", chatOnlyKey); code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /v1/models, got %d", code)
+	}
+
+	// Video DELETE and cancel must be RPM rate-limited.
+	if code := doReq(http.MethodDelete, "/v1/videos/generations/job-1", videoRPMKey); code != http.StatusOK {
+		t.Fatalf("expected first video DELETE 200, got %d", code)
+	}
+	if code := doReq(http.MethodPost, "/v1/videos/generations/job-1/cancel", videoRPMKey); code != http.StatusTooManyRequests {
+		t.Fatalf("expected second video control op 429 due to RPM=1, got %d", code)
+	}
+
+	// Virtual key hitting unknown write endpoints must be rejected 403 (never forwarded with BASALT_KEY).
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/v1/unknown/mutate"},
+		{http.MethodDelete, "/v1/files/abc"},
+		{http.MethodPut, "/v1/settings"},
+	} {
+		if code := doReq(tc.method, tc.path, chatOnlyKey); code != http.StatusForbidden {
+			t.Fatalf("virtual key expected 403 on unknown write %s %s, got %d", tc.method, tc.path, code)
+		}
+	}
+}
+
+func TestProxyMultipartModelHardeningAndLargeFileAhead(t *testing.T) {
+	var (
+		mu               sync.Mutex
+		lastUpstreamBody []byte
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		lastUpstreamBody = raw
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"b64_json":"ok"}]}`))
+	}))
+	defer upstream.Close()
+
+	store, err := NewStore(t.TempDir(), 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	res := &stubResolver{
+		order: []string{"main"},
+		instances: map[string]InstanceTarget{
+			"main": {Name: "main", UpstreamURL: upstream.URL, BasaltKey: "secret", Online: true},
+		},
+	}
+	proxy := NewProxy(store, res)
+	srv := httptest.NewServer(proxy)
+	defer srv.Close()
+
+	_, rawKey, err := store.CreateKey(CreateKeyInput{
+		Name:          "Multipart Restricted",
+		AllowedModels: []string{"qwen-image*"},
+	})
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+
+	sendMultipart := func(build func(mw *multipart.Writer)) (*http.Response, []byte) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		build(mw)
+		_ = mw.Close()
+		raw := append([]byte(nil), buf.Bytes()...)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/images/edits", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+rawKey)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST multipart: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// 1. Spoofed name="model" inside a file part MUST NOT bypass whitelist when real model is forbidden.
+	respSpoof, _ := sendMultipart(func(mw *multipart.Writer) {
+		fw, _ := mw.CreateFormFile("image", "evil.png")
+		_, _ = fw.Write([]byte("PNG\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nqwen-image-2.1\r\n"))
+		_ = mw.WriteField("model", "forbidden-model")
+	})
+	if respSpoof.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when file content spoofs model but real field is forbidden, got %d", respSpoof.StatusCode)
+	}
+
+	// 2. Conflicting duplicate model fields MUST be rejected with 400.
+	respDup, _ := sendMultipart(func(mw *multipart.Writer) {
+		_ = mw.WriteField("model", "qwen-image-2.1")
+		_ = mw.WriteField("model", "forbidden-model")
+	})
+	if respDup.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for conflicting duplicate model fields, got %d", respDup.StatusCode)
+	}
+
+	// 3. File part named "model" with filename MUST be rejected with 400.
+	respFileModel, _ := sendMultipart(func(mw *multipart.Writer) {
+		fw, _ := mw.CreateFormFile("model", "fake.txt")
+		_, _ = fw.Write([]byte("qwen-image-2.1"))
+	})
+	if respFileModel.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when model part has filename, got %d", respFileModel.StatusCode)
+	}
+
+	// 4. Large (>64 KiB) file part BEFORE valid model field MUST pass whitelist and arrive intact upstream.
+	respLarge, sentRaw := sendMultipart(func(mw *multipart.Writer) {
+		fw, _ := mw.CreateFormFile("image", "big.png")
+		_, _ = fw.Write(bytes.Repeat([]byte{0xAB}, 128<<10))
+		_ = mw.WriteField("model", "qwen-image-2.1")
+	})
+	if respLarge.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 when >64KiB file precedes valid model field, got %d", respLarge.StatusCode)
+	}
+	mu.Lock()
+	gotUpstream := append([]byte(nil), lastUpstreamBody...)
+	mu.Unlock()
+	if !bytes.Equal(gotUpstream, sentRaw) {
+		t.Fatalf("multipart payload altered in transit: got %d bytes want %d bytes", len(gotUpstream), len(sentRaw))
+	}
+}
+
+func TestPanelLoginRateLimitAuditAndCSVFormulaNeutralization(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	auth, err := NewPanelAuth(PanelAuthConfig{
+		StoreDir:      dir,
+		PanelAdminKey: "real-admin-key",
+	})
+	if err != nil {
+		t.Fatalf("NewPanelAuth: %v", err)
+	}
+	res := &stubResolver{
+		order: []string{"main"},
+		instances: map[string]InstanceTarget{
+			"main": {Name: "main", UpstreamURL: "http://127.0.0.1:18090", BasaltKey: "k", Online: true},
+		},
+	}
+	panel := NewPanelHandler(store, res, auth)
+	srv := httptest.NewServer(panel)
+	defer srv.Close()
+
+	// 1. Login brute-force rate limiting (10 attempts/min, 11th returns 429) + audit logging.
+	for i := 1; i <= defaultPanelLoginRPM+1; i++ {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/panel/api/auth/login", strings.NewReader(`{"key":"wrong-guess"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Panel-CSRF", "1")
+		req.Header.Set("X-Real-IP", "203.0.113.55")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("login attempt %d: %v", i, err)
+		}
+		_ = resp.Body.Close()
+		if i <= defaultPanelLoginRPM && resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i, resp.StatusCode)
+		}
+		if i == defaultPanelLoginRPM+1 {
+			if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
+				t.Fatalf("attempt %d: expected 429 with Retry-After, got %d hdr=%v", i, resp.StatusCode, resp.Header)
+			}
+		}
+	}
+
+	auditEvents := store.QueryAudit(50)
+	sawFailed, sawLimited := false, false
+	for _, ev := range auditEvents {
+		if strings.Contains(ev.Detail, "wrong-guess") {
+			t.Fatalf("audit leaked submitted password: %+v", ev)
+		}
+		if ev.Action == "login.failed" && ev.Actor == "anon:203.0.113.55" {
+			sawFailed = true
+		}
+		if ev.Action == "login.rate_limited" && ev.Actor == "anon:203.0.113.55" {
+			sawLimited = true
+		}
+	}
+	if !sawFailed || !sawLimited {
+		t.Fatalf("expected login.failed and login.rate_limited audit events, got %+v", auditEvents)
+	}
+
+	// 2. CSV export formula injection neutralization.
+	store.RecordUsage(UsageEvent{
+		Timestamp:  time.Now().UTC(),
+		KeyID:      "=CMD|'/C calc'!A0",
+		KeyName:    "  +SUM(A1:A2)",
+		Instance:   "-main",
+		Category:   CatChat,
+		Model:      "@IMPORTXML()",
+		Method:     http.MethodPost,
+		Path:       "\t/v1/chat/completions",
+		StatusCode: 500,
+		Error:      "\r=HYPERLINK(\"http://evil\")",
+	})
+
+	tok, _, err := auth.IssueSession("web:admin", "web", 0, "")
+	if err != nil {
+		t.Fatalf("IssueSession: %v", err)
+	}
+	reqCSV, _ := http.NewRequest(http.MethodGet, srv.URL+"/panel/api/logs/export?format=csv", nil)
+	reqCSV.Header.Set("X-Panel-Token", tok)
+	respCSV, err := http.DefaultClient.Do(reqCSV)
+	if err != nil {
+		t.Fatalf("GET csv export: %v", err)
+	}
+	rawCSV, _ := io.ReadAll(respCSV.Body)
+	_ = respCSV.Body.Close()
+	if respCSV.StatusCode != http.StatusOK {
+		t.Fatalf("csv export status: %d", respCSV.StatusCode)
+	}
+	// Strip UTF-8 BOM before parsing.
+	rawCSV = bytes.TrimPrefix(rawCSV, []byte{0xEF, 0xBB, 0xBF})
+	rows, err := csv.NewReader(bytes.NewReader(rawCSV)).ReadAll()
+	if err != nil || len(rows) < 2 {
+		t.Fatalf("parse csv failed: err=%v rows=%d", err, len(rows))
+	}
+	row := rows[1]
+	// Columns: 1=key_id, 2=key_name, 3=instance, 5=model, 7=path, 18=error
+	for _, col := range []int{1, 2, 3, 5, 7, 18} {
+		if !strings.HasPrefix(row[col], "'") {
+			t.Fatalf("csv col %d not neutralized against formula injection: %q", col, row[col])
+		}
+	}
+}
+
+func TestProxyClientAbort499NotSuccessAndFailPenaltyCap(t *testing.T) {
+	// 1. RouterTelemetry consecutiveFails penalty must be capped at 4*250 = 1000.
+	rt := NewRouterTelemetry()
+	now := time.Now()
+	for i := 0; i < 12; i++ {
+		rt.RecordFailure("main", http.StatusBadGateway, "boom", now)
+	}
+	score, open := rt.RouteScore("main", now.Add(circuitOpenDuration+time.Second))
+	if open {
+		t.Fatalf("expected circuit to be half-open after cooldown")
+	}
+	if score != 1000.0 {
+		t.Fatalf("expected consecutiveFails penalty capped at 1000.0, got %.1f", score)
+	}
+
+	// 2. Client disconnect (499 / clientAborted) must NOT call RecordSuccess or clear consecutiveFails.
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		upstream.Close()
+	}()
+
+	store, err := NewStore(t.TempDir(), 30)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	res := &stubResolver{
+		order: []string{"main"},
+		instances: map[string]InstanceTarget{
+			"main": {Name: "main", UpstreamURL: upstream.URL, BasaltKey: "k", Online: true},
+		},
+	}
+	proxy := NewProxy(store, res)
+	// Seed 2 prior failures so we can confirm a 499 abort neither clears consecutiveFails nor calls RecordSuccess.
+	proxy.router.RecordFailure("main", http.StatusBadGateway, "prior", time.Now())
+	proxy.router.RecordFailure("main", http.StatusBadGateway, "prior", time.Now())
+
+	srv := httptest.NewServer(proxy)
+	defer srv.Close()
+
+	_, rawKey, err := store.CreateKey(CreateKeyInput{Name: "Abort499"})
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"qwen4","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	<-started
+	cancel()
+	<-done
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if proxy.RouterSnapshot()["main"].InFlight == 0 && len(store.QueryLogs(LogFilter{Limit: 5})) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	snap := proxy.RouterSnapshot()["main"]
+	if snap.LastSuccessAt != nil {
+		t.Fatalf("499 client abort must not call RecordSuccess: %+v", snap)
+	}
+	if snap.ConsecutiveFails != 2 {
+		t.Fatalf("499 client abort must not reset ConsecutiveFails (want 2, got %d)", snap.ConsecutiveFails)
+	}
+	logs := store.QueryLogs(LogFilter{Limit: 5})
+	if len(logs) != 1 || logs[0].StatusCode != 499 || !logs[0].ClientAborted {
+		t.Fatalf("expected logged 499 client_aborted event, got %+v", logs)
 	}
 }

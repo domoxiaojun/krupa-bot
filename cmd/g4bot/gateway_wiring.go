@@ -195,8 +195,58 @@ func (r *fleetGatewayResolver) resolveInstanceTarget(name string, cfg *config.Co
 	}
 	if includeStatus && mgr != nil {
 		snap, hasCache, _ := mgr.CachedSnapshotStatus()
-		if hasCache && (snap.HealthOK || snap.ModelsOK || (snap.SSHRoute != nil && snap.SSHRoute.OK)) {
-			target.Online = true
+		if hasCache {
+			if snap.HealthOK || snap.ModelsOK || (snap.SSHRoute != nil && snap.SSHRoute.OK) {
+				target.Online = true
+			}
+			target.PublicURL = snap.PublicURL
+			target.HealthLatencyMs = snap.HealthLatencyMS
+			if snap.ModelAlias != "" {
+				target.ModelAlias = snap.ModelAlias
+			} else if snap.Preset.Alias != "" {
+				target.ModelAlias = snap.Preset.Alias
+			}
+			if snap.Preset.Label != "" {
+				target.ModelLabel = snap.Preset.Label
+			}
+			for _, acc := range snap.Accounts {
+				if strings.EqualFold(acc.Account, target.Account) {
+					if acc.HasBalance {
+						bal := acc.Balance
+						target.CCUBalance = &bal
+					}
+					if acc.HasRate {
+						rate := acc.RatePerHr
+						target.CCURatePerHr = &rate
+					}
+					break
+				}
+			}
+			if hw := snap.Hardware; hw != nil && hw.OK {
+				if g := hw.GPU; g != nil && g.Name != "" {
+					target.GPU = &gateway.InstanceGPUInfo{
+						Name:        g.Name,
+						MemUsedMiB:  g.MemUsedMiB,
+						MemTotalMiB: g.MemTotalMiB,
+						TempC:       g.TempC,
+						UtilGPUPct:  g.UtilGPUPct,
+						PowerW:      g.PowerW,
+						PowerLimitW: g.PowerLimitW,
+					}
+				}
+				if h := hw.Host; h != nil && h.MemTotalBytes > 0 {
+					target.Host = &gateway.InstanceHostInfo{
+						MemUsedBytes:   h.MemUsedBytes,
+						MemTotalBytes:  h.MemTotalBytes,
+						DiskUsedBytes:  h.DiskUsedBytes,
+						DiskTotalBytes: h.DiskTotalBytes,
+						DiskUsedPct:    h.DiskUsedPct,
+						CPUCores:       h.CPUCores,
+						Load1m:         h.Load1m,
+						UptimeSec:      int64(h.UptimeSec),
+					}
+				}
+			}
 		}
 	}
 	return target

@@ -21,6 +21,15 @@ fi
 if [[ -n "${COLAB_BOT_COMFYUI_PACKS:-}" ]]; then
   export COMFYUI_PACKS="$COLAB_BOT_COMFYUI_PACKS"
 fi
+if [[ -n "${COLAB_BOT_AUDIO_ENABLED:-}" ]]; then
+  export AUDIO_ENABLED="$COLAB_BOT_AUDIO_ENABLED"
+fi
+if [[ -n "${COLAB_BOT_AUDIO_PACKS:-}" ]]; then
+  export AUDIO_PACKS="$COLAB_BOT_AUDIO_PACKS"
+fi
+if [[ -n "${COLAB_BOT_AUDIO_RESIDENCY:-}" ]]; then
+  export AUDIO_RESIDENCY="$COLAB_BOT_AUDIO_RESIDENCY"
+fi
 if [[ -n "${COLAB_BOT_SINGLE_SLOT_BOOST:-}" ]]; then
   export BASALT_SINGLE_SLOT_BOOST="$COLAB_BOT_SINGLE_SLOT_BOOST"
 fi

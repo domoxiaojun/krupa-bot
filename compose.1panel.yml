@@ -15,9 +15,9 @@ services:
       SKILL_DIR: /app/skill
       COLAB_TOKEN_STORAGE: file
 
-      # Telegram 管理命令与按钮，通过 1Panel 的 HTTPS 路由接收。
+      # Telegram 管理命令与按钮，通过 1Panel 的 HTTPS 路由接收（polling 模式可留空）。
       TG_MODE: "${TG_MODE:-webhook}"
-      TG_WEBHOOK_URL: "${TG_WEBHOOK_URL:?请设置 HTTPS Webhook URL}"
+      TG_WEBHOOK_URL: "${TG_WEBHOOK_URL:-}"
       HTTP_LISTEN: "0.0.0.0:18092"
 
       # Colab 同时启动 Cloudflare 和 SSH 隧道，SSH 接收端在 g4bot 内运行。
@@ -35,9 +35,9 @@ services:
       SSH_TUNNEL_KNOWN_HOSTS_FILE: /keys/client/ssh-tunnel.known_hosts
 
     ports:
-      - "127.0.0.1:18090:18090"  # 1Panel → Colab 模型 API
-      - "18091:18091"            # Colab → 容器内 sshd
-      - "127.0.0.1:18092:18092"  # 1Panel → Bot 管理与 webhook
+      - "127.0.0.1:${SSH_TUNNEL_REMOTE_PORT:-18090}:${SSH_TUNNEL_REMOTE_PORT:-18090}"  # 1Panel → Colab 模型 API
+      - "${SSH_TUNNEL_PORT:-18091}:18091"                                               # Colab → 容器内 sshd
+      - "127.0.0.1:18092:18092"                                                         # 1Panel → Bot 管理与 webhook
       - "127.0.0.1:18095:18095"
       - "127.0.0.1:18096:18096"
       - "127.0.0.1:18097:18097"
@@ -48,6 +48,8 @@ services:
       - ./data/workdir:/data/workdir
       - tunnel-host:/keys/server
       - tunnel-client:/keys/client
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 1g
     logging:
       driver: json-file

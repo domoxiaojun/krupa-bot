@@ -198,25 +198,57 @@ def estimate_llm_vram_gib(model_name: str = MODEL_NAME, hf_repo: str = MODEL_HF_
     return 57.6 if is_mxfp8 else 32.0
 
 
+_KV_DTYPE_WHITELIST: dict[str, tuple[str, ...]] = {
+    "museglimmer": ("fp16", "fp8", "int8", "nvfp4"),
+    "qwen4exp": ("fp16", "int8", "nvfp4", "k8v4", "k8v5"),
+}
+
+
+def resolve_kv_dtype(raw_kv: str, model_arch: str = "qwen4exp") -> str:
+    """Validate KV cache dtype against per-architecture whitelist, falling back to 'int8' on mismatch."""
+    kv = (raw_kv or "").strip().lower() or "int8"
+    allowed = _KV_DTYPE_WHITELIST.get(model_arch, _KV_DTYPE_WHITELIST["qwen4exp"])
+    if kv not in allowed:
+        log(
+            f"[boot_g4] WARNING: BASALT_KV_DTYPE={raw_kv!r} is incompatible with arch {model_arch!r} "
+            f"(allowed: {'|'.join(allowed)}); falling back to 'int8'"
+        )
+        return "int8"
+    return kv
+
+
+def resolve_vision_mode(
+    raw_vision: str,
+    *,
+    model_arch: str = "qwen4exp",
+    comfy_enabled: bool = False,
+) -> str:
+    """Resolve normalized --vision mode; museglimmer strictly permits only 'dynamic' or 'off'."""
+    raw = (raw_vision or "").strip()
+    low = raw.lower()
+    if model_arch == "museglimmer":
+        if not low:
+            return "dynamic"
+        if low not in ("dynamic", "off"):
+            log(
+                f"[boot_g4] WARNING: Muse Glimmer 1.5 only supports `--vision dynamic|off` "
+                f"(coercing BASALT_VISION={raw!r} -> 'dynamic')"
+            )
+            return "dynamic"
+        return low
+    return low or ("dynamic" if comfy_enabled else "0")
+
+
 MODEL_ARCH = infer_basalt_model_arch(MODEL_NAME, MODEL_HF_REPO)
 MAX_CONTEXT = _parse_positive_int("BASALT_MAX_CONTEXT", 1048576)
 _RAW_KV_DTYPE = os.environ.get("BASALT_KV_DTYPE", "").strip()
 if not _RAW_KV_DTYPE:
     _RAW_KV_DTYPE = os.environ.get("BASALT_KV_CACHE", "int8").strip()
-KV_DTYPE = _RAW_KV_DTYPE.lower() or "int8"
+KV_DTYPE = resolve_kv_dtype(_RAW_KV_DTYPE, MODEL_ARCH)
 BASALT_SINGLE_SLOT_BOOST = _parse_bool_env("BASALT_SINGLE_SLOT_BOOST", False)
 BASALT_SPEC_RAW = os.environ.get("BASALT_SPEC", "").strip()
 _RAW_VISION_MODE = os.environ.get("BASALT_VISION", "").strip()
-if MODEL_ARCH == "museglimmer":
-    if _RAW_VISION_MODE and _RAW_VISION_MODE.lower() not in ("dynamic", "off", "cpu"):
-        log(
-            f"[boot_g4] NOTE: Muse Glimmer 1.5 only supports `--vision dynamic` (ignoring BASALT_VISION={_RAW_VISION_MODE!r})"
-        )
-        VISION_MODE = "dynamic"
-    else:
-        VISION_MODE = _RAW_VISION_MODE or "dynamic"
-else:
-    VISION_MODE = _RAW_VISION_MODE or ("dynamic" if COMFYUI_ENABLED else "0")
+VISION_MODE = resolve_vision_mode(_RAW_VISION_MODE, model_arch=MODEL_ARCH, comfy_enabled=COMFYUI_ENABLED)
 PORT = _parse_positive_int("BASALT_PORT", 18060, max_val=65535)
 
 # Active ComfyUI model packs (3 image packs: qwen_image_unc, qwen_image, noobai; 2 video packs: wan22_hq, ltx25_unc):
@@ -539,13 +571,13 @@ def resolve_audio_residency(
     comfy_reserve_gib = 0.0
     if comfy_enabled:
         if wan_720:
-            comfy_reserve_gib = 43.0 if rag_enabled else 52.0
+            comfy_reserve_gib = 42.0 if rag_enabled else 52.0
         elif heavy_video:
             comfy_reserve_gib = 36.0 if rag_enabled else 42.0
         else:
             comfy_reserve_gib = 28.0 if rag_enabled else 32.0
     remaining = total_vram_gib - basalt_gib - rag_gib - comfy_reserve_gib - audio_gib
-    if remaining >= AUDIO_WORKING_VRAM_MIN_GIB:
+    if remaining + 1e-6 >= AUDIO_WORKING_VRAM_MIN_GIB:
         return residency, ""
     detail = (
         f"estimated VRAM {total_vram_gib:.1f} GiB - model {basalt_gib:.1f} - RAG {rag_gib:.1f} "
@@ -650,7 +682,7 @@ def resolve_default_kv_pool(
         tier = "q4"
     elif kv in ("k8v4", "k8v5"):
         tier = "k8v"
-    elif kv == "int8":
+    elif kv in ("int8", "fp8"):
         tier = "int8"
     else:
         tier = "fp16"
@@ -747,7 +779,8 @@ def resolve_effective_spec(
 ) -> str:
     """Resolve optional `--spec` width for Basalt speculative decoding / single-slot wide verification.
 
-    - Explicit BASALT_SPEC always wins (clamped for museglimmer max kRows=16 so engine never rejects flags).
+    - Explicit BASALT_SPEC always wins (clamped per arch so engine never exits with invalid flag width:
+      museglimmer max kRows=16, qwen4exp max --spec=32).
     - In single-slot mode (`max_running <= 1`), automatically unlocks Basalt v0.11.0+ wide verification:
       * qwen4exp: `--spec 32` (PR #3946: 32-row repeating/series verification alongside 8-row DFlash 2)
       * museglimmer: `--spec 16` (PR #3855: lone slot at kRows=16 automatically unlocks 32/64-row wide verification)
@@ -763,21 +796,55 @@ def resolve_effective_spec(
         if model_arch == "museglimmer" and val > 16:
             log(f"[boot_g4] NOTE: clamping BASALT_SPEC={val} -> 16 for museglimmer (kRows=16; single-slot auto-verifies 32/64 rows)")
             return "16"
+        if model_arch == "qwen4exp" and val > 32:
+            log(f"[boot_g4] NOTE: clamping BASALT_SPEC={val} -> 32 for qwen4exp (max supported --spec width is 32)")
+            return "32"
         return str(val)
     if max_running <= 1:
         return "16" if model_arch == "museglimmer" else "32"
     return ""
 
 
-_DEFAULT_MAX_RUNNING_INT = (
-    1
-    if (BASALT_SINGLE_SLOT_BOOST or COMFYUI_WAN_720)
-    else (2 if COMFYUI_HEAVY_VIDEO else (4 if COMFYUI_ENABLED else 16))
-)
-_EFFECTIVE_MAX_RUNNING_INT = _parse_positive_int("BASALT_MAX_RUNNING", _DEFAULT_MAX_RUNNING_INT)
-_EFFECTIVE_SPEC = resolve_effective_spec(
-    MODEL_ARCH, max_running=_EFFECTIVE_MAX_RUNNING_INT, raw_spec=BASALT_SPEC_RAW
-)
+def resolve_effective_max_running(
+    *,
+    raw_max_running: Optional[str] = None,
+    single_slot_boost: bool = BASALT_SINGLE_SLOT_BOOST,
+    comfy_enabled: bool = COMFYUI_ENABLED,
+    heavy_video: bool = COMFYUI_HEAVY_VIDEO,
+    wan_720: bool = COMFYUI_WAN_720,
+    warn: bool = True,
+) -> int:
+    """Resolve effective Basalt --max-running; single_slot_boost=1 forcibly overrides to 1."""
+    default_val = (
+        1
+        if (single_slot_boost or wan_720)
+        else (2 if heavy_video else (4 if comfy_enabled else 16))
+    )
+    raw = (
+        os.environ.get("BASALT_MAX_RUNNING", "")
+        if raw_max_running is None
+        else raw_max_running
+    ).strip()
+    if not raw:
+        eff = default_val
+    else:
+        try:
+            eff = int(raw)
+        except ValueError as exc:
+            raise SystemExit(f"[boot_g4] FATAL: BASALT_MAX_RUNNING={raw!r} must be an integer") from exc
+        if eff < 1:
+            raise SystemExit(f"[boot_g4] FATAL: BASALT_MAX_RUNNING={eff} out of range (>= 1)")
+    if single_slot_boost and eff != 1:
+        if warn:
+            log(
+                f"[boot_g4] WARNING: BASALT_SINGLE_SLOT_BOOST=1 overrides BASALT_MAX_RUNNING={eff} -> 1 "
+                "so single-slot wide speculative verification takes effect"
+            )
+        return 1
+    return eff
+
+
+_EFFECTIVE_MAX_RUNNING_INT = resolve_effective_max_running(warn=True)
 BASALT_KV_POOL = parse_kv_pool_setting(
     os.environ.get("BASALT_KV_POOL"),
     comfy_enabled=COMFYUI_ENABLED,
@@ -2017,13 +2084,66 @@ def _basalt_bin_supports_kv_pool_floor(basalt_bin: Path) -> bool:
 
 
 def _basalt_pkg_models_ok(pkg_root: Path, required_arch: str = MODEL_ARCH) -> bool:
-    """Return True when staged/cached Basalt package includes the active model architecture."""
+    """Return True only when staged/cached Basalt package has `.basalt_models` covering `required_arch`."""
     marker = pkg_root / ".basalt_models"
-    if marker.is_file():
-        avail = marker.read_text(encoding="utf-8", errors="ignore").strip()
-        return _basalt_models_cover(avail, required_arch)
-    # Legacy staged binaries pre-dating `.basalt_models` only compiled `qwen4exp`.
-    return required_arch == "qwen4exp"
+    if not marker.is_file():
+        return False
+    avail = marker.read_text(encoding="utf-8", errors="ignore").strip()
+    return _basalt_models_cover(avail, required_arch)
+
+
+def _check_staged_basalt_against_prebuilt(
+    pkg_root: Path,
+    commit_val: str,
+    *,
+    prebuilt_mode: str = BASALT_PREBUILT,
+    build_mode: str = BASALT_BUILD_MODE,
+    prebuilt_url: str = BASALT_PREBUILT_URL,
+    prebuilt_sha256: str = BASALT_PREBUILT_SHA256,
+    resolved_manifest: Optional[dict[str, object]] = None,
+    manifest_resolver: Optional[Callable[[], Optional[dict[str, object]]]] = None,
+) -> tuple[bool, str]:
+    """Verify staged Basalt against active prebuilt target commit/models (fail-open if manifest unreachable)."""
+    if (prebuilt_mode or "auto").strip().lower() == "0" or build_mode in ("source", "drive-only"):
+        return True, ""
+    marker = pkg_root / ".basalt_models"
+    staged_models = (
+        marker.read_text(encoding="utf-8", errors="ignore").strip()
+        if marker.is_file()
+        else ""
+    )
+    target_commit = ""
+    target_sha = ""
+    target_models = ""
+    if prebuilt_url or _RE_SHA256.fullmatch((prebuilt_sha256 or "").strip().lower()):
+        target_sha = (prebuilt_sha256 or "").strip().lower()
+        if not _RE_SHA256.fullmatch(target_sha):
+            return True, ""
+    else:
+        res = resolved_manifest
+        if res is None and manifest_resolver is not None:
+            res = manifest_resolver()
+        if not res:
+            # Manifest unreachable -> fail-open to keep offline hot restart working.
+            return True, ""
+        target_commit = str(res.get("commit") or "").strip()
+        target_sha = str(res.get("sha256") or "").strip().lower()
+        target_models = str(res.get("models") or "").strip()
+
+    clean_tag = re.sub(r"[^A-Za-z0-9._+-]+", "-", target_commit).strip("-.")[:20]
+    expected_marker = (
+        f"prebuilt-{clean_tag}"
+        if clean_tag
+        else (f"prebuilt-{target_sha[:12]}" if target_sha else "")
+    )
+    if commit_val.startswith("prebuilt-") and expected_marker and commit_val != expected_marker:
+        return False, f"staged {commit_val!r} != target prebuilt {expected_marker!r}"
+    if target_models and not _basalt_models_cover(staged_models, target_models):
+        return (
+            False,
+            f"staged models {staged_models!r} do not cover target prebuilt models {target_models!r}",
+        )
+    return True, ""
 
 
 def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
@@ -2031,6 +2151,15 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
     global _BASALT_BUILD_SOURCE
     pkg = WORK / "basalt_pkg"
     commit_marker = pkg / ".basalt_commit"
+    resolved_manifest: Optional[dict[str, object]] = None
+    manifest_checked = False
+
+    def _get_manifest_once() -> Optional[dict[str, object]]:
+        nonlocal resolved_manifest, manifest_checked
+        if not manifest_checked:
+            manifest_checked = True
+            resolved_manifest = _resolve_prebuilt_from_manifest("basalt")
+        return resolved_manifest
 
     if (not rebuild) and commit_marker.is_file():
         existing = _find_basalt_bin_in_pkg(pkg)
@@ -2054,9 +2183,18 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
                 commit_ok = False
             elif not _basalt_pkg_models_ok(existing.parent.parent, MODEL_ARCH):
                 log(
-                    f"[boot_g4] staged Basalt binary ({commit_val}) lacks model arch {MODEL_ARCH!r}; rebuilding"
+                    f"[boot_g4] staged Basalt binary ({commit_val}) missing `.basalt_models` or lacks arch {MODEL_ARCH!r}; refreshing"
                 )
                 commit_ok = False
+            else:
+                pb_ok, pb_reason = _check_staged_basalt_against_prebuilt(
+                    existing.parent.parent,
+                    commit_val,
+                    manifest_resolver=_get_manifest_once,
+                )
+                if not pb_ok:
+                    log(f"[boot_g4] staged Basalt binary outdated ({pb_reason}); refreshing prebuilt")
+                    commit_ok = False
         if existing and commit_ok:
             pkg_root = existing.parent.parent
             if not _basalt_pkg_complete(pkg_root):
@@ -2076,7 +2214,7 @@ def ensure_basalt_binary(rebuild: bool = False) -> tuple[Path, Path]:
         pb_sha = BASALT_PREBUILT_SHA256
         pb_commit = ""
         if not pb_url:
-            resolved = _resolve_prebuilt_from_manifest("basalt")
+            resolved = _get_manifest_once()
             if resolved:
                 pb_url = str(resolved["url"])
                 pb_sha = str(resolved["sha256"])
@@ -2554,7 +2692,7 @@ def _has_incomplete_marker_for(target_root: Path, dst: Path) -> bool:
         for p in dl_cache.rglob("*.incomplete"):
             if dst.name in p.name or dst.stem in p.name:
                 return True
-    return _has_incomplete_hf_downloads(target_root)
+    return False
 
 
 def _preflight_hf_assets(allow_skip_if_present: bool = False) -> None:
@@ -3088,22 +3226,20 @@ def _download_from_hf(
 
     hf_cli, hf_py = _ensure_hf_tooling()
     dl_env = os.environ.copy()
-    # Cap hf_xet chunk cache to 2 GiB and isolate per target_root so parallel downloads never race on cache cleanup.
-    isolated_xet = target_root / ".cache" / "huggingface" / "xet"
+    # Give each concurrent download task its own temporary HF_XET_CACHE subdir so parallel Basalt/RAG pulls never race.
+    xet_parent = target_root / ".cache" / "huggingface" / "xet_tasks"
+    xet_parent.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", dst.stem)[:24] or "hf"
+    isolated_xet = Path(tempfile.mkdtemp(prefix=f"{safe_stem}_", dir=str(xet_parent)))
     dl_env.setdefault("HF_XET_CHUNK_CACHE_SIZE_BYTES", "2147483648")
-    dl_env.setdefault("HF_XET_CACHE", str(isolated_xet))
+    dl_env["HF_XET_CACHE"] = str(isolated_xet)
     dl_env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     dl_env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
     dl_env.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
     if hf_token:
         dl_env["HF_TOKEN"] = hf_token
 
-    xet_dirs = [
-        Path(dl_env["HF_XET_CACHE"]),
-        target_root / ".cache" / "huggingface" / "xet",
-    ]
-    if dl_env.get("HF_HOME"):
-        xet_dirs.append(Path(dl_env["HF_HOME"]) / "xet")
+    xet_dirs = [isolated_xet]
     size_hint = f"{expected_size / (1024**3):.2f} GiB" if expected_size else "unknown size"
     log(f"[boot_g4] downloading {repo}/{effective_name} ({size_hint}) via HuggingFace hf_xet...")
     t0 = time.time()
@@ -3137,6 +3273,7 @@ def _download_from_hf(
                 f"[boot_g4] FATAL: HuggingFace download failed for {repo}/{effective_name} ({reason})"
             )
     finally:
+        shutil.rmtree(isolated_xet, ignore_errors=True)
         if clear_cache_after:
             _cleanup_hf_caches(target_root, local_only=True)
 
@@ -3163,7 +3300,7 @@ def download_model_hf() -> Path:
         min_skip_bytes=_min_valid_basalt_bytes(MODEL_NAME),
         allow_skip_if_present=False,
         case_insensitive_fallback=False,
-        clear_cache_after=COMFYUI_ENABLED,
+        clear_cache_after=False,
     )
 
 
@@ -3174,7 +3311,7 @@ def download_gguf_hf(repo: str, filename: str, *, allow_skip_if_present: bool = 
         min_skip_bytes=100 << 20,
         allow_skip_if_present=allow_skip_if_present,
         case_insensitive_fallback=True,
-        clear_cache_after=COMFYUI_ENABLED,
+        clear_cache_after=False,
     )
 
 
@@ -3228,7 +3365,7 @@ def _iter_comfyui_pack_files(comfy_dir: Path, packs_raw: str = COMFYUI_PACKS) ->
 
 
 def _estimate_missing_model_bytes(comfy_dir: Path) -> int:
-    """Estimate bytes still missing on disk for Basalt + RAG + selected ComfyUI model packs."""
+    """Estimate bytes still missing on disk for Basalt + RAG + selected ComfyUI + Audio model packs."""
     need = 0
     basalt_dst = WORK / MODEL_NAME
     min_basalt = _min_valid_basalt_bytes(MODEL_NAME)
@@ -3238,7 +3375,14 @@ def _estimate_missing_model_bytes(comfy_dir: Path) -> int:
         and not _has_incomplete_marker_for(WORK, basalt_dst)
     ):
         low = MODEL_NAME.lower()
-        if "mxfp8" in low:
+        if MODEL_ARCH == "museglimmer":
+            if "mxfp8" in low:
+                need += 32_000_000_000
+            elif "stq" in low:
+                need += 16_000_000_000
+            else:
+                need += 21_000_000_000
+        elif "mxfp8" in low:
             need += 62_000_000_000
         elif "q8_0" in low or "q8ple" in low:
             need += 45_000_000_000
@@ -3258,6 +3402,18 @@ def _estimate_missing_model_bytes(comfy_dir: Path) -> int:
     if COMFYUI_ENABLED:
         for _repo, _hf_path, target_path, approx_bytes in _iter_comfyui_pack_files(comfy_dir):
             if not (target_path.is_file() and target_path.stat().st_size >= int(approx_bytes * 0.9)):
+                need += approx_bytes
+
+    if AUDIO_ENABLED:
+        for mid in resolve_audio_packs(AUDIO_PACKS):
+            _repo, dir_name, _kind, approx_bytes = AUDIO_PACK_SPECS[mid]
+            target_dir = AUDIO_MODELS_DIR / dir_name
+            ready_marker = target_dir / ".download_ok"
+            if not (
+                ready_marker.is_file()
+                and any(target_dir.glob("*.safetensors"))
+                and not _has_incomplete_hf_downloads(target_dir)
+            ):
                 need += approx_bytes
     return need
 
@@ -3900,7 +4056,7 @@ def stage_comfyui_models(comfy_dir: Path, *, allow_skip_if_present: bool = False
                 rp = Path(root_p)
                 if not files and not any(rp.iterdir()):
                     rp.rmdir()
-    _cleanup_hf_caches(models_root)
+    _cleanup_hf_caches(models_root, local_only=True)
     return staged
 
 
@@ -4126,27 +4282,21 @@ def write_config_and_key(
 def _effective_basalt_defaults() -> dict[str, str]:
     """Resolve Basalt runtime flag defaults (Plan A/B co-residency, model arch, and single-slot boost)."""
     if COMFYUI_WAN_720:
-        def_max_running = "1"
         def_ckpt_pool = "12288"
         def_conv_cache = "12288"
         def_conv_slots = "8"
     elif COMFYUI_HEAVY_VIDEO:
-        def_max_running = "2"
         def_ckpt_pool = "12288"
         def_conv_cache = "16384"
         def_conv_slots = "12"
     elif COMFYUI_ENABLED:
-        def_max_running = "4"
         def_ckpt_pool = "16384"
         def_conv_cache = "24576"
         def_conv_slots = "16"
     else:
-        def_max_running = "16"
         def_ckpt_pool = "32768"
         def_conv_cache = "65536"
         def_conv_slots = "32"
-    if BASALT_SINGLE_SLOT_BOOST:
-        def_max_running = "1"
     raw_conv_cache = os.environ.get("BASALT_CONVERSATION_CACHE_MIB")
     if raw_conv_cache is None or not raw_conv_cache.strip():
         raw_conv_cache = os.environ.get("BASALT_CONV_CACHE_MIB")
@@ -4155,11 +4305,8 @@ def _effective_basalt_defaults() -> dict[str, str]:
         if (raw_conv_cache is not None and raw_conv_cache.strip())
         else def_conv_cache
     )
-    max_running_str = os.environ.get("BASALT_MAX_RUNNING", def_max_running).strip() or def_max_running
-    try:
-        max_running_int = int(max_running_str)
-    except ValueError:
-        max_running_int = int(def_max_running)
+    max_running_int = resolve_effective_max_running(warn=False)
+    max_running_str = str(max_running_int)
     # `--drafter` is registered only for `qwen4exp` in Basalt data/flags.toml; museglimmer auto-uses its bundled DFlash 2 via `--spec`.
     drafter_val = os.environ.get("BASALT_DRAFTER", "dflash2") if MODEL_ARCH == "qwen4exp" else ""
     spec_val = resolve_effective_spec(MODEL_ARCH, max_running=max_running_int, raw_spec=BASALT_SPEC_RAW)
@@ -5975,9 +6122,87 @@ def run_dry_run() -> int:
         assert _min_valid_basalt_bytes("Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt") == (16 << 30)
         assert _min_valid_basalt_bytes("Muse-Glimmer-1.5-30B-NVFP4.basalt") <= 19_300_000_000
         assert resolve_effective_spec("qwen4exp", max_running=1, raw_spec="") == "32"
+        assert resolve_effective_spec("qwen4exp", max_running=1, raw_spec="64") == "32"
         assert resolve_effective_spec("qwen4exp", max_running=16, raw_spec="") == ""
         assert resolve_effective_spec("museglimmer", max_running=1, raw_spec="") == "16"
         assert resolve_effective_spec("museglimmer", max_running=1, raw_spec="32") == "16"
+        assert resolve_effective_max_running(raw_max_running="16", single_slot_boost=True, warn=False) == 1
+        assert resolve_effective_max_running(raw_max_running="16", single_slot_boost=False, warn=False) == 16
+        assert resolve_vision_mode("OFF", model_arch="museglimmer") == "off"
+        assert resolve_vision_mode("DYNAMIC", model_arch="museglimmer") == "dynamic"
+        assert resolve_vision_mode("cpu", model_arch="museglimmer") == "dynamic"
+        assert resolve_vision_mode("0", model_arch="museglimmer") == "dynamic"
+        assert resolve_vision_mode("0", model_arch="qwen4exp") == "0"
+        assert resolve_kv_dtype("fp8", "museglimmer") == "fp8"
+        assert resolve_kv_dtype("k8v4", "museglimmer") == "int8"
+        assert resolve_kv_dtype("k8v4", "qwen4exp") == "k8v4"
+        assert resolve_kv_dtype("fp8", "qwen4exp") == "int8"
+        # Muse Glimmer fp8 KV cache belongs to the 8-bit tier (same pool floor as int8, not halved like fp16).
+        assert resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=True, kv_dtype="fp8", max_context=1048576, max_running=2
+        ) == resolve_default_kv_pool(
+            comfy_enabled=True, heavy_video=True, rag_enabled=True, kv_dtype="int8", max_context=1048576, max_running=2
+        )
+        # resolve_audio_residency uses 42.0 GiB (43008 MiB) for wan_720 + rag_enabled.
+        res_mode_ok, _ = resolve_audio_residency(
+            "resident",
+            ["qwen3-asr"],
+            comfy_enabled=True,
+            heavy_video=True,
+            wan_720=True,
+            rag_enabled=True,
+            rag_compact=True,
+            is_mxfp8=False,
+            total_vram_gib=95.6,
+            basalt_vram_gib=25.5,
+        )
+        assert res_mode_ok == "resident", "expected 95.6 - 25.5 - 7.5 - 42.0 - 4.3 = 16.3 GiB to pass (would fail under stale 43.0)"
+        # _basalt_pkg_models_ok rejects pre-v0.11 packages lacking `.basalt_models`, and prebuilt staleness check works.
+        legacy_pkg = work_dir / "legacy_basalt_pkg"
+        legacy_pkg.mkdir(parents=True, exist_ok=True)
+        assert not _basalt_pkg_models_ok(legacy_pkg, "qwen4exp")
+        (legacy_pkg / ".basalt_models").write_text("qwen4exp\n", encoding="utf-8")
+        assert _basalt_pkg_models_ok(legacy_pkg, "qwen4exp")
+        assert not _basalt_pkg_models_ok(legacy_pkg, "museglimmer")
+        ok_stale_c, _ = _check_staged_basalt_against_prebuilt(
+            legacy_pkg,
+            "prebuilt-oldcommit1",
+            prebuilt_mode="auto",
+            build_mode="auto",
+            prebuilt_url="",
+            prebuilt_sha256="",
+            resolved_manifest={"commit": "newcommit2", "sha256": "a" * 64, "models": "qwen4exp,museglimmer"},
+        )
+        assert not ok_stale_c
+        ok_offline, _ = _check_staged_basalt_against_prebuilt(
+            legacy_pkg,
+            "prebuilt-oldcommit1",
+            prebuilt_mode="auto",
+            build_mode="auto",
+            prebuilt_url="",
+            prebuilt_sha256="",
+            manifest_resolver=lambda: None,
+        )
+        assert ok_offline
+        (legacy_pkg / ".basalt_models").write_text("qwen4exp,museglimmer\n", encoding="utf-8")
+        ok_match, _ = _check_staged_basalt_against_prebuilt(
+            legacy_pkg,
+            "prebuilt-newcommit2",
+            prebuilt_mode="auto",
+            build_mode="auto",
+            prebuilt_url="",
+            prebuilt_sha256="",
+            resolved_manifest={"commit": "newcommit2", "sha256": "a" * 64, "models": "qwen4exp,museglimmer"},
+        )
+        assert ok_match
+        # _has_incomplete_marker_for must NOT be fooled by unrelated .incomplete files in WORK/.cache.
+        inc_root = work_dir / "inc_iso"
+        inc_dl = inc_root / ".cache" / "huggingface" / "download"
+        inc_dl.mkdir(parents=True, exist_ok=True)
+        (inc_dl / "unrelated_other_model.gguf.abc.incomplete").write_bytes(b"x")
+        assert not _has_incomplete_marker_for(inc_root, inc_root / "my_target.basalt")
+        (inc_dl / "my_target.basalt.xyz.incomplete").write_bytes(b"x")
+        assert _has_incomplete_marker_for(inc_root, inc_root / "my_target.basalt")
         assert _basalt_models_cmake_arg("qwen4exp;museglimmer") == "qwen4exp;museglimmer"
         assert _basalt_models_cover("qwen4exp,museglimmer", "museglimmer")
         assert not _basalt_models_cover("qwen4exp", "museglimmer")
@@ -6443,8 +6668,7 @@ def main() -> int:
             pool.shutdown(wait=not pool_failed, cancel_futures=pool_failed)
 
         # Release any shared HF cache directories once all parallel downloads have completed.
-        if COMFYUI_ENABLED or AUDIO_ENABLED:
-            _cleanup_hf_caches()
+        _cleanup_hf_caches()
 
         comfy_runner_pair: Optional[tuple[Path, bool]] = None
         if COMFYUI_ENABLED:

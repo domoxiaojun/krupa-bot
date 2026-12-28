@@ -504,3 +504,231 @@ func mustReadFile(t *testing.T, path string) string {
 	}
 	return string(b)
 }
+
+func TestFleetRaceEarlyExitPlusSyncStartErrorFinalizesWithoutDeadlock(t *testing.T) {
+	// alpha launches and immediately fails fast; beta's StartTask returns a synchronous error
+	// because its SkillDir has no scripts/start_g4.sh. startRace must detect all members finished
+	// after the launch loop and finalize immediately without deadlocking activeRace or leaking ticker.
+	script := "#!/bin/sh\necho '[start_g4] fast exit'\nexit 1\n"
+	h := newRaceTestHarness(t, script)
+	// Point beta at an empty SkillDir so its StartTask fails synchronously inside startRace.
+	h.root.fleet.get("beta").cfg.SkillDir = t.TempDir()
+
+	started, notice := h.root.fleet.startRace(h.ctx, 10, 0, true, []string{"alpha", "beta"})
+	if !started || notice != "" {
+		t.Fatalf("startRace failed: started=%v notice=%q", started, notice)
+	}
+	h.waitRaceFinished(t, 5*time.Second)
+
+	finalTxt := h.lastSentText()
+	if !strings.Contains(finalTxt, "多账号竞速未成功") || !strings.Contains(finalTxt, "beta") {
+		t.Fatalf("unexpected final card after early-exit + sync start error:\n%s", finalTxt)
+	}
+	if err := validateTelegramHTML(finalTxt); err != nil {
+		t.Fatalf("invalid final HTML: %v\n%s", err, finalTxt)
+	}
+}
+
+func TestFleetRaceExit24ReleaseFailureMarkedFailedNotCancelled(t *testing.T) {
+	// beta wins and deploys cleanly; alpha catches TERM (after loser cancel) and exits 24
+	// ("GPU 释放未确认"). onRaceMemberDone must mark alpha failed with real error and alert user.
+	script := `#!/bin/sh
+set -u
+on_term() {
+  echo "[start_g4] ERROR: GPU release unconfirmed for $COLAB_ACCOUNT"
+  exit 24
+}
+trap on_term TERM INT
+echo "[start_g4] G4 allocate attempt 1 (timeout=600s)"
+if [ "$COLAB_ACCOUNT" = "acc2" ]; then
+  sleep 0.15
+  echo "[start_g4] G4 allocated on attempt 1"
+  sleep 0.25
+  exit 0
+fi
+i=0
+while [ "$i" -lt 100 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+exit 1
+`
+	h := newRaceTestHarness(t, script)
+	started, notice := h.root.fleet.startRace(h.ctx, 10, 0, true, nil)
+	if !started || notice != "" {
+		t.Fatalf("startRace failed: started=%v notice=%q", started, notice)
+	}
+	h.waitRaceFinished(t, 10*time.Second)
+
+	h.mu.Lock()
+	var finalReq tgapi.SendMessageReq
+	if len(h.sent) > 0 {
+		finalReq = h.sent[len(h.sent)-1]
+	}
+	h.mu.Unlock()
+
+	if !strings.Contains(finalReq.Text, "GPU 释放未确认") || !strings.Contains(finalReq.Text, "双活 / 未释放风险告警") {
+		t.Fatalf("expected exit 24 failure and release risk alert in final card, got:\n%s", finalReq.Text)
+	}
+	if strings.Contains(finalReq.Text, "alpha") && strings.Contains(finalReq.Text, "已自动取消并清理") {
+		t.Fatalf("exit 24 loser must NOT be reported as cleanly cancelled:\n%s", finalReq.Text)
+	}
+	foundStopAlpha := false
+	if finalReq.ReplyMarkup != nil {
+		for _, row := range finalReq.ReplyMarkup.InlineKeyboard {
+			for _, btn := range row {
+				if btn.CallbackData == "i:alpha:confirm:stop" {
+					foundStopAlpha = true
+				}
+			}
+		}
+	}
+	if !foundStopAlpha {
+		t.Fatalf("expected stop button i:alpha:confirm:stop on final card, got %+v", finalReq.ReplyMarkup)
+	}
+	if err := validateTelegramHTML(finalReq.Text); err != nil {
+		t.Fatalf("invalid final HTML: %v\n%s", err, finalReq.Text)
+	}
+}
+
+func TestFleetRaceDualActiveLoserExit0MarkedFailedWithStopButton(t *testing.T) {
+	h := newRaceTestHarness(t, "#!/bin/sh\nexit 0\n")
+	alpha := h.root.fleet.get("alpha")
+	beta := h.root.fleet.get("beta")
+	r := &fleetRace{
+		id:        777,
+		startedAt: time.Now().Add(-10 * time.Second),
+		winner:    "beta",
+		stopCh:    make(chan struct{}),
+		updater:   tgapi.NewStreamUpdater(h.root.tg, 10, 0, true),
+	}
+	mAlpha := &raceMember{name: "alpha", account: "acc1", bot: alpha, status: raceStatusCancelled}
+	mBeta := &raceMember{name: "beta", account: "acc2", bot: beta, status: raceStatusDone, finished: true}
+	r.members = []*raceMember{mAlpha, mBeta}
+	r.byName = map[string]*raceMember{"alpha": mAlpha, "beta": mBeta}
+
+	h.root.fleet.onRaceMemberDone(r, mAlpha, nil, nil, nil, nil)
+
+	r.mu.Lock()
+	gotStatus := mAlpha.status
+	gotErr := mAlpha.lastErr
+	gotRisk := mAlpha.releaseRisk
+	r.mu.Unlock()
+	if gotStatus != raceStatusFailed || !gotRisk || !strings.Contains(gotErr, "双活") {
+		t.Fatalf("expected dual-active loser marked failed with releaseRisk, got status=%q risk=%v err=%q", gotStatus, gotRisk, gotErr)
+	}
+	txt, kb := renderRaceFinalCard(r, nil, nil)
+	if !strings.Contains(txt, "双活") {
+		t.Fatalf("expected dual-active warning in final card:\n%s", txt)
+	}
+	if err := validateTelegramHTML(txt); err != nil {
+		t.Fatalf("invalid final HTML: %v\n%s", err, txt)
+	}
+	foundStop := false
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if btn.CallbackData == "i:alpha:confirm:stop" {
+				foundStop = true
+			}
+		}
+	}
+	if !foundStop {
+		t.Fatalf("expected stop button for dual-active loser alpha, got %+v", kb.InlineKeyboard)
+	}
+}
+
+func TestFleetRaceUnifiedCancelReleasePolicyAndNonBlockingCallback(t *testing.T) {
+	// 1. Unit test unified shouldReleaseOnCancelLocked policy.
+	r := &fleetRace{}
+	if !r.shouldReleaseOnCancelLocked("alpha") || !r.shouldReleaseOnCancelLocked("beta") {
+		t.Fatal("when no winner exists, every member must be released")
+	}
+	r.winner = "alpha"
+	r.userRelease = false
+	if r.shouldReleaseOnCancelLocked("alpha") {
+		t.Fatal("winner must NOT be released when userRelease=false (keep)")
+	}
+	if !r.shouldReleaseOnCancelLocked("beta") {
+		t.Fatal("loser must ALWAYS be released even when userRelease=false")
+	}
+	r.userRelease = true
+	if !r.shouldReleaseOnCancelLocked("alpha") || !r.shouldReleaseOnCancelLocked("beta") {
+		t.Fatal("when userRelease=true, both winner and loser must be released")
+	}
+
+	// 2. Verify fleet:race:cancel callback answers immediately without blocking on MarkCancelling editMessageText.
+	editBlock := make(chan struct{})
+	answeredCh := make(chan string, 2)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "sendMessage"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":55}}`))
+		case strings.HasSuffix(r.URL.Path, "editMessageText"):
+			<-editBlock
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case strings.HasSuffix(r.URL.Path, "answerCallbackQuery"):
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			if txt, ok := payload["text"].(string); ok {
+				answeredCh <- txt
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer func() {
+		close(editBlock)
+		api.Close()
+	}()
+
+	dir := t.TempDir()
+	cfg := &config.Config{WorkDir: dir, SkillDir: dir, AllowedUsers: map[int64]bool{10: true}, Location: time.UTC}
+	st, _ := config.LoadState(dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := New(cfg, st, tgapi.NewClient(api.URL, "tok"), colab.NewManager(cfg, st))
+	if err := root.EnableFleet(ctx); err != nil {
+		t.Fatal(err)
+	}
+	up := tgapi.NewStreamUpdater(root.tg, 10, 0, true)
+	_ = up.Start(ctx, "racing", nil)
+	active := &fleetRace{
+		id:        9999,
+		chatID:    10,
+		startedAt: time.Now(),
+		updater:   up,
+		stopCh:    make(chan struct{}),
+		members:   []*raceMember{{name: "alpha", account: "acc1", bot: root}},
+		byName:    map[string]*raceMember{},
+	}
+	active.byName["alpha"] = active.members[0]
+	root.fleet.raceMu.Lock()
+	root.fleet.activeRace = active
+	root.fleet.raceMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		root.handleUpdate(ctx, tgapi.Update{CallbackQuery: &tgapi.CallbackQuery{
+			ID:      "cq-race-cancel",
+			From:    tgapi.User{ID: 10},
+			Message: &tgapi.Message{MessageID: 55, Chat: tgapi.Chat{ID: 10, Type: "private"}},
+			Data:    "fleet:race:cancel:9999",
+		}})
+	}()
+
+	select {
+	case toast := <-answeredCh:
+		if toast == "" {
+			t.Fatal("expected non-empty cancel toast")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AnswerCallbackQuery was blocked by MarkCancelling editMessageText")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fleet:race:cancel handler did not return promptly")
+	}
+}

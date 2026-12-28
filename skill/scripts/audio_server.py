@@ -325,8 +325,8 @@ def convert_wav_to_format(wav_path: Path, fmt: str, speed: float = 1.0) -> tuple
     fmt_low = (fmt or "mp3").strip().lower()
     if fmt_low not in CONTENT_TYPES:
         raise ValueError(f"Unsupported response_format: {fmt!r}. Supported: {sorted(CONTENT_TYPES)}")
-    if (not math.isfinite(speed)) or speed <= 0.25 or speed > 4.0:
-        raise ValueError(f"speed must be in (0.25, 4.0], got {speed}")
+    if (not math.isfinite(speed)) or speed < 0.25 or speed > 4.0:
+        raise ValueError(f"speed must be in [0.25, 4.0], got {speed}")
 
     need_speed = abs(speed - 1.0) > 1e-3
     if fmt_low == "wav" and not need_speed:
@@ -433,6 +433,32 @@ def normalize_input_audio_to_wav(raw_bytes: bytes, filename: str, out_dir: Path)
 # redirected to stderr when AUDIO_CTRL_FD is set so third-party prints never
 # corrupt JSON-RPC frames.
 
+def _is_cuda_or_oom_error_text(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "cuda out of memory",
+            "out of memory",
+            "cublas",
+            "cudnn",
+            "cuda error",
+            "device-side assert",
+            "illegal memory access",
+            "ecc error",
+            "nccl",
+            "acceleratorerror",
+        )
+    )
+
+
+def _is_fatal_gpu_error(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    if "outofmemory" in name or "cudaerror" in name or "acceleratorerror" in name:
+        return True
+    return _is_cuda_or_oom_error_text(str(exc))
+
+
 def _to_wav_array(wav: Any) -> Any:
     """Convert torch.Tensor waveforms (if any) into numpy arrays accepted by soundfile.write."""
     if hasattr(wav, "detach"):
@@ -527,6 +553,13 @@ def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_m
 
             t0 = time.monotonic()
             if fake_mode:
+                fake_err = str(req.get("fake_error") or "").strip().lower()
+                if fake_err == "value_error":
+                    raise ValueError("invalid fake parameter")
+                if fake_err == "oom":
+                    raise RuntimeError("CUDA out of memory (fake)")
+                if fake_err == "runtime":
+                    raise RuntimeError("unexpected fake runtime failure")
                 infer_ms = int(os.environ.get("AUDIO_FAKE_INFER_MS", "0"))
                 if infer_ms > 0:
                     time.sleep(infer_ms / 1000.0)
@@ -654,9 +687,40 @@ def _run_worker(role: str, model_path: str, device: str, dtype_name: str, fake_m
                     "vram": _probe_gpu_memory_mib(),
                 })
             else:
-                send({"id": req_id, "ok": False, "error": f"unsupported op: {op}"})
+                send({"id": req_id, "ok": False, "error": f"unsupported op: {op}", "error_type": "value_error", "fatal": False})
+        except ValueError as exc:
+            if _is_fatal_gpu_error(exc):
+                try:
+                    import gc
+                    gc.collect()
+                    if not fake_mode:
+                        import torch  # type: ignore
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                send({"id": req_id, "ok": False, "error": str(exc), "error_type": "oom", "fatal": True})
+                break
+            send({"id": req_id, "ok": False, "error": str(exc), "error_type": "value_error", "fatal": False})
         except Exception as exc:
-            send({"id": req_id, "ok": False, "error": str(exc)})
+            is_oom = _is_fatal_gpu_error(exc)
+            try:
+                import gc
+                gc.collect()
+                if not fake_mode:
+                    import torch  # type: ignore
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+            except Exception:
+                pass
+            send({
+                "id": req_id,
+                "ok": False,
+                "error": str(exc),
+                "error_type": "oom" if is_oom else "runtime_error",
+                "fatal": True,
+            })
+            break
     return 0
 
 
@@ -758,6 +822,7 @@ class AudioWorkerManager:
         self.fake_mode = fake_mode
 
         self._mgr_lock = threading.RLock()
+        self._load_lock = threading.Lock()
         self._ondemand_lock = threading.Lock()
         self._model_locks: dict[str, threading.Lock] = {mid: threading.Lock() for mid in self.enabled_models}
         self._meta_lock = threading.Lock()
@@ -839,31 +904,24 @@ class AudioWorkerManager:
                 self._resident_ready = True
             return
 
-        def _warm_one(mid: str) -> Optional[str]:
+        # Load resident workers serially so VRAM admission checks never suffer concurrent TOCTOU OOM.
+        for mid in models:
             if self._stop_event.is_set():
-                return None
+                return
             try:
                 with self._get_model_lock(mid):
                     if self._stop_event.is_set():
-                        return None
+                        return
                     self._ensure_worker(mid)
-                return None
             except Exception as exc:  # noqa: BLE001
-                if not self._stop_event.is_set():
-                    print(
-                        f"[audio_server] resident warmup skipped/failed for {mid}: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                return f"{mid}: {exc}"
-
-        max_w = min(4, len(models))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
-            futs = [pool.submit(_warm_one, mid) for mid in models]
-            for fut in futs:
-                err = fut.result()
-                if err is not None:
-                    failures.append(err)
+                if self._stop_event.is_set():
+                    return
+                print(
+                    f"[audio_server] resident warmup skipped/failed for {mid}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                failures.append(f"{mid}: {exc}")
         if self._stop_event.is_set():
             return
         with self._meta_lock:
@@ -1102,125 +1160,138 @@ class AudioWorkerManager:
                 return e_proc, e_reader
             self._stop_one_worker(model_id, "worker_exited")
 
-        # In ondemand mode, stop any other active worker first so VRAM is clean before loading
-        if self.residency != "resident":
+        # Serialize GPU worker spawns + VRAM admission checks across models to avoid concurrent TOCTOU OOM.
+        with self._load_lock:
             with self._mgr_lock:
-                has_other = bool(self._workers)
-            if has_other:
-                self._stop_all_workers(f"switch_to_{model_id}")
+                existing = self._workers.get(model_id)
+            if existing is not None:
+                e_proc, e_reader = existing
+                if e_proc.poll() is None:
+                    with self._meta_lock:
+                        self._active_role = role
+                        self._active_model_id = model_id
+                    return e_proc, e_reader
+                self._stop_one_worker(model_id, "worker_exited")
 
-        # Admission control: verify free VRAM before spawning GPU worker
-        if not self.fake_mode and self.min_free_vram_mib > 0:
-            vram = _probe_gpu_memory_mib(use_cache=False)
-            if vram is not None and vram["free_mib"] < self.min_free_vram_mib:
+            # In ondemand mode, stop any other active worker first so VRAM is clean before loading
+            if self.residency != "resident":
+                with self._mgr_lock:
+                    has_other = bool(self._workers)
+                if has_other:
+                    self._stop_all_workers(f"switch_to_{model_id}")
+
+            # Admission control: verify free VRAM before spawning GPU worker
+            if not self.fake_mode and self.min_free_vram_mib > 0:
+                vram = _probe_gpu_memory_mib(use_cache=False)
+                if vram is not None and vram["free_mib"] < self.min_free_vram_mib:
+                    raise WorkerError(
+                        f"insufficient GPU VRAM for {model_id}: free={vram['free_mib']} MiB < required={self.min_free_vram_mib} MiB "
+                        f"(another GPU workload such as ComfyUI video may be active)",
+                        status_code=503,
+                    )
+
+            local_dir = self.models_dir / spec["dir_name"]
+            if not self.fake_mode and not (local_dir.is_dir() and any(local_dir.iterdir())):
                 raise WorkerError(
-                    f"insufficient GPU VRAM for {model_id}: free={vram['free_mib']} MiB < required={self.min_free_vram_mib} MiB "
-                    f"(another GPU workload such as ComfyUI video may be active)",
+                    f"model files missing for {model_id}: {local_dir} (pre-download with boot_g4.py or check AUDIO_MODELS_DIR)",
                     status_code=503,
                 )
 
-        local_dir = self.models_dir / spec["dir_name"]
-        if not self.fake_mode and not (local_dir.is_dir() and any(local_dir.iterdir())):
-            raise WorkerError(
-                f"model files missing for {model_id}: {local_dir} (pre-download with boot_g4.py or check AUDIO_MODELS_DIR)",
-                status_code=503,
-            )
+            py_bin = self.asr_python if role == "asr" else self.tts_python
+            if self.fake_mode:
+                py_bin = sys.executable
+            if not Path(py_bin).is_file():
+                raise WorkerError(f"worker python interpreter missing: {py_bin}", status_code=503)
 
-        py_bin = self.asr_python if role == "asr" else self.tts_python
-        if self.fake_mode:
-            py_bin = sys.executable
-        if not Path(py_bin).is_file():
-            raise WorkerError(f"worker python interpreter missing: {py_bin}", status_code=503)
-
-        with self._meta_lock:
-            self._loading_models.add(model_id)
-            self._last_error = ""
-            self._recompute_state_locked()
-
-        r_fd, w_fd = os.pipe()
-        os.set_inheritable(w_fd, True)
-        env = os.environ.copy()
-        env["AUDIO_CTRL_FD"] = str(w_fd)
-        env["PYTHONUNBUFFERED"] = "1"
-        cmd = [
-            py_bin,
-            str(Path(__file__).resolve()),
-            "--worker-role", role,
-            "--worker-model-path", self._model_path_for(model_id),
-            "--device", self.device,
-            "--dtype", self.dtype_name,
-        ]
-        if self.fake_mode:
-            cmd.append("--fake-worker")
-
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=sys.stderr,
-                stderr=sys.stderr,
-                text=True,
-                bufsize=1,
-                pass_fds=(w_fd,),
-                env=env,
-            )
-        except Exception as exc:
-            os.close(r_fd)
-            os.close(w_fd)
             with self._meta_lock:
-                self._loading_models.discard(model_id)
-                self._state = "failed"
-                self._last_error = str(exc)
-            raise WorkerError(f"failed to spawn audio worker: {exc}", status_code=500) from exc
-        finally:
-            try:
-                os.close(w_fd)
-            except OSError:
-                pass
+                self._loading_models.add(model_id)
+                self._last_error = ""
+                self._recompute_state_locked()
 
-        reader = _PipeLineReader(r_fd)
-        with self._mgr_lock:
-            if self._stop_event.is_set():
-                self._terminate_proc(proc, reader)
+            r_fd, w_fd = os.pipe()
+            os.set_inheritable(w_fd, True)
+            env = os.environ.copy()
+            env["AUDIO_CTRL_FD"] = str(w_fd)
+            env["PYTHONUNBUFFERED"] = "1"
+            cmd = [
+                py_bin,
+                str(Path(__file__).resolve()),
+                "--worker-role", role,
+                "--worker-model-path", self._model_path_for(model_id),
+                "--device", self.device,
+                "--dtype", self.dtype_name,
+            ]
+            if self.fake_mode:
+                cmd.append("--fake-worker")
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    text=True,
+                    bufsize=1,
+                    pass_fds=(w_fd,),
+                    env=env,
+                )
+            except Exception as exc:
+                os.close(r_fd)
+                os.close(w_fd)
                 with self._meta_lock:
                     self._loading_models.discard(model_id)
-                    self._recompute_state_locked()
-                raise WorkerError("audio server shutting down", status_code=503)
-            self._workers[model_id] = (proc, reader)
-
-        try:
-            hello = self._read_json_line_with_timeout(reader, self.load_timeout_sec)
-        except Exception as exc:
-            self._stop_one_worker(model_id, "load_failed")
-            with self._meta_lock:
-                self._last_error = str(exc)
-                if not self._ready_models:
                     self._state = "failed"
-            raise WorkerError(f"audio worker failed to load {model_id}: {exc}", status_code=503) from exc
+                    self._last_error = str(exc)
+                raise WorkerError(f"failed to spawn audio worker: {exc}", status_code=500) from exc
+            finally:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
 
-        if hello.get("event") != "ready":
-            err = str(hello.get("error") or f"unexpected worker handshake: {hello}")
-            self._stop_one_worker(model_id, "load_error")
+            reader = _PipeLineReader(r_fd)
+            with self._mgr_lock:
+                if self._stop_event.is_set():
+                    self._terminate_proc(proc, reader)
+                    with self._meta_lock:
+                        self._loading_models.discard(model_id)
+                        self._recompute_state_locked()
+                    raise WorkerError("audio server shutting down", status_code=503)
+                self._workers[model_id] = (proc, reader)
+
+            try:
+                hello = self._read_json_line_with_timeout(reader, self.load_timeout_sec)
+            except Exception as exc:
+                self._stop_one_worker(model_id, "load_failed")
+                with self._meta_lock:
+                    self._last_error = str(exc)
+                    if not self._ready_models:
+                        self._state = "failed"
+                raise WorkerError(f"audio worker failed to load {model_id}: {exc}", status_code=503) from exc
+
+            if hello.get("event") != "ready":
+                err = str(hello.get("error") or f"unexpected worker handshake: {hello}")
+                self._stop_one_worker(model_id, "load_error")
+                with self._meta_lock:
+                    self._last_error = err
+                    if not self._ready_models:
+                        self._state = "failed"
+                raise WorkerError(err, status_code=503)
+
             with self._meta_lock:
-                self._last_error = err
-                if not self._ready_models:
-                    self._state = "failed"
-            raise WorkerError(err, status_code=503)
-
-        with self._meta_lock:
-            self._loading_models.discard(model_id)
-            self._ready_models.add(model_id)
-            self._active_role = role
-            self._active_model_id = model_id
-            self._last_used_mono = time.monotonic()
-            self._last_vram = hello.get("vram")
-            self._recompute_state_locked()
-        print(
-            f"[audio_server] worker ready model={model_id} role={role} residency={self.residency} load_ms={hello.get('load_ms')}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return proc, reader
+                self._loading_models.discard(model_id)
+                self._ready_models.add(model_id)
+                self._active_role = role
+                self._active_model_id = model_id
+                self._last_used_mono = time.monotonic()
+                self._last_vram = hello.get("vram")
+                self._recompute_state_locked()
+            print(
+                f"[audio_server] worker ready model={model_id} role={role} residency={self.residency} load_ms={hello.get('load_ms')}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return proc, reader
 
     def _invoke_with_locked_model(self, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         proc, reader = self._ensure_worker(model_id)
@@ -1256,7 +1327,19 @@ class AudioWorkerManager:
                 self._last_vram = resp["vram"]
 
         if not resp.get("ok"):
-            raise WorkerError(str(resp.get("error") or "audio worker returned error"), status_code=400)
+            err_msg = str(resp.get("error") or "audio worker returned error")
+            err_type = str(resp.get("error_type") or "").strip().lower()
+            is_cuda_oom = (err_type == "oom") or _is_cuda_or_oom_error_text(err_msg)
+            is_fatal = bool(resp.get("fatal")) or is_cuda_oom
+            if is_fatal:
+                self._stop_one_worker(model_id, f"worker_fatal_{err_type or 'runtime'}")
+                with self._meta_lock:
+                    self._last_error = err_msg
+                    if not self._ready_models:
+                        self._state = "failed"
+                raise WorkerError(err_msg, status_code=503 if is_cuda_oom else 500)
+            status_code = 400 if err_type in ("", "value_error") else 500
+            raise WorkerError(err_msg, status_code=status_code)
         return resp
 
     def invoke(self, model_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1274,16 +1357,25 @@ class AudioWorkerManager:
 class QuietThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 32
+    request_queue_size = 64
 
-    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: Any, *, max_concurrency: int = 16) -> None:
-        self._conn_sem = threading.BoundedSemaphore(max(1, int(max_concurrency)))
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: Any,
+        *,
+        max_concurrency: int = 16,
+        max_connections: Optional[int] = None,
+    ) -> None:
+        self._req_sem = threading.BoundedSemaphore(max(1, int(max_concurrency)))
+        conn_cap = max_connections if max_connections is not None else max(128, int(max_concurrency) * 8)
+        self._conn_sem = threading.BoundedSemaphore(max(1, int(conn_cap)))
         super().__init__(server_address, RequestHandlerClass)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._conn_sem.acquire(blocking=False):
             try:
-                body = _openai_error("audio server busy (too many concurrent connections)", "server_error")
+                body = _openai_error("audio server busy (too many open connections)", "server_error")
                 resp = (
                     f"HTTP/1.1 503 Service Unavailable\r\n"
                     f"Content-Type: application/json; charset=utf-8\r\n"
@@ -1361,6 +1453,8 @@ def _decode_ref_audio_b64(raw: str, out_dir: Path) -> Path:
             ext = ".flac"
         s = b64_part
     data = base64.b64decode(s)
+    if not data:
+        raise WorkerError("Decoded reference_audio payload is empty", status_code=400)
     if len(data) > MAX_REF_AUDIO_BYTES:
         raise WorkerError(f"reference_audio exceeds {MAX_REF_AUDIO_BYTES // (1024*1024)} MiB limit", status_code=413)
     return normalize_input_audio_to_wav(data, f"ref{ext}", out_dir)
@@ -1369,7 +1463,8 @@ def _decode_ref_audio_b64(raw: str, out_dir: Path) -> Path:
 def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHTTPRequestHandler]:
     class AudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = 60
+        # Keep strictly > rag_gateway TCPConnector keepalive_timeout (20s) to avoid half-close 502s.
+        timeout = 35
 
         def log_message(self, fmt: str, *args: Any) -> None:
             msg = _strip_log_query_strings(fmt % args)
@@ -1461,7 +1556,13 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
             if cl > max_bytes:
                 self.close_connection = True
                 raise WorkerError(f"Request body exceeds {max_bytes // (1024 * 1024)} MiB limit", status_code=413)
-            return self.rfile.read(cl) if cl > 0 else b""
+            if cl == 0:
+                return b""
+            data = self.rfile.read(cl)
+            if len(data) != cl:
+                self.close_connection = True
+                raise WorkerError("Truncated request body", status_code=400)
+            return data
 
         def _drain_body(self) -> None:
             te = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -1486,6 +1587,25 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
             except OSError:
                 self.close_connection = True
 
+        def _acquire_req_slot(self) -> bool:
+            req_sem = getattr(self.server, "_req_sem", None)
+            if req_sem is None:
+                return True
+            if req_sem.acquire(blocking=False):
+                return True
+            self.close_connection = True
+            self._send_bytes(
+                503,
+                _openai_error("audio server busy (too many active concurrent requests)", "server_error"),
+                "application/json; charset=utf-8",
+            )
+            return False
+
+        def _release_req_slot(self) -> None:
+            req_sem = getattr(self.server, "_req_sem", None)
+            if req_sem is not None:
+                req_sem.release()
+
         def do_HEAD(self) -> None:
             self.do_GET()
 
@@ -1497,58 +1617,68 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
             if path == "/status":
                 self._send_json(200, manager.status_snapshot())
                 return
-            if path == "/v1/audio/voices":
-                if not self._check_auth():
-                    return
-                avail = manager.available_models()
-                self._send_json(200, {
-                    "object": "list",
-                    "voices": BUILTIN_SPEAKERS,
-                    "openai_aliases": OPENAI_VOICE_ALIASES,
-                    "voice_cloning": "qwen3-tts-clone" in avail,
-                    "voice_design": "qwen3-tts-design" in avail,
-                    "supported_formats": manager.status_snapshot()["supported_formats"],
-                })
+            if not self._acquire_req_slot():
                 return
-            self._send_bytes(404, _openai_error(f"Not found: {path}", "not_found_error"), "application/json; charset=utf-8")
+            try:
+                if path == "/v1/audio/voices":
+                    if not self._check_auth():
+                        return
+                    avail = manager.available_models()
+                    self._send_json(200, {
+                        "object": "list",
+                        "voices": BUILTIN_SPEAKERS,
+                        "openai_aliases": OPENAI_VOICE_ALIASES,
+                        "voice_cloning": "qwen3-tts-clone" in avail,
+                        "voice_design": "qwen3-tts-design" in avail,
+                        "supported_formats": manager.status_snapshot()["supported_formats"],
+                    })
+                    return
+                self._send_bytes(404, _openai_error(f"Not found: {path}", "not_found_error"), "application/json; charset=utf-8")
+            finally:
+                self._release_req_slot()
 
         def do_POST(self) -> None:
-            path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
-            if not self._check_auth():
+            if not self._acquire_req_slot():
                 return
+            try:
+                path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+                if not self._check_auth():
+                    return
 
-            if path == "/free":
-                self._drain_body()
-                try:
-                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                    wait_busy = (qs.get("wait") or ["0"])[0].lower() in ("1", "true", "yes")
-                    res = manager.free_worker(wait_busy=wait_busy)
-                    self._send_json(200, res)
-                except WorkerError as exc:
-                    self._send_bytes(exc.status_code, _openai_error(str(exc)), "application/json; charset=utf-8")
-                return
+                if path == "/free":
+                    self._drain_body()
+                    try:
+                        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                        wait_busy = (qs.get("wait") or ["0"])[0].lower() in ("1", "true", "yes")
+                        res = manager.free_worker(wait_busy=wait_busy)
+                        self._send_json(200, res)
+                    except WorkerError as exc:
+                        self._send_bytes(exc.status_code, _openai_error(str(exc)), "application/json; charset=utf-8")
+                    return
 
-            if path == "/v1/audio/speech":
-                self._handle_speech()
-                return
-            if path == "/v1/audio/transcriptions":
-                self._handle_transcribe()
-                return
-            if path == "/v1/audio/translations":
+                if path == "/v1/audio/speech":
+                    self._handle_speech()
+                    return
+                if path == "/v1/audio/transcriptions":
+                    self._handle_transcribe()
+                    return
+                if path == "/v1/audio/translations":
+                    self._drain_body()
+                    self._send_bytes(
+                        501,
+                        _openai_error(
+                            "Qwen3-ASR supports speech transcription (/v1/audio/transcriptions), not direct speech-to-English translation. "
+                            "Transcribe with /v1/audio/transcriptions and translate text via /v1/chat/completions.",
+                            "not_implemented_error",
+                            code="translations_not_supported",
+                        ),
+                        "application/json; charset=utf-8",
+                    )
+                    return
                 self._drain_body()
-                self._send_bytes(
-                    501,
-                    _openai_error(
-                        "Qwen3-ASR supports speech transcription (/v1/audio/transcriptions), not direct speech-to-English translation. "
-                        "Transcribe with /v1/audio/transcriptions and translate text via /v1/chat/completions.",
-                        "not_implemented_error",
-                        code="translations_not_supported",
-                    ),
-                    "application/json; charset=utf-8",
-                )
-                return
-            self._drain_body()
-            self._send_bytes(404, _openai_error(f"Not found: {path}", "not_found_error"), "application/json; charset=utf-8")
+                self._send_bytes(404, _openai_error(f"Not found: {path}", "not_found_error"), "application/json; charset=utf-8")
+            finally:
+                self._release_req_slot()
 
         def _handle_speech(self) -> None:
             try:
@@ -1587,8 +1717,8 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                     speed = 1.0 if speed_raw in (None, "") else float(speed_raw)
                 except (TypeError, ValueError) as exc:
                     raise WorkerError("speed must be a number", status_code=400) from exc
-                if (not math.isfinite(speed)) or speed <= 0.25 or speed > 4.0:
-                    raise WorkerError(f"speed must be in (0.25, 4.0], got {speed_raw!r}", status_code=400)
+                if (not math.isfinite(speed)) or speed < 0.25 or speed > 4.0:
+                    raise WorkerError(f"speed must be in [0.25, 4.0], got {speed_raw!r}", status_code=400)
 
                 ref_audio_b64 = str(fields.get("reference_audio") or fields.get("ref_audio") or "").strip()
                 ref_file = files.get("reference_audio") or files.get("ref_audio")
@@ -1704,6 +1834,8 @@ def make_handler_class(manager: AudioWorkerManager, api_key: str) -> type[BaseHT
                     else:
                         s = audio_b64.split(",", 1)[1] if audio_b64.startswith("data:") and "," in audio_b64 else audio_b64
                         raw_audio = base64.b64decode(s)
+                        if not raw_audio:
+                            raise WorkerError("Decoded audio payload is empty", status_code=400)
                         if len(raw_audio) > MAX_AUDIO_UPLOAD_BYTES:
                             raise WorkerError(
                                 f"audio exceeds {MAX_AUDIO_UPLOAD_BYTES // (1024 * 1024)} MiB limit",
@@ -2031,6 +2163,112 @@ def _run_self_test() -> int:
                 final += part
             assert b"200 OK" in final
             exp_s.close()
+
+            # 6c. 20 idle keep-alive connections (> max_concurrency=16) must NOT starve subsequent requests.
+            idle_conns: list[http.client.HTTPConnection] = []
+            try:
+                for _ in range(20):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    c.request("GET", "/v1/audio/voices", headers=hdrs)
+                    cr = c.getresponse()
+                    cr.read()
+                    assert cr.status == 200
+                    idle_conns.append(c)
+                # While all 20 keep-alive connections sit idle, a 21st connection succeeds immediately.
+                c21 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c21.request(
+                    "POST",
+                    "/v1/audio/speech",
+                    body=json.dumps({"model": "qwen3-tts", "input": "并发空闲长连接测试", "response_format": "wav"}).encode(),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                )
+                r21 = c21.getresponse()
+                assert r21.status == 200 and r21.read()[:4] == b"RIFF"
+                c21.close()
+            finally:
+                for c in idle_conns:
+                    c.close()
+
+            # 6d. Truncated Content-Length body returns 400 and closes connection.
+            trunc_s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            trunc_s.sendall(
+                (
+                    "POST /v1/audio/speech HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    "Authorization: Bearer test-key\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: 500\r\n\r\n"
+                    '{"input":"short"}'
+                ).encode("ascii")
+            )
+            trunc_s.shutdown(socket.SHUT_WR)
+            trunc_resp = trunc_s.recv(4096)
+            trunc_s.close()
+            assert b"400" in trunc_resp, trunc_resp
+
+            # 6e. Base64 transcribe with empty decoded bytes returns 400.
+            try:
+                req_empty_b64 = urllib.request.Request(
+                    f"{base}/v1/audio/transcriptions",
+                    data=json.dumps({"audio": "data:audio/wav;base64,"}).encode(),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req_empty_b64)
+                raise AssertionError("expected 400 for empty decoded base64 audio")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+
+            # 6f. speed=0.25 is accepted (lower bound inclusive) while speed=0.24 is rejected.
+            req_s024 = urllib.request.Request(
+                f"{base}/v1/audio/speech",
+                data=json.dumps({"model": "qwen3-tts", "input": "慢速边界", "speed": 0.24, "response_format": "wav"}).encode(),
+                headers={**hdrs, "Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_s024)
+                raise AssertionError("expected 400 for speed=0.24")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+            if shutil.which("ffmpeg"):
+                req_s025 = urllib.request.Request(
+                    f"{base}/v1/audio/speech",
+                    data=json.dumps({"model": "qwen3-tts", "input": "合法慢速", "speed": 0.25, "response_format": "wav"}).encode(),
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_s025) as r:
+                    assert r.status == 200 and r.read()[:4] == b"RIFF"
+
+            # 6g. Worker error classification: ValueError -> 400 (worker kept); OOM -> 503 + recycled; runtime -> 500 + recycled.
+            mgr.invoke("qwen3-tts", {"op": "ping"})
+            pid_before = mgr._workers["qwen3-tts"][0].pid
+            try:
+                mgr.invoke("qwen3-tts", {"op": "tts_custom", "fake_error": "value_error"})
+                raise AssertionError("expected WorkerError 400")
+            except WorkerError as we:
+                assert we.status_code == 400
+            assert "qwen3-tts" in mgr._workers and mgr._workers["qwen3-tts"][0].pid == pid_before
+
+            try:
+                mgr.invoke("qwen3-tts", {"op": "tts_custom", "fake_error": "oom"})
+                raise AssertionError("expected WorkerError 503")
+            except WorkerError as we:
+                assert we.status_code == 503
+            assert "qwen3-tts" not in mgr._workers
+
+            # Next request respawns a fresh healthy worker automatically.
+            mgr.invoke("qwen3-tts", {"op": "ping"})
+            pid_after_oom = mgr._workers["qwen3-tts"][0].pid
+            assert pid_after_oom != pid_before
+
+            try:
+                mgr.invoke("qwen3-tts", {"op": "tts_custom", "fake_error": "runtime"})
+                raise AssertionError("expected WorkerError 500")
+            except WorkerError as we:
+                assert we.status_code == 500
+            assert "qwen3-tts" not in mgr._workers
         finally:
             server.shutdown()
             mgr.close()

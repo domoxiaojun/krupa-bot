@@ -52,14 +52,19 @@ def _sanitize_token(raw: str, default: str) -> str:
     return val or default
 
 
+def _strip_prebuilt_prefix(raw: str) -> str:
+    return re.sub(r"^(?:prebuilt-)+", "", (raw or "").strip(), flags=re.IGNORECASE)
+
+
 def _detect_basalt_commit(root: Path, explicit: str = "") -> str:
     if explicit.strip():
-        return _sanitize_token(explicit.strip(), "unknown")[:20]
+        return _sanitize_token(_strip_prebuilt_prefix(explicit), "unknown")[:20]
     marker = root / ".basalt_commit"
     if marker.is_file():
-        val = marker.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip()
+        lines = marker.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+        val = lines[0].strip() if lines else ""
         if val:
-            return _sanitize_token(val, "unknown")[:20]
+            return _sanitize_token(_strip_prebuilt_prefix(val), "unknown")[:20]
     if (root / ".git").exists():
         try:
             out = subprocess.check_output(
@@ -69,7 +74,7 @@ def _detect_basalt_commit(root: Path, explicit: str = "") -> str:
                 timeout=10,
             ).strip()
             if out:
-                return _sanitize_token(out, "unknown")[:20]
+                return _sanitize_token(_strip_prebuilt_prefix(out), "unknown")[:20]
         except Exception:  # noqa: BLE001
             pass
     return "unknown"
@@ -165,10 +170,12 @@ def _detect_basalt_models(root: Path, explicit: str = "") -> str:
         return _normalize_basalt_models(explicit)
     marker = root / ".basalt_models"
     if marker.is_file():
-        val = marker.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip()
+        lines = marker.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+        val = lines[0].strip() if lines else ""
         if val:
             return _normalize_basalt_models(val)
-    return "qwen4exp,museglimmer"
+    # Conservatively assume legacy single-arch qwen4exp when `.basalt_models` is absent.
+    return "qwen4exp"
 
 
 def pack_basalt(
@@ -540,6 +547,17 @@ def _run_self_test() -> int:
         (b_src / "CMakeLists.txt").write_text("project(basalt VERSION 0.11.0 LANGUAGES C CXX CUDA)\n", encoding="utf-8")
 
         dist = root / "dist"
+        # Missing `.basalt_models` must conservatively report "qwen4exp" (never fabricate museglimmer).
+        b_legacy_meta = pack_basalt(b_src, dist, commit="prebuilt-prebuilt-abc1234567")
+        assert b_legacy_meta["commit"] == "abc1234567", b_legacy_meta["commit"]
+        assert b_legacy_meta["models"] == "qwen4exp", b_legacy_meta["models"]
+
+        # Marker-driven commit stripping + explicit `.basalt_models` preservation.
+        (b_src / ".basalt_commit").write_text("prebuilt-0a7208ec7f\n", encoding="utf-8")
+        (b_src / ".basalt_models").write_text("qwen4exp,museglimmer\n", encoding="utf-8")
+        assert _detect_basalt_commit(b_src) == "0a7208ec7f"
+        assert _detect_basalt_models(b_src) == "qwen4exp,museglimmer"
+
         b_meta = pack_basalt(b_src, dist, commit="abc1234567", meta_out=dist / "basalt.json")
         assert b_meta["version"] == "0.11.0"
         assert b_meta["commit"] == "abc1234567"
