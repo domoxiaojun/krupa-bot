@@ -2,6 +2,24 @@
 # Shared shell helpers for Colab G4 orchestrator, control, stop, and keepalive scripts.
 # Sourced by start_g4.sh, ctl_g4.sh, stop_g4.sh, box-keepalive-g4.sh, start-keepalive-g4.sh.
 
+# Delay bounds in seconds after a failed allocation, based on total wait and
+# consecutive fast 503s. Callers also honor configured and server-side minima.
+allocation_delay_range() {
+  local elapsed="$1" fast="$2" low high
+  if   (( elapsed < 300 ));   then low=5;   high=10
+  elif (( elapsed < 900 ));   then low=15;  high=30
+  elif (( elapsed < 1800 ));  then low=30;  high=60
+  elif (( elapsed < 3600 ));  then low=60;  high=120
+  elif (( elapsed < 10800 )); then low=120; high=300
+  else                             low=300; high=600
+  fi
+  if (( fast > 0 )); then
+    local fast_min=$((30 << (fast - 1)))
+    if (( fast_min > low )); then low=$fast_min; high=$((2 * low)); fi
+  fi
+  printf '%d %d\n' "$low" "$high"
+}
+
 # Parse the right-hand side of a KEY=VALUE line from a .env file into $REPLY.
 # Supports single quotes, double quotes with \" \\ \$ \` escapes, unquoted \x escapes,
 # and inline '#' comments after whitespace or closed quotes.

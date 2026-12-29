@@ -328,7 +328,34 @@ def setup_logging(log_to_stderr: bool):
                     pass
             elapsed_ms = int(response.elapsed.total_seconds() * 1000)
             hint_wait = f" Retry-After: {wait}" if wait else ""
-            print(f"[alloc-http] {method} HTTP {response.status_code} elapsed_ms={elapsed_ms}{hint_wait}", file=sys.stderr)
+            metadata = ""
+            if not response.ok and isinstance(response.text, str) and len(response.text) <= 65536:
+                import json as trace_json
+
+                try:
+                    payload = trace_json.loads(self._strip_xssi_prefix(response.text))
+                except (ValueError, RecursionError):
+                    payload = None
+                if isinstance(payload, dict):
+                    outcome = payload.get("outcome")
+                    if type(outcome) is int and 0 <= outcome <= 999:
+                        metadata += f" outcome={outcome}"
+                    # A numeric outcome alone has no documented restriction semantics.
+                    error = payload.get("error")
+                    error = error if isinstance(error, dict) else {}
+                    details = error.get("details")
+                    reasons = [payload.get("reason"), error.get("reason")]
+                    if isinstance(details, list):
+                        reasons.extend(item.get("reason") for item in details if isinstance(item, dict))
+                    for reason in ("DENYLISTED", "QUOTA_EXCEEDED_USAGE_TIME", "TOO_MANY_ACTIVE_RUNTIMES", "ACCELERATOR_UNAVAILABLE"):
+                        if reason in reasons:
+                            metadata += f" reason={reason}"
+                            break
+                    else:
+                        message = error.get("message", payload.get("message"))
+                        if isinstance(message, str) and "blocked from accessing colab" in message.lower():
+                            metadata += " reason=DENYLISTED"
+            print(f"[alloc-http] {method} HTTP {response.status_code} elapsed_ms={elapsed_ms}{metadata}{hint_wait}", file=sys.stderr)
 ''' + anchor, "safe assign timing and Retry-After")
 
     texts = _replace_once._texts
@@ -461,7 +488,23 @@ def setup_logging(log_to_stderr: bool):
                 exec((sp / "colab_cli" / "client.py").read_text(), ns)
                 client = ns["Client"]()
                 client.logger = Mock()
-                resp = Mock(status_code=503, ok=False, elapsed=timedelta(seconds=2))
+                resp = Mock(status_code=503, ok=False, elapsed=timedelta(seconds=2), text="")
+                client._strip_xssi_prefix = lambda body: body.split("\n", 1)[-1]
+                resp.headers = {}
+                for body, expected in [
+                    ('XSSI\n{"outcome":5,"endpoint":"private"}', ' outcome=5'),
+                    ('{"error":{"details":[{"reason":"DENYLISTED"}]}}', ' reason=DENYLISTED'),
+                    ('{"reason":"QUOTA_EXCEEDED_USAGE_TIME"}', ' reason=QUOTA_EXCEEDED_USAGE_TIME'),
+                    ('{"message":"Account blocked from accessing Colab runtimes"}', ' reason=DENYLISTED'),
+                    ('{"outcome":true,"reason":"secret","error":{"details":null}}', ''),
+                    ('{"outcome":"secret","reason":{}}', ''), ('[]', ''), ('not json', ''),
+                ]:
+                    resp.text = body
+                    out = io.StringIO()
+                    with contextlib.redirect_stderr(out), patch.dict(os.environ, COLAB_ALLOC_TRACE="1"):
+                        client.trace("https://example.invalid/assign?secret", "POST", resp)
+                    self.assertEqual(out.getvalue().strip(), "[alloc-http] POST HTTP 503 elapsed_ms=2000" + expected)
+                resp.text = ""
                 for raw, expected in [("600", " Retry-After: 600"), ("Thu, 01 Jan 1970 00:01:00 GMT", " Retry-After: 60"), ("invalid", "")]:
                     resp.headers = {"Retry-After": raw}
                     out = io.StringIO()

@@ -17,7 +17,47 @@ var downloadStart = regexp.MustCompile(`downloading\s+[^/\s]+/([^\s]+)\s+\(([0-9
 var httpCheck = regexp.MustCompile(`^(OpenAI /v1/chat/completions|Anthropic /v1/messages|/v1/models|/v1/embeddings|/v1/rerank|/health): HTTP ([0-9]{3})`)
 var authCheck = regexp.MustCompile(`auth_gate: unauth=([0-9]{3}) wrong_key=([0-9]{3})`)
 
+var allocationRetry = regexp.MustCompile(`^\[start_g4\] G4 retry attempt=([0-9]+) http=([0-9]+) ms=([0-9]+) range=([0-9]+)-([0-9]+) delay=([0-9]+) next=([0-9]{1,12})$`)
+
+// AllocationPause returns only the operator-facing explanation of a stopped allocation.
+func AllocationPause(lines []string) string {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if reason, ok := strings.CutPrefix(lines[i], "[start_g4] ERROR: G4_ALLOC_PAUSED "); ok {
+			return reason
+		}
+	}
+	return ""
+}
+
+func retryStage(m []string) string {
+	label := "累计申请 " + m[1] + " 次"
+	if m[2] != "0" {
+		label += " · HTTP " + m[2]
+	}
+	if ms, _ := strconv.Atoi(m[3]); ms > 0 {
+		label += fmt.Sprintf(" · %.1fs", float64(ms)/1000)
+	}
+	next, _ := strconv.ParseInt(m[7], 10, 64)
+	if next == 0 {
+		return label + " · 即将达到申请时限"
+	}
+	low, _ := strconv.Atoi(m[4])
+	high, _ := strconv.Atoi(m[5])
+	delay, _ := strconv.Atoi(m[6])
+	window := m[6] + " 秒"
+	if low != high && delay >= low && delay <= high {
+		window = fmt.Sprintf("%d–%d 秒", low, high)
+		if low%60 == 0 && high%60 == 0 {
+			window = fmt.Sprintf("%d–%d 分钟", low/60, high/60)
+		}
+	}
+	return label + "\n⏳ 退避 " + window + " · 下次申请 " + time.Unix(next, 0).Format("15:04:05")
+}
+
 func operationStage(line string) string {
+	if m := allocationRetry.FindStringSubmatch(line); m != nil {
+		return retryStage(m)
+	}
 	if strings.Contains(line, "G4 allocate attempt") && strings.Contains(line, "timed out") {
 		return "分配请求超时，正在核对会话状态"
 	}
@@ -532,6 +572,9 @@ func TaskFailure(lines []string, err error) string {
 	}
 	if errors.Is(err, context.Canceled) || strings.Contains(strings.ToLower(err.Error()), "context canceled") {
 		return "任务已取消"
+	}
+	if reason := AllocationPause(lines); reason != "" {
+		return reason
 	}
 	clean := make([]string, 0, len(lines))
 	for _, raw := range lines {

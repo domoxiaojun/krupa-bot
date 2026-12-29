@@ -104,7 +104,8 @@ COLAB_WORKDIR="$PWD" ./scripts/ctl_g4.sh restart-basalt
 | 两台 G4 同时连同一个 Named Tunnel | 切换账号前未停旧隧道 | 始终通过 `stop_g4.sh`（先杀远端隧道再 `colab stop`）停机 |
 | `ssh-tunnel` 报错 `remote port forwarding failed for listen port 18060` | VPS 上旧的僵死 `sshd` 会话仍占着 `18060`，或 `sshd_config` 禁用了端口转发 | 检查 VPS `sshd_config` 设置 `AllowTcpForwarding remote` 与 `ClientAliveInterval 30`；在 VPS 用 `ss -lntp \| grep 18060` 清理残留旧 `sshd` 进程 |
 | `ssh-tunnel` 报错 `Host key verification failed` | 启用了 `SSH_TUNNEL_STRICT_HOST_KEY=yes` 但 `ssh-tunnel.known_hosts` 缺失或过期 | 用 `ssh-keyscan -p <PORT> -H <HOST> > ssh-tunnel.known_hosts` 更新主机公钥文件 |
-| `Backend returned HTTP 503 while allocating G4` / `Allocation refused (precondition failed)` | Google 侧 G4 容量暂不可用或配额受限，会话未创建 | 受管模式 `start_g4.sh` 会自动重试并对账，不要切换其他 GPU（规则禁止降级卡）；确认无活动会话后等待容量恢复再重试部署。临时的 `sessions` 查询失败只会进入待对账重试，不会中止部署；列表中的 `[?]` 孤儿分配会被自动释放避免重复计费 |
+| HTTP 503 或分配前置条件失败 | 资源、账号或上游服务暂时不可用，单次 HTTP 状态不能确认原因 | 查看 `[alloc-http]` 的状态、耗时和可用诊断字段。先检查活动会话，受管任务会对账并渐进退避。原有 `COLAB_ALLOC_503_BACKOFF_MAX` 和 `COLAB_ALLOC_503_LONG_JITTER_MAX` 已停用。 |
+| `G4_ALLOC_PAUSED` | 连续 5 次快速返回 503，或检测到明确访问限制、探测认证失败 | 任务已暂停，值班任务当天不再重试。登录 Colab 检查提示和会话，确认恢复后再手动部署。成功部署后清除当前实例的 `logs/allocation_paused` 标记。标记仅阻止对应账号自动重抢，已有会话保活和下一个值班日的计划不受影响。 |
 | 查看日志报 `Session '<name>' not found` / `NO_ACTIVE_SESSION` | 当前账号没有活动 Colab 会话（尚未抢占或已释放） | 这是无会话时的预期状态；Telegram 日志页会直接提示并给出「🚀 抢占部署」按钮，先部署抢占 G4 后再读取远端日志 |
 | 外部图片 URL 在公网调用被拒绝 | 通过 Cloudflare Tunnel 进入的请求被 Basalt 判为 remote | 客户端优先传 `data:` base64 图片块，或通过 `BASALT_EXTRA_ARGS="--image-url-host <host>"` 放行指定域名（本 Skill 不加 `--image-remote-only`） |
 | `FATAL: Command '[…/opt/envs/qwen-tts/bin/python -c import torch, soundfile, qwen_tts…]' timed out after 60 seconds` | 冷启动 8 路并行安装/下载时，新建 venv 首次冷 `import torch` 读盘超过固定 60s；旧逻辑还会被 uv 无视 `--system-site-packages` 重复装入 torch+CUDA（~3.5 GB/venv）放大耗时 | 已改为 `_probe_venv_python`（每次 300s、超时重试 2 次并打印 `check completed in …s` 耗时），audio venv 改用 pip 优先以真正继承 Colab 系统 torch；重跑时 marker 已写则直接跳过安装 |

@@ -2529,14 +2529,8 @@ func (b *Bot) launchStreamTaskWithEnv(
 						}
 					}
 				} else {
-					roundInfo := ""
-					if ts.AllocAttempts > 0 {
-						roundInfo = fmt.Sprintf(" (第 %d 轮)", ts.AllocAttempts)
-					}
-					txt = fmt.Sprintf(
-						"🔄 <b>%s</b> · 已耗时 %s\n🟠 <b>G4 资源：抢占排队中%s</b>\n🔄 当前阶段 · %s",
-						tgapi.Escape(title), elapsed, tgapi.Escape(roundInfo), tgapi.Escape(stage),
-					)
+					txt = fmt.Sprintf("🔄 <b>%s</b> · 已耗时 %s\n🟠 <b>G4 暂未分配</b>\n%s",
+						tgapi.Escape(title), elapsed, tgapi.Escape(stage))
 				}
 			} else {
 				txt = fmt.Sprintf("🔄 <b>%s</b> · 已耗时 %s\n%s", tgapi.Escape(title), formatCoarseElapsed(time.Since(startedAt)), tgapi.Escape(stage))
@@ -2563,6 +2557,8 @@ func (b *Bot) launchStreamTaskWithEnv(
 			switch {
 			case taskErr == nil:
 				hdr = fmt.Sprintf("✅ <b>%s 已完成</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
+			case scriptRel == "start_g4.sh" && tgapi.AllocationPause(lines) != "":
+				hdr = fmt.Sprintf("🟠 <b>%s 已暂停</b> · 耗时 %s\n%s", tgapi.Escape(title), elapsed, tgapi.Escape(diag))
 			case errors.Is(taskErr, context.Canceled):
 				hdr = fmt.Sprintf("⏹ <b>%s 已取消</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
 				if scriptRel == "start_g4.sh" && !keptG4 {

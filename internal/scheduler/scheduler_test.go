@@ -243,6 +243,49 @@ func TestBusyScheduleSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestPausedAllocationStopsScheduledRetries(t *testing.T) {
+	dir := t.TempDir()
+	state, _ := config.LoadState(dir)
+	if err := state.Update(func(d *config.BotStateData) {
+		d.ScheduleEnabled = true
+		d.ScheduleStartHHMM = "08:50"
+		d.ScheduleStopHHMM = "02:00"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backend := &fakeBackend{}
+	var alert string
+	s := New(&config.Config{WorkDir: dir, Location: time.UTC}, state, backend, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) { alert = msg })
+	now := time.Date(2026, 12, 9, 8, 50, 5, 0, time.UTC)
+	s.tickSchedule(context.Background(), now)
+	lines := []string{"[start_g4] ERROR: G4_ALLOC_PAUSED 连续 5 次快速返回 HTTP 503"}
+	backend.onDoneMap["scheduled_grab"](errors.New("exit status 2"), lines)
+	s.tickSchedule(context.Background(), now.Add(2*time.Hour))
+	if len(backend.startedTasks) != 1 || state.Snapshot().PendingScheduleUnix != 0 || state.Snapshot().LastStartDate != "2026-12-09" || !strings.Contains(alert, "今日不再重试") || !strings.Contains(alert, "503") {
+		t.Fatalf("retry or missing pause: %v %s", backend.startedTasks, alert)
+	}
+	if !s.launchAutoRegrab(context.Background(), now, "acc1", "g4", "test") {
+		t.Fatal("expected auto launch")
+	}
+	backend.onDoneMap["auto_regrab"](errors.New("exit status 2"), lines)
+	if !strings.Contains(alert, "自动重抢已暂停") || strings.Contains(alert, "认证") {
+		t.Fatal(alert)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "logs", "allocation_paused"), []byte("acc1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s = New(&config.Config{WorkDir: dir, Location: time.UTC}, state, backend, nil)
+	if s.manualStopExists() || s.launchAutoRegrab(context.Background(), now, "acc1", "g4", "test") {
+		t.Fatal("paused account must keep heartbeat without auto-regrab")
+	}
+	if !s.launchAutoRegrab(context.Background(), now, "acc2", "g4", "test") {
+		t.Fatal("pause leaked to another account")
+	}
+}
+
 func TestFailedScheduledStartClearsManualStopAndRetries(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

@@ -84,7 +84,22 @@ COLAB_WORKDIR="$PWD" COLAB_ACCOUNT=acc1 COLAB_SESSION=g4_unbound \
   .agents/skills/colab-g4-basalt/scripts/start_g4.sh
 ```
 
-`start_g4.sh` 会依次完成：核验配额并申请/复用 G4 → 打包单次上传（含自动重试） [scripts/boot_g4.py](./scripts/boot_g4.py) / 网关脚本 / 隧道凭据（`cf-tunnel.token` 或 `ssh-tunnel.key` + 可选 `ssh-tunnel.known_hosts`） / `.env` 并单次 `colab exec` 原子解包加锁启动 → 远端并行编译 `Basalt main` 与 `hf_xet` 拉取模型（任一并行阶段失败立即终止同级子进程组快速报错）→ 等待 `.boot_ready`（匹配 `BOOT_NONCE`，会话 404 丢失或 `.hardware_fuse_failed` 快速中止）→ 验证对应端点（`PUBLIC_URL` 或 `http://127.0.0.1:18060`）`401/200` + OpenAI + Anthropic + `/health`（每项含瞬态重试）→ 清除 `logs/manual_stop`、写入 `logs/online_state.json` 并拉起三层保活。若已抢到 G4 但后续远端启动失败或容器平滑重启（无 `cancel_release_<DEPLOY_ID>` 标记的 `SIGTERM`），默认 `COLAB_KEEP_G4_ON_BOOT_FAIL=1` 会保留该 G4 会话避免浪费抢卡，可用 `COLAB_REUSE_SESSION=1` 原机直接重试；Telegram 进度卡在抢占成功后区分「取消部署 (保卡)」与「取消并释放 G4」（复用原机仅显示「保留原机」）。受管抢卡（`COLAB_MANAGED_INSTANCE=1`）对 OAuth 过期/未登录/余额不足立即熔断退出、对 HTTP 429 强制指数退避（30s→60s→120s）、对 `sessions` 不可用（待对账）强制 ≥5s 退避；对连续 HTTP 503 按耗时智能区分：服务端已长排队 ≥20s（`COLAB_ALLOC_503_LONG_WAIT_SEC=20`）且无 `Retry-After` 时仅做 0–1s 抖动立即重入队保持 ~97% 排队占空比，快拒（<20s）才按第 1–2、3–5、6–10、11 次起分别等待 2–4、5–7、10–12、13–15 秒（`COLAB_ALLOC_503_BACKOFF_MAX` 默认 15），并对连续明确 503 降频对账（首次及每 4 次对账一次，`COLAB_ALLOC_503_RECONCILE_EVERY=4`）。429 和 503 均严格遵循 CLI 可见的更长 `Retry-After`，总时限到期则退出。`G4 timing` 记录申请、对账及累计秒数，容器内 `[alloc-http]` 记录分配 GET/POST 状态码与响应头耗时（毫秒）。对账发现的无本地记录 `[?]` 孤儿（含取消竞态 4s 二次复查）自动释放；20h 自动重抢结合 `logs/online_state.json` 修复了本地 session 被 `colab exec` 清理后短路为待机的缺陷，并对定时值班失败增加 2m→5m→15m→30m 指数退避与认证熔断，同时对“G4 在线计费但服务健康持续异常”发送去重告警。
+`start_g4.sh` 会依次完成：核验配额并申请/复用 G4 → 打包单次上传（含自动重试） [scripts/boot_g4.py](./scripts/boot_g4.py) / 网关脚本 / 隧道凭据（`cf-tunnel.token` 或 `ssh-tunnel.key` + 可选 `ssh-tunnel.known_hosts`） / `.env` 并单次 `colab exec` 原子解包加锁启动 → 远端并行编译 `Basalt main` 与 `hf_xet` 拉取模型（任一并行阶段失败立即终止同级子进程组快速报错）→ 等待 `.boot_ready`（匹配 `BOOT_NONCE`，会话 404 丢失或 `.hardware_fuse_failed` 快速中止）→ 验证对应端点（`PUBLIC_URL` 或 `http://127.0.0.1:18060`）`401/200` + OpenAI + Anthropic + `/health`（每项含瞬态重试）→ 清除 `logs/manual_stop`、写入 `logs/online_state.json` 并拉起三层保活。若已抢到 G4 但后续远端启动失败或容器平滑重启（无 `cancel_release_<DEPLOY_ID>` 标记的 `SIGTERM`），默认 `COLAB_KEEP_G4_ON_BOOT_FAIL=1` 会保留该 G4 会话避免浪费抢卡，可用 `COLAB_REUSE_SESSION=1` 原机直接重试；Telegram 进度卡在抢占成功后区分「取消部署 (保卡)」与「取消并释放 G4」（复用原机仅显示「保留原机」）。
+
+受管申请（`COLAB_MANAGED_INSTANCE=1`）按累计等待时间降低请求频率。HTTP 503 等可重试错误采用以下区间，每轮随机选取等待秒数。HTTP 429 单独从 30 秒逐次翻倍，最多 600 秒。服务端 `Retry-After` 与 `COLAB_ALLOC_RETRY_SLEEP` 指定的更长等待优先。达到总时限 `COLAB_ALLOC_MAX_WALL_SEC` 后停止发起新申请。
+
+| 已等待 | 下次申请前等待 |
+|---|---|
+| 0–5 分钟 | 5–10 秒 |
+| 5–15 分钟 | 15–30 秒 |
+| 15–30 分钟 | 30–60 秒 |
+| 30–60 分钟 | 60–120 秒 |
+| 1–3 小时 | 2–5 分钟 |
+| 3 小时及以上 | 5–10 分钟 |
+
+503 在 20 秒内返回视为快拒（`COLAB_ALLOC_503_LONG_WAIT_SEC=20`）。连续快拒的前四轮分别至少等 30、60、120、240 秒，第五次对账仍未发现 G4 则暂停并告警。首次及此后每 4 次 503 核对会话一次（`COLAB_ALLOC_503_RECONCILE_EVERY=4`）。明确的账号限制、认证异常或配额不足会停止申请。Bot 显示本地尝试次数、最近 HTTP 状态和下次申请时间，申请满 1 小时提醒一次。日志 `[alloc-http]` 仅从响应体提取数字 `outcome` 与白名单中的错误类型。单个数字无法确定账号是否受限。详见[故障排查](references/architecture-and-troubleshooting.md)。
+
+对账发现的无本地记录 `[?]` 孤儿（含取消竞态 4s 二次复查）自动释放；20h 自动重抢结合 `logs/online_state.json` 修复了本地 session 被 `colab exec` 清理后短路为待机的缺陷，并对定时值班失败增加 2m→5m→15m→30m 指数退避与认证熔断，同时对“G4 在线计费但服务健康持续异常”发送去重告警。
 
 ### 管理多个实例
 

@@ -13,6 +13,28 @@ import (
 	"time"
 )
 
+func TestAllocationBackoffStageAndPause(t *testing.T) {
+	next := time.Date(2026, 12, 29, 17, 18, 32, 0, time.Local)
+	lines := []string{"[start_g4] G4 allocate attempt 110", fmt.Sprintf("[start_g4] G4 retry attempt=110 http=503 ms=30251 range=300-600 delay=477 next=%d", next.Unix())}
+	want := "累计申请 110 次 · HTTP 503 · 30.3s\n⏳ 退避 5–10 分钟 · 下次申请 17:18:32"
+	if got := Timeline(lines); got != want {
+		t.Fatalf("got %q", got)
+	}
+	if got := Timeline(append(lines, "[start_g4] G4 allocate attempt 111")); got != "申请 G4 · 第 111 轮" {
+		t.Fatal(got)
+	}
+	if got := Timeline([]string{"[start_g4] G4 retry attempt=1 http=429 ms=40 range=30-30 delay=930 next=1760000000"}); !strings.Contains(got, "退避 930 秒") {
+		t.Fatal(got)
+	}
+	if got := Timeline([]string{"[start_g4] G4 retry attempt=1 http=503 ms=40 range=30-60 delay=2 next=0"}); strings.Contains(got, "下次申请") {
+		t.Fatal(got)
+	}
+	lines = append(lines, "[start_g4] ERROR: G4_ALLOC_PAUSED 连续 5 次快速返回 HTTP 503，已暂停申请")
+	if got := TaskFailure(lines, errors.New("exit status 2")); got != "连续 5 次快速返回 HTTP 503，已暂停申请" {
+		t.Fatal(got)
+	}
+}
+
 func TestSafeExpandableLogUTF16AndClosing(t *testing.T) {
 	t.Parallel()
 	// Include characters that expand under HTML escaping plus 2-unit UTF-16 emoji.

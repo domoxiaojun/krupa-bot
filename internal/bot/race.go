@@ -787,7 +787,7 @@ func renderRaceProgressCard(r *fleetRace, skipped, autoSwitched []string) (strin
 		switch m.status {
 		case raceStatusQueuing:
 			icon = "🟠"
-			if m.attempts > 0 {
+			if m.attempts > 0 && !strings.HasPrefix(m.lastStage, "申请 G4 · 第 ") && !strings.HasPrefix(m.lastStage, "累计申请 ") {
 				statusText = fmt.Sprintf("第 %d 轮 · %s", m.attempts, m.lastStage)
 			}
 		case raceStatusWinner:

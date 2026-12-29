@@ -64,11 +64,7 @@ func RenderHardwareCard(snap colab.Snapshot, st config.BotStateData) (string, *t
 			return b.String(), appendNav(rows)
 		}
 		if snap.Task.Running && isDeployTaskName(snap.Task.Name) {
-			roundMsg := ""
-			if snap.Task.AllocAttempts > 0 {
-				roundMsg = fmt.Sprintf("（第 %d 轮尝试）", snap.Task.AllocAttempts)
-			}
-			b.WriteString(tgapi.QuoteBlock("🟠 <b>正在抢占 G4 机器资源"+roundMsg+"</b>\n尚未分配到显卡，请等待部署卡片更新。") + "\n\n")
+			b.WriteString(tgapi.QuoteBlock("🟠 <b>G4 暂未分配</b>\n"+tgapi.Escape(tgapi.Timeline(snap.Task.RecentLines))) + "\n\n")
 			b.WriteString(fmt.Sprintf("<i>🕒 采集于 %s</i>", snap.CollectedAt.Format("15:04:05 MST")))
 			rows = [][]tgapi.InlineKeyboardButton{{
 				{Text: "📜 任务日志", CallbackData: "tab:logs:task:50", Style: "primary"},

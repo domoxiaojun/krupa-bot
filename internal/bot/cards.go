@@ -740,7 +740,7 @@ func RenderHomeCardForInstance(snap colab.Snapshot, st config.BotStateData, inst
 	case snap.Task.Running && snap.Task.G4Allocated:
 		verdict = fmt.Sprintf("🟢 <b>G4 已抢占</b> · 🔄 正在%s", tgapi.Escape(snap.Task.Name))
 	case snap.Task.Running && isDeployTaskName(snap.Task.Name):
-		verdict = fmt.Sprintf("🟠 <b>G4 抢占排队中</b> · %s", tgapi.Escape(snap.Task.Name))
+		verdict = fmt.Sprintf("🟠 <b>G4 暂未分配</b> · %s", tgapi.Escape(snap.Task.Name))
 	case snap.Task.Running:
 		verdict = fmt.Sprintf("🔄 <b>任务执行中 · %s</b>", tgapi.Escape(snap.Task.Name))
 	case snap.HealthOK:
@@ -821,11 +821,7 @@ func RenderHomeCardForInstance(snap colab.Snapshot, st config.BotStateData, inst
 		}
 		g4StatusLine = "G4 显卡: 🟢 <b>已分配（计费中）</b>" + gpuSuffix
 	case snap.Task.Running && isDeployTaskName(snap.Task.Name):
-		if snap.Task.AllocAttempts > 0 {
-			g4StatusLine = fmt.Sprintf("G4 显卡: 🟠 <b>抢占排队中（第 %d 轮）</b>", snap.Task.AllocAttempts)
-		} else {
-			g4StatusLine = "G4 显卡: 🟠 <b>抢占排队中</b>"
-		}
+		g4StatusLine = "G4 显卡: 🟠 <b>申请中</b>"
 	}
 	accLines := []string{
 		"<b>💳 显卡、账号与保活</b>",

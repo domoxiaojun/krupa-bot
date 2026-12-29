@@ -102,9 +102,10 @@ func retryBackoffDuration(failCount int) time.Duration {
 	}
 }
 
-func isFatalAuthFailure(lines []string) bool {
+func stopAllocationRetries(lines []string) bool {
 	joined := strings.ToLower(strings.Join(lines, "\n"))
 	for _, pat := range []string{
+		"g4_alloc_paused",
 		"认证/配置异常",
 		"配额/资格不足",
 		"not authenticated",
@@ -240,6 +241,10 @@ func (s *Scheduler) hasActiveTask() bool {
 }
 
 func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account, session, reasonLabel string) bool {
+	// A stopped allocation must not disable keepalive for an existing runtime.
+	if paused, err := os.ReadFile(filepath.Join(s.cfg.WorkDir, "logs", "allocation_paused")); err == nil && strings.TrimSpace(string(paused)) == account {
+		return false
+	}
 	s.mu.Lock()
 	if !s.regrabRetryAfter.IsZero() && now.Before(s.regrabRetryAfter) {
 		s.mu.Unlock()
@@ -249,13 +254,13 @@ func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account
 	if err := s.mgr.StartTask(ctx, "auto_regrab", "start_g4.sh", nil, nil, nil, func(taskErr error, lines []string) {
 		userCanceled := errors.Is(taskErr, context.Canceled) && ctx.Err() == nil
 		shutdownCanceled := errors.Is(taskErr, context.Canceled) && ctx.Err() != nil
-		fatalAuth := taskErr != nil && !userCanceled && !shutdownCanceled && isFatalAuthFailure(lines)
+		stopRetries := taskErr != nil && !userCanceled && !shutdownCanceled && stopAllocationRetries(lines)
 		s.mu.Lock()
 		if taskErr == nil || userCanceled || shutdownCanceled {
 			s.regrabFailStreak = 0
 			s.regrabRetryAfter = time.Time{}
 			s.prunedMissStreak = 0
-		} else if fatalAuth {
+		} else if stopRetries {
 			s.regrabFailStreak++
 			s.regrabRetryAfter = time.Now().Add(60 * time.Minute)
 		} else {
@@ -288,7 +293,11 @@ func (s *Scheduler) launchAutoRegrab(ctx context.Context, now time.Time, account
 			s.notifyDetached(s.formatTaskLogAlert("🟢 <b>20h 回收自动重建完成，服务已恢复上线</b>", lines, nil), nil)
 			return
 		}
-		if fatalAuth {
+		if stopRetries {
+			if reason := tgapi.AllocationPause(lines); reason != "" {
+				s.notifyDetached("🟠 <b>自动重抢已暂停</b>\n"+tgapi.Escape(reason), nil)
+				return
+			}
 			kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
 				{Text: "🔑 立即登录 " + account, CallbackData: config.AccountCallback("acc:login:", account), Style: "primary"},
 				{Text: "🏠 主控面板", CallbackData: "tab:home"},
@@ -579,14 +588,14 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 		// service shutdown / container restart (parent ctx cancelled).
 		userCanceled := errors.Is(taskErr, context.Canceled) && ctx.Err() == nil
 		shutdownCanceled := errors.Is(taskErr, context.Canceled) && ctx.Err() != nil
-		fatalAuth := taskErr != nil && !userCanceled && !shutdownCanceled && isFatalAuthFailure(lines)
+		stopRetries := taskErr != nil && !userCanceled && !shutdownCanceled && stopAllocationRetries(lines)
 		var backoff time.Duration
 		s.mu.Lock()
 		s.startInFlight = false
 		if taskErr == nil || userCanceled || shutdownCanceled {
 			s.startFailStreak = 0
 			s.startRetryAfter = time.Time{}
-		} else if fatalAuth {
+		} else if stopRetries {
 			s.startFailStreak++
 			s.startRetryAfter = time.Time{}
 		} else {
@@ -630,8 +639,8 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 			}
 			return
 		}
-		if fatalAuth {
-			// Circuit-break today's scheduled retries on unrecoverable auth/quota errors.
+		if stopRetries {
+			// Preserve the pause across ticks and restarts for this scheduled start.
 			_ = s.state.Update(func(d *config.BotStateData) {
 				if d.PendingScheduleUnix == due.Unix() {
 					d.PendingScheduleUnix = 0
@@ -639,6 +648,10 @@ func (s *Scheduler) tickSchedule(ctx context.Context, now time.Time) {
 				d.LastStartDate = dayKey
 			})
 			if s.notify != nil {
+				if reason := tgapi.AllocationPause(lines); reason != "" {
+					s.notifyDetached("🟠 <b>定时申请已暂停，今日不再重试</b>\n"+tgapi.Escape(reason), nil)
+					return
+				}
 				acct := s.state.Snapshot().ActiveAccount
 				kb := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
 					{Text: "🔑 立即登录 " + acct, CallbackData: config.AccountCallback("acc:login:", acct), Style: "primary"},

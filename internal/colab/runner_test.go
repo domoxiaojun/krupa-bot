@@ -982,6 +982,36 @@ func TestStartTaskDoesNotImposeAllocWallByDefault(t *testing.T) {
 	}
 }
 
+func TestAllocationAlertOnlyWhileWaiting(t *testing.T) {
+	m := NewManager(&config.Config{WorkDir: t.TempDir()}, config.DefaultState(t.TempDir()))
+	events := make(chan string, 4)
+	m.SetTaskEventHook(func(event, _ string) { events <- event })
+	cur := &activeTask{allocAttempts: 2}
+	m.current = cur
+	m.scheduleAllocationAlert(context.Background(), cur, time.Millisecond)
+	select {
+	case got := <-events:
+		if got != "G4_WAIT_HOUR" {
+			t.Fatal(got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no allocation reminder")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m.scheduleAllocationAlert(ctx, cur, time.Millisecond)
+	m.scheduleAllocationAlert(context.Background(), &activeTask{allocAttempts: 1}, time.Millisecond)
+	m.taskMu.Lock()
+	cur.g4Allocated = true
+	m.taskMu.Unlock()
+	m.scheduleAllocationAlert(context.Background(), cur, time.Millisecond)
+	select {
+	case got := <-events:
+		t.Fatal("stale reminder", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func TestObserveDeployLineStickyG4AllocationAcrossLogScroll(t *testing.T) {
 	tmp := t.TempDir()
 	scripts := filepath.Join(tmp, "scripts")

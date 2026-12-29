@@ -177,6 +177,15 @@ func (f *Fleet) scheduleLocked(name string, child *Bot) {
 			s.RequestKeepalive()
 		case "G4_ALLOCATED":
 			f.onInstanceG4Allocated(name, account)
+		case "G4_WAIT_HOUR":
+			ts := child.mgr.TaskState()
+			if !ts.Running || ts.G4Allocated || ts.AllocAttempts == 0 {
+				return
+			}
+			ctx, cancel := context.WithTimeout(sCtx, 15*time.Second)
+			defer cancel()
+			child.Broadcast(ctx, fmt.Sprintf("🟠 <b>实例 %s 申请 G4 已满 1 小时</b>\n%s",
+				tgapi.Escape(name), tgapi.Escape(tgapi.Timeline(ts.RecentLines))), nil)
 		}
 	})
 	f.schedWG.Add(1)

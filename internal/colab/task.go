@@ -598,6 +598,7 @@ func (m *Manager) StartTask(
 			}()
 		}
 
+		var waitAlert *time.Timer
 		reader := bufio.NewReaderSize(stdoutPipe, 64*1024)
 		var lineBuf []byte
 		var writtenBytes int64
@@ -620,10 +621,15 @@ func (m *Manager) StartTask(
 				}
 				if scriptRel == "start_g4.sh" {
 					if m.observeDeployLine(cur, line) {
+						if waitAlert != nil {
+							waitAlert.Stop()
+						}
 						m.InvalidateAllCaches()
 						acct := m.state.Snapshot().ActiveAccount
 						m.emitTaskEvent("G4_ALLOCATED", acct)
 						m.activateGrabKeepalive(cur, acct)
+					} else if waitAlert == nil && cur.allocAttempts > 0 && !cur.g4Allocated {
+						waitAlert = m.scheduleAllocationAlert(taskCtx, cur, time.Hour)
 					}
 				}
 			}
@@ -632,6 +638,9 @@ func (m *Manager) StartTask(
 			}
 		}
 
+		if waitAlert != nil {
+			waitAlert.Stop()
+		}
 		waitErr := cmd.Wait()
 		markProcessDone()
 		if pendingReport != "" {
@@ -697,6 +706,18 @@ func (m *Manager) finishTask(cur *activeTask, err error) {
 		m.current = nil
 	}
 	close(cur.done)
+}
+
+// One timer per allocation, including scheduled tasks without progress callbacks.
+func (m *Manager) scheduleAllocationAlert(ctx context.Context, cur *activeTask, after time.Duration) *time.Timer {
+	return time.AfterFunc(after, func() {
+		m.taskMu.Lock()
+		waiting := m.current == cur && !cur.g4Allocated && cur.allocAttempts > 0
+		m.taskMu.Unlock()
+		if waiting && ctx.Err() == nil {
+			m.emitTaskEvent("G4_WAIT_HOUR", m.state.Snapshot().ActiveAccount)
+		}
+	})
 }
 
 // observeDeployLine updates sticky G4 allocation/GPU milestones from start_g4.sh stdout.

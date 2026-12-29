@@ -59,7 +59,7 @@ case "$*" in
     echo "[colab] No active sessions found on server."
     exit 0;;
   *" stop"*) echo "[colab] Session terminated."; exit 0;;
-  *" new"*) echo "[colab] Backend returned HTTP 503 while allocating G4."; exit 1;;
+  *" new"*) echo "[alloc-http] POST HTTP 503 elapsed_ms=30250"; echo "[colab] Backend returned HTTP 503 while allocating G4."; exit 1;;
   *) echo "unexpected colab call: $*" >&2; exit 2;;
 esac
 COLAB
@@ -384,48 +384,60 @@ grep -q "KEEPING G4 session acc1/g4_unbound" "$tmp8/out.log" || {
   echo "FAIL scenario9 expected G4 kept after upload failure"; cat "$tmp8/out.log"; exit 1
 }
 
-# Scenario 10: deterministic error sequence, no real sleeps or cloud requests.
+# Scenario 10: deterministic boundaries, fast refusal breaker and 429 pacing.
+source "$SRC/_common.sh"
+for spec in '0 5 10' '299 5 10' '300 15 30' '899 15 30' '900 30 60' '1799 30 60' '1800 60 120' '3599 60 120' '3600 120 300' '10799 120 300' '10800 300 600' '86400 300 600'; do
+  read -r elapsed lo hi <<<"$spec"
+  [[ $(allocation_delay_range "$elapsed" 0) == "$lo $hi" ]] || { echo "bad band $spec"; exit 1; }
+done
+[[ $(allocation_delay_range 12000 1) == '300 600' ]]
 cat > "$tmp5/bin/colab" <<'COLAB'
 #!/bin/sh
 case "$*" in
-  *" usage"*) echo "Current balance: 1300 compute units";;
-  *" sessions"*) echo "[colab] No active sessions found on server.";;
+  *" usage"*)
+    if [ "$MODE" = zero ]; then echo 'Current balance: 0.00 compute units'; else echo 'Current balance: 1300 compute units'; fi;;
+  *" sessions"*)
+    echo sessions >> "$STUB_SESS_COUNT"
+    if [ "$MODE" = expired ]; then echo invalid_grant; exit 1; fi
+    echo "[colab] No active sessions found on server.";;
   *" new"*)
     echo new >> "$STUB_CALLS"
-    case $(wc -l < "$STUB_CALLS" | tr -d ' ') in
-      12) echo '[alloc-http] POST HTTP 503 elapsed_ms=20 Retry-After: 601';;
-      13|14|15) echo 'HTTP 429 Retry-After: 1';;
-      16) echo 'invalid_grant';;
-      *) echo 'HTTP 503';;
+    n=$(wc -l < "$STUB_CALLS" | tr -d ' ')
+    if [ "$n" -gt 8 ]; then echo invalid_grant; exit 1; fi
+    case "$MODE" in
+      fast) echo '[alloc-http] POST HTTP 503 elapsed_ms=20 outcome=5';;
+      denied) echo '[alloc-http] POST HTTP 503 elapsed_ms=30250 reason=DENYLISTED';;
+      quota) echo '[alloc-http] POST HTTP 503 elapsed_ms=30250 reason=QUOTA_EXCEEDED_USAGE_TIME';;
+      rate) if [ "$n" = 8 ]; then echo 'HTTP 429 Retry-After: 960'; else echo 'HTTP 429 Retry-After: 1'; fi;;
     esac
     exit 1;;
   *) exit 2;;
 esac
 COLAB
-for cap in default 0 3; do
+for mode in fast denied quota rate zero expired; do
   : > "$tmp5/calls.log"
-  opts=()
-  if [[ $cap != default ]]; then opts+=("COLAB_ALLOC_503_BACKOFF_MAX=$cap"); fi
+  : > "$tmp5/sess.count"
+  rm -f "$tmp5/work/logs/allocation_paused"
   rc=0
-  base_env "$tmp5" COLAB_ALLOC_MAX_WALL_SEC=0 COLAB_ALLOC_RETRY_SLEEP=0     ${opts[@]+"${opts[@]}"} bash "$tmp5/skill/scripts/start_g4.sh" > "$tmp5/backoff.log" 2>&1 || rc=$?
+  base_env "$tmp5" MODE="$mode" COLAB_ALLOC_MAX_WALL_SEC=0 COLAB_ALLOC_RETRY_SLEEP=0 COLAB_ALLOC_503_RECONCILE_EVERY=10 \
+    bash "$tmp5/skill/scripts/start_g4.sh" > "$tmp5/backoff.log" 2>&1 || rc=$?
   [[ $rc == 2 ]] || { cat "$tmp5/backoff.log"; exit 1; }
-  python3 - "$tmp5/backoff.log" "$cap" <<'PY'
-import re, sys
-s = open(sys.argv[1]).read()
-cap = 15 if sys.argv[2] == 'default' else int(sys.argv[2])
-delays = [int(n or 0) for n in re.findall(r'(?:sleeping |backing off )(\d+)s then retry|retrying immediately', s)]
-assert len(delays) == 15 and delays[11:] == [601,30,60,120], delays
-for base, actual in zip([2]*2 + [5]*3 + [10]*5 + [13], delays):
-    assert min(base,cap) <= actual <= min(base+2,cap), delays
-assert s.count('G4 timing attempt=') == 15
-PY
+  count=$(wc -l < "$tmp5/calls.log" | tr -d ' ')
+  case "$mode" in
+    fast)
+      [[ $count == 5 && $(wc -l < "$tmp5/sess.count") -eq 3 ]]
+      grep -q 'G4_ALLOC_PAUSED 连续 5' "$tmp5/backoff.log"
+      [[ "$(<"$tmp5/work/logs/allocation_paused")" == acc1 && ! -e "$tmp5/work/logs/manual_stop" ]]
+      for band in 30-60 60-120 120-240 240-480; do grep -q "range=$band " "$tmp5/backoff.log"; done;;
+    denied) [[ $count == 1 ]]; grep -q 'G4_ALLOC_PAUSED Colab 明确限制' "$tmp5/backoff.log";;
+    quota) [[ $count == 1 ]]; grep -q '配额/资格不足' "$tmp5/backoff.log";;
+    zero) [[ $count == 0 ]]; grep -q '余额为零' "$tmp5/backoff.log";;
+    expired) [[ $count == 0 ]]; grep -q '认证/配置异常' "$tmp5/backoff.log";;
+    rate) [[ $(grep 'G4 retry ' "$tmp5/backoff.log" | awk -F 'delay=' '{print $2}' | cut -d' ' -f1 | paste -sd, -) == '30,60,120,240,480,600,600,960' ]];;
+  esac
 done
 
-# Scenario 11: duration-aware 503 pacing + throttled 503 reconcile.
-# - Long-queued 503s (elapsed_ms >= 20000) keep 0-1s jitter instead of 13-15s backoff,
-#   and only reconcile on 1st + every COLAB_ALLOC_503_RECONCILE_EVERY (default 4 -> attempts 1, 5).
-# - Long-queued 503 with explicit Retry-After still honors Retry-After strictly.
-# - Fast-fail 503 (elapsed_ms=200) still enters tiered backoff (2-4s).
+# Scenario 11: long 503, server delay, then a fast failure. Reconcile on #1 and #5.
 cat > "$tmp5/bin/colab" <<'COLAB'
 #!/bin/sh
 case "$*" in
@@ -465,12 +477,9 @@ s = open(sys.argv[1]).read()
 sess_calls = len([ln for ln in open(sys.argv[2]).read().splitlines() if ln.strip()])
 delays = [int(n or 0) for n in re.findall(r'(?:sleeping |backing off )(\d+)s then retry|retrying immediately', s)]
 assert len(delays) == 7, (len(delays), delays)
-# Attempts 1..5: 30.25s server-queued 503 -> 0..1s jitter only.
-assert all(0 <= d <= 1 for d in delays[:5]), f"long-queued 503 should not sleep >1s: {delays}"
-# Attempt 6: long-queued 503 with Retry-After: 45 -> strictly 45s.
-assert delays[5] == 45, f"expected Retry-After 45s, got {delays[5]}"
-# Attempt 7: fast 200ms 503 -> tiered backoff 2..4s.
-assert 2 <= delays[6] <= 4, f"expected fast 503 tiered backoff 2..4s, got {delays[6]}"
+assert all(5 <= d <= 10 for d in delays[:5]), delays
+assert delays[5] == 45, delays
+assert 30 <= delays[6] <= 60, delays
 # Sessions calls: 1 preflight + reconcile on 503 #1 (attempt 1) + reconcile on 503 #5 (attempt 5) = 3 total!
 assert sess_calls == 3, f"expected 3 sessions calls (1 preflight + 2 throttled reconciles), got {sess_calls}"
 PY

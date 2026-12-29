@@ -239,6 +239,10 @@ trigger_auto_regrab() {
     log "manual_stop flag present ($MANUAL_STOP_FILE) — skipping auto-regrab"
     return 0
   fi
+  if [[ -f "$WORKDIR/logs/allocation_paused" && "$(<"$WORKDIR/logs/allocation_paused")" == "$ACCOUNT" ]]; then
+    log "G4 allocation paused for this account; skipping auto-regrab"
+    return 0
+  fi
   local wall_sec="${COLAB_ALLOC_MAX_WALL_SEC:-7200}"
   if command -v flock >/dev/null 2>&1; then
     log "launching background auto-regrab: $grab_script (wall_limit=${wall_sec}s)"
