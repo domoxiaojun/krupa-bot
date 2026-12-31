@@ -210,6 +210,10 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 			envMap["COMFYUI_ENABLED"] = comfy
 		}
 	}
+	if st.H3Precision != "" {
+		envMap["COMFYUI_H3_PRECISION"] = st.H3Precision
+		envMap["COLAB_BOT_COMFYUI_H3_PRECISION"] = st.H3Precision
+	}
 	if packs, ok := config.NormalizeComfyUIPacks(st.ComfyUIPacks); ok {
 		envMap["COMFYUI_PACKS"] = packs
 		envMap["COLAB_BOT_COMFYUI_PACKS"] = packs

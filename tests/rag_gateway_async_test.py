@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import base64
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -298,6 +299,74 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         runner, url = await _start_app(app)
         self._runners.append(runner)
         return app, url
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "media tools missing")
+    async def test_h3_mixed_references(self) -> None:
+        _, root = await self._start_gateway("h3_ref")
+        def fixture(name, source):
+            path = self.work / name
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-t", "2", str(path)],
+                           check=True, timeout=10)
+            return base64.b64encode(path.read_bytes()).decode()
+        video = await asyncio.to_thread(fixture, "clip.mp4", "color=c=blue:s=64x64:r=24")
+        audio = await asyncio.to_thread(fixture, "clip.wav", "sine=frequency=220")
+        async with aiohttp.ClientSession(headers={"Authorization": f"Bearer {self.api_key}"}) as sess:
+            payload = dict(prompt="mountains", reference_videos_b64=[video], reference_audios_b64=[audio], response_format="url")
+            async with sess.post(root+"/v1/videos/generations", json=payload) as resp:
+                self.assertEqual(resp.status, 200, await resp.text())
+            graph = self.comfy_state['prompts'][-1]['body']['prompt']
+            inputs = graph['5']['inputs']
+            self.assertEqual(graph[inputs['ref_audios.ref_audio_0'][0]]['class_type'], 'LoadAudio')
+            self.assertEqual(graph[inputs['ref_videos.ref_video_0'][0]]['class_type'], 'GetVideoComponents')
+            payload['reference_videos_b64'] = [audio]
+            async with sess.post(root+"/v1/videos/generations", json=payload) as resp:
+                self.assertEqual(resp.status, 400, await resp.text())
+
+    async def test_h3_routes_and_reference_graphs(self) -> None:
+        _, url = await self._start_gateway("h3_image,h3_video")
+        _, ref_url = await self._start_gateway("h3_ref")
+        ref = base64.b64encode(b"mock image").decode()
+        async with aiohttp.ClientSession(headers={"Authorization": f"Bearer {self.api_key}"}) as sess:
+            async def request(root, path, code=200, **kw):
+                async with sess.post(root+"/v1/"+path, json=dict(prompt="mountains", response_format="url", **kw)) as resp:
+                    result = await resp.json()
+                    self.assertEqual(resp.status, code, result)
+                    return result
+
+            async with sess.get(url + "/v1/models") as response:
+                rows = {row['id']: row for row in (await response.json())['data']}
+                self.assertTrue(rows['minimax-h3']['capabilities']['first_last_frame'])
+                self.assertNotIn('minimax-h3-ref', rows)
+                self.assertEqual(rows['minimax-h3-image']['weights']['text_encoder'], rows['minimax-h3']['weights']['text_encoder'])
+            path = "videos/generations"
+            for kwargs, mode in (({}, "t2v"), ({"image_b64": ref}, "i2v"),
+                                 ({"image_b64": ref, "last_image_b64": ref}, "fl2v")):
+                body = await request(url, path, **kwargs)
+                self.assertEqual((body['mode'], body['frames'], body['fps']), (mode, 124, 24))
+                graph = self.comfy_state['prompts'][-1]['body']['prompt']
+                self.assertEqual(graph['5']['class_type'], 'MiniMaxH3ImageToVideo')
+                self.assertEqual('last_frame' in graph['5']['inputs'], mode == 'fl2v')
+                self.assertEqual(graph['14']['inputs']['audio'], ['13', 0])
+            await request(url, path, 400, last_image_b64=ref)
+            await request(url, path, 400, model="minimax-h3-ref", image_b64=ref)
+            await request(url, path, 400, fps=16)
+            await request(url, path, 400, duration=16)
+            await request(ref_url, path, 400)
+            await request(ref_url, path, 400, reference_images_b64=[ref]*10)
+            result = await request(ref_url, path, reference_images_b64=[ref]*2)
+            self.assertEqual(result['mode'], 'r2v')
+            cond = self.comfy_state['prompts'][-1]['body']['prompt']['5']
+            self.assertIn('ref_images.ref_image_1', cond['inputs'])
+            self.assertEqual(cond['class_type'], 'MiniMaxH3ReferenceToVideo')
+            self.comfy_state['mode'] = 'image_fast'
+            result = await request(url, 'images/generations', size='4096x4096')
+            self.assertEqual(result['width'], 4096)
+            await request(url, 'images/edits', image_b64=ref, reference_images_b64=[ref]*15)
+            graph = self.comfy_state['prompts'][-1]['body']['prompt']
+            self.assertIn('images.image_16', graph['5']['inputs'])
+            self.assertEqual(graph['7']['inputs']['steps'], 6)
+            await request(url, 'images/edits', 400, image_b64=ref, mask_b64=ref)
+            await request(url, 'images/edits', 400, image_b64=ref, reference_images_b64=[ref]*16)
 
     async def test_ltx25_video_generation_no_unbound_local_and_health_activity(self) -> None:
         _, gw_url = await self._start_gateway("all")

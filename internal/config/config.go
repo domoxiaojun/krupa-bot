@@ -63,64 +63,64 @@ type ModelPreset struct {
 var BuiltinModelPresets = []ModelPreset{
 	{
 		ID:       "official-mxfp8",
-		Label:    "⚡ Swift MXFP8 (61.9G)",
-		Desc:     "Swift 正常版 · MXFP8 (61.9G · 思考减半 · 纯推理独享)",
+		Label:    "⚡ Swift MXFP8",
+		Desc:     "Swift 正常版 · MXFP8 (思考减半 · 纯推理独享)",
 		HFRepo:   "ukisai/Swift-Qwen4-35B-A3B-Basalt",
 		FileName: "Swift-Qwen4-35B-A3B-MXFP8.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "official-nvfp4",
-		Label:    "⚡ Swift NVFP4 (34.4G)",
-		Desc:     "Swift 正常版 · NVFP4 (34.4G · 思考减半 · 可共卡)",
+		Label:    "⚡ Swift NVFP4",
+		Desc:     "Swift 正常版 · NVFP4 (思考减半 · 可共卡)",
 		HFRepo:   "ukisai/Swift-Qwen4-35B-A3B-Basalt",
 		FileName: "Swift-Qwen4-35B-A3B-NVFP4.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "unbound-mxfp8",
-		Label:    "🔓 无审查 MXFP8 (61.9G)",
-		Desc:     "Swift-Heretic v3 无审查 · MXFP8 (61.9G · 多语言修复 · 纯推理)",
+		Label:    "🔓 无审查 MXFP8",
+		Desc:     "Swift-Heretic v3 无审查 · MXFP8 (多语言修复 · 纯推理)",
 		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt",
 		FileName: "Swift-Qwen4-35B-A3B-Heretic-MXFP8-Multilingual-Fix.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "unbound-nvfp4-q8ple",
-		Label:    "🔓 无审查 NVFP4 (44.6G)",
-		Desc:     "Swift-Heretic v3 无审查 · NVFP4+Q8 PLE (44.6G · 多语言修复 · 可共卡)",
+		Label:    "🔓 无审查 NVFP4+Q8",
+		Desc:     "Swift-Heretic v3 无审查 · NVFP4+Q8 PLE (多语言修复 · 可共卡)",
 		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt",
 		FileName: "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "cyber-mxfp8",
-		Label:    "🛡️ 逆向安全 MXFP8 (61.9G)",
-		Desc:     "Swift-Heretic Dual-Cyber v4 · MXFP8 (61.9G · 逆向/反编译/红蓝队 · 纯推理)",
+		Label:    "🛡️ 逆向安全 MXFP8",
+		Desc:     "Swift-Heretic Dual-Cyber v4 · MXFP8 (逆向/反编译/红蓝队 · 纯推理)",
 		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Cyber-Multilingual-Fix-Basalt",
 		FileName: "Swift-Qwen4-35B-A3B-Heretic-Cyber-MXFP8-Multilingual-Fix.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "cyber-nvfp4-q8ple",
-		Label:    "🛡️ 逆向安全 NVFP4 (44.7G)",
-		Desc:     "Swift-Heretic Dual-Cyber v4 · NVFP4+Q8 PLE (44.7G · 逆向/反编译 · 可共卡)",
+		Label:    "🛡️ 逆向安全 NVFP4+Q8",
+		Desc:     "Swift-Heretic Dual-Cyber v4 · NVFP4+Q8 PLE (逆向/反编译 · 可共卡)",
 		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Cyber-Multilingual-Fix-Basalt",
 		FileName: "Swift-Qwen4-35B-A3B-Heretic-Cyber-NVFP4-Q8PLE-Multilingual-Fix.basalt",
 		Alias:    "qwen4",
 	},
 	{
 		ID:       "muse-glimmer-nvfp4",
-		Label:    "💎 MuseGlimmer 原版 (19.3G)",
-		Desc:     "Meta Muse Glimmer 1.5 30B 稠密原版 · NVFP4 (19.3G · DeepSWE 74.1% · 1M · 可共卡)",
+		Label:    "💎 Muse NVFP4 原版",
+		Desc:     "Meta Muse Glimmer 1.5 30B 稠密原版 · NVFP4 (DeepSWE 74.1% · 1M · 可共卡)",
 		HFRepo:   "jesdga/Muse-Glimmer-1.5-Basalt",
 		FileName: "Muse-Glimmer-1.5-30B-NVFP4.basalt",
 		Alias:    "muse-glimmer",
 	},
 	{
 		ID:       "muse-glimmer-unbound-nvfp4",
-		Label:    "🔓 MuseGlimmer 无审查 (19.3G)",
-		Desc:     "Muse Glimmer 1.5 30B Unbound · NVFP4 (19.3G · 反编译/Vibe Coding · 1M · 可共卡)",
+		Label:    "🔓 Muse NVFP4 无审查",
+		Desc:     "Muse Glimmer 1.5 30B Unbound · NVFP4 (反编译/Vibe Coding · 1M · 可共卡)",
 		HFRepo:   "nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt",
 		FileName: "Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt",
 		Alias:    "muse-glimmer",
@@ -303,6 +303,9 @@ var comfyLegacyPackMap = map[string]string{
 }
 
 var comfyValidBasePacks = map[string]bool{
+	"h3_image":       true,
+	"h3_video":       true,
+	"h3_ref":         true,
 	"qwen_image_unc": true,
 	"qwen_image":     true,
 	"noobai":         true,
@@ -311,6 +314,7 @@ var comfyValidBasePacks = map[string]bool{
 }
 
 var comfyImagePackSet = map[string]bool{
+	"h3_image":       true,
 	"qwen_image_unc": true,
 	"qwen_image":     true,
 	"noobai":         true,
@@ -352,7 +356,7 @@ func ExpandComfyUIPacks(raw string) []string {
 }
 
 // NormalizeComfyUIPacks validates and canonicalizes ComfyUI model pack selectors
-// (active image packs: qwen_image_unc, qwen_image, noobai; video packs: wan22_hq, wan22_fp8, ltx25_unc, ltx25).
+// H3 video modes are alternatives, not a two-stage pipeline.
 // Legacy removed pack names are migrated cleanly so existing saved state / .env keeps working.
 func NormalizeComfyUIPacks(raw string) (string, bool) {
 	norm := strings.ToLower(strings.TrimSpace(raw))
@@ -424,6 +428,9 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 	for _, t := range expanded {
 		expSet[t] = true
 	}
+	if expSet["h3_video"] && expSet["h3_ref"] {
+		return "", false
+	}
 	for _, metaID := range comfyMetaCanonicalOrder {
 		want := comfyMetaPacks[metaID]
 		if len(expSet) == len(want) {
@@ -452,7 +459,7 @@ func ComfyUIPacksIsWan720(raw string) bool {
 		switch t {
 		case "wan22_hq":
 			hasWanHQ = true
-		case "ltx25_unc":
+		case "ltx25_unc", "h3_video", "h3_ref":
 			return false
 		default:
 			if comfyImagePackSet[t] {
@@ -463,10 +470,22 @@ func ComfyUIPacksIsWan720(raw string) bool {
 	return hasWanHQ && imgCount <= 1
 }
 
-// ComfyUIPacksHasHeavyVideo reports whether active ComfyUI packs include Wan 2.2 14B (`adult`, `wan22_hq`, `anime`, `photo`).
+func HasH3(packs string) bool {
+	for _, p := range ExpandComfyUIPacks(packs) {
+		if strings.HasPrefix(p, "h3_") {
+			return true
+		}
+	}
+	return false
+}
+
+// LargeMediaReserve controls memory/KV, independently of the Wan canvas.
+func LargeMediaReserve(packs string) bool { return HasH3(packs) || ComfyUIPacksIsWan720(packs) }
+
+// H3 Image also needs the large DiT memory tier.
 func ComfyUIPacksHasHeavyVideo(raw string) bool {
 	for _, t := range ExpandComfyUIPacks(raw) {
-		if t == "wan22_hq" {
+		if t == "wan22_hq" || strings.HasPrefix(t, "h3_") {
 			return true
 		}
 	}
@@ -521,12 +540,12 @@ func ResolveComfyModelCorrection(presetID, modelName, hfRepo, comfyPacks string,
 		return "", "", false
 	}
 	if IsCyberModel(effPresetID, modelName, hfRepo) || (found && IsCyberModel(preset.ID, preset.FileName, preset.HFRepo)) {
-		return "cyber-nvfp4-q8ple", "逆向安全 NVFP4 (44.7G)", true
+		return "cyber-nvfp4-q8ple", "逆向安全 NVFP4+Q8 PLE", true
 	}
 	if ComfyUIPacksIsAdult(comfyPacks) || IsUnboundModel(effPresetID, modelName, hfRepo) || (found && IsUnboundModel(preset.ID, preset.FileName, preset.HFRepo)) {
-		return "unbound-nvfp4-q8ple", "无审查 NVFP4 (44.6G)", true
+		return "unbound-nvfp4-q8ple", "无审查 NVFP4+Q8 PLE", true
 	}
-	return "official-nvfp4", "Swift NVFP4 (34.4G)", true
+	return "official-nvfp4", "Swift NVFP4", true
 }
 
 // Config holds static process configuration resolved from env and files.
@@ -639,31 +658,38 @@ func NormalizeWebhookConfig(modeRaw, rawURL, rawPath, rawSecret string) (mode, f
 	return mode, finalURL, path, secret, nil
 }
 
+// PinnedCombo deliberately excludes accounts, session IDs and operational flags.
+type PinnedCombo struct {
+	Model, KV, RAG, Comfy, Packs, Precision, Audio, AudioPacks, Residency, Boost string
+}
+
 // BotStateData holds pure serializable runtime configuration persisted to bot_state.json.
 type BotStateData struct {
-	ActiveAccount        string  `json:"active_account"`
-	SessionName          string  `json:"session_name"`
-	ModelPreset          string  `json:"model_preset"`
-	ModelPresetSelected  bool    `json:"model_preset_selected,omitempty"`
-	KVDtype              string  `json:"kv_dtype,omitempty"`
-	RAGEnabled           string  `json:"rag_enabled,omitempty"`
-	ComfyUIEnabled       string  `json:"comfyui_enabled,omitempty"`
-	ComfyUIPacks         string  `json:"comfyui_packs,omitempty"`
-	AudioEnabled         string  `json:"audio_enabled,omitempty"`
-	AudioPacks           string  `json:"audio_packs,omitempty"`
-	AudioResidency       string  `json:"audio_residency,omitempty"`
-	SingleSlotBoost      string  `json:"single_slot_boost,omitempty"`
-	KeepaliveEnabled     bool    `json:"keepalive_enabled"`
-	KeepaliveIntervalSec int     `json:"keepalive_interval_sec"`
-	AutoRegrab           bool    `json:"auto_regrab"`
-	ScheduleEnabled      bool    `json:"schedule_enabled"`
-	ScheduleStartHHMM    string  `json:"schedule_start_hhmm"`
-	ScheduleStopHHMM     string  `json:"schedule_stop_hhmm"`
-	PendingScheduleUnix  int64   `json:"pending_schedule_unix,omitempty"`
-	ScheduleSinceUnix    int64   `json:"schedule_since_unix,omitempty"`
-	LastStartDate        string  `json:"last_start_date,omitempty"`
-	LastStopDate         string  `json:"last_stop_date,omitempty"`
-	CCUAlertThreshold    float64 `json:"ccu_alert_threshold"`
+	ActiveAccount        string      `json:"active_account"`
+	SessionName          string      `json:"session_name"`
+	ModelPreset          string      `json:"model_preset"`
+	ModelPresetSelected  bool        `json:"model_preset_selected,omitempty"`
+	KVDtype              string      `json:"kv_dtype,omitempty"`
+	RAGEnabled           string      `json:"rag_enabled,omitempty"`
+	ComfyUIEnabled       string      `json:"comfyui_enabled,omitempty"`
+	ComfyUIPacks         string      `json:"comfyui_packs,omitempty"`
+	H3Precision          string      `json:"h3_precision,omitempty"`
+	Pinned               PinnedCombo `json:"pinned_combo,omitzero"`
+	AudioEnabled         string      `json:"audio_enabled,omitempty"`
+	AudioPacks           string      `json:"audio_packs,omitempty"`
+	AudioResidency       string      `json:"audio_residency,omitempty"`
+	SingleSlotBoost      string      `json:"single_slot_boost,omitempty"`
+	KeepaliveEnabled     bool        `json:"keepalive_enabled"`
+	KeepaliveIntervalSec int         `json:"keepalive_interval_sec"`
+	AutoRegrab           bool        `json:"auto_regrab"`
+	ScheduleEnabled      bool        `json:"schedule_enabled"`
+	ScheduleStartHHMM    string      `json:"schedule_start_hhmm"`
+	ScheduleStopHHMM     string      `json:"schedule_stop_hhmm"`
+	PendingScheduleUnix  int64       `json:"pending_schedule_unix,omitempty"`
+	ScheduleSinceUnix    int64       `json:"schedule_since_unix,omitempty"`
+	LastStartDate        string      `json:"last_start_date,omitempty"`
+	LastStopDate         string      `json:"last_stop_date,omitempty"`
+	CCUAlertThreshold    float64     `json:"ccu_alert_threshold"`
 }
 
 // BotState provides thread-safe atomic persistence around BotStateData.
@@ -882,6 +908,7 @@ type EffectiveEnv struct {
 	LlamaRerankAlias        string
 	ComfyUIEnabled          string
 	ComfyUIPacks            string
+	H3Precision             string
 	AudioEnabled            string
 	AudioPacks              string
 	AudioResidency          string
@@ -997,7 +1024,7 @@ func (e EffectiveEnv) EngineFeaturesSummary() string {
 		drafter = "dflash2"
 	}
 	heavyVideo := comfyOn && ComfyUIPacksHasHeavyVideo(e.ComfyUIPacks)
-	wan720 := comfyOn && ComfyUIPacksIsWan720(e.ComfyUIPacks)
+	wan720 := comfyOn && LargeMediaReserve(e.ComfyUIPacks)
 	maxRun := strings.TrimSpace(e.BasaltMaxRunning)
 	if maxRun == "" {
 		if singleSlot || wan720 {
@@ -1486,6 +1513,7 @@ func (c *Config) EffectiveDeployment() EffectiveEnv {
 		LlamaRerankAlias:        get("LLAMA_RERANK_ALIAS", "qwen3-rerank"),
 		ComfyUIEnabled:          get("COMFYUI_ENABLED", "0"),
 		ComfyUIPacks:            get("COMFYUI_PACKS", "all"),
+		H3Precision:             get("COMFYUI_H3_PRECISION", "quality"),
 		AudioEnabled:            get("AUDIO_ENABLED", "0"),
 		AudioPacks:              get("AUDIO_PACKS", "standard"),
 		AudioResidency:          get("AUDIO_RESIDENCY", "ondemand"),

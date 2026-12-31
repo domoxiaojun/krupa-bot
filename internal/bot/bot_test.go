@@ -317,7 +317,7 @@ func TestParseUsageOutputAndCardRendering(t *testing.T) {
 	if tgapi.UTF16Len(hwTxt) > tgapi.MaxMessageUTF16 || hwKB == nil {
 		t.Fatalf("hardware card UTF-16=%d or nil keyboard", tgapi.UTF16Len(hwTxt))
 	}
-	for _, want := range []string{"NVIDIA RTX PRO 6000 Blackwell Server Edition", "23761 / 97887 MiB", "84.23 W", "600.00 W", "40Gi / 176Gi", "34G / 236G", "18060 监听中"} {
+	for _, want := range []string{"NVIDIA RTX PRO 6000 Blackwell Server Edition", "23761 / 97887 MiB", "84.23 W", "600.00 W", "40Gi / 176Gi", "34 GiB / 236 GiB", "18060 监听中"} {
 		if !strings.Contains(hwTxt, want) {
 			t.Fatalf("expected %q in RenderHardwareCard:\n%s", want, hwTxt)
 		}

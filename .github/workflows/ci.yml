@@ -80,6 +80,7 @@ jobs:
             skill/scripts/boot_g4.py \
             skill/scripts/package_prebuilt.py \
             skill/scripts/comfy_workflows.py \
+            skill/scripts/model_catalog.py \
             skill/scripts/colab_adopt.py \
             skill/scripts/keepalive_3layer.py \
             skill/scripts/colab_probe.py \

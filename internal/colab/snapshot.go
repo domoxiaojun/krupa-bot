@@ -300,6 +300,9 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 		eff.ComfyUIEnabled = "0"
 	}
 	eff.ComfyUIPacks = comfyPacks
+	if st.H3Precision != "" {
+		eff.H3Precision = st.H3Precision
+	}
 	audioEnabled := m.resolveAudioEnabled(st, eff)
 	audioPacks := m.resolveAudioPacks(st, eff)
 	audioResidency := m.resolveAudioResidency(st, eff)
@@ -327,6 +330,8 @@ func (m *Manager) withLocalOverlay(snap Snapshot) Snapshot {
 	snap.RerankAlias = eff.LlamaRerankAlias
 	snap.ComfyUIEnabled = comfyEnabled
 	snap.ComfyUIPacks = comfyPacks
+	snap.H3Precision = eff.H3Precision
+
 	snap.AudioEnabled = audioEnabled
 	snap.AudioPacks = audioPacks
 	snap.AudioResidency = audioResidency
@@ -700,6 +705,9 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		eff.ComfyUIEnabled = "0"
 	}
 	eff.ComfyUIPacks = comfyPacks
+	if st.H3Precision != "" {
+		eff.H3Precision = st.H3Precision
+	}
 	audioEnabled := m.resolveAudioEnabled(st, eff)
 	audioPacks := m.resolveAudioPacks(st, eff)
 	audioResidency := m.resolveAudioResidency(st, eff)
@@ -759,6 +767,7 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 		RerankAlias:    eff.LlamaRerankAlias,
 		ComfyUIEnabled: comfyEnabled,
 		ComfyUIPacks:   comfyPacks,
+		H3Precision:    eff.H3Precision,
 		AudioEnabled:   audioEnabled,
 		AudioPacks:     audioPacks,
 		AudioResidency: audioResidency,

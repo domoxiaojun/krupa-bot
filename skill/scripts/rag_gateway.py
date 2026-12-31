@@ -48,6 +48,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 import comfy_workflows  # noqa: E402
+import model_catalog as catalog  # noqa: E402
 
 _VIDEO_JOB_LOG_LOCK = threading.Lock()
 _VIDEO_JOB_LOG_MAX_BYTES = 8 * 1024 * 1024
@@ -827,11 +828,50 @@ def prune_comfy_output_dir(
 
 def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
     """Return canonical real-parameter specification for a ComfyUI media pack (derived from comfy_workflows)."""
-    has_t2i = any(p in active_packs for p in ("qwen_image_unc", "qwen_image", "noobai"))
+    has_t2i = any(p in active_packs for p in _COMFY_IMAGE_FAMILIES)
     def_img_fam, def_img_id = resolve_image_backend("auto", active_packs) if has_t2i else ("", "")
-    has_vid = any(p in active_packs for p in ("wan22_hq", "ltx25_unc"))
+    has_vid = any(p in active_packs for p in _COMFY_VIDEO_FAMILIES)
     def_vid_fam, def_vid_id = resolve_video_backend("auto", active_packs) if has_vid else ("", "")
     _ = (def_img_fam, def_vid_fam)
+
+    if pack in catalog.H3_PACKS:
+        image = pack == "h3_image"
+        ref = pack == "h3_ref"
+        model_id = _COMFY_PACK_TO_MODEL_ID[pack]
+        weights = comfy_workflows.h3_weights(pack)
+        iq, vq, enc, vae = catalog.PRECISION.split(":")
+        params = {"precision": (iq if image else vq).upper(), "encoder_precision": enc.upper(),
+                  "vae_precision": "FP16" if image else vae.upper(), "size_step": 32,
+                  "default_steps": 6 if image else 20, "scheduler": "simple",
+                  "sampler": "euler" if image else "res_multistep",
+                  "default_width": 2048 if image else 1344, "default_height": 2048 if image else 768,
+                  "default_size": "2048x2048" if image else "1344x768", "min_size": 512 if image else 320,
+                  "max_size": 6144 if image else 1344, "max_pixels": (20 if image else 1) * 1024**2,
+                  "max_images": 16 if image else (9 if ref else 2)}
+        caps = {"negative_prompt": False, "loras": False}
+        if image:
+            params.update(default_cfg=1.0, max_batch_size=1)
+            caps.update(text_to_image=True, image_to_image=True, inpainting=False, multi_reference=True)
+        else:
+            params.update(default_fps=24, default_duration_sec=5, min_duration_sec=4, max_duration_sec=15,
+                          min_frames=107, max_frames=362, frame_rule="17k+5", audio_vae_precision="FP32")
+            caps.update(text_to_video=not ref, image_to_video=True, audio=True, first_last_frame=not ref,
+                        multi_reference=ref, **{"async": True})
+            if ref:
+                params.update(max_videos=3, max_audios=3, max_references=12)
+        kind = "image" if image else "video"
+        return {
+            "id": model_id, "task": kind + "_generation", "aliases": [pack, pack.replace("_", "-")],
+            "description": {"h3_image": "MiniMax H3 Image: text or 1-16 images for editing (image_b64 + reference_images_b64).",
+                            "h3_video": "MiniMax H3 FL2VA: text, first image_b64 or first + last_image_b64 with stereo sound.",
+                            "h3_ref": "MiniMax H3 Ref2VA: mixed reference_images_b64, reference_videos_b64, reference_audios_b64; not locked first/last."}[pack],
+            "architecture": {"input_modalities": ["text", "image"] + (["video", "audio"] if ref else []),
+                             "output_modalities": ["image"] if image else ["video", "audio"]},
+            "endpoints": ["/v1/images/generations", "/v1/images/edits"] if image else ["/v1/videos/generations"],
+            "default_for": [kind] if model_id in (def_img_id, def_vid_id) else [],
+            "capabilities": caps, "parameters": params, "weights": weights,
+            "_primary_asset_kind": "diffusion_models", "_primary_assets": [weights["backbone"]],
+        }
 
     if pack == "noobai":
         return {
@@ -1496,6 +1536,7 @@ _WEIGHT_ROLE_TO_COMFY_FOLDER: dict[str, str] = {
     "t2v_low_noise": "diffusion_models",
     "text_encoder": "text_encoders",
     "vae": "vae",
+    "image_vae": "vae",
     "video_vae": "vae",
     "audio_vae": "vae",
     "upscaler": "latent_upscale_models",
@@ -1637,6 +1678,9 @@ _COMFY_PACK_TO_MODEL_ID: dict[str, str] = {
     "qwen_image_unc": "qwen-image-2.1-uncensored",
     "qwen_image": "qwen-image-2.1",
     "noobai": "noobai-xl",
+    "h3_image": "minimax-h3-image",
+    "h3_video": "minimax-h3",
+    "h3_ref": "minimax-h3-ref",
     "wan22_hq": "wan2.2-hq",
     "ltx25_unc": "ltx-2.5-uncensored",
 }
@@ -1656,6 +1700,8 @@ def _expand_comfy_packs(comfy_packs: str) -> list[str]:
         for sub in expanded:
             if sub in _COMFY_PACK_TO_MODEL_ID and sub not in out:
                 out.append(sub)
+    if "h3_video" in out and "h3_ref" in out:
+        raise ValueError("Choose h3_video OR h3_ref")
     return out
 
 
@@ -1670,7 +1716,7 @@ def _wan_portrait_720(active_packs: list[str]) -> bool:
     """
     if "wan22_hq" not in active_packs:
         return False
-    if "ltx25_unc" in active_packs:
+    if set(active_packs) & {"ltx25_unc", "h3_video", "h3_ref"}:
         return False
     img_count = sum(1 for p in active_packs if p in _COMFY_IMAGE_FAMILIES)
     return img_count <= 1
@@ -1685,6 +1731,8 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
         if "qwen_image" in active_packs:
             return ("qwen_image", "qwen-image-2.1")
         return ("qwen_image_unc", "qwen-image-2.1-uncensored")
+    if m in ("h3_image", "h3-image", "minimax-h3-image"):
+        return ("h3_image", "minimax-h3-image")
     if m in ("qwen_image_unc", "qwen-image-unc", "qwen-image-2.1-uncensored", "qwen-image-omni", "qwen-image-2.1-omni"):
         return ("qwen_image_unc", "qwen-image-2.1-uncensored")
     if m in ("qwen_image", "qwen-image", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen21"):
@@ -1696,6 +1744,7 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
             ("qwen_image_unc", "qwen_image_unc", "qwen-image-2.1-uncensored"),
             ("qwen_image", "qwen_image", "qwen-image-2.1"),
             ("noobai", "noobai", "noobai-xl"),
+            ("h3_image", "h3_image", "minimax-h3-image"),
         ):
             if pack in active_packs:
                 return (fam, cid)
@@ -1708,22 +1757,25 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
 def resolve_video_backend(requested_model: str, active_packs: list[str]) -> tuple[str, str]:
     """Resolve requested video model string to (family, canonical_model_id)."""
     m = (requested_model or "").strip().lower()
+    for pack in ("h3_video", "h3_ref"):
+        if m in (pack, pack.replace("_", "-"), _COMFY_PACK_TO_MODEL_ID[pack]):
+            return (pack, _COMFY_PACK_TO_MODEL_ID[pack])
     if m in ("wan2.2-hq", "wan22-hq", "wan22_hq", "wan-hq", "wan", "wan2.2", "wan22", "wan2.2-i2v"):
         return ("wan22_hq", "wan2.2-hq")
     if m in ("ltx25_unc", "ltx_unc", "ltx-2.5-unc", "ltx-2.5-uncensored", "ltx2.5-uncensored", "ltx", "ltx2.5", "ltx-2.5", "ltx25"):
         return ("ltx25_unc", "ltx-2.5-uncensored")
     if m in ("", "auto", "default", "sora", "sora-2", "video"):
-        for pack, cid in (("wan22_hq", "wan2.2-hq"), ("ltx25_unc", "ltx-2.5-uncensored")):
+        for pack in _COMFY_VIDEO_FAMILIES:
             if pack in active_packs:
-                return (pack, cid)
+                return (pack, _COMFY_PACK_TO_MODEL_ID[pack])
         return ("ltx25_unc", "ltx-2.5-uncensored")
     avail = [_COMFY_PACK_TO_MODEL_ID[p] for p in active_packs if p in _COMFY_VIDEO_FAMILIES]
     hint = f" (active video models: {', '.join(avail)})" if avail else ""
     raise ValueError(f"unsupported or unknown video model {requested_model!r}{hint}")
 
 
-_COMFY_IMAGE_FAMILIES = ("qwen_image_unc", "qwen_image", "noobai")
-_COMFY_VIDEO_FAMILIES = ("wan22_hq", "ltx25_unc")
+_COMFY_IMAGE_FAMILIES = ("qwen_image_unc", "qwen_image", "noobai", "h3_image")
+_COMFY_VIDEO_FAMILIES = ("h3_video", "h3_ref", "wan22_hq", "ltx25_unc")
 
 
 def _comfy_queue_prompt_state(qdata: Any, prompt_id: str) -> tuple[bool, bool, int]:
@@ -2414,6 +2466,7 @@ def merge_health_payload(
             "enabled": True,
             "ok": bool(comfy_ok),
             "packs": comfy_packs or "all",
+            "h3_precision": catalog.PRECISION,
         }
     else:
         payload["comfyui"] = {"enabled": False, "ok": False}
@@ -2767,6 +2820,7 @@ def collect_sys_hw(
                 "rerank_alias": br.get("rerank_alias", ""),
                 "comfyui_enabled": bool(br.get("comfyui_enabled", False)),
                 "comfyui_packs": br.get("comfyui_packs", ""),
+                "h3_precision": br.get("h3_precision", ""),
                 "audio_enabled": bool(br.get("audio_enabled", False)),
                 "audio_packs": br.get("audio_packs", ""),
                 "audio_residency": br.get("audio_residency", ""),
@@ -3185,7 +3239,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         prefix: str = "api",
     ) -> str:
         ext = Path(filename).suffix.lower()
-        if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        if ext not in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov", ".wav", ".mp3", ".flac", ".ogg"):
             ext = ".png"
         safe_prefix = "".join(ch for ch in (prefix or "") if ch.isalnum() or ch in "_-") or "api"
         safe_name = f"{safe_prefix}_{secrets.token_hex(8)}{ext}"
@@ -4240,6 +4294,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     continue
                 if part.filename:
                     data = await part.read(decode=False)
+                    if name in ("image", "image[]") and ("image" in files or "image[]" in files):
+                        name = "reference_images"
+                    if name in ("reference_images", "reference_videos", "reference_audios"):
+                        name += f":{len(files)}"
                     files[name] = (data, part.filename)
                 else:
                     text = await part.text()
@@ -4271,6 +4329,81 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 pass
         return comfy_workflows.normalize_loras(raw)
 
+    def _references(fields: dict, files: dict, family: str, primary: bool) -> dict[str, list[tuple[bytes, str]]]:
+        # No client-provided Comfy paths: only upload bytes to generated api_* names.
+        refs = {"images": [], "videos": [], "audios": []}
+        for kind, suffix in (("images", "png"), ("videos", "mp4"), ("audios", "wav")):
+            key = "reference_" + kind
+            values = fields.get(key + "_b64", [])
+            if not isinstance(values, list) or not all(isinstance(x, str) for x in values):
+                raise ValueError(f"{key}_b64 must be a list of base64 strings")
+            refs[kind].extend((_decode_b64_payload(x), f"ref.{suffix}") for x in values)
+            refs[kind].extend(v for k, v in files.items() if k.split(":")[0] == key)
+        last = files.get("last_image")
+        if fields.get("last_image_b64"):
+            last = (_decode_b64_payload(fields["last_image_b64"]), "last.png")
+        if last:
+            if family != "h3_video" or not primary or any(refs.values()):
+                raise ValueError("last_image requires a first image and minimax-h3 (FL2VA)")
+            refs["images"].append(last)
+        elif family == "h3_video" and any(refs.values()):
+            raise ValueError("FL2VA uses image_b64 and last_image_b64, not mixed references")
+        if family == "h3_ref":
+            counts = (len(refs["images"]) + int(primary), len(refs["videos"]), len(refs["audios"]))
+            if not 1 <= sum(counts) <= 12 or any(n > lim for n, lim in zip(counts, (9, 3, 3), strict=True)):
+                raise ValueError("Ref2VA needs 1..12 inputs (up to 9 images, 3 video and 3 audio clips)")
+        elif family == "h3_image":
+            if len(refs["images"]) > 15 or refs["videos"] or refs["audios"]:
+                raise ValueError("H3 Image supports one source and up to 15 other images")
+        elif any(refs.values()) and not last:
+            raise ValueError("Additional references require an H3 reference model")
+        if any(not data for items in refs.values() for data, _ in items):
+            raise ValueError("Empty media reference")
+        return refs
+
+    def _check_reference_clips(refs: dict) -> None:
+        import subprocess
+        import tempfile
+        for kind, selector in (("videos", "v:0"), ("audios", "a:0")):
+            total = 0.0
+            for data, _ in refs[kind]:
+                with tempfile.NamedTemporaryFile() as tmp:
+                    tmp.write(data)
+                    tmp.flush()
+                    try:
+                        probe = subprocess.run([
+                            "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist",
+                            "mov,matroska,webm,wav,mp3,flac,ogg,aac", "-select_streams", selector,
+                            "-show_entries", "format=duration:stream=width,height,avg_frame_rate", "-of", "json", tmp.name,
+                        ], capture_output=True, timeout=10, check=True)
+                        info = json.loads(probe.stdout)
+                        duration = float(info["format"]["duration"])
+                        stream = info["streams"][0]
+                        if kind == "videos":
+                            num, den = map(int, stream["avg_frame_rate"].split("/"))
+                            if not 23.9 <= num / den <= 24.1 or stream["width"] * stream["height"] > 1920*1080:
+                                raise ValueError("Video references need 24 fps, up to 1080p")
+                    except (subprocess.SubprocessError, KeyError, IndexError, ZeroDivisionError) as exc:
+                        raise ValueError(f"Invalid {kind} reference; supply a local media clip") from exc
+                total += duration
+                if not 2 <= duration <= 15 or total > 15:
+                    raise ValueError(f"Reference {kind}: each clip 2..15s, combined duration at most 15s")
+
+    async def _upload_refs(session, refs, cleanup):
+        result = {}
+        for kind, items in refs.items():
+            result[kind] = []
+            for data, filename in items:
+                name = await comfy_upload_image(session, data, filename)
+                cleanup.append(name)
+                result[kind].append(name)
+        return result
+
+    def _check_h3_options(fields, neg, loras):
+        if (neg or loras or _opt_bool(fields, "fast") or _opt_float(fields, "cfg", 1.0) != 1.0
+                or _opt_int(fields, "n", 1) != 1 or fields.get("video_vae")):
+            raise ValueError("H3 uses CFG 1, n=1; no negative prompt, LoRAs, fast mode or VAE override")
+
     async def handle_images_gen(
         request: "web.Request",
         session: "aiohttp.ClientSession",
@@ -4283,7 +4416,9 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
             family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
             validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="image")
-            if family == "noobai":
+            if family == "h3_image":
+                default_size, step_align, size_min, size_max = (2048, 2048), 32, 512, 6144
+            elif family == "noobai":
                 default_size, step_align, size_min, size_max = (832, 1216), 8, 512, 1536
             else:
                 default_size, step_align, size_min, size_max = (1024, 1024), 32, 256, 2048
@@ -4295,7 +4430,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 step=step_align,
                 minimum=size_min,
                 maximum=size_max,
-                preset_profile="image",
+                preset_profile="h3_image" if family == "h3_image" else "image",
                 strict_bounds=True,
             )
             n = _opt_int(fields, "n", 1) or 1
@@ -4305,7 +4440,11 @@ def build_web_app(args: argparse.Namespace) -> Any:
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", False)
 
-            if family == "noobai":
+            if family == "h3_image":
+                _check_h3_options(fields, neg, loras)
+                wf, used_seed = comfy_workflows.build_h3_image_workflow(
+                    prompt, width=w, height=h, seed=seed, steps=_opt_int(fields, "steps", 6))
+            elif family == "noobai":
                 steps = _opt_int(fields, "steps", 30) or 30
                 cfg_val = _opt_float(fields, "cfg", 4.5)
                 wf, used_seed = comfy_workflows.build_noobai_t2i_workflow(
@@ -4366,6 +4505,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
     ) -> "web.StreamResponse":
         uploaded_img: Optional[str] = None
         uploaded_mask: Optional[str] = None
+        extra_inputs: list[str] = []
         try:
             fields, files = await _read_media_request(request)
             prompt = str(fields.get("prompt") or "").strip()
@@ -4397,6 +4537,9 @@ def build_web_app(args: argparse.Namespace) -> Any:
             elif fields.get("mask_b64"):
                 mask_bytes = _decode_b64_payload(str(fields["mask_b64"]))
 
+            refs = _references(fields, files, family, True)
+            if family == "h3_image" and (mask_bytes or _opt_float(fields, "denoise", 1.0) != 1.0):
+                raise ValueError("H3 Image uses reference editing, not mask or partial denoise")
             uploaded_img = await comfy_upload_image(session, img_bytes, img_fname)
             mask_from_alpha = True
             mask_channel_pref = str(fields.get("mask_channel") or "auto").strip().lower()
@@ -4417,7 +4560,16 @@ def build_web_app(args: argparse.Namespace) -> Any:
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", False)
 
-            if family == "noobai":
+            if family == "h3_image":
+                _check_h3_options(fields, neg, loras)
+                w, h = comfy_workflows.parse_size(fields.get("size"), width=_opt_int(fields, "width"),
+                    height=_opt_int(fields, "height"), default=(2048, 2048), step=32, minimum=512,
+                    maximum=6144, preset_profile="h3_image", strict_bounds=True)
+                names = await _upload_refs(session, refs, extra_inputs)
+                effective_denoise = 1.0
+                wf, used_seed = comfy_workflows.build_h3_image_workflow(prompt, width=w, height=h,
+                    images=[uploaded_img, *names["images"]], seed=seed, steps=_opt_int(fields, "steps", 6))
+            elif family == "noobai":
                 steps = _opt_int(fields, "steps", 30) or 30
                 cfg_val = _opt_float(fields, "cfg", 4.5)
                 effective_denoise = max(0.05, min(1.0, float(denoise)))
@@ -4477,6 +4629,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
         finally:
             _cleanup_temp_comfy_input(uploaded_img)
             _cleanup_temp_comfy_input(uploaded_mask)
+            for name in extra_inputs:
+                _cleanup_temp_comfy_input(name)
 
     async def _run_t2i_then_wan_i2v(
         session: "aiohttp.ClientSession",
@@ -4505,7 +4659,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
         """Two-stage T2I (~1MP keyframe) -> /free unload -> Wan 2.2 14B I2V under a single semaphore hold."""
         kw, kh = comfy_workflows.keyframe_size_for_video(w, h)
         kf_prompt = first_frame_prompt.strip() or prompt
-        if ff_family == "noobai":
+        if ff_family == "h3_image":
+            kf_wf, kf_seed = comfy_workflows.build_h3_image_workflow(
+                kf_prompt, width=kw // 32 * 32, height=kh // 32 * 32, seed=seed)
+        elif ff_family == "noobai":
             kf_wf, kf_seed = comfy_workflows.build_noobai_t2i_workflow(
                 kf_prompt, width=kw, height=kh, seed=seed, negative_prompt=neg
             )
@@ -4857,6 +5014,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         t0: int,
     ) -> "web.StreamResponse":
         uploaded_img: Optional[str] = None
+        extra_inputs: list[str] = []
         bg_owns_upload = False
         try:
             fields, files = await _read_media_request(request)
@@ -4867,6 +5025,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
             family, model_id = resolve_video_backend(str(fields.get("model") or "auto"), active_comfy_packs)
             validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="video")
             is_wan = family == "wan22_hq"
+            is_h3 = family in ("h3_video", "h3_ref")
 
             img_bytes: Optional[bytes] = None
             img_fname = "start.png"
@@ -4874,6 +5033,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 img_bytes, img_fname = files["image"]
             elif fields.get("image_b64"):
                 img_bytes = _decode_b64_payload(str(fields["image_b64"]))
+            refs = _references(fields, files, family, bool(img_bytes))
             img_sha256 = hashlib.sha256(img_bytes).hexdigest() if img_bytes else ""
 
             duration = _opt_float(fields, "duration", 5.0)
@@ -5112,7 +5272,26 @@ def build_web_app(args: argparse.Namespace) -> Any:
             fast = False
             steps: Optional[int] = None
             precision = "fp8"
-            if is_wan:
+            if is_h3:
+                _check_h3_options(fields, neg, loras)
+                precision = catalog.PRECISION.split(":")[1]
+                w, h = comfy_workflows.parse_size(fields.get("size"), width=_opt_int(fields, "width"),
+                    height=_opt_int(fields, "height"), default=(1344, 768), step=32, minimum=320,
+                    maximum=1344, preset_profile="h3_video", strict_bounds=True)
+                fps = _opt_int(fields, "fps", 24)
+                if fps != 24:
+                    raise ValueError("H3 video requires 24 fps")
+                steps = _opt_int(fields, "steps", 20)
+                frames = comfy_workflows.h3_frame_count(duration, frames)
+                duration = frames / fps
+                digest = hashlib.sha256(img_sha256.encode())
+                for kind, items in refs.items():
+                    for data, _ in items:
+                        digest.update(kind.encode() + hashlib.sha256(data).digest())
+                req_fp = _video_request_fingerprint(model_id=model_id, family=family, prompt=prompt,
+                    width=w, height=h, duration=duration, frames=frames, fps=fps, steps=steps, seed=seed,
+                    image_sha256=digest.hexdigest())
+            elif is_wan:
                 wan_is_720 = _wan_portrait_720(active_comfy_packs)
                 w, h = comfy_workflows.parse_size(
                     fields.get("size"),
@@ -5193,6 +5372,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
             if img_bytes:
                 uploaded_img = await comfy_upload_image(session, img_bytes, img_fname)
 
+            if is_h3:
+                if refs["videos"] or refs["audios"]:
+                    await asyncio.to_thread(_check_reference_clips, refs)
+                names = await _upload_refs(session, refs, extra_inputs)
+                if uploaded_img:
+                    names["images"].insert(0, uploaded_img)
+
             # Re-check atomically after await (image upload) before registering the new job.
             if not force_submit:
                 dup = _find_active_duplicate_video_job(jobs, req_fp)
@@ -5201,7 +5387,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     uploaded_img = None
                     return _duplicate_conflict_response(dup[0], dup[1])
 
-            if is_wan:
+            if is_h3:
+                wf, used_seed, meta = comfy_workflows.build_h3_video_workflow(prompt, pack=family, width=w,
+                    height=h, frames=frames, steps=steps, seed=seed, **names)
+            elif is_wan:
                 wf, used_seed, meta = comfy_workflows.build_wan22_video_workflow(
                     prompt,
                     image_filename=uploaded_img,
@@ -5265,13 +5454,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 "submit",
                 job_id=job_id,
                 model=model_id,
-                mode="t2v" if not uploaded_img else "i2v",
+                mode=meta["mode"],
                 size=f"{w}x{h}",
                 frames=frames,
                 duration_s=duration,
                 fps=fps,
                 steps=steps,
-                precision=precision if is_wan else "fp8",
+                precision=precision,
                 fast=fast,
                 async_mode=async_mode,
                 force=force_submit,
@@ -5298,6 +5487,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 rec["task"] = task
 
                 def _on_direct_bg_done(t: asyncio.Task[Any], _rec: dict[str, Any] = rec) -> None:
+                    # Also covers cancellation before the background coroutine starts.
+                    for name in extra_inputs:
+                        _cleanup_temp_comfy_input(name)
+                    _cleanup_temp_comfy_input(uploaded_img)
                     _rec["task"] = None
                     app["bg_tasks"].discard(t)
                     if t.cancelled():
@@ -5418,6 +5611,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
         finally:
             if not bg_owns_upload:
                 _cleanup_temp_comfy_input(uploaded_img)
+                for name in extra_inputs:
+                    _cleanup_temp_comfy_input(name)
 
     async def handle_videos_list(
         request: "web.Request",
@@ -6998,8 +7193,8 @@ def run_self_test() -> int:
         now=103,
     )
     assert ps_ev == {"node": "85", "step": 3, "max_steps": 10, "percent": 30.0, "updated_at": 103}
-    assert set(_COMFY_IMAGE_FAMILIES) == {"qwen_image_unc", "qwen_image", "noobai"}
-    assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "ltx25_unc"}
+    assert set(_COMFY_IMAGE_FAMILIES) == {"qwen_image_unc", "qwen_image", "noobai", "h3_image"}
+    assert set(_COMFY_VIDEO_FAMILIES) == {"wan22_hq", "ltx25_unc", "h3_video", "h3_ref"}
     # Stall watchdog checks
     assert _check_comfy_stall(500.0, None, None, 300.0) == (False, 0.0)
     assert _check_comfy_stall(500.0, 100.0, None, 0.0) == (False, 0.0)

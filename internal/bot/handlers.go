@@ -1505,6 +1505,62 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		body, kb := RenderModelsCard(snap, b.state.Snapshot())
 		editCard("已加载模型与方案", body, kb)
 
+	case data == "tab:models:h3" || strings.HasPrefix(data, "h3:"):
+		snap := b.mgr.QuickSnapshot()
+		toast := "H3 模型精度"
+		if data != "tab:models:h3" {
+			if _, ok := nextH3Precision(activeH3Precision(snap, b.state.Snapshot()), data); !ok {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "无效的 H3 精度", true)
+				return
+			}
+			if err := b.updateSettings(func(st *config.BotStateData) {
+				st.H3Precision, _ = nextH3Precision(activeH3Precision(snap, *st), data)
+			}); err != nil {
+				_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "保存精度失败: "+err.Error(), true)
+				return
+			}
+			toast = "H3 精度已保存；仅已选模型在热重启时生效"
+		}
+		body, kb := RenderH3Card(snap, b.state.Snapshot())
+		editCard(toast, body, kb)
+
+	case data == "pin:manage":
+		body, kb := RenderModelsCard(b.mgr.QuickSnapshot(), b.state.Snapshot())
+		kb.InlineKeyboard[0] = []tgapi.InlineKeyboardButton{{Text: "用当前组合替换", CallbackData: "pin:save"}, {Text: "取消置顶", CallbackData: "pin:clear"}}
+		editCard("管理本实例置顶", body, kb)
+
+	case data == "pin:save" || data == "pin:load" || data == "pin:clear":
+		snap := b.mgr.QuickSnapshot()
+		toast := "已置顶当前组合（仅本实例）"
+		var problem string
+		if err := b.updateSettings(func(st *config.BotStateData) {
+			switch data {
+			case "pin:save":
+				if hasCustomModelOverride(snap, *st) {
+					problem = "请先选一个内置对话模型再置顶"
+					return
+				}
+				st.Pinned = capturePin(snap, *st)
+			case "pin:load":
+				if !restorePin(st) {
+					problem = "没有有效的置顶配置，请重新置顶"
+					return
+				}
+				toast = "置顶配置已恢复，点应用配置后生效"
+			case "pin:clear":
+				st.Pinned = config.PinnedCombo{}
+				toast = "已取消置顶，当前配置不变"
+			}
+		}); err != nil {
+			problem = "保存置顶失败: " + err.Error()
+		}
+		if problem != "" {
+			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, problem, true)
+			return
+		}
+		body, kb := RenderModelsCard(b.mgr.QuickSnapshot(), b.state.Snapshot())
+		editCard(toast, body, kb)
+
 	case data == "tab:models:llm":
 		snap := b.mgr.QuickSnapshot()
 		body, kb := RenderModelsLLMCard(snap, b.state.Snapshot())

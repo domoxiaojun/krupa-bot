@@ -406,8 +406,8 @@ func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
 	}
 
 	// 4. Shared encoder disk deduplication: qwen_image + qwen_image_unc deducts ~10G shared Qwen3-VL-8B+VAE.
-	singleSum := comfyPackDiskGiB("qwen_image") + comfyPackDiskGiB("qwen_image_unc")
-	combined := comfyPackDiskGiB("qwen_image,qwen_image_unc")
+	singleSum := comfyPackDiskGiB("qwen_image", "quality") + comfyPackDiskGiB("qwen_image_unc", "quality")
+	combined := comfyPackDiskGiB("qwen_image,qwen_image_unc", "quality")
 	if combined >= singleSum-5.0 {
 		t.Fatalf("expected shared Qwen-Image encoder/VAE deduplication, singleSum=%.1f combined=%.1f", singleSum, combined)
 	}

@@ -7,41 +7,40 @@ import (
 	"colab-g4-tgbot/internal/colab"
 	"colab-g4-tgbot/internal/config"
 	"colab-g4-tgbot/internal/tgapi"
+	"colab-g4-tgbot/skill"
 )
 
 // Single source of truth for GPU VRAM and NVMe disk budgets (mirrors boot_g4.py).
 const (
 	gpuTotalVRAMGiB            = 95.6
+	diskSafetyGiB              = 10.0  // boot_g4.ensure_disk_headroom_for_models
 	usableDiskGiB              = 185.0 // Colab G4 /content overlay (~236G total, ~50G OS/CUDA/venvs)
 	llmMuseGlimmerNVFP4VRAMGiB = 20.0
-	llmMuseGlimmerNVFP4DiskGB  = 19.3
 	llmNVFP4VRAMGiB            = 32.0
 	llmMXFP8VRAMGiB            = 57.6
-	llmMXFP8DiskGB             = 61.9
-	llmNVFP4Q8PLEDiskGB        = 44.6
-	llmNVFP4DiskGB             = 34.4
 	ragFullVRAMGiB             = 10.5
 	ragCompactVRAMGiB          = 7.5
-	ragFullDiskGB              = 8.7
-	ragCompactDiskGB           = 6.8
 	audioPerModelVRAMGiB       = 4.3
-	audioPerModelDiskGB        = 4.5
 	audioOnDemandVRAMGiB       = 6.0
 	audioWorkingVRAMMinGiB     = 16.0
 )
 
 var (
-	comfyImagePackOrder = []string{"qwen_image_unc", "qwen_image", "noobai"}
-	comfyVideoPackOrder = []string{"wan22_hq", "ltx25_unc"}
+	comfyImagePackOrder = []string{"qwen_image_unc", "qwen_image", "noobai", "h3_image"}
+	comfyVideoPackOrder = []string{"wan22_hq", "ltx25_unc", "h3_video", "h3_ref"}
 )
 
-// Approximate download size in decimal GB for each individual ComfyUI pack (mirrors boot_g4.COMFYUI_PACK_SPECS).
-var comfyPackDiskGB = map[string]float64{
-	"qwen_image":     24.3,
-	"qwen_image_unc": 24.9,
-	"noobai":         7.1,
-	"ltx25_unc":      37.7,
-	"wan22_hq":       66.6,
+// Bot choice overrides the deployment environment, just like COMFYUI_PACKS.
+func activeH3Precision(snap colab.Snapshot, st config.BotStateData) string {
+	raw := st.H3Precision
+	if raw == "" {
+		raw = snap.H3Precision
+	}
+	p, ok := catalog.H3Precision(raw)
+	if !ok {
+		p, _ = catalog.H3Precision("quality")
+	}
+	return p
 }
 
 func instanceOutputInfo(snap colab.Snapshot) string {
@@ -324,23 +323,10 @@ func audioResidencyConflictWarning(snap colab.Snapshot, st config.BotStateData) 
 	return "⚠️ " + reason + "（启动时将自动降级为按需加载；也可手动切回按需）"
 }
 
-// comfyPackDiskGiB computes deduplicated download size in GB across selected ComfyUI packs.
-func comfyPackDiskGiB(packs string) float64 {
-	tokens := comfyPackTokens(packs)
-	has := map[string]bool{}
-	total := 0.0
-	for _, t := range tokens {
-		has[t] = true
-		total += comfyPackDiskGB[t]
-	}
-	// Qwen-Image 2.1 SFW & Uncensored share Qwen3-VL-8B INT8 (9.35G) + VAE (0.68G) = ~10.0G.
-	if has["qwen_image"] && has["qwen_image_unc"] {
-		total -= 10.0
-	}
-	if total < 0 {
-		return 0
-	}
-	return total
+func gib(n int64) float64 { return float64(n) / (1 << 30) }
+
+func comfyPackDiskGiB(packs, precision string) float64 {
+	return gib(catalog.MediaBytes(comfyPackTokens(packs), precision))
 }
 
 // resourceEstimate summarizes predicted GPU VRAM, elastic KV room, and NVMe disk footprint for the current combo.
@@ -374,38 +360,35 @@ func estimateComboResources(snap colab.Snapshot, st config.BotStateData) resourc
 		DiskLimitGiB:    usableDiskGiB,
 	}
 
-	// 1. LLM Disk
-	if bd.isMuseGlimmer {
-		est.DiskTotalGiB += llmMuseGlimmerNVFP4DiskGB
-	} else if bd.isMXFP8 {
-		est.DiskTotalGiB += llmMXFP8DiskGB
-	} else {
-		lowFile := strings.ToLower(modelFile)
-		if strings.Contains(lowFile, "q8ple") || strings.Contains(lowFile, "q8_0") {
-			est.DiskTotalGiB += llmNVFP4Q8PLEDiskGB
-		} else {
-			est.DiskTotalGiB += llmNVFP4DiskGB
-		}
+	// Match boot's missing-byte accounting. Convert only after deduplicating and summing.
+	fallback := int64(35_000_000_000)
+	switch {
+	case bd.isMuseGlimmer:
+		fallback = 21_000_000_000
+	case bd.isMXFP8:
+		fallback = 62_000_000_000
+	case strings.Contains(strings.ToLower(modelFile), "q8"):
+		fallback = 45_000_000_000
 	}
-
-	// 2. RAG Disk
+	disk := catalog.Size(modelFile, fallback)
 	if bd.ragOn {
+		suffix := "-Q8_0.gguf"
 		if bd.comfyOn {
-			est.DiskTotalGiB += ragCompactDiskGB
-		} else {
-			est.DiskTotalGiB += ragFullDiskGB
+			suffix = "-Q6_K.gguf"
+		}
+		for _, name := range []string{"Qwen3-Embedding-4B", "Qwen3-Reranker-4B"} {
+			disk += catalog.Size(name+suffix, 0)
 		}
 	}
-
-	// 3. ComfyUI Disk
-	if bd.comfyOn && len(bd.comfyTokens) > 0 {
-		est.DiskTotalGiB += comfyPackDiskGiB(bd.comfyPacks)
+	if bd.comfyOn {
+		disk += catalog.MediaBytes(bd.comfyTokens, activeH3Precision(snap, st))
 	}
-
-	// 4. Audio VRAM & Disk
 	if audioOn {
-		nModels := audioPackModelCount(audioPacks)
-		est.DiskTotalGiB += float64(nModels) * audioPerModelDiskGB
+		models := audioModels(audioPacks)
+		nModels := len(models)
+		for name := range models {
+			disk += catalog.Size(name, 0)
+		}
 		if audioRes == "resident" {
 			est.AudioVRAMGiB = float64(nModels) * audioPerModelVRAMGiB
 		} else if !bd.comfyOn {
@@ -414,6 +397,7 @@ func estimateComboResources(snap colab.Snapshot, st config.BotStateData) resourc
 		}
 	}
 
+	est.DiskTotalGiB = gib(disk)
 	est.KVFreeGiB = gpuTotalVRAMGiB - est.LLMVRAMGiB - est.RAGVRAMGiB - est.ComfyReserveGiB - est.AudioVRAMGiB
 
 	switch {
@@ -435,12 +419,12 @@ func estimateComboResources(snap colab.Snapshot, st config.BotStateData) resourc
 	}
 
 	switch {
-	case est.DiskTotalGiB > usableDiskGiB:
+	case est.DiskTotalGiB+diskSafetyGiB > usableDiskGiB:
 		est.DiskLevel = "🔴 磁盘会爆盘"
-		est.Warnings = append(est.Warnings, fmt.Sprintf("🔴 预计权重 %.1fG 超过 Colab 可用盘 (~%.0fG)，下载必然爆盘！请精简视频/生图多选", est.DiskTotalGiB, usableDiskGiB))
+		est.Warnings = append(est.Warnings, fmt.Sprintf("🔴 权重 %.1f GiB + 10 GiB 下载余量超过预计可用盘 %.0f GiB，请减少模型", est.DiskTotalGiB, usableDiskGiB))
 	case est.DiskTotalGiB > 145.0:
 		est.DiskLevel = "🟡 磁盘偏紧"
-		est.Warnings = append(est.Warnings, fmt.Sprintf("🟡 预计权重 %.1fG（上限 ~%.0fG），下载缓存空间紧张，建议只保留 1 个视频模型", est.DiskTotalGiB, usableDiskGiB))
+		est.Warnings = append(est.Warnings, fmt.Sprintf("🟡 预计权重 %.1f GiB（可用约 %.0f GiB），下载缓存空间紧张，建议只保留 1 个视频模型", est.DiskTotalGiB, usableDiskGiB))
 	default:
 		est.DiskLevel = "🟢 磁盘充裕"
 	}
@@ -467,9 +451,9 @@ func formatResourceBudgetBlock(est resourceEstimate) []string {
 		kvDisp = 0
 	}
 	lines := []string{
-		fmt.Sprintf("📊 <b>资源预估 (G4 %.1fG VRAM / ~%.0fG 可用盘)</b>", est.TotalVRAMGiB, est.DiskLimitGiB),
+		fmt.Sprintf("📊 <b>资源预估 (G4 %.1fG VRAM / ~%.0f GiB 可用盘)</b>", est.TotalVRAMGiB, est.DiskLimitGiB),
 		fmt.Sprintf("显存: %s · %s · 剩余KV <code>~%.1fG</code>", est.VRAMLevel, strings.Join(parts, " + "), kvDisp),
-		fmt.Sprintf("磁盘: %s · 预计总权重 <code>~%.1fG / %.0fG</code>", est.DiskLevel, est.DiskTotalGiB, est.DiskLimitGiB),
+		fmt.Sprintf("磁盘: %s · 预计总权重 <code>~%.1f / %.0f GiB</code> · 下载另留 10 GiB", est.DiskLevel, est.DiskTotalGiB, est.DiskLimitGiB),
 	}
 	lines = append(lines, est.Warnings...)
 	return lines
@@ -478,15 +462,21 @@ func formatResourceBudgetBlock(est resourceEstimate) []string {
 func comfyTokenFeatureDesc(id string) string {
 	switch id {
 	case "qwen_image_unc":
-		return "<b>Qwen图·无审查</b> (25G·BF16·免HF)｜全能生图+原生指令改图，中文排版强，4步加速，支持模型 LoRA"
+		return "<b>Qwen图·无审查</b> · Omni BF16 + 4步 Turbo LoRA｜中文排版、指令编辑，支持模型 LoRA"
 	case "qwen_image":
-		return "<b>Qwen图 2.1</b> (24G·BF16·免HF)｜正常版全能生图+原生改图，中英文文字渲染天花板，8步出图，支持模型 LoRA"
+		return "<b>Qwen图 2.1</b> · Turbo BF16 / 8步｜中英文文字、海报、单图改写，支持模型 LoRA"
 	case "noobai":
-		return "<b>NoobAI 二次元</b> (7G·V-Pred·免HF)｜强角色/画师标签遵循，高质量二次元主力，支持 UNet+CLIP LoRA（禁商用）"
+		return "<b>NoobAI 二次元</b> · FP16 / V-Pred / 30步｜动漫角色与标签、局部重绘、双端 LoRA（禁商用）"
 	case "wan22_hq":
-		return "<b>Wan2.2 FP16</b> (67G·无声·免HF)｜开源画质天花板，图生视频/两段式文生视频，支持 LoRA 与 4步草稿"
+		return "<b>Wan2.2 FP16</b> · 双专家 / 20步｜无声图生视频；文生需配生图包，4步仅草稿"
 	case "ltx25_unc":
-		return "<b>LTX2.5 音视频</b> (38G·带同步音频·免HF)｜22B v1.1 FP8，4-8步极速出片最长20s，原生人声/音效同步"
+		return "<b>LTX2.5 音视频</b> · 22B FP8 / 4–8步｜文生和图生，带人声与音效，最长20秒"
+	case "h3_image":
+		return "<b>H3 生图</b> · 6步｜文生图、最多16图参考编辑、可选16MP；不支持蒙版"
+	case "h3_video":
+		return "<b>H3 FL2VA</b> · 20步有声｜0图文生、1图首帧、2图首尾帧；常规视频只选它"
+	case "h3_ref":
+		return "<b>H3 Ref2VA</b> · 20步有声｜参考人物/动作/声音，不锁首尾帧；与 FL2VA 互斥"
 	default:
 		return tgapi.Escape(id)
 	}
@@ -553,6 +543,11 @@ func toggleComfyPack(current, target string) string {
 	if selected[target] {
 		delete(selected, target)
 	} else {
+		if target == "h3_video" {
+			delete(selected, "h3_ref")
+		} else if target == "h3_ref" {
+			delete(selected, "h3_video")
+		}
 		selected[target] = true
 	}
 	return canonicalComfySelection(selected)
@@ -565,7 +560,7 @@ func comfyPackTokens(packs string) []string {
 // comfyReserveGiB mirrors boot_g4 photo/heavy/wan720 VRAM reserve selection.
 func comfyReserveGiB(packs string, ragOn bool) float64 {
 	heavy := config.ComfyUIPacksHasHeavyVideo(packs)
-	wan720 := config.ComfyUIPacksIsWan720(packs)
+	wan720 := config.LargeMediaReserve(packs)
 	switch {
 	case wan720:
 		if ragOn {
@@ -587,6 +582,12 @@ func comfyReserveGiB(packs string, ragOn bool) float64 {
 
 func comfyTokenShortLabel(id string) string {
 	switch id {
+	case "h3_image":
+		return "H3 生图"
+	case "h3_video":
+		return "H3 文/图生视频"
+	case "h3_ref":
+		return "H3 素材参考"
 	case "qwen_image_unc":
 		return "Qwen图·无审查"
 	case "qwen_image":
@@ -645,38 +646,10 @@ func comfyPackShortLabel(packs string) string {
 	}
 }
 
-func comfyPackDisplayLabel(packs string) string {
-	switch packs {
-	case "adult", "adult_fp8":
-		return "成人满血 (Qwen图无审查 + NoobAI + Wan2.2 14B FP16 480p · 99G · 免HF)"
-	case "adult_img", "omni_img":
-		return "轻快无审查双图 (Qwen-Image 2.1 无审查 + NoobAI 二次元 · 32G · 免HF)"
-	case "anime":
-		return "方案C 二次元 (NoobAI-XL V-Pred + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
-	case "photo":
-		return "方案D 写实 (Qwen-Image 2.1 无审查 + Wan2.2 FP16 720p · 52G 预留 · 免HF)"
-	case "all":
-		return "正常全套 (Qwen-Image 2.1 + LTX-2.5 音视频 · 62G · 免HF)"
-	case "adult_omni":
-		return "无审查全能带声 (Qwen-Image 2.1 无审查 4步 + LTX-2.5 音视频 · 63G · 免HF)"
-	case "qwen_image":
-		return "Qwen-Image 2.1 Turbo BF16 (~24G · 中文排版/改图 · 免HF)"
-	case "qwen_image_unc":
-		return "Qwen-Image 2.1 无审查 Omni BF16 (~25G · 4步生图+改图 · 免HF)"
-	case "ltx25", "ltx25_unc":
-		return "LTX-2.5 v1.1 音视频 (FP8 · 38G · 免HF)"
-	case "none":
-		return "仅空壳 (仅启 ComfyUI 服务，不自动拉模型)"
-	case "noobai":
-		return "NoobAI-XL V-Pred 二次元生图 (~7G · 免HF)"
-	case "wan22_hq", "wan22_fp8":
-		return "Wan2.2 14B FP16 视频 (~66.6G · 免HF)"
-	default:
-		return "自定义组合 (" + comfyCustomPacksLabel(packs) + ")"
-	}
-}
+func comfyPackDisplayLabel(packs string) string { return comfyPackShortLabel(packs) }
 
-func audioPackModelCount(packs string) int {
+func audioPackModelCount(packs string) int { return len(audioModels(packs)) }
+func audioModels(packs string) map[string]bool {
 	groups := map[string][]string{
 		"standard":   {"qwen3-asr", "qwen3-tts", "qwen3-tts-clone"},
 		"full":       {"qwen3-asr", "qwen3-tts", "qwen3-tts-clone", "qwen3-tts-design"},
@@ -700,5 +673,5 @@ func audioPackModelCount(packs string) int {
 			seen[p] = true
 		}
 	}
-	return len(seen)
+	return seen
 }

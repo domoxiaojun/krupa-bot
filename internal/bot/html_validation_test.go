@@ -366,6 +366,8 @@ func TestAllRenderedCardsProduceStrictValidTelegramHTML(t *testing.T) {
 	check("RenderAccountsCard", b, kb)
 	b, kb = RenderModelsCard(evilSnap, st)
 	check("RenderModelsCard(overflow)", b, kb)
+	b, kb = RenderH3Card(evilSnap, st)
+	check("RenderH3Card", b, kb)
 	b, kb = RenderModelsLLMCard(evilSnap, st)
 	check("RenderModelsLLMCard", b, kb)
 	b, kb = RenderModelsImageCard(evilSnap, st)

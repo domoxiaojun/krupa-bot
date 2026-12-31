@@ -294,6 +294,8 @@ from pathlib import Path
 out_path = Path(os.environ["BUNDLE_OUT"])
 items = [
     (Path(os.environ["BUNDLE_BOOT_PY"]), "attach_boot.py", 0o755),
+    (Path(os.environ["BUNDLE_BOOT_PY"]).with_name("model_catalog.py"), "model_catalog.py", 0o644),
+    (Path(os.environ["BUNDLE_BOOT_PY"]).with_name("model_catalog.json"), "model_catalog.json", 0o644),
     (Path(os.environ["BUNDLE_REMOTE_ENV"]), "attach.env", 0o600),
     (Path(os.environ["BUNDLE_REMOTE_ENV"]), ".env", 0o600),
     (Path(os.environ["BUNDLE_HOSTS"]), "ssh-tunnel.known_hosts", 0o600),
@@ -473,6 +475,8 @@ items = [
     (scripts_root / "boot_g4.py", "boot_g4.py", 0o755),
     (scripts_root / "rag_gateway.py", "rag_gateway.py", 0o755),
     (scripts_root / "comfy_workflows.py", "comfy_workflows.py", 0o755),
+    (scripts_root / "model_catalog.py", "model_catalog.py", 0o644),
+    (scripts_root / "model_catalog.json", "model_catalog.json", 0o644),
     (Path(os.environ["BUNDLE_REMOTE_ENV"]), ".env", 0o600),
 ]
 audio_py = scripts_root / "audio_server.py"
@@ -1133,6 +1137,7 @@ if br_path.is_file():
             "rerank_alias": br.get("rerank_alias", ""),
             "comfyui_enabled": bool(br.get("comfyui_enabled", False)),
             "comfyui_packs": br.get("comfyui_packs", ""),
+            "h3_precision": br.get("h3_precision", ""),
             "audio_enabled": bool(br.get("audio_enabled", False)),
             "audio_packs": br.get("audio_packs", ""),
             "audio_residency": br.get("audio_residency", ""),

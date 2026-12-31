@@ -6,7 +6,14 @@ description: >-
 
 # ComfyUI 跨 Agent 多模态生成 Skill（动态模型发现，全方案自适应）
 
-本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)（v2.2.0），直接对接同域 G4 统一网关（`/v1/models`、`/v1/models/{id}`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/loras` 与原生 ComfyUI `/prompt` + `/view`）。
+本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)（v2.3.0），直接对接同域 G4 统一网关（`/v1/models`、`/v1/models/{id}`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/loras` 与原生 ComfyUI `/prompt` + `/view`）。
+
+### H3 多素材（先按实时能力选模）
+
+- `comfy_edit_image`：`image_path` 为待编辑图，`reference_images` 是至多 15 个额外本地图片路径的数组；`size` 可设 4096x4096。CLI：`i2i source.png "保留构图，参考第二张的配色" --model minimax-h3-image --ref-image style.png`。
+- `comfy_generate_video`：FL2VA 不传图即文生；`image_path` 指定首帧，可加 `last_image_path`。CLI：`i2v first.png "镜头缓慢拉远" --last-image last.png --model minimax-h3`。
+- Ref2VA：`reference_images`、`reference_videos`、`reference_audios` 为本地路径数组。图片最多 9 张（含 image_path），视频和音频各至多 3 段，各类累计不超过 15 秒，每段 2–15 秒，合计 1–12 个文件。视频使用 24 fps、最高 1080p 的 MP4，仅提取画面，声音另传。CLI：`t2v "参考动作和音乐" --model minimax-h3-ref --ref-image actor.png --ref-video movement.mp4 --ref-audio music.wav`。各 --ref-* 可重复。
+- HTTP 对应 JSON：主图 `image_b64`、尾帧 `last_image_b64`、数组 `reference_images_b64` / `reference_videos_b64` / `reference_audios_b64`。multipart 去掉 _b64 后重复相应文件字段。H3 不支持 fast、LoRA 或负向提示词。新增参数复用已有工具，更新客户端后重启 MCP。
 
 ## 每个新任务先查实时模型（唯一真源，不硬编码模型表）
 

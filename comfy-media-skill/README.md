@@ -2,7 +2,7 @@
 
 每次新任务先调用 `comfy_status({})` 或 CLI `status`，按服务端 `/v1/models` 实时能力选模。详见 [实时选模规则](SKILL.md)。更新脚本后重启 MCP 并刷新工具列表。
 
-零第三方依赖（仅需 Python 3.9+ 标准库；多段视频无缝拼接可选本机 `ffmpeg`）的统一客户端，对接本仓库同域 G4 统一网关现役 5 媒体包（生图：`Qwen-Image 2.1` BF16 正常/无审查、`NoobAI-XL V-Pred 1.0` FP16；视频：`Wan 2.2 14B FP16`、`LTX-2.5 Uncensored v1.1 FP8` 带音频）与 `Qwen3-ASR / Qwen3-TTS` 语音服务，同时提供：
+零第三方依赖（仅需 Python 3.9+ 标准库；多段视频无缝拼接可选本机 `ffmpeg`）的统一客户端，对接本仓库同域 G4 统一网关现役 8 媒体包（MiniMax H3 生图、FL2VA、Ref2VA；其他生图：`Qwen-Image 2.1` BF16 正常/无审查、`NoobAI-XL V-Pred 1.0` FP16；视频：`Wan 2.2 14B FP16`、`LTX-2.5 Uncensored v1.1 FP8` 带音频）与 `Qwen3-ASR / Qwen3-TTS` 语音服务，同时提供：
 
 1. **标准 Agent Skill**（`SKILL.md` + `scripts/comfy_media.py`）：Pi、Claude Code、Codex、OpenCode 等任意支持 `~/.agents/skills/` 的 Agent 即装即用；
 2. **标准 MCP stdio Server**（`comfy_media.py mcp`，**9 个精简工具 + 旧 5 工具名透明兼容**）：Claude Code、Codex、Cursor、Windsurf、Cline、Claude Desktop 等即插即用，含 `comfy_status`（支持 `include`/`compact` 一次拉齐模型/LoRA/音色/活跃视频）、`comfy_generate_image`、`comfy_edit_image`、`comfy_generate_video`、`comfy_video_job`（统一 `list`/`watch`/`cancel`）、`comfy_extend_video`、`comfy_run_workflow`、`audio_tts`、`audio_stt`；默认紧凑 JSON 输出与 512 KiB 内联图总预算防上下文污染；

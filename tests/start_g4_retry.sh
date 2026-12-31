@@ -19,7 +19,7 @@ trap 'rm -rf "${tmp1:-}" "${tmp2:-}" "${tmp3:-}" "${tmp4:-}" "${tmp5:-}" "${tmp6
 setup_case() {
   local tmp="$1"
   mkdir -p "$tmp/skill/scripts" "$tmp/work/logs" "$tmp/bin" "$tmp/xdg/colab-cli"
-  cp "$SRC/_common.sh" "$SRC/start_g4.sh" "$SRC/ctl_g4.sh" "$SRC/stop_g4.sh" "$SRC/apply_model_preset.sh" "$tmp/skill/scripts/"
+  cp "$SRC/_common.sh" "$SRC/start_g4.sh" "$SRC/ctl_g4.sh" "$SRC/stop_g4.sh" "$SRC/apply_model_preset.sh" "$SRC/model_catalog.py" "$SRC/model_catalog.json" "$tmp/skill/scripts/"
   printf '#!/bin/sh\nexit 0\n' > "$tmp/skill/scripts/boot_g4.py"
   printf '#!/bin/sh\nexit 0\n' > "$tmp/skill/scripts/rag_gateway.py"
   printf '#!/bin/sh\nexit 0\n' > "$tmp/skill/scripts/comfy_workflows.py"

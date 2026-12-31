@@ -24,7 +24,8 @@ import rag_gateway  # noqa: E402
 class CrossLangContractTests(unittest.TestCase):
     def test_eval05_active_comfy_packs_and_workflows_aligned(self) -> None:
         """Go config.go, boot_g4.py, rag_gateway.py, and comfy_workflows.py must agree on active packs & weights."""
-        expected_base_packs = {"qwen_image_unc", "qwen_image", "noobai", "wan22_hq", "ltx25_unc"}
+        expected_base_packs = {"qwen_image_unc", "qwen_image", "noobai", "wan22_hq", "ltx25_unc",
+                               "h3_image", "h3_video", "h3_ref"}
         self.assertEqual(set(boot_g4.COMFYUI_PACK_SPECS.keys()), expected_base_packs)
 
         # Every active workflow default weight must exist in boot_g4.COMFYUI_PACK_SPECS targets.
@@ -62,6 +63,9 @@ class CrossLangContractTests(unittest.TestCase):
 
         # Verify pack expansion & 720p Wan rule parity across boot_g4.py and rag_gateway.py.
         for combo, want_720 in [
+            ("h3_image,h3_video", False),
+            ("wan22_hq,h3_ref", False),
+            ("wan22_hq,h3_image", True),
             ("anime", True),
             ("photo", True),
             ("adult", False),
@@ -151,6 +155,48 @@ class CrossLangContractTests(unittest.TestCase):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn('HEALTHCHECK', dockerfile)
         self.assertIn('CMD ["sh", "-c",', dockerfile)
+
+    def test_h3_catalog_and_quota_contract(self) -> None:
+        import itertools
+        from unittest.mock import patch
+
+        import model_catalog as cat
+
+        for raw in ("h3_video,h3_ref", "h3_ref,h3_image,h3_video"):
+            with self.assertRaises(SystemExit):
+                boot_g4.resolve_comfyui_packs(raw)
+            with self.assertRaises(ValueError):
+                rag_gateway._expand_comfy_packs(raw)
+        with self.assertRaises(ValueError):
+            cat.precision("bf16:fp4:bad:fp16")
+        order = ("image", "video", "encoder", "video_vae")
+        profiles = [":".join(x) for x in itertools.product(*(cat.H3[k] for k in order))]
+        self.assertEqual(len(profiles), 96)
+        for p in profiles:
+            specs = cat.pack_specs(p)
+            for mode in ("h3_video", "h3_ref"):
+                with patch.object(boot_g4, "COMFYUI_PACK_SPECS", specs):
+                    files = boot_g4._iter_comfyui_pack_files(Path("."), "h3_image," + mode)
+                    self.assertEqual(len(files), 6)  # two DiTs, shared encoder, three VAEs
+                    self.assertEqual(len({x[2] for x in files}), len(files))
+                    self.assertTrue(all(x[3] > 0 for x in files))
+        for pack in cat.H3_PACKS:
+            entry = rag_gateway.build_comfy_model_entry(pack, [pack])
+            self.assertEqual(set(entry["weights"].values()),
+                             {Path(x[2]).name for x in boot_g4.COMFYUI_PACK_SPECS[pack]})
+        with patch.object(boot_g4, "COMFYUI_ENABLED", True):
+            self.assertTrue(boot_g4._is_heavy_video_pack("h3_image"))
+            self.assertFalse(boot_g4._is_wan_720_profile("wan22_hq,h3_ref"))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(boot_g4, "COMFYUI_ENABLED", True), \
+                patch.object(boot_g4, "COMFYUI_PACKS", "h3_image,h3_video"):
+            root = Path(tmp)
+            for _, _, target, _ in cat.H3_ALL_FILES:
+                f = root / target
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(b"x")
+            boot_g4._prune_inactive_comfy_packs_for_space(root)
+            kept = {p.relative_to(root).as_posix() for p in root.rglob("*.safetensors")}
+            self.assertEqual(kept, {x[2] for k in ("h3_image", "h3_video") for x in cat.pack_specs()[k]})
 
     def test_eval07_shell_fixtures_no_uv_python3_recursion(self) -> None:
         """No shell test fixture may shadow python3 on PATH with `uv run` (68/68 CI failure root cause)."""

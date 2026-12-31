@@ -38,6 +38,10 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import model_catalog as catalog  # noqa: E402
+
 WORK = Path(os.environ.get("COLAB_REMOTE_WORK", "/content/work"))
 DEPLOY_DIR = Path(os.environ.get("COLAB_REMOTE_DIR", "/content/colab-g4-basalt"))
 LOG_DIR = DEPLOY_DIR / "logs"
@@ -139,10 +143,10 @@ AUDIO_MODELS_DIR = Path(os.environ.get("AUDIO_MODELS_DIR", str(WORK / "audio_mod
 
 AUDIO_PACK_SPECS: dict[str, tuple[str, str, str, int]] = {
     # model_id: (hf_repo, local_dir_name, venv_kind, approx_bytes)
-    "qwen3-asr": ("Qwen/Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B", "asr", 4_400_000_000),
-    "qwen3-tts": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "Qwen3-TTS-12Hz-1.7B-CustomVoice", "tts", 4_500_000_000),
-    "qwen3-tts-clone": ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "Qwen3-TTS-12Hz-1.7B-Base", "tts", 4_500_000_000),
-    "qwen3-tts-design": ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "Qwen3-TTS-12Hz-1.7B-VoiceDesign", "tts", 4_500_000_000),
+    "qwen3-asr": ("Qwen/Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B", "asr", catalog.SIZES["qwen3-asr"]),
+    "qwen3-tts": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "Qwen3-TTS-12Hz-1.7B-CustomVoice", "tts", catalog.SIZES["qwen3-tts"]),
+    "qwen3-tts-clone": ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "Qwen3-TTS-12Hz-1.7B-Base", "tts", catalog.SIZES["qwen3-tts-clone"]),
+    "qwen3-tts-design": ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "Qwen3-TTS-12Hz-1.7B-VoiceDesign", "tts", catalog.SIZES["qwen3-tts-design"]),
 }
 AUDIO_PACK_GROUPS: dict[str, tuple[str, ...]] = {
     "standard": ("qwen3-asr", "qwen3-tts", "qwen3-tts-clone"),
@@ -251,145 +255,8 @@ _RAW_VISION_MODE = os.environ.get("BASALT_VISION", "").strip()
 VISION_MODE = resolve_vision_mode(_RAW_VISION_MODE, model_arch=MODEL_ARCH, comfy_enabled=COMFYUI_ENABLED)
 PORT = _parse_positive_int("BASALT_PORT", 18060, max_val=65535)
 
-# Active ComfyUI model packs (3 image packs: qwen_image_unc, qwen_image, noobai; 2 video packs: wan22_hq, ltx25_unc):
-# (hf_repo, hf_path, relative_target_under_ComfyUI, approx_bytes)
-COMFYUI_PACK_SPECS: dict[str, tuple[tuple[str, str, str, int], ...]] = {
-    # Max-quality Wan 2.2 14B MoE I2V full FP16 (+ scaled FP8 UMT5 + official LightX2V 4-step LoRAs)
-    "wan22_hq": (
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors",
-            "models/diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors",
-            28_580_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp16.safetensors",
-            "models/diffusion_models/wan2.2_i2v_low_noise_14B_fp16.safetensors",
-            28_580_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
-            "models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
-            6_730_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/vae/wan_2.1_vae.safetensors",
-            "models/vae/wan_2.1_vae.safetensors",
-            254_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
-            "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
-            1_225_000_000,
-        ),
-        (
-            "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
-            "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-            "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-            1_225_000_000,
-        ),
-    ),
-    # NoobAI-XL V-Pred 1.0 (anime flagship; Euler + v-prediction + ZSNR, full SDXL/Illustrious LoRA support)
-    "noobai": (
-        (
-            "Laxhar/noobai-XL-Vpred-1.0",
-            "NoobAI-XL-Vpred-v1.0.safetensors",
-            "models/checkpoints/NoobAI-XL-Vpred-v1.0.safetensors",
-            7_105_350_110,
-        ),
-    ),
-    # Qwen-Image 2.1 Turbo BF16 (SFW flagship: crisp Chinese/English text rendering, T2I + native Edit)
-    "qwen_image": (
-        (
-            "Comfy-Org/Qwen-Image-2.1",
-            "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors",
-            "models/diffusion_models/qwen_image_2.1_turbo_bf16.safetensors",
-            14_230_280_616,
-        ),
-        (
-            "Comfy-Org/Qwen-Image-2.1",
-            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
-            "models/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
-            9_350_798_360,
-        ),
-        (
-            "Comfy-Org/Qwen-Image-2.1",
-            "vae/qwen_image_2.1_vae_bf16.safetensors",
-            "models/vae/qwen_image_2.1_vae_bf16.safetensors",
-            675_509_688,
-        ),
-    ),
-    # Qwen-Image 2.1 Uncensored Omni BF16 + 4-step Turbo LoRA (public ungated, T2I + native Edit)
-    "qwen_image_unc": (
-        (
-            "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
-            "qwen-image-2.1-step90000-BF16/diffusion_pytorch_model.safetensors",
-            "models/diffusion_models/chatrlabs_qwen_image21_step90000_bf16.safetensors",
-            14_230_284_680,
-        ),
-        (
-            "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
-            "chatrlabs-omni-turbo-4step-fp32.safetensors",
-            "models/loras/chatrlabs-omni-turbo-4step-fp32.safetensors",
-            671_148_320,
-        ),
-        (
-            "Comfy-Org/Qwen-Image-2.1",
-            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
-            "models/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
-            9_350_798_360,
-        ),
-        (
-            "Comfy-Org/Qwen-Image-2.1",
-            "vae/qwen_image_2.1_vae_bf16.safetensors",
-            "models/vae/qwen_image_2.1_vae_bf16.safetensors",
-            675_509_688,
-        ),
-    ),
-    # LTX-2.5 Uncensored v1.1 FP8_scaled (public ungated, synced audio + video, 4-8 step DMD + Eros10 baked-in)
-    "ltx25_unc": (
-        (
-            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-            "split/diffusion_models/ltx25_uncensored_v1.1-fp8_scaled.safetensors",
-            "models/diffusion_models/ltx25_uncensored_v1.1-fp8_scaled.safetensors",
-            21_473_651_432,
-        ),
-        (
-            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-            "split/text_encoders/gemma4_12b_ltx25_uncensored-int8.safetensors",
-            "models/text_encoders/gemma4_12b_ltx25_uncensored-int8.safetensors",
-            13_157_517_698,
-        ),
-        (
-            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-            "split/vae/ltx25_uncensored_video_vae.safetensors",
-            "models/vae/ltx25_uncensored_video_vae.safetensors",
-            1_472_223_346,
-        ),
-        (
-            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-            "split/vae/ltx25_uncensored_audio_vae.safetensors",
-            "models/vae/ltx25_uncensored_audio_vae.safetensors",
-            364_866_540,
-        ),
-        (
-            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-            "split/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
-            "models/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
-            995_778_752,
-        ),
-        (
-            "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-            "split/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
-            "models/latent_upscale_models/ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors",
-            261_944_000,
-        ),
-    ),
-}
+# Shared with the bot and gateway. Deduplicate by destination.
+COMFYUI_PACK_SPECS = catalog.pack_specs()
 
 COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
     "all": ("qwen_image", "ltx25_unc"),
@@ -414,7 +281,7 @@ COMFYUI_LEGACY_PACK_MAP: dict[str, str] = {
     "wan22_fp8": "wan22_hq",
 }
 
-_COMFYUI_IMAGE_PACKS = ("qwen_image_unc", "qwen_image", "noobai")
+_COMFYUI_IMAGE_PACKS = ("qwen_image_unc", "qwen_image", "noobai", "h3_image")
 
 # Optional comma-separated HuggingFace LoRAs to stage into ComfyUI/models/loras/
 # Strict format: "owner/repo:path/to/lora.safetensors"
@@ -446,6 +313,8 @@ def resolve_comfyui_packs(raw: str = COMFYUI_PACKS) -> tuple[str, ...]:
             )
         if p not in chosen:
             chosen.append(p)
+    if "h3_video" in chosen and "h3_ref" in chosen:
+        raise SystemExit("Select h3_video (text/first/last) OR h3_ref (references), not both")
     return tuple(chosen)
 
 
@@ -454,7 +323,7 @@ def _is_heavy_video_pack(raw: str = COMFYUI_PACKS) -> bool:
     if not COMFYUI_ENABLED:
         return False
     try:
-        return "wan22_hq" in resolve_comfyui_packs(raw)
+        return bool(set(resolve_comfyui_packs(raw)) & {"wan22_hq", *catalog.H3_PACKS})
     except SystemExit:
         return False
 
@@ -472,19 +341,23 @@ def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
         return False
     if "wan22_hq" not in packs:
         return False
-    if "ltx25_unc" in packs:
+    if set(packs) & {"ltx25_unc", "h3_video", "h3_ref"}:
         return False
     img_count = sum(1 for p in packs if p in _COMFYUI_IMAGE_PACKS)
     return img_count <= 1
 
 
 COMFYUI_HEAVY_VIDEO = _is_heavy_video_pack(COMFYUI_PACKS)
+# H3 borrows the large KV/VRAM tier, not the Wan canvas.
 COMFYUI_WAN_720 = _is_wan_720_profile(COMFYUI_PACKS)
+COMFYUI_LARGE_RESERVE = COMFYUI_WAN_720 or (
+    COMFYUI_ENABLED and bool(set(resolve_comfyui_packs()) & set(catalog.H3_PACKS))
+)
 
 LLAMA_RAG_ENABLED = _parse_bool_env("LLAMA_RAG_ENABLED", True)
 LLAMA_RAG_PROFILE_RAW = os.environ.get("LLAMA_RAG_PROFILE", "auto").strip().lower() or "auto"
 LLAMA_RAG_PROFILE = LLAMA_RAG_PROFILE_RAW
-if (COMFYUI_HEAVY_VIDEO or COMFYUI_WAN_720) and LLAMA_RAG_PROFILE == "full":
+if (COMFYUI_HEAVY_VIDEO or COMFYUI_LARGE_RESERVE) and LLAMA_RAG_PROFILE == "full":
     log(
         "[boot_g4] WARNING: LLAMA_RAG_PROFILE=full (~10.5 GiB Q8_0) with heavy video ComfyUI "
         "would overcommit GPU VRAM; coercing LLAMA_RAG_PROFILE to 'compact'"
@@ -607,7 +480,7 @@ if AUDIO_ENABLED and AUDIO_RESIDENCY == "resident":
         resolve_audio_packs(AUDIO_PACKS),
         comfy_enabled=COMFYUI_ENABLED,
         heavy_video=COMFYUI_HEAVY_VIDEO,
-        wan_720=COMFYUI_WAN_720,
+        wan_720=COMFYUI_LARGE_RESERVE,
         rag_enabled=LLAMA_RAG_ENABLED,
         rag_compact=LLAMA_RAG_COMPACT,
         is_mxfp8=("mxfp8" in MODEL_NAME.lower() or "mxfp8" in MODEL_HF_REPO.lower()),
@@ -632,7 +505,7 @@ if not COMFYUI_ENABLED:
     # Resident audio models pin VRAM before basalt-server launches, so no dynamic reserve is needed;
     # on-demand audio spawns GPU workers after basalt-server, so reserve 6 GiB headroom.
     _DEFAULT_VRAM_RESERVE_MIB = 6144 if (AUDIO_ENABLED and AUDIO_RESIDENCY != "resident") else 0
-elif COMFYUI_WAN_720:
+elif COMFYUI_LARGE_RESERVE:
     _DEFAULT_VRAM_RESERVE_MIB = 43008 if LLAMA_RAG_ENABLED else 53248
 elif COMFYUI_HEAVY_VIDEO:
     _DEFAULT_VRAM_RESERVE_MIB = 36864 if LLAMA_RAG_ENABLED else 43008
@@ -647,7 +520,7 @@ BASALT_CONVERSATION_CACHE_MIN_FREE_MIB = _parse_nonneg_int(
 COMFYUI_RESERVE_VRAM = _parse_nonneg_float_str(
     "COMFYUI_RESERVE_VRAM",
     ("4" if LLAMA_RAG_ENABLED else "3")
-    if COMFYUI_WAN_720
+    if COMFYUI_LARGE_RESERVE
     else (("6" if LLAMA_RAG_ENABLED else "4") if COMFYUI_HEAVY_VIDEO else ("6" if LLAMA_RAG_ENABLED else "8")),
 )
 BASALT_GATEWAY_ENABLED = _parse_bool_env("BASALT_GATEWAY_ENABLED", True)
@@ -723,7 +596,7 @@ def parse_kv_pool_setting(
     *,
     comfy_enabled: bool = COMFYUI_ENABLED,
     heavy_video: bool = COMFYUI_HEAVY_VIDEO,
-    wan_720: bool = COMFYUI_WAN_720,
+    wan_720: bool = COMFYUI_LARGE_RESERVE,
     rag_enabled: bool = LLAMA_RAG_ENABLED,
     audio_enabled: bool = (AUDIO_ENABLED and AUDIO_RESIDENCY != "resident"),
     kv_dtype: str = KV_DTYPE,
@@ -811,7 +684,7 @@ def resolve_effective_max_running(
     single_slot_boost: bool = BASALT_SINGLE_SLOT_BOOST,
     comfy_enabled: bool = COMFYUI_ENABLED,
     heavy_video: bool = COMFYUI_HEAVY_VIDEO,
-    wan_720: bool = COMFYUI_WAN_720,
+    wan_720: bool = COMFYUI_LARGE_RESERVE,
     warn: bool = True,
 ) -> int:
     """Resolve effective Basalt --max-running; single_slot_boost=1 forcibly overrides to 1."""
@@ -849,7 +722,7 @@ BASALT_KV_POOL = parse_kv_pool_setting(
     os.environ.get("BASALT_KV_POOL"),
     comfy_enabled=COMFYUI_ENABLED,
     heavy_video=COMFYUI_HEAVY_VIDEO,
-    wan_720=COMFYUI_WAN_720,
+    wan_720=COMFYUI_LARGE_RESERVE,
     rag_enabled=LLAMA_RAG_ENABLED,
     kv_dtype=KV_DTYPE,
     max_context=MAX_CONTEXT,
@@ -3375,7 +3248,9 @@ def _estimate_missing_model_bytes(comfy_dir: Path) -> int:
         and not _has_incomplete_marker_for(WORK, basalt_dst)
     ):
         low = MODEL_NAME.lower()
-        if MODEL_ARCH == "museglimmer":
+        if MODEL_NAME in catalog.SIZES:
+            need += catalog.SIZES[MODEL_NAME]
+        elif MODEL_ARCH == "museglimmer":
             if "mxfp8" in low:
                 need += 32_000_000_000
             elif "stq" in low:
@@ -3397,7 +3272,7 @@ def _estimate_missing_model_bytes(comfy_dir: Path) -> int:
                 for c in WORK.glob("*.gguf")
             )
             if not present:
-                need += 3_400_000_000 if "q6" in fname.lower() else 4_350_000_000
+                need += catalog.SIZES.get(fname, 3_400_000_000 if "q6" in fname.lower() else 4_350_000_000)
 
     if COMFYUI_ENABLED:
         for _repo, _hf_path, target_path, approx_bytes in _iter_comfyui_pack_files(comfy_dir):
@@ -3488,7 +3363,7 @@ def _prune_inactive_comfy_packs_for_space(comfy_dir: Path) -> int:
     if COMFYUI_ENABLED:
         keep_rel |= {rel_target for _, _, rel_target in _parse_extra_lora_specs()}
     freed = 0
-    for pack_files in COMFYUI_PACK_SPECS.values():
+    for pack_files in (*COMFYUI_PACK_SPECS.values(), catalog.H3_ALL_FILES):
         for _repo, _hf_path, rel_target, _approx in pack_files:
             if rel_target in keep_rel:
                 continue
@@ -4281,7 +4156,7 @@ def write_config_and_key(
 
 def _effective_basalt_defaults() -> dict[str, str]:
     """Resolve Basalt runtime flag defaults (Plan A/B co-residency, model arch, and single-slot boost)."""
-    if COMFYUI_WAN_720:
+    if COMFYUI_LARGE_RESERVE:
         def_ckpt_pool = "12288"
         def_conv_cache = "12288"
         def_conv_slots = "8"
@@ -4746,6 +4621,7 @@ def write_instance_meta(
         "comfyui": {
             "enabled": bool(comfy_enabled),
             "packs": COMFYUI_PACKS if comfy_enabled else "none",
+            "h3_precision": catalog.PRECISION if comfy_enabled else "",
             "active_packs": active_packs,
             "reserve_vram_gib": reserve_vram_gib,
             "idle_unload_sec": idle_unload_sec,
@@ -4823,9 +4699,14 @@ def write_gateway_runner(
         wf_mod = gateway_script.parent / "comfy_workflows.py"
         if wf_mod.is_file():
             h.update(wf_mod.read_bytes())
+        for filename in ("model_catalog.json", "model_catalog.py"):
+            asset = gateway_script.parent / filename
+            if asset.is_file():
+                h.update(asset.read_bytes())
         gw_hash = h.hexdigest()[:16]
     env_lines = (f"# gateway_sha256={gw_hash}",) if gw_hash else ()
     if comfy_enabled:
+        env_lines += (f"export COMFYUI_H3_PRECISION={catalog.PRECISION}",)
         # Include timeouts and ComfyUI input dir in runner change detection and detached launches.
         timeout_raw = os.environ.get("COMFYUI_VIDEO_TIMEOUT_SEC", "3600")
         env_lines += (f"export COMFYUI_VIDEO_TIMEOUT_SEC={shlex.quote(timeout_raw)}",)
@@ -5369,6 +5250,24 @@ def _stop_old_comfyui() -> None:
     )
 
 
+def _verify_h3_nodes() -> None:
+    """An old hot-restart checkout can serve /system_stats without H3 nodes."""
+    packs = set(resolve_comfyui_packs()) & set(catalog.H3_PACKS)
+    if not packs:
+        return
+    required = {"h3_image": "MiniMaxH3ImageConditioning", "h3_video": "MiniMaxH3ImageToVideo",
+                "h3_ref": "MiniMaxH3ReferenceToVideo"}
+    nodes = {required[p] for p in packs}
+    if packs - {"h3_image"}:
+        nodes.update(("VAEDecodeAudio", "CreateVideo", "SaveVideo"))
+    if "h3_ref" in packs:
+        nodes.update(("LoadVideo", "GetVideoComponents", "LoadAudio"))
+    for node in sorted(nodes):
+        with urllib.request.urlopen(f"http://127.0.0.1:{COMFYUI_PORT}/object_info/{node}", timeout=5) as response:
+            if node not in json.load(response):
+                raise SystemExit(f"[boot_g4] FATAL: missing {node}; update ComfyUI via COMFYUI_REF before using H3")
+
+
 def _wait_local_comfyui_ok(use_tmux: bool, timeout_sec: int = 180) -> None:
     deadline = time.time() + timeout_sec
     url = f"http://127.0.0.1:{COMFYUI_PORT}/system_stats"
@@ -5376,6 +5275,7 @@ def _wait_local_comfyui_ok(use_tmux: bool, timeout_sec: int = 180) -> None:
         try:
             with urllib.request.urlopen(url, timeout=3) as resp:
                 if resp.status == 200:
+                    _verify_h3_nodes()
                     log(f"[boot_g4] comfyui ready on :{COMFYUI_PORT}")
                     return
         except (urllib.error.URLError, OSError):
@@ -5764,6 +5664,7 @@ def write_boot_ready(
         "rerank_alias": LLAMA_RERANK_ALIAS if LLAMA_RAG_ENABLED else "",
         "comfyui_enabled": COMFYUI_ENABLED,
         "comfyui_packs": COMFYUI_PACKS if COMFYUI_ENABLED else "",
+        "h3_precision": catalog.PRECISION if COMFYUI_ENABLED else "",
         "comfyui_port": COMFYUI_PORT if COMFYUI_ENABLED else 0,
         "audio_enabled": AUDIO_ENABLED,
         "audio_packs": AUDIO_PACKS if AUDIO_ENABLED else "",
@@ -5975,6 +5876,7 @@ def run_dry_run() -> int:
             "rerank_alias": LLAMA_RERANK_ALIAS if LLAMA_RAG_ENABLED else "",
             "comfyui_enabled": COMFYUI_ENABLED,
             "comfyui_packs": COMFYUI_PACKS if COMFYUI_ENABLED else "",
+            "h3_precision": catalog.PRECISION if COMFYUI_ENABLED else "",
             "comfyui_port": COMFYUI_PORT if COMFYUI_ENABLED else 0,
             "audio_enabled": AUDIO_ENABLED,
             "audio_packs": AUDIO_PACKS if AUDIO_ENABLED else "",
@@ -6388,6 +6290,9 @@ def run_dry_run() -> int:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             import comfy_workflows as _cw
             all_targets = {rel for files in COMFYUI_PACK_SPECS.values() for _, _, rel, _ in files}
+            for pack in catalog.H3_PACKS:
+                assert set(_cw.h3_weights(pack).values()) == {
+                    Path(target).name for _, _, target, _ in COMFYUI_PACK_SPECS[pack]}
             for expected_rel in (
                 f"models/diffusion_models/{_cw.DEFAULT_QWEN_IMAGE_UNET}",
                 f"models/diffusion_models/{_cw.DEFAULT_QWEN_IMAGE_UNC_UNET}",
@@ -6430,6 +6335,7 @@ def run_dry_run() -> int:
             if COMFYUI_ENABLED:
                 assert f"--comfy-url http://127.0.0.1:{COMFYUI_PORT}" in g_txt
                 assert f"--comfy-packs {COMFYUI_PACKS}" in g_txt
+                assert f"export COMFYUI_H3_PRECISION={catalog.PRECISION}" in g_txt
             else:
                 assert "--comfy-url" not in g_txt
             if AUDIO_ENABLED:

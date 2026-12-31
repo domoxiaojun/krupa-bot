@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-Python ComfyUI API workflow builders for active Qwen-Image 2.1, NoobAI-XL, LTX-2.5, and Wan 2.2 models.
+"""Pure-Python ComfyUI API workflow builders for active MiniMax H3, Qwen-Image 2.1, NoobAI-XL, LTX-2.5, and Wan 2.2 models.
 
 Supported model families (all node class_types & input schemas verified directly against
 upstream ComfyUI core nodes and Comfy-Org/workflow_templates):
@@ -103,6 +103,9 @@ SIZE_PRESET_PROFILES: dict[str, dict[str, tuple[int, int]]] = {
     "image": _IMAGE_SIZE_PRESETS,
     "video_720": _VIDEO_720_SIZE_PRESETS,
     "video_480": _VIDEO_480_SIZE_PRESETS,
+    "h3_video": {**_VIDEO_720_SIZE_PRESETS, "landscape": (1344, 768), "16:9": (1344, 768),
+                 "portrait": (768, 1344), "9:16": (768, 1344), "square": (1024, 1024), "1:1": (1024, 1024)},
+    "h3_image": {k: (2*w, 2*h) for k, (w, h) in _IMAGE_SIZE_PRESETS.items()},
 }
 
 
@@ -790,6 +793,109 @@ def _format_noobai_prompt(prompt: str) -> str:
 # ==============================================================================
 # 4. LTX-2.5 Uncensored v1.1 FP8 Video + Synced Audio (up to 20s / 481 frames)
 # ==============================================================================
+
+def h3_weights(pack: str) -> dict[str, str]:
+    from model_catalog import h3_assets
+    return {('text_encoder' if k == 'encoder' else k): a['target'].rsplit('/', 1)[1]
+            for k, a in h3_assets(pack).items()}
+
+
+def _h3_node(class_type: str, **inputs: Any) -> dict:
+    return {"class_type": class_type, "inputs": inputs}
+
+
+def _h3_base(pack: str) -> dict:
+    weights = h3_weights(pack)
+    wf = {
+        "1": _h3_node("UNETLoader", unet_name=weights["backbone"], weight_dtype="default"),
+        "2": _h3_node("CLIPLoader", clip_name=weights["text_encoder"], type="minimax", device="default"),
+        "3": _h3_node("VAELoader", vae_name=weights.get("image_vae") or weights["video_vae"]),
+        "8": _h3_node("VAEDecode", samples=["7", 0], vae=["3", 0]),
+    }
+    if "audio_vae" in weights:
+        wf["4"] = _h3_node("VAELoader", vae_name=weights["audio_vae"])
+    return wf
+
+
+def build_h3_image_workflow(prompt: str, *, width: int, height: int, images=(), seed=None, steps=6):
+    """Core H3 Image template, with the optional prompt-expander bypassed."""
+    if len(images) > 16 or width * height > 20 * 1024**2 or not 1 <= steps <= 60:
+        raise ValueError("H3 Image: at most 16 images, 20 MP and 1..60 steps")
+    wf = _h3_base("h3_image")
+    used = resolve_seed(seed)
+    refs = {}
+    for i, filename in enumerate(images, 1):
+        wf[str(100+i)] = _h3_node("LoadImage", image=filename)
+        refs[f"images.image_{i}"] = [str(100+i), 0]
+    wf.update({
+        "5": _h3_node("MiniMaxH3ImageConditioning", clip=["2", 0], vae=["3", 0], prompt=prompt,
+                      width=width, height=height, **refs),
+        "6": _h3_node("ConditioningZeroOut", conditioning=["5", 0]),
+        "7": _h3_node("KSampler", model=["1", 0], positive=["5", 0], negative=["6", 0], latent_image=["5", 1],
+                      seed=used, steps=steps, cfg=1.0, sampler_name="euler", scheduler="simple", denoise=1.0),
+        "9": _h3_node("SaveImage", images=["8", 0], filename_prefix="api_h3_t2i" if not images else "api_h3_edit"),
+    })
+    return wf, used
+
+
+def h3_frame_count(duration: float, frames: Optional[int]) -> int:
+    if frames is not None:
+        if not 107 <= frames <= 362 or (frames - 5) % 17:
+            raise ValueError("H3 frames must be 17k+5 within 107..362 (e.g. 124)")
+        return frames
+    if not 4 <= duration <= 15:
+        raise ValueError("H3 duration must be 4..15 seconds")
+    return 5 + 17 * math.ceil((round(duration * 24) - 5) / 17)
+
+
+def build_h3_video_workflow(prompt: str, *, pack: str, width: int, height: int, frames: int,
+                            images=(), videos=(), audios=(), seed=None, steps=20):
+    """FL2VA and Ref2VA use distinct DiTs; both sample a joint AV latent."""
+    h3_frame_count(0, frames)
+    if width * height > 1024**2 or not 1 <= steps <= 60:
+        raise ValueError("H3 video: at most 1 MP and 1..60 steps")
+    wf = _h3_base(pack)
+    used = resolve_seed(seed)
+    inputs = dict(clip=["2", 0], vae=["3", 0], prompt=prompt, width=width, height=height, length=frames)
+    if pack == "h3_video":
+        if len(images) > 2 or videos or audios:
+            raise ValueError("FL2VA accepts only first and last images; use h3_ref for mixed references")
+        cond = "MiniMaxH3ImageToVideo"
+        mode = ("t2v", "i2v", "fl2v")[len(images)]
+    elif pack == "h3_ref":
+        count = len(images) + len(videos) + len(audios)
+        if not 1 <= count <= 12 or len(images) > 9 or len(videos) > 3 or len(audios) > 3:
+            raise ValueError("Ref2VA requires 1..12 references (up to 9 images, 3 videos, 3 audios)")
+        cond, mode = "MiniMaxH3ReferenceToVideo", "r2v"
+        inputs.update(audio_vae=["4", 0], ref_image_size="match")
+    else:
+        raise ValueError("Unknown H3 video mode")
+    for i, name in enumerate(images):
+        wf[str(100+i)] = _h3_node("LoadImage", image=name)
+        key = ("first_frame", "last_frame")[i] if pack == "h3_video" else f"ref_images.ref_image_{i}"
+        inputs[key] = [str(100+i), 0]
+    for i, name in enumerate(videos):
+        wf[str(200+i)] = _h3_node("LoadVideo", file=name)
+        wf[str(210+i)] = _h3_node("GetVideoComponents", video=[str(200+i), 0])
+        inputs[f"ref_videos.ref_video_{i}"] = [str(210+i), 0]
+    for i, name in enumerate(audios):
+        wf[str(300+i)] = _h3_node("LoadAudio", audio=name)
+        inputs[f"ref_audios.ref_audio_{i}"] = [str(300+i), 0]
+    wf.update({
+        "5": _h3_node(cond, **inputs),
+        "6": _h3_node("BasicGuider", model=["1", 0], conditioning=["5", 0]),
+        "10": _h3_node("KSamplerSelect", sampler_name="res_multistep"),
+        "11": _h3_node("BasicScheduler", model=["1", 0], scheduler="simple", steps=steps, denoise=1.0),
+        "12": _h3_node("RandomNoise", noise_seed=used),
+        "7": _h3_node("SamplerCustomAdvanced", noise=["12", 0], guider=["6", 0], sampler=["10", 0],
+                      sigmas=["11", 0], latent_image=["5", 1]),
+        "13": _h3_node("VAEDecodeAudio", samples=["7", 0], vae=["4", 0]),
+        "14": _h3_node("CreateVideo", images=["8", 0], audio=["13", 0], fps=24.0),
+        "15": _h3_node("SaveVideo", video=["14", 0], filename_prefix="video/api_" + pack, format="mp4", codec="h264"),
+    })
+    return wf, used, dict(mode=mode, width=width, height=height, frames=frames, fps=24,
+                          duration_sec=round(frames / 24, 3), steps=steps, audio=True)
+
 
 def build_ltx25_video_workflow(
     prompt: str,

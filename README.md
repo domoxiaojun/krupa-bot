@@ -144,13 +144,31 @@ docker compose logs -f g4bot
 
 ---
 
+### MiniMax H3：TG「模型与方案」→「H3 图 + 视频」
+
+整套按钮选 Muse Glimmer 原版 NVFP4、NVFP4 KV、RAG 关及 `h3_image,h3_video`，保留已存 H3 精度和语音开关。媒体页的同名套餐只换媒体。可在「生图与视频 / 精度」切换模型及精度，保存后点「应用配置」热重启。置顶保存在当前实例：点顶部恢复，底部替换或取消。置顶仅保存模型、KV、单槽、RAG、媒体、精度和语音选择，不复制账号、凭据或会话。
+
+| COMFYUI_H3_PRECISION | 生图 / 视频 / 共享编码器 / 视频 VAE | H3 图 + FL2VA 磁盘 |
+|---|---|---:|
+| quality（默认） | bf16:bf16:int8:fp16 | 106.71 GiB |
+| max | bf16:bf16:bf16:fp16 | 129.41 GiB |
+| balanced | int8:fp8:int8:fp16 | 70.84 GiB |
+| compact | nvfp4:w6a8:nvfp4:int8 | 45.44 GiB |
+
+也可填写四段自定义值。各段可选：图 bf16/int8/nvfp4/w4a8；视频 bf16/fp8/int8/w6a8；编码 bf16/int8/nvfp4；视频 VAE fp16/int8。图像 VAE 固定 FP16，音频 VAE 固定 FP32。低精度可能改变细节，不自动改步数或分辨率。
+
+- `h3_image` → `minimax-h3-image`：6 步，默认 2048²，可指定 4096²。支持 1–16 图编辑，不支持蒙版、负面提示或 LoRA。
+- `h3_video` → `minimax-h3`：FL2VA 零图文生、一图首帧、两图首尾帧。`h3_ref` → `minimax-h3-ref`：多素材参考，不锁定首尾帧。两种视频包互斥；共同使用 24 fps、4–15 秒、17k+5 帧、默认 1344×768 和 20 步。参考输入见 [客户端接口](comfy-media-skill/SKILL.md)。
+- 磁盘按 `skill/scripts/model_catalog.json` 中的文件字节数、目标路径去重后除以 2³⁰，语音和自定义权重为估算。约 185 GiB 可用盘另留 10 GiB，启动以实时缺失文件和可用空间为准。共卡预留采用大模型档（无 RAG 52 GiB、开 RAG 42 GiB），不是实测峰值。换精度不主动删历史文件，空间紧张时按现有清理策略回收。
+- 用支持 H3 Image 的 ComfyUI（0.45+，建议当前上游）；旧实例缺节点时指定 `COMFYUI_REF` 更新。公开下载不等于可在任意地区提供 API。使用前核对 [视频许可](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) 和 [图片许可](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE)：美、英、欧盟、韩国不在社区授权范围，向第三方托管 H3-Image 需事先书面授权。
+
 ## 5.5 方案 A（官方）与方案 B（成人无审查画质满血）+ 跨 Agent Skill & MCP
 
-单张 Colab G4（95.6 GiB RTX PRO 6000）支持在 TG Bot「🎛 模型方案」一键在 **8 套预设组合**（纯推理正常/无审查、方案 A 正常全套、无审查全能带声 `adult_omni`、无审查双图 `omni_img`、方案 B 成人满血 `adult`、方案 C 二次元 `anime` 720p、方案 D 写实 `photo` 720p）间在线热重启切换，无需重抢机器、无需额外域名：
+单张 Colab G4（95.6 GiB RTX PRO 6000）支持在 TG Bot「🎛 模型方案」一键在 **9 套预设组合**（MiniMax H3、纯推理正常/无审查、方案 A 正常全套、无审查全能带声 `adult_omni`、无审查双图 `omni_img`、方案 B 成人满血 `adult`、方案 C 二次元 `anime` 720p、方案 D 写实 `photo` 720p）间在线热重启切换，无需重抢机器、无需额外域名：
 
 1. **🔥 方案 B · 成人全套（无审查对话 + 满血写实 / 二次元 / 视频，免 HF 授权）**
    - `qwen4`（`CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt` 无审查 NVFP4 + `Q8_0` RAM PLE 44.6G + `nvfp4` KV，显存占用与 34.4G 相同，100% 10,240 专家常驻 GPU + 1.5M+ 上下文）让步至 `vram-reserve-mib: 43008`（42 GiB 保底）+ `max-running 2` + `RAG 关`（可按需手动重开）；
-   - ComfyUI 主力生图已精简为 3 款（`qwen-image-2.1-uncensored`、`qwen-image-2.1`、`noobai-xl`），均原生支持 LoRA 叠加（`COMFYUI_EXTRA_LORAS` + `GET /v1/loras`）：
+   - 支持 LoRA 的生图模型有 3 款（`qwen-image-2.1-uncensored`、`qwen-image-2.1`、`noobai-xl`），均原生支持 LoRA 叠加（`COMFYUI_EXTRA_LORAS` + `GET /v1/loras`）：
      - **`qwen-image-2.1-uncensored`**（`qwen_image_unc`，BF16 + 4 步 Turbo LoRA）：无审查全能生图 + 原生指令改图 + 中英文排版，支持模型 LoRA；
      - **`qwen-image-2.1`**（`qwen_image`，BF16，8 步）：正常版全能生图 + 原生改图 + 文字渲染，支持模型 LoRA；
      - **`noobai-xl`**（`noobai`，NoobAI-XL V-Pred 1.0 FP16）：二次元顶配，Euler + v-prediction + ZSNR，支持全功能 UNet+CLIP `LoraLoader`（Fair AI 非商用协议）；
@@ -170,9 +188,9 @@ docker compose logs -f g4bot
    - **🚀 单槽提速 & 预编译秒启**：支持在「🧠 对话模型与 KV」一键开关 `BASALT_SINGLE_SLOT_BOOST=1`（`max-running=1`，自动为 Qwen4 下发 `--spec 32`、为 Muse Glimmer 下发 `--spec 16` 解锁 32/64x 宽验证），并默认启用 `BASALT_PREBUILT=auto` 自动拉取 `prebuilt-sm120` 预编译包秒启（可由 `.github/workflows/build-prebuilt.yml` 或 `ctl_g4.sh export-prebuilt --publish` 刷新）。
 - **显存与安全硬隔离**：ComfyUI 视频跑完立刻 `/free unload_models=true` 释放显存，图片空闲 **300 秒**（`COMFYUI_IDLE_UNLOAD_SEC=300`）自动卸载回主机内存，并内置视频停滞看门狗（300s）与僵尸软重启自愈及 `ComfyUI/output/` 4 GiB LRU 清理；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。
 - **同域 OpenAI 兼容媒体接口**（严格 `Bearer` / `x-api-key` 鉴权，自动合并当前方案模型至 `/v1/models`）：
-  - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `qwen-image-2.1-uncensored` / `qwen-image-2.1` / `noobai-xl` / 语义别名 `realistic` / `anime`，支持 `loras`、`size` 比例预设）
+  - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `qwen-image-2.1-uncensored` / `qwen-image-2.1` / `noobai-xl` / `minimax-h3-image` / 语义别名 `realistic` / `anime`，支持 `loras`、`size` 比例预设）
   - `POST https://<域名>/v1/images/edits`（支持 `multipart/form-data` 与 JSON `image_b64`，透明 Alpha / 灰度蒙版自动识别）
-  - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `ltx-2.5-uncensored`，支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
+  - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `ltx-2.5-uncensored` / `minimax-h3` / `minimax-h3-ref`，按模型支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
   - `GET https://<域名>/v1/models`、`GET https://<域名>/v1/models/{id}`（全模式自动补全真实上下文/量化/显存/默认参数与 ComfyUI/Audio 权重就绪状态）、`GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`
 - **跨全 Agent 通用 Skill + MCP Server**（见 [comfy-media-skill/](./comfy-media-skill/)）：
   - 单文件零依赖脚本 `comfy-media-skill/scripts/comfy_media.py`，既是 CLI 又是标准 **MCP stdio Server**（**9 个精简工具**：`comfy_status`、`comfy_generate_image`、`comfy_edit_image`、`comfy_generate_video`、`comfy_extend_video`、`comfy_video_job`、`comfy_run_workflow`、`audio_tts`、`audio_stt`，同时透明兼容旧 5 工具名 `comfy_list_loras`/`audio_list_voices`/`comfy_list_videos`/`comfy_watch_video`/`comfy_cancel_video`；默认紧凑 JSON 输出与 512 KiB 内联图总预算防上下文污染；每个新任务先调用 `comfy_status({})` 动态选模）。

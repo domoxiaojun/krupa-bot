@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "comfy-media"
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.3.0"
 DEFAULT_OUTPUT_DIR = "comfy_outputs"
 
 DEFAULT_MCP_MAX_IMAGE_BYTES = 524288
@@ -82,6 +82,7 @@ _MODEL_SUMMARY_KEYS = (
 _COMPACT_PARAM_KEYS = (
     "default_size",
     "default_steps",
+    "precision", "encoder_precision", "vae_precision", "max_images", "max_videos", "max_audios", "max_references",
     "default_cfg",
     "default_fps",
     "default_duration_sec",
@@ -1108,6 +1109,8 @@ class ComfyMediaClient:
         prompt: str,
         *,
         model: str = "auto",
+        reference_images: list[str] | None = None,
+        size: str | None = None,
         mask_path: str | None = None,
         mask_channel: str = "",
         denoise: float | None = None,
@@ -1126,6 +1129,10 @@ class ComfyMediaClient:
             "response_format": "b64_json",
             "free_vram": free_vram,
         }
+        if reference_images:
+            payload["reference_images_b64"] = [_encode_file_b64(p) for p in reference_images]
+        if size:
+            payload["size"] = size
         if mask_path:
             payload["mask_b64"] = _encode_file_b64(mask_path)
         if mask_channel:
@@ -1430,6 +1437,10 @@ class ComfyMediaClient:
         self,
         prompt: str,
         *,
+        last_image_path: str | None = None,
+        reference_images: list[str] | None = None,
+        reference_videos: list[str] | None = None,
+        reference_audios: list[str] | None = None,
         model: str = "auto",
         image_path: str | None = None,
         size: str | None = None,
@@ -1490,6 +1501,11 @@ class ComfyMediaClient:
             payload["first_frame_model"] = first_frame_model
         if loras:
             payload["loras"] = loras
+        if last_image_path:
+            payload["last_image_b64"] = _encode_file_b64(last_image_path)
+        for key, paths in (("images", reference_images), ("videos", reference_videos), ("audios", reference_audios)):
+            if paths:
+                payload[f"reference_{key}_b64"] = [_encode_file_b64(p) for p in paths]
         if image_path:
             payload["image_b64"] = _encode_file_b64(image_path)
         if frames is not None and frames > 0:
@@ -2215,6 +2231,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "description": "Natural-language edit prompt (Qwen-Image 2.1: Chinese/English; NoobAI/others: see comfy_status).",
                 },
                 "model": {"type": "string", "default": "auto"},
+                "reference_images": {"type": "array", "items": {"type": "string"}, "maxItems": 15, "description": "Extra H3 edit image paths."},
+                "size": {"type": "string", "description": "H3 edit WxH."},
                 "mask_path": {"type": "string", "description": "Mask PNG (alpha=0 or white)."},
                 "mask_channel": {"type": "string", "enum": ["auto", "alpha", "red", "grayscale"], "default": "auto"},
                 "denoise": {"type": "number", "minimum": 0.05, "maximum": 1.0, "description": "Default 0.60/0.75 inpaint."},
@@ -2242,12 +2260,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "description": "Natural-language scene/motion/camera prompt (follow comfy_status: English for Wan/LTX, Chinese/English for Qwen).",
                 },
                 "model": {"type": "string", "default": "auto"},
-                "image_path": {"type": "string", "description": "First-frame image for I2V."},
+                "image_path": {"type": "string", "description": "First image for I2V."},
+                "last_image_path": {"type": "string", "description": "H3 FL2VA last frame."},
+                "reference_images": {"type": "array", "items": {"type": "string"}, "maxItems": 9},
+                "reference_videos": {"type": "array", "items": {"type": "string"}, "maxItems": 3, "description": "Ref2VA: 24 fps MP4, 2-15s each; 15s total."},
+                "reference_audios": {"type": "array", "items": {"type": "string"}, "maxItems": 3, "description": "Ref2VA: 2-15s each; 15s total."},
                 "size": {"type": "string", "description": "WxH or preset (720x1280,832x480,9:16,16:9,3:4)."},
                 "width": {"type": "integer"},
                 "height": {"type": "integer"},
                 "duration_sec": {"type": "number", "default": 5.0},
-                "frames": {"type": "integer", "description": "4k+1 Wan / 8k+1 LTX."},
+                "frames": {"type": "integer", "description": "4k+1 Wan / 8k+1 LTX / 17k+5 H3."},
                 "fps": {"type": "integer"},
                 "steps": {"type": "integer"},
                 "cfg": {"type": "number"},
@@ -2617,6 +2639,7 @@ def dispatch_mcp_request(
                     str(args["image_path"]),
                     str(args["prompt"]),
                     model=str(args.get("model") or "auto"),
+                    size=args.get("size"), reference_images=args.get("reference_images"),
                     mask_path=args.get("mask_path"),
                     mask_channel=str(args.get("mask_channel") or ""),
                     denoise=float(args["denoise"]) if args.get("denoise") is not None else None,
@@ -2636,6 +2659,8 @@ def dispatch_mcp_request(
             elif name == "comfy_generate_video":
                 res = client.generate_video(
                     str(args["prompt"]),
+                    last_image_path=args.get("last_image_path"), reference_images=args.get("reference_images"),
+                    reference_videos=args.get("reference_videos"), reference_audios=args.get("reference_audios"),
                     model=str(args.get("model") or "auto"),
                     image_path=args.get("image_path"),
                     size=args.get("size"),
@@ -3866,6 +3891,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_i2i.add_argument("prompt")
     p_i2i.add_argument("-o", "--output", default=None)
     p_i2i.add_argument("--model", default="auto", help="Model ID from `status` / /v1/models, or 'auto'")
+    p_i2i.add_argument("--size", help="H3 edit output size; e.g. 4096x4096")
+    p_i2i.add_argument("--ref-image", action="append", help="H3 extra reference image (repeatable)")
     p_i2i.add_argument("--mask", default=None, help="Optional mask PNG path")
     p_i2i.add_argument("--mask-channel", default="", help="Optional mask channel: auto | alpha | red | grayscale")
     p_i2i.add_argument("--denoise", type=float, default=None)
@@ -3926,6 +3953,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_i2v.add_argument("--force", action="store_true", help="Bypass duplicate-job protection and queue a new job anyway")
     p_i2v.add_argument("--no-attach-existing", action="store_true", help="Fail with HTTP 409 instead of attaching to an identical running job")
     p_i2v.add_argument("--no-cancel-on-exit", action="store_true", help="Leave remote job running if this CLI receives SIGTERM/SIGINT")
+
+    p_i2v.add_argument("--last-image", help="H3 FL2VA final frame")
+    for parser in (p_t2v, p_i2v):
+        for kind in ("image", "video", "audio"):
+            parser.add_argument(f"--ref-{kind}", action="append", help=f"H3 Ref2VA {kind} path (repeatable)")
 
     p_jobs = sub.add_parser("jobs", help="List active (or recent) gateway async video jobs plus ComfyUI /queue status")
     p_jobs.add_argument("--all", dest="show_all", action="store_true", help="Include recent finished/failed/cancelled jobs (default: active only)")
@@ -4063,6 +4095,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.image,
                 args.prompt,
                 model=args.model,
+                size=args.size, reference_images=args.ref_image,
                 mask_path=args.mask,
                 mask_channel=args.mask_channel,
                 denoise=args.denoise,
@@ -4079,6 +4112,8 @@ def main(argv: list[str] | None = None) -> int:
         res = _strip_b64_for_text(
             client.generate_video(
                 args.prompt,
+                last_image_path=getattr(args, "last_image", None), reference_images=args.ref_image,
+                reference_videos=args.ref_video, reference_audios=args.ref_audio,
                 model=args.model,
                 size=args.size,
                 width=args.width,
@@ -4108,6 +4143,8 @@ def main(argv: list[str] | None = None) -> int:
         res = _strip_b64_for_text(
             client.generate_video(
                 args.prompt,
+                last_image_path=getattr(args, "last_image", None), reference_images=args.ref_image,
+                reference_videos=args.ref_video, reference_audios=args.ref_audio,
                 model=args.model,
                 image_path=args.image,
                 size=args.size,

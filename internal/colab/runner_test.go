@@ -817,6 +817,7 @@ func TestPlanAComfyUIComboEnvAndQuickSnapshot(t *testing.T) {
 		s.RAGEnabled = "1"
 		s.ComfyUIEnabled = "1"
 		s.ComfyUIPacks = "qwen_image"
+		s.H3Precision = "bf16:fp8:int8:fp16"
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -838,6 +839,9 @@ func TestPlanAComfyUIComboEnvAndQuickSnapshot(t *testing.T) {
 	}
 
 	q := mgr.QuickSnapshot()
+	if q.H3Precision != "bf16:fp8:int8:fp16" || envMap["COMFYUI_H3_PRECISION"] != q.H3Precision || envMap["COLAB_BOT_COMFYUI_H3_PRECISION"] != q.H3Precision {
+		t.Fatal("precision did not reach snapshot and remote env")
+	}
 	if !q.ComfyUIEnabled || q.ComfyUIPacks != "qwen_image" {
 		t.Fatalf("expected QuickSnapshot ComfyUI(qwen_image), got enabled=%v packs=%q", q.ComfyUIEnabled, q.ComfyUIPacks)
 	}

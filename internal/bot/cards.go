@@ -307,13 +307,13 @@ func formatGiB(b int64) string {
 
 func formatDiskG(b int64) string {
 	if b <= 0 {
-		return "0G"
+		return "0 GiB"
 	}
 	g := float64(b) / float64(1<<30)
 	if g >= 10 {
-		return fmt.Sprintf("%.0fG", g)
+		return fmt.Sprintf("%.0f GiB", g)
 	}
-	return fmt.Sprintf("%.1fG", g)
+	return fmt.Sprintf("%.1f GiB", g)
 }
 
 func collectBlockers(snap colab.Snapshot) []string {

@@ -7,7 +7,7 @@
 - **零 Google Drive 依赖（编译与模型下载全并行 + 预编译秒启闭环）**：默认从 HuggingFace（`ukisai/Swift-Qwen4-35B-A3B-Basalt` / `Swift-Qwen4-35B-A3B-MXFP8.basalt`，无审查版 `CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt`）用 `hf_xet` 拉取模型，并与 `Basalt main`、ComfyUI/Audio 权重下载真正并行重叠；默认 `BASALT_PREBUILT=auto` 自动拉取 `BASALT_PREBUILT_MANIFEST_URL`（滚动 `prebuilt-sm120` Release，或显式 `BASALT_PREBUILT_URL` + `BASALT_PREBUILT_SHA256` / `LLAMA_PREBUILT_*`）经驱动/CUDA/SHA256/功能强校验后跳过源码编译秒启，任一校验失败静默回退源码编译。
 - **三模式隧道（`TUNNEL_MODE=cf | ssh | both`）**：`cf` 走 Named Cloudflare Tunnel；`ssh` 反向映射至 VPS `127.0.0.1:18060` 绕开公网与 CF 100s 超时；`both` 同实例双隧道并存。
 - **统一单入口网关（全模式常驻 `18060`）**：`rag_gateway.py` 始终常驻 `18060` 负责 `/v1/models` 实时参数富化、Basalt (`18069`) / RAG (`18061`/`18062`) / ComfyUI (`8188`) / Audio (`18063`) 统一分流、WS 进度监听与 300s 停滞僵尸自愈、300s 空闲显存回收、`ComfyUI/output/` 4 GiB LRU 自动清理与 `/health` 活跃度追踪。
-- **活跃 5 媒体包 + Qwen3 语音（100% 公开免 HF 授权）**：生图 `qwen_image_unc`、`qwen_image`、`noobai`；视频 `wan22_hq`（14B FP16）、`ltx25_unc`（22B v1.1 FP8 带声）；语音 `Qwen3-ASR-1.7B` + `Qwen3-TTS-12Hz-1.7B`（`ondemand`/`resident`）。
+- **活跃 8 媒体包 + Qwen3 语音（H3 使用受地区及托管许可限制）**：生图 `qwen_image_unc`、`qwen_image`、`noobai`、`h3_image`；视频 `h3_video`（文生、图生及首尾帧）或 `h3_ref`（多素材）、`wan22_hq`（14B FP16）、`ltx25_unc`（22B v1.1 FP8 带声）；语音 `Qwen3-ASR-1.7B` + `Qwen3-TTS-12Hz-1.7B`（`ondemand`/`resident`）。
 - **三层保活 + 算力防漏水**：`keepalive_3layer.py` + `box-keepalive-g4.sh`（10 MiB 日志轮转、失败保卡默认 30m TTL 回收、可选业务空闲自动停机 `COLAB_IDLE_AUTO_STOP_MIN` 与最低 CU 熔断 `COLAB_MIN_CCU_STOP`）。
 - **定制视觉安全边界**：默认开启 `--vision 0`（共卡自动切 `--vision dynamic`，**明确不加 `--image-remote-only`**），远端 9 个服务日志全量 10 MiB 轮转。
 

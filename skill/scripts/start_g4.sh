@@ -1340,6 +1340,8 @@ items: list[tuple[Path, str, int]] = [
     (Path(os.environ["BUNDLE_BOOT_PY"]), "boot_g4.py", 0o755),
     (scripts_root / "rag_gateway.py", "rag_gateway.py", 0o755),
     (scripts_root / "comfy_workflows.py", "comfy_workflows.py", 0o755),
+    (scripts_root / "model_catalog.py", "model_catalog.py", 0o644),
+    (scripts_root / "model_catalog.json", "model_catalog.json", 0o644),
     (Path(os.environ["BUNDLE_REMOTE_ENV"]), ".env", 0o600),
 ]
 audio_py = scripts_root / "audio_server.py"

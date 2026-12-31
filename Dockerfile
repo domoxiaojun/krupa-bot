@@ -5,6 +5,8 @@ WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
+COPY skill/catalog.go ./skill/
+COPY skill/scripts/model_catalog.json ./skill/scripts/
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -tags timetzdata -trimpath -ldflags="-s -w" -o /out/g4bot ./cmd/g4bot
 

@@ -368,9 +368,10 @@ type RAGHealthInfo struct {
 
 // ComfyUIHealthInfo mirrors the `comfyui` object emitted by /health when unified gateway serves ComfyUI.
 type ComfyUIHealthInfo struct {
-	Enabled bool   `json:"enabled"`
-	OK      bool   `json:"ok"`
-	Packs   string `json:"packs,omitempty"`
+	H3Precision string `json:"h3_precision,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	OK          bool   `json:"ok"`
+	Packs       string `json:"packs,omitempty"`
 }
 
 // AudioHealthInfo mirrors the `audio` object emitted by /health when unified gateway serves audio_server.
@@ -403,6 +404,7 @@ type BootReadyInfo struct {
 	RerankAlias     string `json:"rerank_alias,omitempty"`
 	ComfyUIEnabled  bool   `json:"comfyui_enabled,omitempty"`
 	ComfyUIPacks    string `json:"comfyui_packs,omitempty"`
+	H3Precision     string `json:"h3_precision,omitempty"`
 	AudioEnabled    bool   `json:"audio_enabled,omitempty"`
 	AudioPacks      string `json:"audio_packs,omitempty"`
 	AudioResidency  string `json:"audio_residency,omitempty"`
@@ -471,6 +473,7 @@ type Snapshot struct {
 	RAG              *RAGHealthInfo     `json:"rag,omitempty"`
 	ComfyUIEnabled   bool               `json:"comfyui_enabled,omitempty"`
 	ComfyUIPacks     string             `json:"comfyui_packs,omitempty"`
+	H3Precision      string             `json:"h3_precision,omitempty"`
 	ComfyUI          *ComfyUIHealthInfo `json:"comfyui,omitempty"`
 	AudioEnabled     bool               `json:"audio_enabled,omitempty"`
 	AudioPacks       string             `json:"audio_packs,omitempty"`
