@@ -36,6 +36,7 @@ base_env() {
     STUB_CALLS="$tmp/calls.log" STUB_SESS_COUNT="$tmp/sess.count" \
     COLAB_WORKDIR="$tmp/work" COLAB_MANAGED_INSTANCE=1 \
     COLAB_ALLOC_MAX_WALL_SEC=1 COLAB_ALLOC_RETRY_SLEEP=1 COLAB_ALLOC_ATTEMPT_TIMEOUT=5 \
+    COLAB_ALLOC_POST_FAILURE_RECONCILE_SEC=0 \
     BASALT_KEY=unit-test-key TUNNEL_MODE=cf PUBLIC_URL=https://example.invalid PUBLIC_HOST=example.invalid \
     ALLOWED_HOSTS=example.invalid "$@"
 }
@@ -350,13 +351,21 @@ case "\$*" in
   *" usage"*) echo "Current balance: 1300 compute units"; exit 0;;
   *" sessions"*)
     if [ -f "$tmp8/allocated_after_503" ]; then
-      echo "[g4_unbound] m-s-503-live | Hardware: G4 | Shape: Standard | Variant: GPU"
+      n=\$(cat "$tmp8/reconcile.count" 2>/dev/null || echo 0)
+      n=\$((n+1)); echo "\$n" > "$tmp8/reconcile.count"
+      if [ "\$n" -le 1 ]; then
+        echo "[colab] No active sessions found on server."
+      else
+        echo "[g4_unbound] m-s-503-live | Hardware: G4 | Shape: Standard | Variant: GPU"
+      fi
     else
       echo "[colab] No active sessions found on server."
     fi
     exit 0;;
   *" new"*)
+    printf '%s %s\n' "\$COLAB_CLI_ASSIGN_RETRIES" "\$COLAB_CLI_RETRY_BACKOFF" > "$tmp8/cli-retry.env"
     touch "$tmp8/allocated_after_503"
+    echo "[alloc-http] POST HTTP 503 elapsed_ms=30250"
     echo "[colab] Backend returned HTTP 503 while allocating G4."
     exit 1;;
   *" exec"*) echo "dirs ok"; exit 0;;
@@ -367,7 +376,7 @@ esac
 COLAB
 chmod +x "$tmp8/bin/colab"
 set +e
-base_env "$tmp8" COLAB_KEEP_G4_ON_BOOT_FAIL=1 bash "$tmp8/skill/scripts/start_g4.sh" > "$tmp8/out.log" 2>&1
+base_env "$tmp8" COLAB_KEEP_G4_ON_BOOT_FAIL=1 COLAB_ALLOC_POST_FAILURE_RECONCILE_SEC=1 bash "$tmp8/skill/scripts/start_g4.sh" > "$tmp8/out.log" 2>&1
 rc9=$?
 set -e
 if [[ $rc9 -eq 0 || $rc9 -eq 6 || $rc9 -eq 98 ]]; then
@@ -375,13 +384,16 @@ if [[ $rc9 -eq 0 || $rc9 -eq 6 || $rc9 -eq 98 ]]; then
 fi
 new9=$(grep -c " new " "$tmp8/calls.log" || true)
 if [[ "$new9" -ne 1 ]]; then
-  echo "FAIL scenario9 expected exactly 1 new call, got $new9"; cat "$tmp8/calls.log"; exit 1
+  echo "FAIL scenario9 expected exactly 1 new call, got $new9"; cat "$tmp8/out.log"; cat "$tmp8/calls.log"; exit 1
 fi
-grep -q "G4 session g4_unbound detected live after timeout/non-zero rc" "$tmp8/out.log" || {
-  echo "FAIL scenario9 missing reconcile-live recovery log"; cat "$tmp8/out.log"; exit 1
+grep -q "reusing G4 session acc1/g4_unbound after delayed allocation reconciliation" "$tmp8/out.log" || {
+  echo "FAIL scenario9 missing delayed reconcile-live recovery log"; cat "$tmp8/out.log"; exit 1
 }
 grep -q "KEEPING G4 session acc1/g4_unbound" "$tmp8/out.log" || {
   echo "FAIL scenario9 expected G4 kept after upload failure"; cat "$tmp8/out.log"; exit 1
+}
+grep -q '^3 10$' "$tmp8/cli-retry.env" || {
+  echo "FAIL scenario9 official same-nbh retry settings missing"; cat "$tmp8/cli-retry.env"; exit 1
 }
 
 # Scenario 10: deterministic boundaries, fast refusal breaker and 429 pacing.

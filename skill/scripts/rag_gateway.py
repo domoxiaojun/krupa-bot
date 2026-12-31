@@ -6689,6 +6689,7 @@ def run_self_test() -> int:
         "enabled": True,
         "ok": True,
         "packs": "all",
+        "h3_precision": catalog.PRECISION,
     }
 
     h_status2, h_payload2 = merge_health_payload(
@@ -6705,7 +6706,12 @@ def run_self_test() -> int:
     )
     assert h_status2 == 200
     assert h_payload2["rag"] == {"enabled": False}
-    assert h_payload2["comfyui"] == {"enabled": True, "ok": True, "packs": "qwen_image"}
+    assert h_payload2["comfyui"] == {
+        "enabled": True,
+        "ok": True,
+        "packs": "qwen_image",
+        "h3_precision": catalog.PRECISION,
+    }
 
     h_status3, h_payload3 = merge_health_payload(
         200,
