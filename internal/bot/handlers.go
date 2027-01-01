@@ -134,6 +134,9 @@ type Bot struct {
 	taskWatchMu sync.Mutex
 	taskWatches map[cardMsgKey]struct{}
 
+	allocationWatchMu sync.Mutex
+	allocationWatches map[string]struct{}
+
 	loginMu      sync.Mutex
 	pendingLogin map[int64]pendingLogin
 	loginAliases map[string]struct{}
@@ -155,22 +158,23 @@ type Bot struct {
 // New creates a Bot handler instance.
 func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *colab.Manager) *Bot {
 	b := &Bot{
-		cfg:            cfg,
-		state:          state,
-		tg:             tg,
-		mgr:            mgr,
-		pendingLogin:   make(map[int64]pendingLogin),
-		loginAliases:   make(map[string]struct{}),
-		hfLogins:       newHFLoginStore(),
-		cancelUIFns:    make(map[int64]func()),
-		seenMap:        make(map[int64]struct{}),
-		inputs:         &cardInputs{pending: make(map[cardInputKey]cardInput)},
-		cards:          &cardTracker{seq: make(map[cardMsgKey]uint64)},
-		panels:         newPanelRegistry(),
-		updateSem:      make(chan struct{}, 32),
-		updateSettings: state.Update,
-		bgWG:           new(sync.WaitGroup),
-		taskWatches:    make(map[cardMsgKey]struct{}),
+		cfg:               cfg,
+		state:             state,
+		tg:                tg,
+		mgr:               mgr,
+		pendingLogin:      make(map[int64]pendingLogin),
+		loginAliases:      make(map[string]struct{}),
+		hfLogins:          newHFLoginStore(),
+		cancelUIFns:       make(map[int64]func()),
+		seenMap:           make(map[int64]struct{}),
+		inputs:            &cardInputs{pending: make(map[cardInputKey]cardInput)},
+		cards:             &cardTracker{seq: make(map[cardMsgKey]uint64)},
+		panels:            newPanelRegistry(),
+		updateSem:         make(chan struct{}, 32),
+		updateSettings:    state.Update,
+		bgWG:              new(sync.WaitGroup),
+		taskWatches:       make(map[cardMsgKey]struct{}),
+		allocationWatches: make(map[string]struct{}),
 	}
 	return b
 }
@@ -1286,6 +1290,83 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 			log.Printf("[bot] editCard failed chat=%d msg=%d: %v", chatID, msgID, editErr)
 		}
 	}
+}
+
+// allocationWaitCardText renders the long-wait allocation status from the live task state.
+func allocationWaitCardText(instance string, task colab.TaskStatus) string {
+	elapsed := "未知"
+	if !task.StartedAt.IsZero() {
+		elapsed = formatCoarseElapsed(time.Since(task.StartedAt))
+	}
+	stage := tgapi.Timeline(task.RecentLines)
+	if stage == "" {
+		stage = "正在等待 Colab 分配 G4"
+	}
+	if task.Running {
+		return fmt.Sprintf("🟠 <b>实例 %s 抢占仍在进行</b>\n⏱ 已等待 %s\n🎯 G4 暂未分配\n🔁 %s", tgapi.Escape(instance), elapsed, tgapi.Escape(stage))
+	}
+	status := "已完成"
+	if task.LastErr != "" {
+		status = "已结束：" + task.LastErr
+	}
+	return fmt.Sprintf("⚪ <b>实例 %s 抢占已结束</b>\n⏱ 总等待 %s\n%s\n🔁 %s", tgapi.Escape(instance), elapsed, tgapi.Escape(status), tgapi.Escape(stage))
+}
+
+// watchAllocationWaitCard turns the one-hour reminder into a live, single-message card.
+// It starts only once per instance and exits when the allocation task finishes.
+func (b *Bot) watchAllocationWaitCard(ctx context.Context, instance string) {
+	if b == nil || b.mgr == nil || b.tg == nil {
+		return
+	}
+	b.allocationWatchMu.Lock()
+	if _, exists := b.allocationWatches[instance]; exists {
+		b.allocationWatchMu.Unlock()
+		return
+	}
+	b.allocationWatches[instance] = struct{}{}
+	b.allocationWatchMu.Unlock()
+
+	baseCtx := b.bgContext(ctx)
+	b.goBg(func() {
+		defer func() {
+			b.allocationWatchMu.Lock()
+			delete(b.allocationWatches, instance)
+			b.allocationWatchMu.Unlock()
+		}()
+		keyboard := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
+			{Text: "📜 查看实时任务日志", CallbackData: "tab:logs:task:50"},
+		}}}
+		updaters := make([]*tgapi.StreamUpdater, 0, len(b.cfg.AllowedUsersSlice))
+		for _, uid := range b.cfg.AllowedUsersSlice {
+			updater := tgapi.NewStreamUpdater(b.tg, uid, 0, false)
+			if err := updater.Start(baseCtx, allocationWaitCardText(instance, b.mgr.TaskState()), keyboard); err == nil {
+				updaters = append(updaters, updater)
+			}
+		}
+		if len(updaters) == 0 {
+			return
+		}
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			task := b.mgr.TaskState()
+			text := allocationWaitCardText(instance, task)
+			for _, updater := range updaters {
+				updater.Push(baseCtx, text, keyboard)
+			}
+			if !task.Running {
+				for _, updater := range updaters {
+					_ = updater.Finalize(baseCtx, text, keyboard)
+				}
+				return
+			}
+			select {
+			case <-baseCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
 }
 
 // watchTaskCard keeps an opened task-log card live until the heavy task exits.

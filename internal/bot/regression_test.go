@@ -17,6 +17,21 @@ import (
 	"colab-g4-tgbot/internal/tgapi"
 )
 
+func TestAllocationWaitCardTextUsesLiveTaskState(t *testing.T) {
+	task := colab.TaskStatus{
+		Running:       true,
+		StartedAt:     time.Now().Add(-90 * time.Minute),
+		AllocAttempts: 14,
+		RecentLines:   []string{"[start_g4] G4 allocate attempt 14", "[start_g4] G4 retry attempt=14 http=503 ms=30250 range=300-600 delay=477 next=1760000000"},
+	}
+	got := allocationWaitCardText("domomidoo", task)
+	for _, want := range []string{"domomidoo", "累计申请 14 次", "HTTP 503", "下次申请"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("live allocation card missing %q in %s", want, got)
+		}
+	}
+}
+
 func TestHasActiveLoginPurgesExpired(t *testing.T) {
 	t.Parallel()
 	cfg := &config.Config{WorkDir: t.TempDir(), Location: time.UTC}
