@@ -105,6 +105,45 @@ load_dotenv_defaults() {
   done < "$f"
 }
 
+# Path to the Colab CLI interpreter (used for small helpers that need colab_cli's packages).
+colab_python_bin() {
+  if [[ -n "${COLAB_CLI_PYTHON:-}" && -x "${COLAB_CLI_PYTHON}" ]]; then
+    printf '%s' "$COLAB_CLI_PYTHON"
+    return 0
+  fi
+  local colab_bin shebang py arg2 resolved
+  colab_bin="$(command -v colab 2>/dev/null || true)"
+  [[ -n "$colab_bin" ]] || return 1
+  shebang="$(head -n 1 "$colab_bin" 2>/dev/null || true)"
+  case "$shebang" in
+    '#!'*)
+      shebang="${shebang#\#!}"
+      py="$(printf '%s' "$shebang" | awk '{print $1}')"
+      arg2="$(printf '%s' "$shebang" | awk '{print $2}')"
+      if [[ "$py" == */env && -n "$arg2" ]]; then
+        resolved="$(command -v "$arg2" 2>/dev/null || true)"
+        if [[ -n "$resolved" && -x "$resolved" ]]; then
+          printf '%s' "$resolved"
+          return 0
+        fi
+      elif [[ -n "$py" && -x "$py" ]]; then
+        printf '%s' "$py"
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
+# The helper imports the already-installed CLI and uses its normal -a context.
+# No package install, token copying, or network dependency on uv at boot.
+g4_allocator() {
+  local py
+  py="$(colab_python_bin)" || return 21
+  run_with_timeout "$1" uv run --no-project --offline --python "$py" python -B \
+    "$SCRIPT_DIR/colab_allocator.py" "$ACCOUNT" "$SESSION" "$WORKDIR/logs" "$2" "$3"
+}
+
 run_with_timeout() {
   local secs="$1"
   shift

@@ -222,90 +222,8 @@ sessions_query() {
   return 1
 }
 
-# Path to the Colab CLI interpreter (used for small helpers that need colab_cli's packages).
-colab_python_bin() {
-  if [[ -n "${COLAB_CLI_PYTHON:-}" && -x "${COLAB_CLI_PYTHON}" ]]; then
-    printf '%s' "$COLAB_CLI_PYTHON"
-    return 0
-  fi
-  local colab_bin shebang py arg2 resolved
-  colab_bin="$(command -v colab 2>/dev/null || true)"
-  [[ -n "$colab_bin" ]] || return 1
-  shebang="$(head -n 1 "$colab_bin" 2>/dev/null || true)"
-  case "$shebang" in
-    '#!'*)
-      shebang="${shebang#\#!}"
-      py="$(printf '%s' "$shebang" | awk '{print $1}')"
-      arg2="$(printf '%s' "$shebang" | awk '{print $2}')"
-      if [[ "$py" == */env && -n "$arg2" ]]; then
-        resolved="$(command -v "$arg2" 2>/dev/null || true)"
-        if [[ -n "$resolved" && -x "$resolved" ]]; then
-          printf '%s' "$resolved"
-          return 0
-        fi
-      elif [[ -n "$py" && -x "$py" ]]; then
-        printf '%s' "$py"
-        return 0
-      fi
-      ;;
-  esac
-  return 1
-}
-
-# Try to adopt a browser-created G4 assignment into local CLI session state.
-# Such assignments appear as orphan `[?] <endpoint>` lines in `colab sessions`
-# (they have no local sessions.json record). Adopting instead of stopping them
-# reuses a manually grabbed G4 for the named instance.
-adopt_orphan_g4() {
-  local endpoint="$1" py helper out rc
-  [[ "${COLAB_ADOPT_ORPHAN_G4:-1}" == "1" ]] || return 1
-  helper="$SCRIPT_DIR/colab_adopt.py"
-  [[ -f "$helper" ]] || return 1
-  py="$(colab_python_bin 2>/dev/null || true)"
-  [[ -n "$py" ]] || return 1
-  set +e
-  out="$(run_with_timeout 30 "$py" "$helper" --account "$ACCOUNT" --session "$SESSION" --endpoint "$endpoint" 2>&1)"
-  rc=$?
-  set -e
-  if (( rc == 0 )); then
-    log "已接管孤儿 G4 分配为 $ACCOUNT/$SESSION: $endpoint"
-    return 0
-  fi
-  if (( rc == 2 )); then
-    log "WARNING: 接管孤儿 G4 分配失败（rc=2）：$(printf '%s' "$out" | tail -n 1 | cut -c1-240)"
-  fi
-  return 1
-}
-
-# Release orphan server-side assignments printed as "[?] <endpoint> | ...".
-# Managed mode first tries to adopt a G4 orphan (e.g. manually allocated in the
-# Colab web UI); non-G4 or adopter failure falls back to releasing it so billing
-# is not stacked and new allocations are not blocked by 412 precondition errors.
-release_orphan_assignments() {
-  local listing="$1" mode="${2:-adopt}" line endpoint released=0 adopted=0
-  while IFS= read -r line; do
-    case "$line" in
-      "[?] "*)
-        endpoint="$(printf '%s' "$line" | awk '{print $2}')"
-        [[ -n "$endpoint" ]] || continue
-        if [[ "$mode" == adopt ]] && grep -qE 'Hardware: G4([ |]|$)' <<<"$line" && adopt_orphan_g4 "$endpoint"; then
-          adopted=$((adopted + 1))
-          continue
-        fi
-        log "释放孤儿分配 (无本地会话记录): $endpoint"
-        if ! run_with_timeout 25 colab -a "$ACCOUNT" stop -s "$endpoint" >/dev/null 2>&1; then
-          log "WARNING: 释放孤儿分配失败（将在下次对账重试）: $endpoint"
-        fi
-        released=$((released + 1))
-        ;;
-    esac
-  done <<<"$listing"
-  if (( released > 0 || adopted > 0 )); then
-    sleep 2
-  fi
-  return 0
-}
-
+# Unknown assignments are not proof of ownership. Only the SDK allocator can
+# match a pending request to its exact endpoint; never stop unnamed machines.
 # Classify a sessions listing against the requested session:
 # ours = requested G4 session is live, none = no active sessions, other = other session(s) present.
 classify_sessions_listing() {
@@ -333,13 +251,9 @@ reconcile_session() {
     return 3
   fi
   if grep -q '^\[?\] ' <<<"$out"; then
-    release_orphan_assignments "$out"
-    if ! out="$(sessions_query 3 10)"; then
-      check_probe_failure "$out"
-      log "WARNING: sessions 查询仍失败（释放孤儿分配后）：$(last_output_line "$out")"
-      (( was_locked == 0 )) && unlock_account_alloc
-      return 3
-    fi
+    log 'WARNING: 发现未登记的会话，保留并暂停；请核查账号计费'
+    (( was_locked == 0 )) && unlock_account_alloc
+    return 2
   fi
   case "$(classify_sessions_listing "$out")" in
     ours)
@@ -389,14 +303,22 @@ reconcile_after_request() {
 
 # Forward only allowlisted timing data as it arrives. Keep the CLI exit code
 # even when the trace consumer exits successfully or the CLI is timed out.
+allocation_command() {
+  if [[ "$backend" != cli ]]; then
+    g4_allocator "$call_timeout" "$backend" acquire
+  else
+    run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4
+  fi
+}
+
 run_allocation() {
   local line
   local -a results
   COLAB_ALLOC_TRACE=1 COLAB_CLI_ASSIGN_RETRIES="$cli_assign_retries" \
     COLAB_CLI_RETRY_BACKOFF="$cli_retry_backoff" \
-    run_with_timeout "$call_timeout" colab -a "$ACCOUNT" new -s "$SESSION" --gpu G4 2>&1 |
+    allocation_command 2>&1 |
     tee "$ALLOC_OUT_FILE" | while IFS= read -r line; do
-      if [[ "$line" == '[alloc-http] '* ]]; then printf '%s\n' "$line"; fi
+      if [[ "$line" == '[alloc-http] '* || "$line" == '[g4-allocator] '* ]]; then printf '%s\n' "$line"; fi
     done
   results=("${PIPESTATUS[@]}")
   if (( results[1] != 0 || results[2] != 0 )); then
@@ -615,6 +537,9 @@ cleanup() {
     log "restored previous tunnel on $HANDOVER_FROM/$SESSION"
     return
   fi
+  if (( USER_CANCELED == 1 && G4_ALLOCATED == 0 )) && [[ -e "$LOG_DIR/allocation_request.json" ]]; then
+    OWNS_NEW_SESSION=1
+  fi
   if (( OWNS_NEW_SESSION == 0 )); then
     if [[ "$ec" -ne 0 && "${REUSE_SESSION:-0}" == "1" && -n "${ACCOUNT:-}" && -n "${SESSION:-}" && "$HARDWARE_FUSE_FAILED" -eq 0 && "$USER_CANCELED" -eq 0 ]]; then
       log "KEEPING G4 session $ACCOUNT/$SESSION alive after deploy failure (exit=$ec) — retry reuses this G4 & staged files; stop manually if unneeded"
@@ -632,13 +557,10 @@ cleanup() {
     return 0
   fi
   if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
-    local cleanup_listing=""
-    lock_account_alloc
-    cleanup_listing="$(sessions_query 2 5 || true)"
-    if grep -q '^\[?\] ' <<<"$cleanup_listing"; then
-      release_orphan_assignments "$cleanup_listing" release
+    if (( USER_CANCELED == 0 && G4_ALLOCATED == 0 )); then
+      log '分配未确认，保留请求记录供重启核对'
+      return 0
     fi
-    unlock_account_alloc
     log "checking release of $ACCOUNT/$SESSION"
     STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || { log "ERROR: GPU 释放未确认"; exit 24; }
     if (( ALLOC_IN_FLIGHT == 1 || ALLOC_UNCERTAIN == 1 )); then
@@ -651,7 +573,6 @@ cleanup() {
           exit 24
         fi
         # stop_g4 rechecks the listing and verifies release. Never adopt an
-        # orphan on the last cancellation pass and then exit without stopping it.
         if awk -v name="[$SESSION]" '$1 == name || $1 == "[?]" {found=1} END {exit !found}' <<<"$cleanup_listing"; then
           log "cleanup: delayed session $ACCOUNT/$SESSION detected after cancel-in-flight (pass $recheck_i/2); stopping"
           STOP_NO_MANUAL_MARK=1 "$SCRIPTS_ROOT/stop_g4.sh" "$ACCOUNT" "$SESSION" || { log "ERROR: GPU 释放未确认"; exit 24; }
@@ -753,24 +674,25 @@ if ! SESS_OUT="$(sessions_query 3 10)"; then
   log "WARNING: 会话查询失败，最近输出: $(printf '%s' "$SESS_OUT" | tail -n 2 | tr '\n' ' ' | cut -c1-240)"
 else
   printf '%s\n' "$SESS_OUT"
-  if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]] && grep -q '^\[?\] ' <<<"$SESS_OUT"; then
-    release_orphan_assignments "$SESS_OUT"
-    if SESS_OUT="$(sessions_query 2 5)"; then
-      printf '%s\n' "$SESS_OUT"
-    else
-      check_probe_failure "$SESS_OUT"
-      SESS_OK=0
-      log "WARNING: 释放孤儿分配后会话查询失败"
-    fi
+  if [[ "$SESS_OUT" == *'[?] '* && ! -e "$LOG_DIR/allocation_request.json" ]]; then
+    pause_allocation '未登记的实例归属不明，未接管或释放；请核查账号计费'
   fi
 fi
+backend=cli
 if [[ ${COLAB_MANAGED_INSTANCE:-0} == 1 ]]; then
-  if (( SESS_OK == 1 )); then
+  backend="${COLAB_ALLOC_BACKEND:-auto}"
+  if [[ -e "$LOG_DIR/allocation_request.json" ]]; then
+    # Resume the exact in-flight request even if its machine now appears as [?].
+    [[ "$backend" != cli ]] || pause_allocation '存在待核对的请求，禁止使用 cli 模式覆盖'
+    REUSE_SESSION=0
+    SESS_OK=0
+    log 'G4 恢复上次未完成的分配请求，先核对原请求'
+  elif (( SESS_OK == 1 )); then
     if awk -v name="[$SESSION]" '$1==name && /Hardware: G4([ |]|$)/ {ok=1} END{exit !ok}' <<<"$SESS_OUT"; then
       REUSE_SESSION=1
     elif [[ "$REQUESTED_REUSE_SESSION" != "1" ]] && ! grep -qE '^(\[colab\] )?No active sessions' <<<"$SESS_OUT"; then
       unlock_account_alloc
-      log "ERROR: 无法确认账号空闲或已存在其他会话，请检查账号状态"; exit 2
+      pause_allocation '无法确认账号空闲或已存在其他会话，请检查账号状态'
     fi
   else
     PREFLIGHT_RECON_PENDING=1
@@ -812,8 +734,12 @@ unlock_account_alloc
 
 if [[ "$REUSE_SESSION" != "1" ]]; then
   log "creating G4 session: $SESSION"
-  attempt=0
+  attempt="${G4BOT_GRAB_ATTEMPTS:-0}"
+  [[ "$attempt" =~ ^(0|[1-9][0-9]{0,8})$ ]] || pause_allocation '恢复轮次无效'
   retry_start=$SECONDS
+  if [[ ${G4BOT_GRAB_SINCE:-} =~ ^[1-9][0-9]{0,10}$ ]]; then
+    retry_start=$((SECONDS - $(date +%s) + G4BOT_GRAB_SINCE))
+  fi
   wall_limit=0
   retry_delay=0
   managed="${COLAB_MANAGED_INSTANCE:-0}"
@@ -834,11 +760,17 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
   for value in "$attempt_timeout" "$poll_sec" "$long_503_wait_sec" "$reconcile_503_every"; do
     [[ "$value" =~ ^[1-9][0-9]{0,8}$ ]] || { log 'ERROR: invalid allocation timeout or interval'; exit 2; }
   done
+  log "G4 allocator backend=$backend"
   log "G4 allocation limits: wall=${wall_limit}s attempt_timeout=${attempt_timeout}s retry_sleep=${retry_delay}s cli_retries=${cli_assign_retries} cli_backoff=${cli_retry_backoff}s delayed_reconcile=${wait_sec}s"
   ALLOC_OUT_FILE="$LOG_DIR/alloc_last.out"
   LAST_ALLOC_REASON=""
   RATE_LIMIT_STREAK=0
   FAST_503_STREAK=0
+  if [[ ${G4BOT_GRAB_RETRY_AT:-} =~ ^[1-9][0-9]{0,10}$ ]]; then
+    rest=$((G4BOT_GRAB_RETRY_AT - $(date +%s)))
+    if (( wall_limit > 0 && rest > wall_limit - (SECONDS - retry_start) )); then rest=$((wall_limit - (SECONDS - retry_start))); fi
+    if (( rest > 0 )); then log "G4 恢复退避，剩余 ${rest}s"; sleep "$rest"; fi
+  fi
   RECON_PENDING=$PREFLIGHT_RECON_PENDING
   while :; do
     # A delayed result can surface during backoff. Look again before changing
@@ -878,7 +810,7 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       esac
     fi
     if [[ "$managed" != 1 ]] && (( attempt >= 5 )); then break; fi
-    if (( attempt == 0 )) && grep -qiE '^Current balance: 0(\.0+)? compute units' <<<"$usage_summary"; then
+    if [[ ! -e "$LOG_DIR/allocation_request.json" ]] && grep -qiE '^Current balance: 0(\.0+)? compute units' <<<"$usage_summary"; then
       pause_allocation 'Colab 账号配额/资格不足（余额为零），已停止申请 G4'
     fi
     lock_account_alloc
@@ -898,24 +830,40 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     ALLOC_IN_FLIGHT=0
     unlock_account_alloc
     if (( NEW_RC == 0 )); then
+      if [[ "$backend" != cli ]] && ! grep -qxF '[g4-allocator] result=REGISTERED' "$ALLOC_OUT_FILE"; then
+        pause_allocation '分配器未确认 G4 已登记，禁止进入部署'
+      fi
       G4_ALLOCATED=1
       log "G4 allocated on attempt $attempt"
       break
     fi
     # Trace lines have already reached the bot, including CLI-internal retries.
-    if (( attempt == 1 )); then grep -v '^\[alloc-http\]' "$ALLOC_OUT_FILE" || true; fi
+    if [[ "$backend" == cli ]] && (( attempt == 1 )); then grep -v '^\[alloc-http\]' "$ALLOC_OUT_FILE" || true; fi
     LAST_ALLOC_REASON="$(last_file_reason "$ALLOC_OUT_FILE")"
     if (( NEW_RC == 124 )); then
       LAST_ALLOC_REASON="timed out after ${call_timeout}s"
       log "G4 allocate attempt $attempt $LAST_ALLOC_REASON; reconciling sessions..."
     fi
-    ALLOC_ERR_CLASS="$(classify_alloc_error "$(<"$ALLOC_OUT_FILE")")"
+    if [[ "$backend" != cli ]]; then
+      if grep -q '^\[g4-allocator\] public=SERVICE_DISABLED fallback=tunnel' "$ALLOC_OUT_FILE"; then backend=tunnel; fi
+      if (( NEW_RC != 20 && NEW_RC != 124 )); then
+        result=$(grep -Eo '^\[g4-allocator\] result=[A-Z_0-9]+' "$ALLOC_OUT_FILE" | tail -1 || true)
+        pause_allocation "分配已暂停：${result:-分配器或 CLI 环境异常}；请核对权限、运行实例及计费"
+      fi
+      ALLOC_ERR_CLASS=retryable
+      if grep -q 'HTTP 429' "$ALLOC_OUT_FILE"; then ALLOC_ERR_CLASS=rate_limit; fi
+    else
+      ALLOC_ERR_CLASS="$(classify_alloc_error "$(<"$ALLOC_OUT_FILE")")"
+    fi
     if [[ "$ALLOC_ERR_CLASS" == fatal_* ]]; then
       OWNS_NEW_SESSION=0
       stop_on_fatal_alloc_error "$ALLOC_ERR_CLASS"
     fi
     # Classify the last response, not a stale 503 preceding a 412/429.
-    http=$(awk '$1=="[alloc-http]" && $3=="HTTP" && $4~/^[0-9][0-9][0-9]$/ {code=$4} END {print code+0}' "$ALLOC_OUT_FILE")
+    # A successful follow-up GET does not change the result of a failed POST.
+    http=$(awk '$1=="[alloc-http]" && $3=="HTTP" && $4~/^[0-9][0-9][0-9]$/ {
+      if ($2=="POST" || $4>=400) code=$4
+    } END {print code+0}' "$ALLOC_OUT_FILE")
     if [[ "$ALLOC_ERR_CLASS" == rate_limit ]]; then http=429
     elif (( http == 0 )) && grep -qiE 'HTTP 503|503 Service Unavailable|Service Unavailable' "$ALLOC_OUT_FILE"; then http=503
     fi
@@ -927,7 +875,12 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       FAST_503_STREAK=0
     fi
     recon_start=$SECONDS
-    if [[ "$managed" == 1 ]]; then
+    if [[ "$backend" != cli ]]; then
+      # The SDK performed both lookups. Never let a CLI list alone supersede it.
+      OWNS_NEW_SESSION=0
+      ALLOC_UNCERTAIN=0
+      if [[ -e "$LOG_DIR/allocation_request.json" ]]; then ALLOC_UNCERTAIN=1; fi
+    elif [[ "$managed" == 1 ]]; then
       # Only throttle known fast refusals. Slow 5xx, 412 and transport errors
       # always get a fresh reconciliation window, even on consecutive failures.
       window=$wait_sec
@@ -973,12 +926,18 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
       RATE_LIMIT_STREAK=0
       read -r low high <<<"$(allocation_delay_range "$((SECONDS - retry_start))" "$FAST_503_STREAK")"
     fi
+    if [[ "$backend" != cli ]] && (( low < 60 && http != 429 )); then low=60; high=120; fi
+    if [[ "$backend" != cli && -e "$LOG_DIR/allocation_request.json" ]] && (( http != 429 )); then
+      # A pending lookup cannot submit a POST. Recheck promptly rather than
+      # imposing the multi-minute new-allocation backoff on a billable VM.
+      low=15; high=30
+    fi
     delay=$((low + RANDOM % (high - low + 1)))
     if (( retry_delay > delay )); then delay=$retry_delay; fi
     retry_after="$(extract_retry_after_sec "$ALLOC_OUT_FILE")"
     if (( ${retry_after:-0} > delay )); then delay=$retry_after; fi
     # Polling time counts toward the backoff. Do not sleep twice for one error.
-    if (( FAST_503_STREAK == 0 && http != 429 && wait_sec > 0 )); then
+    if [[ "$backend" == cli ]] && (( FAST_503_STREAK == 0 && http != 429 && wait_sec > 0 )); then
       delay=$((delay > recon_sec ? delay - recon_sec : 0))
     fi
     next=$(( $(date +%s) + delay ))

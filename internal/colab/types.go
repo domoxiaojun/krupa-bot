@@ -183,17 +183,20 @@ func (r *RingLog) Tail(n int) []string {
 
 // TaskStatus describes the current or last heavy operation.
 type TaskStatus struct {
-	Running       bool
-	Name          string
-	StartedAt     time.Time
-	FinishedAt    time.Time
-	LastErr       string
-	RecentLines   []string
-	LogPath       string
-	G4Allocated   bool   // sticky: true as soon as start_g4.sh allocates or reuses a G4 runtime
-	G4Reused      bool   // true when reusing a pre-existing G4 session (not newly allocated)
-	G4GPUName     string // e.g. "NVIDIA RTX PRO 6000 Blackwell Server Edition" once verified
-	AllocAttempts int    // highest G4 allocation round seen so far
+	Running                                 bool
+	Name                                    string
+	StartedAt                               time.Time
+	FinishedAt                              time.Time
+	LastErr                                 string
+	RecentLines                             []string
+	LogPath                                 string
+	G4Allocated                             bool   // sticky: true as soon as start_g4.sh allocates or reuses a G4 runtime
+	G4Reused                                bool   // true when reusing a pre-existing G4 session (not newly allocated)
+	G4GPUName                               string // e.g. "NVIDIA RTX PRO 6000 Blackwell Server Edition" once verified
+	AllocAttempts                           int    // highest G4 allocation round seen so far
+	AllocPosts                              int
+	AllocSince                              time.Time
+	AllocBackend, AllocResult, AllocHistory string
 }
 
 // BenchLevel captures metrics for one concurrency tier in bench_agent.py.
@@ -485,19 +488,24 @@ type Snapshot struct {
 }
 
 type activeTask struct {
-	script           string
-	deployID         string
-	done             chan struct{}
-	name             string
-	startedAt        time.Time
-	cancel           context.CancelFunc
-	keepaliveAccount string
-	logs             *RingLog
-	logPath          string
-	g4Allocated      bool
-	g4Reused         bool
-	g4GPUName        string
-	allocAttempts    int
+	script                                  string
+	deployID                                string
+	done                                    chan struct{}
+	name                                    string
+	startedAt                               time.Time
+	cancel                                  context.CancelFunc
+	keepaliveAccount                        string
+	logs                                    *RingLog
+	logPath                                 string
+	g4Allocated                             bool
+	g4Reused                                bool
+	g4GPUName                               string
+	allocAttempts                           int
+	allocPosts                              int
+	allocSince                              time.Time
+	allocBackend, allocResult, allocHistory string
+	grab                                    *ManualGrab
+	draining                                bool
 }
 
 type logCacheEntry struct {

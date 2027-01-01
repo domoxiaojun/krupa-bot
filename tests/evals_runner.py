@@ -40,11 +40,11 @@ EVALS: list[EvalSpec] = [
     ),
     EvalSpec(
         "EVAL-02",
-        "G4 503/429、孤儿领养与取消状态机",
+        "G4 异步分配、重启恢复、实例归属、503/429 与取消",
         [
             "bash",
             "-c",
-            "set -euo pipefail; uv run --no-project python -B -m unittest tests/colab_adopt_test.py && bash tests/start_g4_retry.sh",
+            "set -euo pipefail; uv run --no-project python -B -m unittest tests/colab_adopt_test.py tests/colab_allocator_test.py && bash tests/start_g4_retry.sh",
         ],
     ),
     EvalSpec(

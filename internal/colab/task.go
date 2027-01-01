@@ -242,6 +242,11 @@ func (m *Manager) TaskState() TaskStatus {
 			G4Reused:      m.current.g4Reused,
 			G4GPUName:     m.current.g4GPUName,
 			AllocAttempts: m.current.allocAttempts,
+			AllocPosts:    m.current.allocPosts,
+			AllocBackend:  m.current.allocBackend,
+			AllocResult:   m.current.allocResult,
+			AllocSince:    m.current.allocSince,
+			AllocHistory:  m.current.allocHistory,
 		}
 	}
 	return m.lastTask
@@ -393,6 +398,9 @@ func (m *Manager) CancelTaskStartedAt(started int64) bool {
 func (m *Manager) DrainTask(ctx context.Context) error {
 	m.taskMu.Lock()
 	cur := m.current
+	if cur != nil {
+		cur.draining = true
+	}
 	m.taskMu.Unlock()
 	if cur == nil {
 		return nil
@@ -506,6 +514,27 @@ func (m *Manager) StartTask(
 		cancel:    cancel,
 		logs:      ring,
 		logPath:   logPath,
+	}
+	if scriptRel == "start_g4.sh" {
+		if err := m.prepareGrab(parentCtx, cur, extraEnv); err != nil {
+			m.taskMu.Unlock()
+			if logFile != nil {
+				_ = logFile.Close()
+			}
+			cancel()
+			return err
+		}
+		cur.cancel = func() {
+			m.taskMu.Lock()
+			if cur.grab != nil && !cur.draining && m.current == cur {
+				m.clearGrab()
+				cur.grab = nil
+			}
+			m.taskMu.Unlock()
+			cancel()
+		}
+	} else if scriptRel == "stop_g4.sh" {
+		m.clearGrab()
 	}
 	m.current = cur
 	m.taskMu.Unlock()
@@ -629,7 +658,11 @@ func (m *Manager) StartTask(
 						m.emitTaskEvent("G4_ALLOCATED", acct)
 						m.activateGrabKeepalive(cur, acct)
 					} else if waitAlert == nil && cur.allocAttempts > 0 && !cur.g4Allocated {
-						waitAlert = m.scheduleAllocationAlert(taskCtx, cur, time.Hour)
+						after := time.Hour
+						if !cur.allocSince.IsZero() {
+							after -= time.Since(cur.allocSince)
+						}
+						waitAlert = m.scheduleAllocationAlert(taskCtx, cur, after)
 					}
 				}
 			}
@@ -668,6 +701,11 @@ func (m *Manager) StartTask(
 		if scriptRel == "start_g4.sh" && (waitErr == nil || cur.g4Allocated) {
 			m.activateGrabKeepalive(cur, m.state.Snapshot().ActiveAccount)
 		}
+		if parentCtx.Err() != nil && errors.Is(waitErr, context.Canceled) {
+			m.taskMu.Lock()
+			cur.draining = true
+			m.taskMu.Unlock()
+		}
 		m.finishTask(cur, waitErr)
 		if taskInvalidatesHardware(scriptRel, args) {
 			m.InvalidateAllCaches()
@@ -689,6 +727,9 @@ func (m *Manager) finishTask(cur *activeTask, err error) {
 	if err != nil {
 		errText = err.Error()
 	}
+	if cur.grab != nil && !(cur.draining && errors.Is(err, context.Canceled) && !cur.g4Allocated) {
+		m.clearGrab()
+	}
 	m.lastTask = TaskStatus{
 		Running:       false,
 		Name:          cur.name,
@@ -701,6 +742,11 @@ func (m *Manager) finishTask(cur *activeTask, err error) {
 		G4Reused:      cur.g4Reused,
 		G4GPUName:     cur.g4GPUName,
 		AllocAttempts: cur.allocAttempts,
+		AllocPosts:    cur.allocPosts,
+		AllocBackend:  cur.allocBackend,
+		AllocResult:   cur.allocResult,
+		AllocSince:    cur.allocSince,
+		AllocHistory:  cur.allocHistory,
 	}
 	if m.current == cur {
 		m.current = nil
@@ -750,10 +796,28 @@ func (m *Manager) observeDeployLine(cur *activeTask, line string) bool {
 			gotAlloc = true
 		}
 	}
-	if !gotAlloc && gpuName == "" && attemptNo == 0 {
+	event, allocator := strings.CutPrefix(line, "[g4-allocator] ")
+	retry := strings.HasPrefix(line, "[start_g4] G4 retry attempt=")
+	if !gotAlloc && gpuName == "" && attemptNo == 0 && !allocator && !retry {
 		return false
 	}
 	m.taskMu.Lock()
+	if allocator {
+		k, v, _ := strings.Cut(event, "=")
+		v, _, _ = strings.Cut(v, " ")
+		switch k {
+		case "resume", "backend":
+			cur.allocBackend = v
+		case "submit":
+			cur.allocPosts++
+			cur.allocBackend = v
+			cur.allocResult = "SUBMITTED"
+		case "history":
+			cur.allocHistory = v
+		case "phase", "result":
+			cur.allocResult = v
+		}
+	}
 	newlyAllocated := false
 	if attemptNo > cur.allocAttempts {
 		cur.allocAttempts = attemptNo
@@ -770,6 +834,7 @@ func (m *Manager) observeDeployLine(cur *activeTask, line string) bool {
 	if gpuName != "" {
 		cur.g4GPUName = gpuName
 	}
+	m.checkpoint(cur, line)
 	m.taskMu.Unlock()
 	return newlyAllocated
 }

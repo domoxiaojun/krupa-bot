@@ -130,6 +130,10 @@ func (b *Bot) EnableFleet(ctx context.Context) error {
 	b.fleet = f
 	for name, child := range f.bots {
 		f.scheduleLocked(name, child)
+		if g, ok := child.mgr.PendingManualGrab(time.Now()); ok && ctx.Err() == nil {
+			log.Printf("[fleet] resuming interrupted manual G4 allocation for %s", name)
+			child.goBg(func() { child.launchManualGrab(ctx, g, true) })
+		}
 	}
 	return nil
 }

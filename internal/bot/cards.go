@@ -352,7 +352,7 @@ func formatTaskOverview(task colab.TaskStatus, loc *time.Location) string {
 	if task.Running {
 		elapsed := formatElapsed(time.Since(task.StartedAt))
 		return fmt.Sprintf("任务: 🔄 <b>%s</b> (<code>%s</code>)\n进度: <code>%s</code>",
-			tgapi.Escape(task.Name), elapsed, tgapi.Escape(tgapi.Timeline(task.RecentLines)))
+			tgapi.Escape(task.Name), elapsed, tgapi.Escape(allocationStage(task)))
 	}
 	if task.Name == "" {
 		return "任务: ⚪ 暂无运行任务"
@@ -632,7 +632,7 @@ func RenderFleetCardWithRace(items []FleetInstanceSummary, poolAccounts []colab.
 				}
 			}
 			if snap.Task.Running {
-				cardLines = append(cardLines, "⏳ 进度: <code>"+tgapi.Escape(tgapi.Timeline(snap.Task.RecentLines))+"</code>")
+				cardLines = append(cardLines, "⏳ 进度: <code>"+tgapi.Escape(allocationStage(snap.Task))+"</code>")
 			} else if st.KeepaliveEnabled || snap.Keepalive != nil {
 				cardLines = append(cardLines, "🛡 保活: "+formatKeepaliveSummary(snap.Keepalive, st))
 			}

@@ -81,6 +81,7 @@ jobs:
             skill/scripts/package_prebuilt.py \
             skill/scripts/comfy_workflows.py \
             skill/scripts/model_catalog.py \
+            skill/scripts/colab_allocator.py \
             skill/scripts/colab_adopt.py \
             skill/scripts/keepalive_3layer.py \
             skill/scripts/colab_probe.py \
@@ -88,6 +89,7 @@ jobs:
             skill/scripts/bench_agent.py \
             comfy-media-skill/scripts/comfy_media.py \
             deploy/patch-colab-cli.py \
+            tests/colab_allocator_test.py \
             tests/colab_adopt_test.py \
             tests/rag_gateway_async_test.py \
             tests/cross_lang_contract_test.py \
@@ -121,7 +123,7 @@ jobs:
           run_bg "keepalive_3layer" $PY skill/scripts/keepalive_3layer.py --self-test
           run_bg "package_prebuilt" $PY skill/scripts/package_prebuilt.py --self-test
           run_bg "tunnel_lifecycle" $PY -m unittest tests/tunnel_lifecycle.py
-          run_bg "colab_adopt" $PY -m unittest tests/colab_adopt_test.py
+          run_bg "colab_adopt" $PY -m unittest tests/colab_adopt_test.py tests/colab_allocator_test.py
           run_bg "cross_lang_contract" $PY -m unittest tests/cross_lang_contract_test.py
           run_bg "models_enrichment" $PY -m unittest tests/models_enrichment_test.py
           run_bg "rag_gateway_async" $PY -m unittest tests/rag_gateway_async_test.py

@@ -131,9 +131,6 @@ type Bot struct {
 	bgWG           *sync.WaitGroup
 	streamMinGap   time.Duration
 
-	taskWatchMu sync.Mutex
-	taskWatches map[cardMsgKey]struct{}
-
 	allocationWatchMu sync.Mutex
 	allocationWatches map[string]struct{}
 
@@ -158,22 +155,22 @@ type Bot struct {
 // New creates a Bot handler instance.
 func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *colab.Manager) *Bot {
 	b := &Bot{
-		cfg:               cfg,
-		state:             state,
-		tg:                tg,
-		mgr:               mgr,
-		pendingLogin:      make(map[int64]pendingLogin),
-		loginAliases:      make(map[string]struct{}),
-		hfLogins:          newHFLoginStore(),
-		cancelUIFns:       make(map[int64]func()),
-		seenMap:           make(map[int64]struct{}),
-		inputs:            &cardInputs{pending: make(map[cardInputKey]cardInput)},
-		cards:             &cardTracker{seq: make(map[cardMsgKey]uint64)},
-		panels:            newPanelRegistry(),
-		updateSem:         make(chan struct{}, 32),
-		updateSettings:    state.Update,
-		bgWG:              new(sync.WaitGroup),
-		taskWatches:       make(map[cardMsgKey]struct{}),
+		cfg:            cfg,
+		state:          state,
+		tg:             tg,
+		mgr:            mgr,
+		pendingLogin:   make(map[int64]pendingLogin),
+		loginAliases:   make(map[string]struct{}),
+		hfLogins:       newHFLoginStore(),
+		cancelUIFns:    make(map[int64]func()),
+		seenMap:        make(map[int64]struct{}),
+		inputs:         &cardInputs{pending: make(map[cardInputKey]cardInput)},
+		cards:          &cardTracker{seq: make(map[cardMsgKey]uint64)},
+		panels:         newPanelRegistry(),
+		updateSem:      make(chan struct{}, 32),
+		updateSettings: state.Update,
+		bgWG:           new(sync.WaitGroup),
+
 		allocationWatches: make(map[string]struct{}),
 	}
 	return b
@@ -847,11 +844,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		} else if switched != "" {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "ℹ️ " + tgapi.Escape(switched) + "，开始部署。"})
 		}
-		var keepEnv map[string]string
-		if b.cfg.RootValue("COLAB_KEEP_G4_ON_BOOT_FAIL", "") == "" {
-			keepEnv = map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"}
-		}
-		b.launchStreamTaskWithEnv(ctx, msg.Chat.ID, msg.MessageThreadID, msg.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, keepEnv)
+		b.launchManualGrab(ctx, colab.ManualGrab{Chat: msg.Chat.ID, Thread: msg.MessageThreadID}, msg.Chat.IsPrivate())
 	case "restart":
 		if switched, err := b.mgr.EnsureValidModelComfyCombo(); err != nil {
 			_, _ = b.tg.SendMessage(ctx, tgapi.SendMessageReq{ChatID: msg.Chat.ID, Text: "❌ 自动修正模型/ComfyUI 组合失败: " + tgapi.Escape(err.Error())})
@@ -889,7 +882,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		if sent != nil {
 			seq := b.nextCardSeq(msg.Chat.ID, sent.MessageID)
 			if target == "task" && b.mgr.HasActiveTask() {
-				b.watchTaskCard(ctx, msg.Chat.ID, sent.MessageID, seq)
+				b.watchTaskCard(ctx, msg.Chat.ID, sent.MessageID, seq, 50, false)
 			}
 			if stale && remote {
 				b.scheduleSWRUpdate(ctx, msg.Chat.ID, sent.MessageID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
@@ -1011,7 +1004,7 @@ func (b *Bot) logsCardInfo(ctx context.Context, target string, lines int, expand
 		} else {
 			statusLine := "状态: "
 			if task.Running {
-				statusLine += fmt.Sprintf("运行中 (%s) · 当前阶段: %s", formatElapsed(time.Since(task.StartedAt)), tgapi.Timeline(task.RecentLines))
+				statusLine += fmt.Sprintf("运行中 (%s) · 当前阶段: %s", formatElapsed(time.Since(task.StartedAt)), allocationStage(task))
 			} else if task.LastErr != "" {
 				if task.LastErr == context.Canceled.Error() {
 					statusLine += "已取消"
@@ -1292,24 +1285,58 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 	}
 }
 
-// allocationWaitCardText renders the long-wait allocation status from the live task state.
-func allocationWaitCardText(instance string, task colab.TaskStatus) string {
-	elapsed := "未知"
-	if !task.StartedAt.IsZero() {
-		elapsed = formatCoarseElapsed(time.Since(task.StartedAt))
-	}
+func allocationStage(task colab.TaskStatus) string {
 	stage := tgapi.Timeline(task.RecentLines)
-	if stage == "" {
-		stage = "正在等待 Colab 分配 G4"
+	if task.AllocBackend == "" || task.G4Allocated {
+		return stage
 	}
-	if task.Running {
-		return fmt.Sprintf("🟠 <b>实例 %s 抢占仍在进行</b>\n⏱ 已等待 %s\n🎯 G4 暂未分配\n🔁 %s", tgapi.Escape(instance), elapsed, tgapi.Escape(stage))
+	label := map[string]string{"public": "公开 API", "tunnel": "兼容接口"}[task.AllocBackend]
+	status := map[string]string{
+		"SAME_NBH": "核对原请求和会话列表", "OPERATION_WAIT": "正在等待 Google 分配结果",
+		"OPERATION_PENDING": "原操作尚未完成", "SUBMITTED": "正在提交申请",
+		"RUNTIME_LOOKUP": "核对原运行时", "NO_ASSIGNMENT_OBSERVED": "未发现实例，原因未确认",
+		"NO_RUNTIMES": "Google 暂无 G4 容量", "REGISTRATION_PENDING": "等待绑定已分配的实例",
+		"RATE_LIMIT_EXCEEDED": "请求限流", "PROBE_FAILED": "查询未成功",
+	}[task.AllocResult]
+	if status == "" {
+		status = task.AllocResult
 	}
-	status := "已完成"
-	if task.LastErr != "" {
-		status = "已结束：" + task.LastErr
+	if strings.Contains(stage, "累计申请") {
+		stage = strings.Replace(stage, "累计申请", "累计轮次", 1)
 	}
-	return fmt.Sprintf("⚪ <b>实例 %s 抢占已结束</b>\n⏱ 总等待 %s\n%s\n🔁 %s", tgapi.Escape(instance), elapsed, tgapi.Escape(status), tgapi.Escape(stage))
+	history := ""
+	if task.AllocHistory != "" {
+		history = " · 24h 成功/提交 " + task.AllocHistory
+	}
+	return fmt.Sprintf("%s · 创建请求 %d 次%s\n%s\n%s", label, task.AllocPosts, history, status, stage)
+}
+
+func allocationWaitCardText(instance string, task colab.TaskStatus) string {
+	start := task.AllocSince
+	if start.IsZero() {
+		start = task.StartedAt
+	}
+	end := task.FinishedAt
+	if end.IsZero() {
+		end = time.Now()
+	}
+	elapsed := formatCoarseElapsed(end.Sub(start))
+	title := "🟠 抢占仍在进行 · G4 暂未分配"
+	stage := allocationStage(task)
+	switch {
+	case !task.Running:
+		title = "✅ 部署已完成"
+		stage = ""
+		if task.LastErr == context.Canceled.Error() {
+			title = "⏹ 任务已取消"
+		} else if task.LastErr != "" {
+			title = "⚪ 任务已结束"
+			stage = tgapi.TaskFailure(task.RecentLines, errors.New(task.LastErr))
+		}
+	case task.G4Allocated:
+		title = "🟢 已获得 G4 · 正在部署"
+	}
+	return fmt.Sprintf("<b>%s · %s</b>\n⏱ 耗时 %s\n%s", tgapi.Escape(instance), title, elapsed, tgapi.Escape(stage))
 }
 
 // watchAllocationWaitCard turns the one-hour reminder into a live, single-message card.
@@ -1323,6 +1350,7 @@ func (b *Bot) watchAllocationWaitCard(ctx context.Context, instance string) {
 		b.allocationWatchMu.Unlock()
 		return
 	}
+	initial := b.mgr.TaskState()
 	b.allocationWatches[instance] = struct{}{}
 	b.allocationWatchMu.Unlock()
 
@@ -1334,12 +1362,12 @@ func (b *Bot) watchAllocationWaitCard(ctx context.Context, instance string) {
 			b.allocationWatchMu.Unlock()
 		}()
 		keyboard := &tgapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgapi.InlineKeyboardButton{{
-			{Text: "📜 查看实时任务日志", CallbackData: "tab:logs:task:50"},
+			{Text: "📜 查看实时任务日志", CallbackData: "act:live_task_logs"},
 		}}}
 		updaters := make([]*tgapi.StreamUpdater, 0, len(b.cfg.AllowedUsersSlice))
 		for _, uid := range b.cfg.AllowedUsersSlice {
 			updater := tgapi.NewStreamUpdater(b.tg, uid, 0, false)
-			if err := updater.Start(baseCtx, allocationWaitCardText(instance, b.mgr.TaskState()), keyboard); err == nil {
+			if err := updater.Start(baseCtx, allocationWaitCardText(instance, initial), keyboard); err == nil {
 				updaters = append(updaters, updater)
 			}
 		}
@@ -1350,6 +1378,11 @@ func (b *Bot) watchAllocationWaitCard(ctx context.Context, instance string) {
 		defer ticker.Stop()
 		for {
 			task := b.mgr.TaskState()
+			if !task.StartedAt.Equal(initial.StartedAt) {
+				task = initial
+				task.Running = false
+				task.LastErr = "原任务已结束，已有其他任务"
+			}
 			text := allocationWaitCardText(instance, task)
 			for _, updater := range updaters {
 				updater.Push(baseCtx, text, keyboard)
@@ -1371,61 +1404,44 @@ func (b *Bot) watchAllocationWaitCard(ctx context.Context, instance string) {
 
 // watchTaskCard keeps an opened task-log card live until the heavy task exits.
 // The persisted task log and ring tail are the same source used by the manual refresh.
-func (b *Bot) watchTaskCard(ctx context.Context, chatID int64, msgID int, seq uint64) {
+func (b *Bot) watchTaskCard(ctx context.Context, chatID int64, msgID int, seq uint64, lines int, expanded bool) {
 	if b == nil || b.mgr == nil || msgID <= 0 || seq == 0 {
 		return
 	}
-	key := cardMsgKey{chat: chatID, msg: msgID}
-	b.taskWatchMu.Lock()
-	if _, exists := b.taskWatches[key]; exists {
-		b.taskWatchMu.Unlock()
-		return
-	}
-	b.taskWatches[key] = struct{}{}
-	b.taskWatchMu.Unlock()
-
-	baseCtx := b.bgContext(ctx)
+	base := b.bgContext(ctx)
+	initial := b.mgr.TaskState()
+	// Use the existing navigation sequence as the watch generation. Reopening
+	// a different window or switching summary/raw replaces the old generation.
 	b.goBg(func() {
-		defer func() {
-			b.taskWatchMu.Lock()
-			delete(b.taskWatches, key)
-			b.taskWatchMu.Unlock()
-		}()
-		lastFP := ""
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-		for {
-			if baseCtx.Err() != nil || !b.isCardSeqCurrent(chatID, msgID, seq) {
+		last := ""
+		for sleepWithContext(base, 3*time.Second) && b.isCardSeqCurrent(chatID, msgID, seq) {
+			ts := b.mgr.TaskState()
+			if !ts.StartedAt.Equal(initial.StartedAt) {
 				return
 			}
-			body, kb := b.logsCard(baseCtx, "task", 50, true)
-			fp := cardFingerprint(body, kb)
-			if fp == lastFP {
-				select {
-				case <-baseCtx.Done():
-					return
-				case <-ticker.C:
-				}
+			fp := fmt.Sprintf("%t/%d/%s/%s", ts.Running, int(time.Since(ts.StartedAt)/time.Minute), ts.LastErr, strings.Join(ts.RecentLines, "\n"))
+			if last == fp || b.tg.ChatCooldownRemaining(chatID) > 0 {
 				continue
 			}
-			lastFP = fp
-			editCtx, cancel := context.WithTimeout(tgapi.WithNo429Retry(baseCtx), 8*time.Second)
-			_ = b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
-				ChatID: chatID, MessageID: msgID, Text: body, ReplyMarkup: kb,
-			})
-			cancel()
-			if !b.mgr.HasActiveTask() {
+			body, kb := b.logsCard(base, "task", lines, expanded)
+			if !b.isCardSeqCurrent(chatID, msgID, seq) || !b.mgr.TaskState().StartedAt.Equal(ts.StartedAt) {
 				return
 			}
-			select {
-			case <-baseCtx.Done():
+			editCtx, cancel := context.WithTimeout(tgapi.WithNo429Retry(base), 8*time.Second)
+			err := b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{ChatID: chatID, MessageID: msgID, Text: body, ReplyMarkup: kb})
+			cancel()
+			if isPermanentTelegramDeliveryErr(err) || (err != nil && strings.Contains(err.Error(), "message to edit not found")) {
 				return
-			case <-ticker.C:
+			}
+			if err == nil {
+				last = fp
+			}
+			if !ts.Running && !isTG429(err) {
+				return
 			}
 		}
 	})
 }
-
 func (b *Bot) scheduleSWRUpdate(
 	ctx context.Context,
 	chatID int64,
@@ -1738,6 +1754,12 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		body, kb := RenderModelsAudioCard(snap, b.state.Snapshot())
 		editCard("已加载语音组件 (TTS/STT)", body, kb)
 
+	case data == "act:live_task_logs":
+		ackEarly("正在读取任务日志...")
+		body, kb := b.logsCard(ctx, "task", 50, false)
+		if sent, _ := b.sendSingletonPanel(ctx, chatID, cq.Message.MessageThreadID, body, kb); sent != nil && b.mgr.HasActiveTask() {
+			b.watchTaskCard(ctx, chatID, sent.MessageID, b.nextCardSeq(chatID, sent.MessageID), 50, false)
+		}
 	case strings.HasPrefix(data, "tab:logs:"):
 		ackEarly("正在读取日志...")
 		parts := strings.Split(data, ":")
@@ -1765,7 +1787,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		body, kb, stale, remote := b.logsCardInfo(ctx, target, lines, expanded, false)
 		editCard("", body, kb)
 		if target == "task" && b.mgr.HasActiveTask() {
-			b.watchTaskCard(ctx, chatID, msgID, seq)
+			b.watchTaskCard(ctx, chatID, msgID, seq, lines, expanded)
 		}
 		if stale && remote {
 			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
@@ -1790,7 +1812,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		}
 		editCard("", body, kb)
 		if target == "task" && b.mgr.HasActiveTask() {
-			b.watchTaskCard(ctx, chatID, msgID, seq)
+			b.watchTaskCard(ctx, chatID, msgID, seq, lines, expanded)
 		}
 		if isKnownLogTarget(target) && target != "task" {
 			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
@@ -2422,11 +2444,7 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			toast = switched + "，正在启动实例部署"
 		}
 		_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, toast, false)
-		var keepEnv map[string]string
-		if b.cfg.RootValue("COLAB_KEEP_G4_ON_BOOT_FAIL", "") == "" {
-			keepEnv = map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"}
-		}
-		b.launchStreamTaskWithEnv(ctx, chatID, cq.Message.MessageThreadID, cq.Message.Chat.IsPrivate(), "部署模型", "start_g4.sh", nil, keepEnv)
+		b.launchManualGrab(ctx, colab.ManualGrab{Chat: chatID, Thread: cq.Message.MessageThreadID}, cq.Message.Chat.IsPrivate())
 	case data == "act:attach_ssh":
 		if b.cfg.EffectiveDeployment().TunnelMode != "both" {
 			_ = b.tg.AnswerCallbackQuery(ctx, cq.ID, "该实例未配置双入口", true)
@@ -2615,6 +2633,21 @@ func formatCoarseElapsed(d time.Duration) string {
 	return fmt.Sprintf("%d 分钟", mins)
 }
 
+func (b *Bot) launchManualGrab(ctx context.Context, g colab.ManualGrab, private bool) {
+	var env map[string]string
+	if b.cfg.RootValue("COLAB_KEEP_G4_ON_BOOT_FAIL", "") == "" {
+		env = map[string]string{"COLAB_KEEP_G4_ON_BOOT_FAIL": "1"}
+	}
+	title := "部署模型"
+	if private && b.cfg.AllowedUsers[g.Chat] {
+		ctx = colab.WithManualGrab(ctx, g)
+		if !g.Since.IsZero() {
+			title = "恢复抢占并部署模型"
+		}
+	}
+	b.launchStreamTaskWithEnv(ctx, g.Chat, g.Thread, private, title, "start_g4.sh", nil, env)
+}
+
 func (b *Bot) launchStreamTask(
 	parentCtx context.Context,
 	chatID int64,
@@ -2702,6 +2735,10 @@ func (b *Bot) launchStreamTaskWithEnv(
 			if scriptRel == "start_g4.sh" {
 				ts := b.mgr.TaskState()
 				elapsed := formatCoarseElapsed(time.Since(startedAt))
+				if !ts.AllocSince.IsZero() {
+					elapsed = formatCoarseElapsed(time.Since(ts.AllocSince))
+				}
+				stage = allocationStage(ts)
 				if ts.G4Allocated {
 					gpuTag := "G4 (Blackwell)"
 					if ts.G4GPUName != "" {
@@ -2768,6 +2805,8 @@ func (b *Bot) launchStreamTaskWithEnv(
 				hdr = fmt.Sprintf("✅ <b>%s 已完成</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
 			case scriptRel == "start_g4.sh" && tgapi.AllocationPause(lines) != "":
 				hdr = fmt.Sprintf("🟠 <b>%s 已暂停</b> · 耗时 %s\n%s", tgapi.Escape(title), elapsed, tgapi.Escape(diag))
+			case errors.Is(taskErr, context.Canceled) && scriptRel == "start_g4.sh" && parentCtx.Err() != nil && !keptG4:
+				hdr = "⏸ <b>服务重启，抢占中断</b> · 私聊任务将在启动后核对账号、授权和停机计划。"
 			case errors.Is(taskErr, context.Canceled):
 				hdr = fmt.Sprintf("⏹ <b>%s 已取消</b> · <code>耗时 %s</code>", tgapi.Escape(title), elapsed)
 				if scriptRel == "start_g4.sh" && !keptG4 {

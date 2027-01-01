@@ -5,7 +5,7 @@ scripts="$(cd "$(dirname "$0")/../skill/scripts" && pwd)"
 fixture="$(mktemp -d)"
 trap 'rm -r "$fixture"' EXIT
 mkdir "$fixture/bin"
-export COLAB_US_PROXY=0 MODEL_SOURCE=hf COLAB_MOUNT_DRIVE=0 SKIP_SMOKE=0
+export COLAB_ALLOC_BACKEND=cli COLAB_US_PROXY=0 MODEL_SOURCE=hf COLAB_MOUNT_DRIVE=0 SKIP_SMOKE=0
 # Resolve the real Python interpreter BEFORE prepending $fixture/bin to PATH.
 # Wrapping $fixture/bin/python3 with `exec uv run --no-project python` triggers
 # infinite recursion on clean Linux runners where uv scans PATH for python3.

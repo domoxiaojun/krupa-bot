@@ -133,7 +133,7 @@ docker compose logs -f g4bot
 - `/bench` 完成后直接展示功能检查结果、冷/热首字延迟和并发吞吐。完整 JSON 位于该实例的 `logs/bench_quick.json`。`/smoke` 展示逐项 HTTP 检查，`/logs` 展示近期诊断事件。
 - `/restart`：不断隧道热重启 Basalt（切换模型预设后使用）
 - `/stop`：打开停机释放二次确认卡
-- G4 申请失败会[逐步延长重试间隔](skill/SKILL.md#3-实例抢占与部署)，卡片显示累计申请次数和下次申请时间。满一小时提醒一次，连续 5 次快速返回 503 且核对后仍无分配时暂停并告警。
+- 受管 G4 申请使用[异步分配与同请求对账](skill/SKILL.md#3-实例抢占与部署)。`COLAB_ALLOC_BACKEND=auto`，可指定已启用 Colab API 的 `COLAB_ALLOC_PROJECT`。卡片区分创建请求与查询轮次，展示本实例/账号最近 24h 登记数和提交数。私聊手动排队可跨重启恢复；明确取消、过期或已抢到卡后不重放。未知归属的实例不会自动接管或释放。
 - `/logs [task|basalt|rag|video|comfyui|audio|tunnel|boot|keepalive|all]`：打开可折叠日志卡片（`task` 查看当前/最近抢卡与部署任务流，任务输出持续落盘至 `logs/task_*.log`，支持查看最近 50/200/300 行，失败卡片优先提取具体原因如 `[boot_g4] FATAL` / `HTTP 503 while allocating` 而非通用收尾行；`video` 查看异步视频任务生命周期/进度/心跳/错误；`all` 一次汇总关键日志）。日志结果短时缓存 8s，切页秒开；「🔄 刷新」后台强制刷新。
 - 实例总览和模型页显示 `/health` 返回的实时上下文窗口。API 单次最高输出受该窗口扣除输入与引擎预留后的余额约束；客户端可在请求中指定更小的输出预算。
 - 账号卡片展示 CCU 余额、已知消耗速率及预计可用时长。只有硬件用量展示百分比。

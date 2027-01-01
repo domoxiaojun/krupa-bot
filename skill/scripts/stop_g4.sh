@@ -96,6 +96,16 @@ if [[ "${STOP_SKIP_LOCAL_KEEPALIVE:-0}" != "1" && -f "$PID_FILE" ]]; then
   fi
 fi
 
+# Resolve only our recorded request. A stop must never create a new runtime.
+if [[ -e "$KA_RUN_DIR/allocation_request.json" ]]; then
+  rc=0
+  g4_allocator 210 "${COLAB_ALLOC_BACKEND:-auto}" settle || rc=$?
+  if [[ -e "$KA_RUN_DIR/allocation_request.json" ]] || (( rc != 0 && rc != 20 )); then
+    echo '[stop_g4] ERROR: GPU 释放未确认，原请求仍在核对或归属不明；未释放未知实例' >&2
+    exit 1
+  fi
+fi
+
 # Remember the endpoint as well as the name. An orphaned assignment can lose
 # its local name while the remote session is still billable.
 listing="$(sessions_try 3 2 || true)"
@@ -115,21 +125,8 @@ if confirmed_absent "$listing"; then
 fi
 
 if [[ -z "$endpoint" ]]; then
-  orphan_eps=""
-  if [[ "${COLAB_STOP_SKIP_ORPHANS:-0}" != "1" ]]; then
-    orphan_eps="$(awk '$1 == "[?]" && $3 == "|" {print $2}' <<<"$listing")"
-  fi
-  if [[ -z "$orphan_eps" ]]; then
-    echo "[stop_g4] cannot identify $ACCOUNT/$SESSION; release unconfirmed" >&2
-    exit 1
-  fi
-  while IFS= read -r orphan_ep; do
-    [[ -n "$orphan_ep" ]] || continue
-    echo "[stop_g4] stopping orphan Colab assignment $ACCOUNT/$orphan_ep"
-    if ! colab_try -a "$ACCOUNT" stop -s "$orphan_ep"; then
-      echo "[stop_g4] orphan stop request failed for $orphan_ep; checking session status" >&2
-    fi
-  done <<<"$orphan_eps"
+  echo "[stop_g4] cannot identify $ACCOUNT/$SESSION; release unconfirmed, leaving unknown assignments untouched" >&2
+  exit 1
 else
   echo "[stop_g4] stopping remote tunnels, rag-gateway, comfyui, audio-server, llama sidecars & basalt-server on $ACCOUNT/$SESSION"
   noproxy_colab_timeout 30 -a "$ACCOUNT" exec -s "$SESSION" --timeout 25 <<'PY' >/dev/null 2>&1 || true
@@ -154,16 +151,9 @@ for attempt in 1 2 3 4 5; do
     exit 0
   fi
   if (( attempt >= 2 && attempt < 5 )); then
-    if [[ -n "$endpoint" ]]; then
-      if awk -v name="[$SESSION]" '$1 == name {found=1} END {exit !found}' <<<"${listing:-}"; then
-        colab_try -a "$ACCOUNT" stop -s "$SESSION" >/dev/null 2>&1 || true
-      fi
+    # The name may have been rebound during a retry; only the original endpoint is safe.
+    if awk -v ep="$endpoint" '$2 == ep && $3 == "|" {found=1} END {exit !found}' <<<"${listing:-}"; then
       colab_try -a "$ACCOUNT" stop -s "$endpoint" >/dev/null 2>&1 || true
-    elif [[ "${COLAB_STOP_SKIP_ORPHANS:-0}" != "1" ]]; then
-      while IFS= read -r orphan_ep; do
-        [[ -n "$orphan_ep" ]] || continue
-        colab_try -a "$ACCOUNT" stop -s "$orphan_ep" >/dev/null 2>&1 || true
-      done < <(awk '$1 == "[?]" && $3 == "|" {print $2}' <<<"${listing:-}")
     fi
   fi
   if (( attempt < 5 )); then sleep 2; fi

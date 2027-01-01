@@ -29,7 +29,8 @@ skill/
     ├── package_prebuilt.py                      # sm_120 预编译二进制打包、SHA256 与 Manifest 生成器（含 --self-test）
     ├── start_g4.sh                              # 单账号一键部署、孤儿领养、失败保卡 TTL 与两阶段验收
     ├── stop_g4.sh                               # 优雅停机（manual_stop、停隧道、停会话）
-    ├── colab_adopt.py                           # 自动接管网页手动分配的 [?] G4 孤儿会话
+    ├── colab_allocator.py                       # 公开 API 异步分配与兼容接口原请求核对
+    ├── colab_adopt.py                           # 明确归属后手动接管网页 G4
     ├── check_smoke_reply.py                     # 冒烟响应正文与 Rerank 分数校验器
     ├── rag_gateway.py                           # 统一 18060 HTTP/WS 网关（含 --self-test）
     ├── audio_server.py                          # Qwen3-ASR + Qwen3-TTS 并发语音微服务（含 --self-test）

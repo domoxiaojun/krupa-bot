@@ -32,6 +32,25 @@ func TestAllocationWaitCardTextUsesLiveTaskState(t *testing.T) {
 	}
 }
 
+func TestAllocationStagesDoNotConfusePollingWithPOST(t *testing.T) {
+	ts := colab.TaskStatus{Running: true, StartedAt: time.Now().Add(-3 * time.Hour), AllocBackend: "public", AllocPosts: 2, AllocAttempts: 19, AllocResult: "NO_RUNTIMES", AllocHistory: "1/8", RecentLines: []string{"[start_g4] G4 retry attempt=19 http=0 ms=0 range=60-120 delay=90 next=1999999999"}}
+	got := allocationWaitCardText("main", ts)
+	for _, want := range []string{"公开 API", "创建请求 2 次", "24h 成功/提交 1/8", "暂无 G4 容量", "累计轮次 19"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %s", want, got)
+		}
+	}
+	ts.G4Allocated = true
+	if got = allocationWaitCardText("main", ts); strings.Contains(got, "暂未分配") || !strings.Contains(got, "已获得 G4") {
+		t.Fatal(got)
+	}
+	ts.Running = false
+	ts.LastErr = context.Canceled.Error()
+	if got = allocationWaitCardText("main", ts); strings.Contains(got, "下次申请") || !strings.Contains(got, "已取消") {
+		t.Fatal(got)
+	}
+}
+
 func TestHasActiveLoginPurgesExpired(t *testing.T) {
 	t.Parallel()
 	cfg := &config.Config{WorkDir: t.TempDir(), Location: time.UTC}

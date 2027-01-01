@@ -34,7 +34,7 @@ base_env() {
   shift
   env PATH="$tmp/bin:$PATH" XDG_CONFIG_HOME="$tmp/xdg" \
     STUB_CALLS="$tmp/calls.log" STUB_SESS_COUNT="$tmp/sess.count" \
-    COLAB_WORKDIR="$tmp/work" COLAB_MANAGED_INSTANCE=1 \
+    COLAB_WORKDIR="$tmp/work" COLAB_MANAGED_INSTANCE=1 COLAB_ALLOC_BACKEND=cli \
     COLAB_ALLOC_MAX_WALL_SEC=1 COLAB_ALLOC_RETRY_SLEEP=1 COLAB_ALLOC_ATTEMPT_TIMEOUT=5 \
     COLAB_ALLOC_POST_FAILURE_RECONCILE_SEC=0 \
     BASALT_KEY=unit-test-key TUNNEL_MODE=cf PUBLIC_URL=https://example.invalid PUBLIC_HOST=example.invalid \
@@ -53,7 +53,7 @@ case "$*" in
     n=$(cat "$STUB_SESS_COUNT" 2>/dev/null || echo 0)
     n=$((n+1)); echo "$n" > "$STUB_SESS_COUNT"
     if [ "$n" -eq 1 ]; then echo "HTTP 503 Service Unavailable"; exit 1; fi
-    if [ "$n" -eq 2 ]; then
+    if [ "$n" -eq 2 ] && [ "${FOREIGN:-0}" = 1 ]; then
       echo "[?] https://ep-orphan.test | Hardware: G4 | Shape: Standard | Variant: GPU"
       exit 0
     fi
@@ -66,11 +66,16 @@ esac
 COLAB
 chmod +x "$tmp1/bin/colab"
 set +e
-base_env "$tmp1" bash "$tmp1/skill/scripts/start_g4.sh" > "$tmp1/out.log" 2>&1
+base_env "$tmp1" FOREIGN=1 bash "$tmp1/skill/scripts/start_g4.sh" > "$tmp1/foreign.log" 2>&1
+rc=$?
+[[ $rc == 2 ]] && grep -q '归属不明' "$tmp1/foreign.log" || exit 1
+if grep -Eq ' (stop|new) ' "$tmp1/calls.log"; then exit 1; fi
+rm -f "$tmp1/sess.count" "$tmp1/work/logs/allocation_paused"
+base_env "$tmp1" COLAB_ALLOC_MAX_WALL_SEC=3 bash "$tmp1/skill/scripts/start_g4.sh" > "$tmp1/out.log" 2>&1
 rc1=$?
 set -e
 if [[ $rc1 -ne 6 ]]; then echo "FAIL scenario1 rc=$rc1"; cat "$tmp1/out.log"; exit 1; fi
-for want in "sessions 查询失败" "释放孤儿分配" "G4 allocate attempt 1" "could not allocate G4"; do
+for want in "sessions 查询失败" "G4 allocate attempt 2" "could not allocate G4"; do
   grep -q "$want" "$tmp1/out.log" || { echo "FAIL scenario1 missing: $want"; cat "$tmp1/out.log"; exit 1; }
 done
 grep -q "sessions 查询失败 (rc=1, 第 1/3 次)：HTTP 503 Service Unavailable" "$tmp1/out.log" || { echo "FAIL scenario1 sessions retry reason missing"; cat "$tmp1/out.log"; exit 1; }
@@ -78,7 +83,7 @@ grep -q "reason=\[colab\] Backend returned HTTP 503 while allocating G4\." "$tmp
 grep -q "could not allocate G4 after retries (\[colab\] Backend returned HTTP 503 while allocating G4\." "$tmp1/out.log" || { echo "FAIL scenario1 final reason missing"; cat "$tmp1/out.log"; exit 1; }
 grep -q 'G4_ALLOC_PAUSED 已达到申请时限' "$tmp1/out.log"
 [[ $(<"$tmp1/work/logs/allocation_paused") == acc1 ]]
-grep -q -- "-a acc1 stop -s https://ep-orphan.test" "$tmp1/calls.log" || { echo "FAIL orphan not released"; cat "$tmp1/calls.log"; exit 1; }
+if grep -q ' stop ' "$tmp1/calls.log"; then exit 1; fi
 
 # Scenario 2: sessions query stays unavailable after allocation attempt: must not stack new calls.
 tmp2="$(mktemp -d)"
@@ -132,7 +137,7 @@ fi
 # Scenario 4:
 # (a) transient preflight sessions 503 followed by existing [$SESSION] G4 sets reuse
 #     (OWNS_NEW_SESSION=0, never calls colab new, never stops pre-existing session even on deploy failure with COLAB_KEEP_G4_ON_BOOT_FAIL=0);
-# (b) stop_g4.sh cleanly stops "[?] m-s-orphan | Hardware: G4".
+# (b) stop_g4.sh must not stop an unowned "[?] m-s-orphan | Hardware: G4".
 tmp3="$(mktemp -d)"
 setup_case "$tmp3"
 cat > "$tmp3/bin/colab" <<'COLAB'
@@ -190,15 +195,10 @@ case "\$*" in
 esac
 COLAB
 chmod +x "$tmp3/bin/colab"
-base_env "$tmp3" bash "$tmp3/skill/scripts/stop_g4.sh" acc1 g4_unbound > "$tmp3/stop.out" 2>&1 || {
-  echo "FAIL scenario4b stop_g4 failed"; cat "$tmp3/stop.out"; cat "$tmp3/calls.log"; exit 1
-}
-grep -q -- "-a acc1 stop -s m-s-orphan" "$tmp3/calls.log" || {
-  echo "FAIL scenario4b orphan not stopped"; cat "$tmp3/calls.log"; exit 1
-}
-grep -q "verified release of acc1/g4_unbound" "$tmp3/stop.out" || {
-  echo "FAIL scenario4b missing verified release"; cat "$tmp3/stop.out"; exit 1
-}
+if base_env "$tmp3" bash "$tmp3/skill/scripts/stop_g4.sh" acc1 g4_unbound > "$tmp3/stop.out" 2>&1; then
+  echo 'FAIL scenario4b unknown ownership must not confirm release'; exit 1
+fi
+[[ ! -e "$tmp3/orphan.stopped" ]] && ! grep -q ' stop ' "$tmp3/calls.log" || exit 1
 
 # Scenario 5: fatal auth error during `colab new` fails fast (rc=2) with zero retries.
 tmp4="$(mktemp -d)"
@@ -497,5 +497,34 @@ assert 30 <= delays[6] <= 60, delays
 # Preflight + six slow responses with a pre-retry check each + first fast refusal.
 assert sess_calls == 14, f"expected 14 sessions calls, got {sess_calls}"
 PY
+
+# Scenario 12: exercise managed SDK dispatch through the same uv entry point.
+# No API traffic. The fake process logs the CLI contract and a late GET 200.
+cat > "$tmp5/bin/uv" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *"colab_allocator.py acc1 g4_unbound "*" auto acquire")
+    echo '[g4-allocator] public=SERVICE_DISABLED fallback=tunnel'
+    echo '[g4-allocator] submit=tunnel'
+    echo '[alloc-http] POST HTTP 503 elapsed_ms=30271'
+    echo '[g4-allocator] phase=SAME_NBH'
+    echo '[alloc-http] GET HTTP 200 elapsed_ms=127'
+    echo '[g4-allocator] result=NO_ASSIGNMENT_OBSERVED'
+    exit 20;;
+  *"colab_allocator.py acc1 g4_unbound "*" tunnel acquire")
+    echo '[g4-allocator] result=DENYLISTED HTTP 403'
+    exit 21;;
+  *) exit 99;;
+esac
+STUB
+chmod +x "$tmp5/bin/uv"
+: > "$tmp5/calls.log"
+rc=0
+base_env "$tmp5" COLAB_ALLOC_BACKEND=auto COLAB_ALLOC_MAX_WALL_SEC=15 \
+  bash "$tmp5/skill/scripts/start_g4.sh" > "$tmp5/managed.log" 2>&1 || rc=$?
+[[ $rc == 2 ]] && grep -q 'G4 retry attempt=1 http=503 ms=30271' "$tmp5/managed.log" &&
+  grep -q 'G4_ALLOC_PAUSED .*DENYLISTED' "$tmp5/managed.log" && [[ ! -s "$tmp5/calls.log" ]] || {
+    echo 'FAIL managed allocation'; cat "$tmp5/managed.log"; exit 1
+  }
 
 echo "[start_g4_retry] OK"

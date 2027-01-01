@@ -87,20 +87,11 @@ COLAB_WORKDIR="$PWD" COLAB_ACCOUNT=acc1 COLAB_SESSION=g4_unbound \
 
 `start_g4.sh` 会依次完成：核验配额并申请/复用 G4 → 打包单次上传（含自动重试） [scripts/boot_g4.py](./scripts/boot_g4.py) / 网关脚本 / 隧道凭据（`cf-tunnel.token` 或 `ssh-tunnel.key` + 可选 `ssh-tunnel.known_hosts`） / `.env` 并单次 `colab exec` 原子解包加锁启动 → 远端并行编译 `Basalt main` 与 `hf_xet` 拉取模型（任一并行阶段失败立即终止同级子进程组快速报错）→ 等待 `.boot_ready`（匹配 `BOOT_NONCE`，会话 404 丢失或 `.hardware_fuse_failed` 快速中止）→ 验证对应端点（`PUBLIC_URL` 或 `http://127.0.0.1:18060`）`401/200` + OpenAI + Anthropic + `/health`（每项含瞬态重试）→ 清除 `logs/manual_stop`、写入 `logs/online_state.json` 并拉起三层保活。若已抢到 G4 但后续远端启动失败或容器平滑重启（无 `cancel_release_<DEPLOY_ID>` 标记的 `SIGTERM`），默认 `COLAB_KEEP_G4_ON_BOOT_FAIL=1` 会保留该 G4 会话避免浪费抢卡，可用 `COLAB_REUSE_SESSION=1` 原机直接重试；Telegram 进度卡在抢占成功后区分「取消部署 (保卡)」与「取消并释放 G4」（复用原机仅显示「保留原机」）。
 
-受管申请（`COLAB_MANAGED_INSTANCE=1`）按累计等待时间降低请求频率。HTTP 503 等可重试错误采用以下区间，每轮随机选取等待秒数。HTTP 429 单独从 30 秒逐次翻倍，最多 600 秒。服务端 `Retry-After` 与 `COLAB_ALLOC_RETRY_SLEEP` 指定的更长等待优先。达到显式设置的总时限后停止发起新申请。默认总时限为 0，表示持续申请直到成功、取消或触发保护状态。
+受管申请（`COLAB_MANAGED_INSTANCE=1`）只使用绑定账号，仅申请标准 G4。默认 `COLAB_ALLOC_BACKEND=auto`，通过 uv 使用原 CLI 的 Python 环境和账号授权。配置 `COLAB_ALLOC_PROJECT` 时，项目须启用 [Colab API](https://developers.google.com/colab/api/reference/rest/v1beta/runtimes/create)，当前账号需具备该项目使用权限。`public` 强制新接口；仅 auto 未指定项目且规格查询明确返回 SERVICE_DISABLED 时转 `tunnel`。`cli` 为不支持 SDK 的旧包装器兼容模式，不提供异步和原 nbh 恢复。
 
-| 已等待 | 下次申请前等待 |
-|---|---|
-| 0–5 分钟 | 5–10 秒 |
-| 5–15 分钟 | 15–30 秒 |
-| 15–30 分钟 | 30–60 秒 |
-| 30–60 分钟 | 60–120 秒 |
-| 1–3 小时 | 2–5 分钟 |
-| 3 小时及以上 | 5–10 分钟 |
-
-503 在 20 秒内返回视为快拒（`COLAB_ALLOC_503_LONG_WAIT_SEC=20`）。连续快拒的前四轮分别至少等 30、60、120、240 秒，第五次对账仍未发现 G4 则暂停并告警。首次及此后每 4 次 503 核对会话一次（`COLAB_ALLOC_503_RECONCILE_EVERY=4`）。明确的账号限制、认证异常或配额不足会停止申请。Bot 显示本地尝试次数、最近 HTTP 状态和下次申请时间，申请满 1 小时提醒一次。日志 `[alloc-http]` 仅从响应体提取数字 `outcome` 与白名单中的错误类型。单个数字无法确定账号是否受限。详见[故障排查](references/architecture-and-troubleshooting.md)。
-
-对账发现的无本地记录 `[?]` 孤儿（含取消竞态 4s 二次复查）自动释放；20h 自动重抢结合 `logs/online_state.json` 修复了本地 session 被 `colab exec` 清理后短路为待机的缺陷，并对定时值班失败增加 2m→5m→15m→30m 指数退避与认证熔断，同时对“G4 在线计费但服务健康持续异常”发送去重告警。
+- 公开接口先核验 G4 资格，再用 UUID requestId、对应 runtimeId 创建并等待原 Operation。兼容接口每轮一次 POST，503、412 或超时后默认 120 秒内用同一 nbh 与会话列表对账。网络异常、未知归属、绑定失败不代表空闲。`logs/allocation_request.json` 存在时只核对原请求，不能并发换接口或手动删除文件绕过核对。未登记的 [?] 实例不会自动接管或释放。确认网页实例归属后，才可手动用 colab_adopt.py 指定 endpoint。
+- SDK 普通失败前一小时退避 60–120 秒，1–3 小时 120–300 秒，之后 300–600 秒。429 从 30 秒指数退避至 600 秒；尊重 Retry-After。连续五次快拒、明确限制或配置错误暂停。`COLAB_ALLOC_MAX_WALL_SEC=0` 默认不设总时限；显式到期不再提交。`COLAB_ALLOC_MAX_POSTS_4H` / `COLAB_ALLOC_MAX_POSTS_24H` 按实例与账号滚动计数，默认 0 不另加上限；不能替代服务端配额。历史只统计本分配器提交和已登记的 G4，不代表部署成功或库存。
+- Bot 私聊排队在重启后按原账号、会话、授权和停机计划恢复，保留原始等待时间、退避与计数。取消、到期、已抢到机器后不恢复排队。群组与竞速不自动重放；定时任务仍由调度器管理。超过一小时更新同一条提醒；日志可见本轮请求、容量与不确定状态。参见[故障排查](references/architecture-and-troubleshooting.md)。
 
 ### 管理多个实例
 

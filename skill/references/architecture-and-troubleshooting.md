@@ -104,7 +104,8 @@ COLAB_WORKDIR="$PWD" ./scripts/ctl_g4.sh restart-basalt
 | 两台 G4 同时连同一个 Named Tunnel | 切换账号前未停旧隧道 | 始终通过 `stop_g4.sh`（先杀远端隧道再 `colab stop`）停机 |
 | `ssh-tunnel` 报错 `remote port forwarding failed for listen port 18060` | VPS 上旧的僵死 `sshd` 会话仍占着 `18060`，或 `sshd_config` 禁用了端口转发 | 检查 VPS `sshd_config` 设置 `AllowTcpForwarding remote` 与 `ClientAliveInterval 30`；在 VPS 用 `ss -lntp \| grep 18060` 清理残留旧 `sshd` 进程 |
 | `ssh-tunnel` 报错 `Host key verification failed` | 启用了 `SSH_TUNNEL_STRICT_HOST_KEY=yes` 但 `ssh-tunnel.known_hosts` 缺失或过期 | 用 `ssh-keyscan -p <PORT> -H <HOST> > ssh-tunnel.known_hosts` 更新主机公钥文件 |
-| HTTP 503 或分配前置条件失败 | 资源、账号或上游服务暂时不可用，单次 HTTP 状态不能确认原因 | 查看 `[alloc-http]` 的状态、耗时和可用诊断字段。先检查活动会话，受管任务会对账并渐进退避。原有 `COLAB_ALLOC_503_BACKOFF_MAX` 和 `COLAB_ALLOC_503_LONG_JITTER_MAX` 已停用。 |
+| `SERVICE_DISABLED` / `USER_PROJECT_DENIED` | 公开 API 项目未启用 / 账号无权使用 | 确认 `COLAB_ALLOC_PROJECT` 对应项目开启 `colaboratory.googleapis.com` 且授予用户调用权限。只在未指定项目、auto 预检明确未启用时回退。 |
+| `NO_RUNTIMES` / HTTP 503 | 前者为明确容量不足，后者不确定 | 观察 `phase=SAME_NBH` 或 `OPERATION_WAIT`。`REGISTRATION_PENDING` / `RUNTIME_LOOKUP` 可能已计费，先核对 Google 管理会话。禁止直接删除 `logs/allocation_request.json` 或用其他引擎重复创建。 |
 | `G4_ALLOC_PAUSED` | 连续 5 次快速返回 503，或检测到明确访问限制、探测认证失败 | 任务已暂停，值班任务当天不再重试。登录 Colab 检查提示和会话，确认恢复后再手动部署。成功部署后清除当前实例的 `logs/allocation_paused` 标记。标记仅阻止对应账号自动重抢，已有会话保活和下一个值班日的计划不受影响。 |
 | 查看日志报 `Session '<name>' not found` / `NO_ACTIVE_SESSION` | 当前账号没有活动 Colab 会话（尚未抢占或已释放） | 这是无会话时的预期状态；Telegram 日志页会直接提示并给出「🚀 抢占部署」按钮，先部署抢占 G4 后再读取远端日志 |
 | 外部图片 URL 在公网调用被拒绝 | 通过 Cloudflare Tunnel 进入的请求被 Basalt 判为 remote | 客户端优先传 `data:` base64 图片块，或通过 `BASALT_EXTRA_ARGS="--image-url-host <host>"` 放行指定域名（本 Skill 不加 `--image-remote-only`） |
@@ -114,6 +115,6 @@ COLAB_WORKDIR="$PWD" ./scripts/ctl_g4.sh restart-basalt
 ## 说明
 - `comfy_media.py` 提供 **9 个精简 MCP 工具**（`comfy_status` 含 `include`/`compact` 统一预检、`comfy_video_job` 合并列表/续看/取消、`comfy_generate_image`、`comfy_edit_image`、`comfy_generate_video`、`comfy_extend_video`、`comfy_run_workflow`、`audio_tts`、`audio_stt`，同时透明兼容旧 5 工具名）；默认紧凑 JSON 输出与 512 KiB 内联图预算。
 - **ComfyUI / Audio / 孤儿领养可靠性增强**：
-  - `colab_adopt.py` 自动将网页手动分配的 `[?] <endpoint> | Hardware: G4` 孤儿写入 `0600` 权限 `sessions.json` 直接接管，不再误杀；
+  - 未登记的 `[?]` 不是归属证明；仅自动匹配原请求的 endpoint 或公开运行时的精确连接 URL，且必须是 G4。其他实例保持不动。先检查计费和所有权，明确后才手动使用 `colab_adopt.py --endpoint`。
   - `rag_gateway.py` 异步与同步视频均挂载 WS 进度看门狗（300s 无进展中断并触发隔离 `comfy_soft_restart` + 120s 冷却锁）、空闲 300s 显存自动回收（异常自恢复）、`ComfyUI/output/` 4 GiB LRU 自动清理，并在 `/health` 暴露 `last_business_activity_ts` 供可选空闲停机；
   - `audio_server.py` 采用按模型细粒度锁（`resident` 模式 ASR/TTS 真并发）、`select.select` 零泄漏管道超时与 `/free` 鉴权。
