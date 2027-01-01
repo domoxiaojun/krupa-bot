@@ -394,8 +394,8 @@ grep -q "G4 session g4_unbound detected live after timeout/non-zero rc" "$tmp8/o
 grep -q "KEEPING G4 session acc1/g4_unbound" "$tmp8/out.log" || {
   echo "FAIL scenario9 expected G4 kept after upload failure"; cat "$tmp8/out.log"; exit 1
 }
-grep -q '^3 10$' "$tmp8/cli-retry.env" || {
-  echo "FAIL scenario9 official same-nbh retry settings missing"; cat "$tmp8/cli-retry.env"; exit 1
+grep -q '^0 10$' "$tmp8/cli-retry.env" || {
+  echo "FAIL scenario9 single-POST allocation setting missing"; cat "$tmp8/cli-retry.env"; exit 1
 }
 
 # Scenario 10: deterministic boundaries, fast refusal breaker and 429 pacing.

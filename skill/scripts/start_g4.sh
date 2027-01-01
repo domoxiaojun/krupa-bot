@@ -822,9 +822,9 @@ if [[ "$REUSE_SESSION" != "1" ]]; then
     retry_delay="${COLAB_ALLOC_RETRY_SLEEP:-${DUAL_ALLOC_RETRY_SLEEP:-0}}"
   fi
   attempt_timeout="${COLAB_ALLOC_ATTEMPT_TIMEOUT:-600}"
-  cli_assign_retries="${COLAB_CLI_ASSIGN_RETRIES:-3}"
+  cli_assign_retries="${COLAB_CLI_ASSIGN_RETRIES:-0}"
   cli_retry_backoff="${COLAB_CLI_RETRY_BACKOFF:-10}"
-  wait_sec="${COLAB_ALLOC_POST_FAILURE_RECONCILE_SEC:-45}"
+  wait_sec="${COLAB_ALLOC_POST_FAILURE_RECONCILE_SEC:-120}"
   poll_sec="${COLAB_ALLOC_POST_FAILURE_RECONCILE_INTERVAL_SEC:-5}"
   long_503_wait_sec="${COLAB_ALLOC_503_LONG_WAIT_SEC:-20}"
   reconcile_503_every="${COLAB_ALLOC_503_RECONCILE_EVERY:-4}"
