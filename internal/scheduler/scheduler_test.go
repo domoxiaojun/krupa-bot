@@ -521,6 +521,34 @@ func TestScheduledGrabBackoffAndAuthCircuitBreaker(t *testing.T) {
 	}
 }
 
+func TestAllocationWallLimitStopsScheduledRetries(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	st, _ := config.LoadState(tmp)
+	_ = st.Update(func(d *config.BotStateData) {
+		d.ScheduleEnabled = true
+		d.ScheduleStartHHMM = "08:50"
+		d.ScheduleStopHHMM = "02:00"
+	})
+	fb := &fakeBackend{}
+	var alert string
+	s := New(&config.Config{WorkDir: tmp, Location: time.UTC, TZ: "UTC"}, st, fb, func(_ context.Context, msg string, _ *tgapi.InlineKeyboardMarkup) { alert = msg })
+	now := time.Date(2026, 12, 18, 8, 50, 5, 0, time.UTC)
+	s.tickSchedule(context.Background(), now)
+	fb.onDoneMap["scheduled_grab"](errors.New("exit status 6"), []string{"[start_g4] ERROR: G4_ALLOC_PAUSED 已达到申请时限 10800 秒（32 轮），未发现可用 G4，本轮停止"})
+	got := st.Snapshot()
+	if got.LastStartDate != "2026-12-18" || got.PendingScheduleUnix != 0 {
+		t.Fatalf("wall-limit stop must close today's schedule, got %+v", got)
+	}
+	s.tickSchedule(context.Background(), now.Add(10*time.Minute))
+	if len(fb.startedTasks) != 1 {
+		t.Fatalf("wall-limit stop relaunched scheduled task: %v", fb.startedTasks)
+	}
+	if !strings.Contains(alert, "今日不再重试") {
+		t.Fatalf("missing wall-limit pause alert: %s", alert)
+	}
+}
+
 func TestKeepaliveHealthDegradedAlertAndRecovery(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()

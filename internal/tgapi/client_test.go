@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -81,6 +82,36 @@ func TestStreamUpdaterTrailingFlushAndFinalizeRaceFree(t *testing.T) {
 		if txt == "stale-frame" {
 			t.Fatalf("stale-frame leaked after Finalize: %v", texts)
 		}
+	}
+}
+
+func TestStreamUpdaterRecreatesDeletedMessage(t *testing.T) {
+	var sends, edits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			sends.Add(1)
+			id := 70 + int(sends.Load())
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":true,"result":{"message_id":%d}}`, id)))
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			edits.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer srv.Close()
+	up := NewStreamUpdater(NewClient(srv.URL, "dummy"), 10, 0, false)
+	if err := up.Start(context.Background(), "initial", nil); err != nil {
+		t.Fatal(err)
+	}
+	up.mu.Lock()
+	up.lastSent = time.Time{}
+	up.mu.Unlock()
+	up.Push(context.Background(), "recovered", nil)
+	if sends.Load() != 2 || edits.Load() != 1 {
+		t.Fatalf("expected one replacement send after a missing message, sends=%d edits=%d", sends.Load(), edits.Load())
 	}
 }
 

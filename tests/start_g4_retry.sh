@@ -70,12 +70,14 @@ base_env "$tmp1" bash "$tmp1/skill/scripts/start_g4.sh" > "$tmp1/out.log" 2>&1
 rc1=$?
 set -e
 if [[ $rc1 -ne 6 ]]; then echo "FAIL scenario1 rc=$rc1"; cat "$tmp1/out.log"; exit 1; fi
-for want in "sessions 查询失败" "释放孤儿分配" "G4 allocate attempt 2" "could not allocate G4"; do
+for want in "sessions 查询失败" "释放孤儿分配" "G4 allocate attempt 1" "could not allocate G4"; do
   grep -q "$want" "$tmp1/out.log" || { echo "FAIL scenario1 missing: $want"; cat "$tmp1/out.log"; exit 1; }
 done
 grep -q "sessions 查询失败 (rc=1, 第 1/3 次)：HTTP 503 Service Unavailable" "$tmp1/out.log" || { echo "FAIL scenario1 sessions retry reason missing"; cat "$tmp1/out.log"; exit 1; }
 grep -q "reason=\[colab\] Backend returned HTTP 503 while allocating G4\." "$tmp1/out.log" || { echo "FAIL scenario1 allocate reason missing"; cat "$tmp1/out.log"; exit 1; }
 grep -q "could not allocate G4 after retries (\[colab\] Backend returned HTTP 503 while allocating G4\." "$tmp1/out.log" || { echo "FAIL scenario1 final reason missing"; cat "$tmp1/out.log"; exit 1; }
+grep -q 'G4_ALLOC_PAUSED 已达到申请时限' "$tmp1/out.log"
+[[ $(<"$tmp1/work/logs/allocation_paused") == acc1 ]]
 grep -q -- "-a acc1 stop -s https://ep-orphan.test" "$tmp1/calls.log" || { echo "FAIL orphan not released"; cat "$tmp1/calls.log"; exit 1; }
 
 # Scenario 2: sessions query stays unavailable after allocation attempt: must not stack new calls.
@@ -376,7 +378,7 @@ esac
 COLAB
 chmod +x "$tmp8/bin/colab"
 set +e
-base_env "$tmp8" COLAB_KEEP_G4_ON_BOOT_FAIL=1 COLAB_ALLOC_POST_FAILURE_RECONCILE_SEC=1 bash "$tmp8/skill/scripts/start_g4.sh" > "$tmp8/out.log" 2>&1
+base_env "$tmp8" COLAB_KEEP_G4_ON_BOOT_FAIL=1 COLAB_ALLOC_POST_FAILURE_RECONCILE_SEC=2 COLAB_ALLOC_MAX_WALL_SEC=10 bash "$tmp8/skill/scripts/start_g4.sh" > "$tmp8/out.log" 2>&1
 rc9=$?
 set -e
 if [[ $rc9 -eq 0 || $rc9 -eq 6 || $rc9 -eq 98 ]]; then
@@ -386,7 +388,7 @@ new9=$(grep -c " new " "$tmp8/calls.log" || true)
 if [[ "$new9" -ne 1 ]]; then
   echo "FAIL scenario9 expected exactly 1 new call, got $new9"; cat "$tmp8/out.log"; cat "$tmp8/calls.log"; exit 1
 fi
-grep -q "reusing G4 session acc1/g4_unbound after delayed allocation reconciliation" "$tmp8/out.log" || {
+grep -q "G4 session g4_unbound detected live after timeout/non-zero rc" "$tmp8/out.log" || {
   echo "FAIL scenario9 missing delayed reconcile-live recovery log"; cat "$tmp8/out.log"; exit 1
 }
 grep -q "KEEPING G4 session acc1/g4_unbound" "$tmp8/out.log" || {
@@ -449,7 +451,7 @@ for mode in fast denied quota rate zero expired; do
   esac
 done
 
-# Scenario 11: long 503, server delay, then a fast failure. Reconcile on #1 and #5.
+# Scenario 11: long 503, server delay, then a fast failure. Check every ambiguous response and check again before the next new call.
 cat > "$tmp5/bin/colab" <<'COLAB'
 #!/bin/sh
 case "$*" in
@@ -492,8 +494,8 @@ assert len(delays) == 7, (len(delays), delays)
 assert all(5 <= d <= 10 for d in delays[:5]), delays
 assert delays[5] == 45, delays
 assert 30 <= delays[6] <= 60, delays
-# Sessions calls: 1 preflight + reconcile on 503 #1 (attempt 1) + reconcile on 503 #5 (attempt 5) = 3 total!
-assert sess_calls == 3, f"expected 3 sessions calls (1 preflight + 2 throttled reconciles), got {sess_calls}"
+# Preflight + six slow responses with a pre-retry check each + first fast refusal.
+assert sess_calls == 14, f"expected 14 sessions calls, got {sess_calls}"
 PY
 
 echo "[start_g4_retry] OK"

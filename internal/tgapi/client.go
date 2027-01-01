@@ -44,6 +44,16 @@ func WithNo429Retry(ctx context.Context) context.Context {
 	return context.WithValue(ctx, no429RetryKey{}, true)
 }
 
+func messageEditNeedsReplacement(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "message to edit not found") ||
+		strings.Contains(low, "message can't be edited") ||
+		strings.Contains(low, "message identifier is not specified")
+}
+
 func isNo429Retry(ctx context.Context) bool {
 	v, _ := ctx.Value(no429RetryKey{}).(bool)
 	return v
@@ -941,6 +951,18 @@ func (s *StreamUpdater) sendFrameUnlocked(
 			didEdit = true
 			if err == nil {
 				sentOK = true
+			} else if messageEditNeedsReplacement(err) {
+				// Telegram can delete or expire the live message while a long task
+				// is running. Recover the stream by creating a fresh message.
+				msg, sendErr := s.client.SendMessage(reqCtx, SendMessageReq{
+					ChatID: s.chatID, MessageThreadID: s.threadID,
+					Text: htmlText, ReplyMarkup: kb,
+				})
+				if sendErr == nil && msg != nil {
+					nextMsgID = msg.MessageID
+					sentOK = true
+					didEdit = false
+				}
 			}
 		}
 	}
@@ -950,7 +972,7 @@ func (s *StreamUpdater) sendFrameUnlocked(
 	if !nextUseDraft {
 		s.useDraft = false
 	}
-	if nextMsgID != 0 && s.msgID == 0 {
+	if nextMsgID != 0 && (s.msgID == 0 || !didEdit) {
 		s.msgID = nextMsgID
 	}
 	if didEdit {

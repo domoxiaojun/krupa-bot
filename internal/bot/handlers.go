@@ -131,6 +131,9 @@ type Bot struct {
 	bgWG           *sync.WaitGroup
 	streamMinGap   time.Duration
 
+	taskWatchMu sync.Mutex
+	taskWatches map[cardMsgKey]struct{}
+
 	loginMu      sync.Mutex
 	pendingLogin map[int64]pendingLogin
 	loginAliases map[string]struct{}
@@ -167,6 +170,7 @@ func New(cfg *config.Config, state *config.BotState, tg *tgapi.Client, mgr *cola
 		updateSem:      make(chan struct{}, 32),
 		updateSettings: state.Update,
 		bgWG:           new(sync.WaitGroup),
+		taskWatches:    make(map[cardMsgKey]struct{}),
 	}
 	return b
 }
@@ -878,12 +882,17 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgapi.Message) {
 		body, kb, stale, remote := b.logsCardInfo(ctx, target, 50, false, false)
 		sent, _ := b.sendSingletonPanel(ctx, msg.Chat.ID, msg.MessageThreadID, body, kb)
 		b.reactAsync(ctx, msg.Chat.ID, msg.MessageID, "✅")
-		if sent != nil && stale && remote {
+		if sent != nil {
 			seq := b.nextCardSeq(msg.Chat.ID, sent.MessageID)
-			b.scheduleSWRUpdate(ctx, msg.Chat.ID, sent.MessageID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
-				nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, 50, false, true)
-				return nb, nkb
-			})
+			if target == "task" && b.mgr.HasActiveTask() {
+				b.watchTaskCard(ctx, msg.Chat.ID, sent.MessageID, seq)
+			}
+			if stale && remote {
+				b.scheduleSWRUpdate(ctx, msg.Chat.ID, sent.MessageID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
+					nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, 50, false, true)
+					return nb, nkb
+				})
+			}
 		}
 
 	case "smoke":
@@ -1279,6 +1288,63 @@ func (b *Bot) ackAndEditCard(ctx context.Context, cq *tgapi.CallbackQuery, alrea
 	}
 }
 
+// watchTaskCard keeps an opened task-log card live until the heavy task exits.
+// The persisted task log and ring tail are the same source used by the manual refresh.
+func (b *Bot) watchTaskCard(ctx context.Context, chatID int64, msgID int, seq uint64) {
+	if b == nil || b.mgr == nil || msgID <= 0 || seq == 0 {
+		return
+	}
+	key := cardMsgKey{chat: chatID, msg: msgID}
+	b.taskWatchMu.Lock()
+	if _, exists := b.taskWatches[key]; exists {
+		b.taskWatchMu.Unlock()
+		return
+	}
+	b.taskWatches[key] = struct{}{}
+	b.taskWatchMu.Unlock()
+
+	baseCtx := b.bgContext(ctx)
+	b.goBg(func() {
+		defer func() {
+			b.taskWatchMu.Lock()
+			delete(b.taskWatches, key)
+			b.taskWatchMu.Unlock()
+		}()
+		lastFP := ""
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for {
+			if baseCtx.Err() != nil || !b.isCardSeqCurrent(chatID, msgID, seq) {
+				return
+			}
+			body, kb := b.logsCard(baseCtx, "task", 50, true)
+			fp := cardFingerprint(body, kb)
+			if fp == lastFP {
+				select {
+				case <-baseCtx.Done():
+					return
+				case <-ticker.C:
+				}
+				continue
+			}
+			lastFP = fp
+			editCtx, cancel := context.WithTimeout(tgapi.WithNo429Retry(baseCtx), 8*time.Second)
+			_ = b.tg.EditMessageText(editCtx, tgapi.EditMessageTextReq{
+				ChatID: chatID, MessageID: msgID, Text: body, ReplyMarkup: kb,
+			})
+			cancel()
+			if !b.mgr.HasActiveTask() {
+				return
+			}
+			select {
+			case <-baseCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
+}
+
 func (b *Bot) scheduleSWRUpdate(
 	ctx context.Context,
 	chatID int64,
@@ -1617,6 +1683,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 		}
 		body, kb, stale, remote := b.logsCardInfo(ctx, target, lines, expanded, false)
 		editCard("", body, kb)
+		if target == "task" && b.mgr.HasActiveTask() {
+			b.watchTaskCard(ctx, chatID, msgID, seq)
+		}
 		if stale && remote {
 			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 				nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, lines, expanded, true)
@@ -1639,6 +1708,9 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			body, kb, _, _ = b.logsCardInfo(ctx, target, lines, expanded, false)
 		}
 		editCard("", body, kb)
+		if target == "task" && b.mgr.HasActiveTask() {
+			b.watchTaskCard(ctx, chatID, msgID, seq)
+		}
 		if isKnownLogTarget(target) && target != "task" {
 			b.scheduleSWRUpdate(ctx, chatID, msgID, seq, body, kb, func(bgCtx context.Context) (string, *tgapi.InlineKeyboardMarkup) {
 				nb, nkb, _, _ := b.logsCardInfo(bgCtx, target, lines, expanded, true)

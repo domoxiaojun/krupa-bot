@@ -115,6 +115,8 @@ func stopAllocationRetries(lines []string) bool {
 		"account not found",
 		"colab account add",
 		"no such option: -a",
+		"已达到申请时限",
+		"allocation wall limit",
 	} {
 		if strings.Contains(joined, pat) {
 			return true

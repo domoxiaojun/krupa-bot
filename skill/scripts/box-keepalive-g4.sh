@@ -243,7 +243,7 @@ trigger_auto_regrab() {
     log "G4 allocation paused for this account; skipping auto-regrab"
     return 0
   fi
-  local wall_sec="${COLAB_ALLOC_MAX_WALL_SEC:-7200}"
+  local wall_sec="${COLAB_ALLOC_MAX_WALL_SEC:-${DUAL_MAX_WALL_SEC:-0}}"
   if command -v flock >/dev/null 2>&1; then
     log "launching background auto-regrab: $grab_script (wall_limit=${wall_sec}s)"
     COLAB_MANAGED_INSTANCE=1 COLAB_ACCOUNT="$ACCOUNT" COLAB_SESSION="$SESSION" COLAB_WORKDIR="$WORKDIR" \
