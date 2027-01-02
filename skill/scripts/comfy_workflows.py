@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Pure-Python ComfyUI API workflow builders for active MiniMax H3, Qwen-Image 2.1, NoobAI-XL, LTX-2.5, and Wan 2.2 models.
+"""Pure-Python ComfyUI API workflow builders for active MiniMax H3, Qwen-Image 2.1, Anima, WAI-Illustrious, NoobAI-XL, LTX-2.5, and Wan 2.2 models.
 
 Supported model families (all node class_types & input schemas verified directly against
 upstream ComfyUI core nodes and Comfy-Org/workflow_templates):
   - Image models:
-      * Qwen-Image 2.1 Turbo BF16 & Uncensored Omni BF16 (T2I / Native Edit + Model-only LoRAs)
+      * Anima Aesthetic v1.1 BF16                        (2B Anime DiT + Qwen3-0.6B, hybrid natural-language + Danbooru T2I / I2I / Inpaint + Model-only LoRAs)
+      * WAI-NSFW-Illustrious v17 FP16                    (Anime SDXL T2I / I2I / Masked Inpaint + Full UNet+CLIP LoRAs)
       * NoobAI-XL V-Pred 1.0 FP16                        (Anime SDXL T2I / I2I / Masked Inpaint + Full UNet+CLIP LoRAs)
+      * Qwen-Image 2.1 Turbo BF16 & Uncensored Omni BF16 (T2I / Native Edit + Model-only LoRAs)
   - Video models:
       * LTX-2.5 Uncensored v1.1 FP8                      (Two-stage T2V / I2V + synced audio + Tiled VAE, up to 20s / 481 frames)
-      * Wan 2.2 14B MoE                                  (Full FP16 I2V; 20-step full-quality & 4-step LightX2V fast mode)
+      * Wan 2.2 14B MoE                                  (Full FP16 I2V; 20-step full-quality & 4-step LightX2V fast mode + bundled anime/NSFW LoRA presets)
 
 Zero third-party dependencies so `--self-test` runs offline anywhere.
 """
@@ -26,6 +28,23 @@ DEFAULT_QWEN_IMAGE_UNC_UNET = "chatrlabs_qwen_image21_step90000_bf16.safetensors
 DEFAULT_QWEN_IMAGE_UNC_LORA = "chatrlabs-omni-turbo-4step-fp32.safetensors"
 DEFAULT_QWEN_IMAGE_CLIP = "qwen3vl_8b_int8_convrot.safetensors"
 DEFAULT_QWEN_IMAGE_VAE = "qwen_image_2.1_vae_bf16.safetensors"
+
+# Anima Aesthetic v1.1 (2B Cosmos-Predict2 anime DiT + Qwen3-0.6B + Qwen-Image VAE)
+DEFAULT_ANIMA_UNET = "anima-aesthetic-v1.1.safetensors"
+DEFAULT_ANIMA_CLIP = "qwen_3_06b_base.safetensors"
+DEFAULT_ANIMA_VAE = "qwen_image_vae.safetensors"
+DEFAULT_ANIMA_NEGATIVE = (
+    "worst quality, low quality, artist name, blurry, jpeg artifacts, chromatic aberration, censor"
+)
+
+# WAI-NSFW-Illustrious v17 (Anime SDXL full FP16 checkpoint)
+DEFAULT_ILLUSTRIOUS_CKPT = "waiIllustriousSDXL_v170.safetensors"
+DEFAULT_ILLUSTRIOUS_QUALITY_PREFIX = "masterpiece, best quality, amazing quality, very aesthetic, absurdres"
+DEFAULT_ILLUSTRIOUS_NEGATIVE = (
+    "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, "
+    "cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, "
+    "username, blurry, bad feet, ugly, duplicate, morbid, mutilated, censor"
+)
 
 # NoobAI-XL V-Pred 1.0 (Anime SDXL flagship)
 DEFAULT_NOOBAI_CKPT = "NoobAI-XL-Vpred-v1.0.safetensors"
@@ -51,6 +70,24 @@ DEFAULT_WAN22_CLIP = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
 DEFAULT_WAN22_VAE = "wan_2.1_vae.safetensors"
 DEFAULT_WAN22_I2V_LORA_HIGH = "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"
 DEFAULT_WAN22_I2V_LORA_LOW = "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"
+DEFAULT_WAN22_NSFW_LORA_HIGH = "DR34ML4Y_I2V_14B_HIGH_V2.safetensors"
+DEFAULT_WAN22_NSFW_LORA_LOW = "DR34ML4Y_I2V_14B_LOW_V2.safetensors"
+DEFAULT_WAN22_ANIME_LORA_LOW = "wan2.2_i2v_animestyle_v2_low.safetensors"
+WAN22_LORA_PRESETS: dict[str, tuple[dict[str, Any], ...]] = {
+    "nsfw": (
+        {"name": DEFAULT_WAN22_NSFW_LORA_HIGH, "strength_model": 0.85, "strength_clip": 0.85, "target": "high"},
+        {"name": DEFAULT_WAN22_NSFW_LORA_LOW, "strength_model": 0.75, "strength_clip": 0.75, "target": "low"},
+    ),
+    "anime": (
+        {"name": DEFAULT_WAN22_ANIME_LORA_LOW, "strength_model": 0.9, "strength_clip": 0.9, "target": "low"},
+    ),
+    "anime_nsfw": (
+        {"name": DEFAULT_WAN22_NSFW_LORA_HIGH, "strength_model": 0.85, "strength_clip": 0.85, "target": "high"},
+        {"name": DEFAULT_WAN22_NSFW_LORA_LOW, "strength_model": 0.75, "strength_clip": 0.75, "target": "low"},
+        {"name": DEFAULT_WAN22_ANIME_LORA_LOW, "strength_model": 0.85, "strength_clip": 0.85, "target": "low"},
+    ),
+}
+DEFAULT_WAN22_ANIME_NEGATIVE_SUFFIX = "realistic, photorealistic, photograph, 3d render, live action"
 DEFAULT_WAN22_NEGATIVE = (
     "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，"
     "JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，"
@@ -670,6 +707,243 @@ def build_qwen_image_edit_workflow(
 
 
 # ==============================================================================
+# 2b. Anima Aesthetic v1.1 (2B Cosmos-Predict2 anime DiT + Qwen3-0.6B + Wan21 VAE)
+# ==============================================================================
+
+def _anima_negative_node(
+    wf: dict[str, Any], *, positive_id: str, clip_ref: list[Any], cfg_val: float, negative: str
+) -> list[Any]:
+    if cfg_val <= 1.0:
+        wf["anima_neg"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": [positive_id, 0]}}
+        return ["anima_neg", 0]
+    wf["anima_neg"] = {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": clip_ref}}
+    return ["anima_neg", 0]
+
+
+def build_anima_t2i_workflow(
+    prompt: str,
+    *,
+    width: int = 896,
+    height: int = 1152,
+    batch_size: int = 1,
+    steps: int = 30,
+    cfg: float = 4.5,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    unet_name: str = DEFAULT_ANIMA_UNET,
+    clip_name: str = DEFAULT_ANIMA_CLIP,
+    vae_name: str = DEFAULT_ANIMA_VAE,
+    filename_prefix: str = "api_anima_t2i",
+) -> tuple[dict[str, Any], int]:
+    """Anima Aesthetic v1.1: UNETLoader + CLIPLoader(stable_diffusion) + Qwen-Image VAE (built-in shift 3.0).
+
+    Official recommended settings: 30-50 steps, CFG 4-5, er_sde / simple. Do not prepend score_* tags.
+    """
+    used_seed = resolve_seed(seed)
+    w = align_multiple(width, 16, minimum=512, maximum=1536)
+    h = align_multiple(height, 16, minimum=512, maximum=1536)
+    n = max(1, min(4, int(batch_size)))
+    st = max(4, min(60, int(steps)))
+    cfg_val = max(1.0, min(8.0, float(cfg)))
+    neg = negative_prompt.strip() or DEFAULT_ANIMA_NEGATIVE
+
+    wf: dict[str, Any] = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "stable_diffusion", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt.strip(), "clip": ["2", 0]}},
+        "5": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": n}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref = _chain_model_only_loras(wf, ["1", 0], normalize_loras(loras), id_prefix="anima_lora")
+    neg_ref = _anima_negative_node(wf, positive_id="6", clip_ref=["2", 0], cfg_val=cfg_val, negative=neg)
+    wf["7"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "er_sde",
+            "scheduler": "simple",
+            "positive": ["6", 0],
+            "negative": neg_ref,
+            "model": model_ref,
+            "latent_image": ["5", 0],
+            "denoise": 1.0,
+        },
+    }
+    return wf, used_seed
+
+
+def build_anima_edit_workflow(
+    prompt: str,
+    image_filename: str,
+    *,
+    mask_filename: Optional[str] = None,
+    mask_from_alpha: bool = True,
+    denoise: float = 0.6,
+    steps: int = 30,
+    cfg: float = 4.5,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    unet_name: str = DEFAULT_ANIMA_UNET,
+    clip_name: str = DEFAULT_ANIMA_CLIP,
+    vae_name: str = DEFAULT_ANIMA_VAE,
+    filename_prefix: str = "api_anima_edit",
+) -> tuple[dict[str, Any], int]:
+    used_seed = resolve_seed(seed)
+    dn = max(0.05, min(1.0, float(denoise)))
+    st = max(4, min(60, int(steps)))
+    cfg_val = max(1.0, min(8.0, float(cfg)))
+    neg = negative_prompt.strip() or DEFAULT_ANIMA_NEGATIVE
+    wf: dict[str, Any] = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "stable_diffusion", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt.strip(), "clip": ["2", 0]}},
+        "20": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
+        "21": {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": ["3", 0]}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref = _chain_model_only_loras(wf, ["1", 0], normalize_loras(loras), id_prefix="anima_lora")
+    neg_ref = _anima_negative_node(wf, positive_id="6", clip_ref=["2", 0], cfg_val=cfg_val, negative=neg)
+    latent_ref = _attach_edit_mask(wf, ["21", 0], mask_filename, mask_from_alpha)
+    wf["7"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "er_sde",
+            "scheduler": "simple",
+            "positive": ["6", 0],
+            "negative": neg_ref,
+            "model": model_ref,
+            "latent_image": latent_ref,
+            "denoise": dn,
+        },
+    }
+    return wf, used_seed
+
+
+# ==============================================================================
+# 2c. WAI-NSFW-Illustrious v17 Full FP16 (Anime SDXL, Euler a + CLIP skip -2)
+# ==============================================================================
+
+def _format_illustrious_prompt(prompt: str) -> str:
+    p = prompt.strip()
+    if "masterpiece" in p.lower() or "best quality" in p.lower():
+        return p
+    return f"{DEFAULT_ILLUSTRIOUS_QUALITY_PREFIX}, {p}"
+
+
+def build_illustrious_t2i_workflow(
+    prompt: str,
+    *,
+    width: int = 832,
+    height: int = 1216,
+    batch_size: int = 1,
+    steps: int = 28,
+    cfg: float = 5.5,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    ckpt_name: str = DEFAULT_ILLUSTRIOUS_CKPT,
+    filename_prefix: str = "api_illustrious_t2i",
+) -> tuple[dict[str, Any], int]:
+    """WAI-NSFW-Illustrious v17: CheckpointLoaderSimple + CLIPSetLastLayer(-2) + Euler a, 28 steps, CFG 5.5."""
+    used_seed = resolve_seed(seed)
+    w = align_multiple(width, 8, minimum=512, maximum=1536)
+    h = align_multiple(height, 8, minimum=512, maximum=1536)
+    n = max(1, min(4, int(batch_size)))
+    st = max(15, min(50, int(steps)))
+    cfg_val = max(2.5, min(9.0, float(cfg)))
+    pos = _format_illustrious_prompt(prompt)
+    neg = negative_prompt.strip() or DEFAULT_ILLUSTRIOUS_NEGATIVE
+    wf: dict[str, Any] = {
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_name}},
+        "5": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": n}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+        "29": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref, clip_ref = _chain_full_loras(wf, ["4", 0], ["4", 1], normalize_loras(loras), id_prefix="ill_lora")
+    wf["14"] = {"class_type": "CLIPSetLastLayer", "inputs": {"clip": clip_ref, "stop_at_clip_layer": -2}}
+    wf["6"] = {"class_type": "CLIPTextEncode", "inputs": {"text": pos, "clip": ["14", 0]}}
+    wf["7"] = {"class_type": "CLIPTextEncode", "inputs": {"text": neg, "clip": ["14", 0]}}
+    wf["3"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "euler_ancestral",
+            "scheduler": "normal",
+            "denoise": 1.0,
+            "model": model_ref,
+            "positive": ["6", 0],
+            "negative": ["7", 0],
+            "latent_image": ["5", 0],
+        },
+    }
+    return wf, used_seed
+
+
+def build_illustrious_edit_workflow(
+    prompt: str,
+    image_filename: str,
+    *,
+    mask_filename: Optional[str] = None,
+    mask_from_alpha: bool = True,
+    denoise: float = 0.6,
+    steps: int = 28,
+    cfg: float = 5.5,
+    seed: Optional[int] = None,
+    negative_prompt: str = "",
+    loras: Optional[list[dict[str, Any]]] = None,
+    ckpt_name: str = DEFAULT_ILLUSTRIOUS_CKPT,
+    filename_prefix: str = "api_illustrious_edit",
+) -> tuple[dict[str, Any], int]:
+    used_seed = resolve_seed(seed)
+    dn = max(0.05, min(1.0, float(denoise)))
+    st = max(15, min(50, int(steps)))
+    cfg_val = max(2.5, min(9.0, float(cfg)))
+    pos = _format_illustrious_prompt(prompt)
+    neg = negative_prompt.strip() or DEFAULT_ILLUSTRIOUS_NEGATIVE
+    wf: dict[str, Any] = {
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_name}},
+        "20": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
+        "21": {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": ["4", 2]}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+        "29": {"class_type": "SaveImage", "inputs": {"filename_prefix": filename_prefix, "images": ["8", 0]}},
+    }
+    model_ref, clip_ref = _chain_full_loras(wf, ["4", 0], ["4", 1], normalize_loras(loras), id_prefix="ill_lora")
+    wf["14"] = {"class_type": "CLIPSetLastLayer", "inputs": {"clip": clip_ref, "stop_at_clip_layer": -2}}
+    wf["6"] = {"class_type": "CLIPTextEncode", "inputs": {"text": pos, "clip": ["14", 0]}}
+    wf["7"] = {"class_type": "CLIPTextEncode", "inputs": {"text": neg, "clip": ["14", 0]}}
+    latent_ref = _attach_edit_mask(wf, ["21", 0], mask_filename, mask_from_alpha)
+    wf["3"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": used_seed,
+            "steps": st,
+            "cfg": cfg_val,
+            "sampler_name": "euler_ancestral",
+            "scheduler": "normal",
+            "denoise": dn,
+            "model": model_ref,
+            "positive": ["6", 0],
+            "negative": ["7", 0],
+            "latent_image": latent_ref,
+        },
+    }
+    return wf, used_seed
+
+
+# ==============================================================================
 # 2d. Plan C — NoobAI-XL V-Pred 1.0 (explicit anime, Euler + v-prediction)
 # ==============================================================================
 
@@ -1090,6 +1364,20 @@ def build_ltx25_video_workflow(
 # 5. Plan B — Wan 2.2 14B MoE Video (Full FP16 I2V + optional LightX2V fast mode)
 # ==============================================================================
 
+def normalize_wan_lora_preset(raw: Optional[str]) -> str:
+    """Validate optional Wan 2.2 bundled LoRA preset (`none`, `nsfw`, `anime`, `anime_nsfw`)."""
+    val = (raw or "").strip().lower().replace("-", "_")
+    if not val or val in ("none", "off", "false", "0"):
+        return ""
+    if val in ("nsfw_anime", "hentai", "anime_adult"):
+        val = "anime_nsfw"
+    if val not in WAN22_LORA_PRESETS:
+        raise ValueError(
+            f"unsupported Wan 2.2 lora_preset {raw!r}; expected one of: none, nsfw, anime, anime_nsfw"
+        )
+    return val
+
+
 def build_wan22_video_workflow(
     prompt: str,
     *,
@@ -1107,6 +1395,7 @@ def build_wan22_video_workflow(
     seed: Optional[int] = None,
     negative_prompt: str = "",
     loras: Optional[list[dict[str, Any]]] = None,
+    lora_preset: str = "",
     high_noise_unet: Optional[str] = None,
     low_noise_unet: Optional[str] = None,
     clip_name: str = DEFAULT_WAN22_CLIP,
@@ -1117,6 +1406,7 @@ def build_wan22_video_workflow(
 
     - `fast=False` (default, max quality): 20 steps (10 high + 10 low), cfg=3.5, no distilled LoRA.
     - `fast=True`  (fast preview):         4 steps (2 high + 2 low), cfg=1.0, official LightX2V 4-step LoRA pair.
+    - `lora_preset`: optional bundled preset (`nsfw`, `anime`, `anime_nsfw`) applied cleanly to high/low experts.
     """
     _ = precision  # Kept for signature compatibility; only full FP16 I2V weights are staged.
     if not image_filename:
@@ -1141,8 +1431,19 @@ def build_wan22_video_workflow(
     fast_lora_hi = DEFAULT_WAN22_I2V_LORA_HIGH
     fast_lora_lo = DEFAULT_WAN22_I2V_LORA_LOW
 
+    preset_key = normalize_wan_lora_preset(lora_preset)
     neg = negative_prompt.strip() or DEFAULT_WAN22_NEGATIVE
+    if preset_key in ("anime", "anime_nsfw") and "realistic" not in neg.lower():
+        neg = f"{neg}, {DEFAULT_WAN22_ANIME_NEGATIVE_SUFFIX}"
+
     user_loras = normalize_loras(loras)
+    eff_loras: list[dict[str, Any]] = []
+    if preset_key:
+        user_names = {item["name"] for item in user_loras}
+        for spec in WAN22_LORA_PRESETS[preset_key]:
+            if spec["name"] not in user_names:
+                eff_loras.append(dict(spec))
+    eff_loras.extend(user_loras)
 
     wf: dict[str, Any] = {
         "95": {"class_type": "UNETLoader", "inputs": {"unet_name": hi_unet, "weight_dtype": "default"}},
@@ -1167,8 +1468,8 @@ def build_wan22_video_workflow(
         hi_ref = ["101", 0]
         lo_ref = ["102", 0]
 
-    hi_ref = _chain_model_only_loras(wf, hi_ref, user_loras, id_prefix="wan_hi_lora", branch="high")
-    lo_ref = _chain_model_only_loras(wf, lo_ref, user_loras, id_prefix="wan_lo_lora", branch="low")
+    hi_ref = _chain_model_only_loras(wf, hi_ref, eff_loras, id_prefix="wan_hi_lora", branch="high")
+    lo_ref = _chain_model_only_loras(wf, lo_ref, eff_loras, id_prefix="wan_lo_lora", branch="low")
 
     wf["104"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": hi_ref, "shift": float(shift)}}
     wf["103"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": lo_ref, "shift": float(shift)}}
@@ -1267,6 +1568,8 @@ def build_wan22_video_workflow(
         "fps": fps_val,
         "duration_sec": round((length - 1) / fps_val, 2),
     }
+    if preset_key:
+        meta["lora_preset"] = preset_key
     return wf, used_seed, meta
 
 
@@ -1443,6 +1746,29 @@ def run_self_test() -> int:
     )
     assert wf_ltxu["384"]["inputs"]["unet_name"] == DEFAULT_LTX25_UNC_UNET and m_ltxu["frames"] == 121
 
+    # Anima Aesthetic v1.1 (UNETLoader + CLIPLoader stable_diffusion + Qwen-Image VAE + er_sde)
+    wf_an, _ = build_anima_t2i_workflow(
+        "1girl, cherry blossoms at dusk", loras=[{"name": "style.safetensors", "strength": 0.7, "target": "model"}], seed=12
+    )
+    assert wf_an["1"]["inputs"]["unet_name"] == DEFAULT_ANIMA_UNET
+    assert wf_an["2"]["inputs"]["clip_name"] == DEFAULT_ANIMA_CLIP and wf_an["2"]["inputs"]["type"] == "stable_diffusion"
+    assert wf_an["3"]["inputs"]["vae_name"] == DEFAULT_ANIMA_VAE
+    assert wf_an["anima_lora_0"]["class_type"] == "LoraLoaderModelOnly"
+    assert wf_an["7"]["inputs"]["sampler_name"] == "er_sde" and wf_an["7"]["inputs"]["cfg"] == 4.5
+    assert wf_an["7"]["inputs"]["steps"] == 30 and wf_an["5"]["inputs"]["width"] == 896 and wf_an["5"]["inputs"]["height"] == 1152
+    wf_an_ed, _ = build_anima_edit_workflow("sunset lighting", "src.png", mask_filename="m.png", mask_from_alpha=True, seed=13)
+    assert wf_an_ed["24"]["class_type"] == "SetLatentNoiseMask" and wf_an_ed["7"]["inputs"]["latent_image"] == ["24", 0]
+
+    # WAI-NSFW-Illustrious v17 (CheckpointLoaderSimple + CLIPSetLastLayer -2 + Euler a + full LoraLoader)
+    wf_ill, _ = build_illustrious_t2i_workflow("1girl, shrine maiden", loras=["style.safetensors:0.8"], seed=13)
+    assert wf_ill["4"]["inputs"]["ckpt_name"] == DEFAULT_ILLUSTRIOUS_CKPT
+    assert wf_ill["14"]["class_type"] == "CLIPSetLastLayer" and wf_ill["14"]["inputs"]["stop_at_clip_layer"] == -2
+    assert wf_ill["ill_lora_0"]["class_type"] == "LoraLoader"
+    assert "masterpiece" in wf_ill["6"]["inputs"]["text"] and "censor" in wf_ill["7"]["inputs"]["text"]
+    assert wf_ill["3"]["inputs"]["sampler_name"] == "euler_ancestral" and wf_ill["3"]["inputs"]["cfg"] == 5.5
+    wf_ill_ed, _ = build_illustrious_edit_workflow("change hair color", "src.png", mask_filename="m.png", mask_from_alpha=False, seed=14)
+    assert wf_ill_ed["23"]["class_type"] == "ImageToMask" and wf_ill_ed["3"]["inputs"]["latent_image"] == ["24", 0]
+
     # NoobAI-XL V-Pred 1.0 (CheckpointLoaderSimple + CLIPSetLastLayer -2 + v_prediction + full LoraLoader)
     wf_nb, _ = build_noobai_t2i_workflow("1girl, moonlit balcony", loras=["anime_style.safetensors:0.75"], seed=14)
     assert wf_nb["4"]["inputs"]["ckpt_name"] == DEFAULT_NOOBAI_CKPT
@@ -1477,6 +1803,16 @@ def run_self_test() -> int:
     assert m_fast["steps"] == 4 and m_fast["cfg"] == 1.0
     assert wf_wan_fast["101"]["inputs"]["lora_name"] == DEFAULT_WAN22_I2V_LORA_HIGH
     assert wf_wan_fast["102"]["inputs"]["lora_name"] == DEFAULT_WAN22_I2V_LORA_LOW
+
+    wf_wan_anime_nsfw, _, m_ansfw = build_wan22_video_workflow(
+        "anime girl dancing", image_filename="k.png", lora_preset="anime_nsfw", seed=102
+    )
+    assert m_ansfw["lora_preset"] == "anime_nsfw"
+    hi_loras = [v["inputs"]["lora_name"] for k, v in sorted(wf_wan_anime_nsfw.items()) if k.startswith("wan_hi_lora_")]
+    lo_loras = [v["inputs"]["lora_name"] for k, v in sorted(wf_wan_anime_nsfw.items()) if k.startswith("wan_lo_lora_")]
+    assert hi_loras == [DEFAULT_WAN22_NSFW_LORA_HIGH]
+    assert lo_loras == [DEFAULT_WAN22_NSFW_LORA_LOW, DEFAULT_WAN22_ANIME_LORA_LOW]
+    assert "realistic" in wf_wan_anime_nsfw["89"]["inputs"]["text"]
 
     try:
         build_wan22_video_workflow("ocean waves", image_filename=None, seed=101)

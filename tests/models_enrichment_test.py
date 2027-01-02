@@ -575,6 +575,24 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(missing_vae["comfyui"]["assets_ready"])
 
+            # 10. Anime-max packs expose Anima v1.1, WAI v17, NoobAI-XL, and Wan 2.2 bundled LoRA presets cleanly.
+            anime_silent_packs = gw._expand_comfy_packs("anime_silent")
+            self.assertEqual(anime_silent_packs, ["anima", "illustrious", "noobai", "wan22_hq"])
+            anima_entry = gw.build_comfy_model_entry("anima", anime_silent_packs)
+            wai_entry = gw.build_comfy_model_entry("illustrious", anime_silent_packs)
+            noob_entry = gw.build_comfy_model_entry("noobai", anime_silent_packs)
+            wan_entry = gw.build_comfy_model_entry("wan22_hq", anime_silent_packs)
+            self.assertEqual(anima_entry["id"], "anima")
+            self.assertIn("anime", anima_entry["aliases"])
+            self.assertEqual(wai_entry["id"], "wai-illustrious")
+            self.assertNotIn("anime", noob_entry["aliases"])
+            self.assertEqual(wan_entry["parameters"]["default_size"], "720x1280")
+            self.assertIn("anime_nsfw", wan_entry["parameters"]["lora_presets"])
+            self.assertEqual(
+                wan_entry["parameters"]["bundled_loras"]["nsfw_high"],
+                comfy_workflows.DEFAULT_WAN22_NSFW_LORA_HIGH,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

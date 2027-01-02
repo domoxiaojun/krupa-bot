@@ -8,6 +8,13 @@ description: >-
 
 本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)（v2.3.0），直接对接同域 G4 统一网关（`/v1/models`、`/v1/models/{id}`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/loras` 与原生 ComfyUI `/prompt` + `/view`）。
 
+### 图视频统一任务
+
+- CLI 的 `t2i` / `i2i` 和 MCP 的 `comfy_generate_image` / `comfy_edit_image` 自动异步提交并等待结果；需要立即返回 ID 时用 `--detach` / `detach=true`。兼容未升级的同步响应。重复在途请求会接管旧任务；确实需要并行排队相同参数才用 force。
+- 用 `jobs --media image` 列出图片任务，`watch img_… -o result.png` 下载，`cancel img_…` 取消。MCP 复用 comfy_video_job，list 传 media=image，watch/cancel 按 ID 自动识别。多实例请保留 ID 的点号后缀。
+- HTTP：POST /v1/images/generations 或 /v1/images/edits 带 async=true；202 返回 poll_url，GET /v1/images/generations/{id} 查询，DELETE 取消。不传 async 保持同步。网关只恢复已提交最终 prompt 的跟踪和仍在磁盘的结果，不会自动重放丢失的排队任务。
+- free_vram 省略时由服务端决定：H3 图与视频允许复用，Wan/LTX 视频默认立即回收。需要用完即释放时指定 true。
+
 ### H3 多素材（先按实时能力选模）
 
 - `comfy_edit_image`：`image_path` 为待编辑图，`reference_images` 是至多 15 个额外本地图片路径的数组；`size` 可设 4096x4096。CLI：`i2i source.png "保留构图，参考第二张的配色" --model minimax-h3-image --ref-image style.png`。
@@ -65,7 +72,11 @@ python3 "$SCRIPT" t2i "photorealistic cinematic portrait in warm candlelit room,
 python3 "$SCRIPT" t2i "photorealistic cinematic portrait in warm candlelit room, natural skin texture, shallow depth of field, 50mm lens" \
   --model qwen-image-2.1-uncensored --size 3:4 -o ./realistic_unc.png
 
-# 3) 二次元 / 动漫写实生图（noobai-xl V-Pred，推荐 Danbooru 标签 + 英文描述）
+# 3) 二次元 / 动漫无审查生图（三件套按需选：anima 自然语言+标签双吃 / wai-illustrious 开箱稳 / noobai-xl 角色与 e621 标签最全）
+python3 "$SCRIPT" t2i "1girl, solo, silver hair, moonlit bedroom, warm rim lighting, expressive eyes, detailed anime illustration" \
+  --model anima --size 3:4 -o ./anime_anima.png
+python3 "$SCRIPT" t2i "1girl, solo, mature face, detailed eyes, moonlit bedroom, soft lighting, anime-realistic shading" \
+  --model wai-illustrious --size 3:4 -o ./anime_wai.png
 python3 "$SCRIPT" t2i "1girl, solo, mature face, detailed eyes, moonlit bedroom, soft lighting, anime-realistic shading" \
   --model noobai-xl --size 3:4 -o ./anime.png
 
@@ -73,9 +84,11 @@ python3 "$SCRIPT" t2i "1girl, solo, mature face, detailed eyes, moonlit bedroom,
 python3 "$SCRIPT" i2i ./realistic.png "same woman, now wearing a red silk evening gown, warm candlelight" \
   --model qwen-image-2.1 --denoise 0.55 -o ./realistic_v2.png
 
-# 5) 最高画质图生视频（Wan 2.2 14B 满血 FP16；20 步 CFG 3.5；加 --fast 可切 4 步极速预览）
+# 5) 最高画质图生视频（Wan 2.2 14B 满血 FP16；20 步 CFG 3.5；加 --fast 可切 4 步极速预览；二次元/NSFW 可加 --lora-preset anime_nsfw|nsfw|anime）
 python3 "$SCRIPT" i2v ./realistic.png "slow cinematic camera push-in, gentle natural hair and fabric movement, warm breathing motion, smooth realistic physics" \
   --model wan2.2-hq --size 480x832 --duration 5 -o ./clip.mp4
+python3 "$SCRIPT" i2v ./anime_anima.png "An1meStyl3, smooth cel-shaded anime motion, gentle hair sway and breathing, expressive eyes" \
+  --model wan2.2-hq --lora-preset anime_nsfw --size 720x1280 --duration 5 -o ./anime_clip.mp4
 
 # 6) 文生视频（wan2.2-hq 自动执行两段式：先由 Qwen-Image 2.1 / NoobAI-XL 画 ~1MP 首帧，再 Wan 2.2 FP16 生成视频）
 python3 "$SCRIPT" t2v "slow dolly shot, warm sunset light moving across a sunlit studio portrait, natural subtle motion" \
@@ -133,8 +146,8 @@ python3 "$SCRIPT" workflow ./my_api_workflow.json --upload __INPUT_IMG__=./ref.p
 - `comfy_status`（统一预检：默认 `compact=true` 仅返回选模核心字段；支持 `include: ["models","loras","voices","videos"]` 一次并发拉齐模型/LoRA/音色/活跃视频任务；传 `model_id` 时调用 `GET /v1/models/{id}` 详查单模型）
 - `comfy_generate_image`（支持 `size`/`width`/`height`/`steps`/`cfg`/`loras`，自动落盘 + 在 512 KiB 预算内内联回传首张预览图）
 - `comfy_edit_image`（支持 `mask_path`/`mask_channel`/`denoise`/`loras`，自动落盘 + 预算内联预览图）
-- `comfy_generate_video`（支持 `steps`/`cfg`/`fast`/`detach`/`force`/`style`/`first_frame_prompt`/`first_frame_model`/`loras`/`video_vae`/`timeout_sec`；自动走 `async` + `response_format=url` 轮询防 CF 524，409 重复提交自动接管；`wan2.2-hq` 无图自动两段式 T2I→I2V）
-- `comfy_video_job`（统一视频任务管理：`action="list"` 默认 `active_only=true, limit=10`；`action="watch"` 断点接管并下载 MP4；`action="cancel"` 立即中断释放 GPU）
+- `comfy_generate_video`（支持 `steps`/`cfg`/`fast`/`detach`/`force`/`style`/`first_frame_prompt`/`first_frame_model`/`loras`/`lora_preset`/`video_vae`/`timeout_sec`；自动走 `async` + `response_format=url` 轮询防 CF 524，409 重复提交自动接管；`wan2.2-hq` 无图自动两段式 T2I→I2V，内置 `lora_preset=anime_nsfw|nsfw|anime`）
+- `comfy_video_job`（统一图视频任务管理：`action="list"` 默认 `active_only=true, limit=10`；`action="watch"` 断点接管并下载 PNG/MP4；`action="cancel"` 立即中断释放 GPU）
 - `comfy_extend_video`（多段尾帧无缝长视频续写，15s–30s+；支持 `resume_dir`/`force`/`width`/`height`/`fps`/`fast`/`style`/`first_frame_model`/`negative_prompt`/`loras`/`timeout_sec`）
 - `comfy_run_workflow`（任意自定义 ComfyUI API JSON）
 - `audio_tts`（Qwen3-TTS 语音合成：内置音色+情感指令 / 零样本克隆 / 自然语言捏声）
@@ -172,8 +185,10 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
 2. **画幅务必显式匹配 Prompt**：生图 `3:4` 为 `896×1152`（最高单边 `2048` / NoobAI 为 `1536`，超限直接报 `400`，高清 16:9 推荐 `2048×1152` 或 `1536×864`）；视频 `3:4` 在 720p 方案自动走 `768×1024`（`9:16` 为 `720×1280`、`16:9` 为 `1280×720`），在 480p 方案走 `576×768` / `480×832` / `832×480`——切忌写着 `vertical` 却用横屏画布！
 3. **写实与二次元分别选对提示词风格**：
    - `qwen-image-2.1` / `qwen-image-2.1-uncensored`：使用完整自然的描述（焦段、光位、材质、景深、中英文文字），无需堆砌 `4K/8K/masterpiece`；原生支持指令改图与 4 步（无审查）/ 8 步（正常）出图。
-   - `noobai-xl`：采用精准 Danbooru 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。NoobAI 只用 `euler`，不要改成 `euler_ancestral`。
-4. **推荐先图后视频**（首帧可控、画质上限最高）：先用 `qwen-image-2.1-uncensored`（或 `noobai-xl`）画出满意且经视觉自检通过的 ~1MP 首帧图，再调用 `i2v` / `extend` 用 `wan2.2-hq`（无声 14B FP16，可选 LoRA）或 `ltx-2.5-uncensored`（原生同步音视频，4–8 步）生成 5s–20s 流畅视频（Wan 不加 `--fast` 为满血 20 步最高画质，加 `--fast` 可快速验构图与动作）。
+   - `anima`（Anima Aesthetic v1.1）：2B 动漫 DiT，同时吃自然语言描述与 Danbooru 标签（画师前缀 `@artist`，不要强加 `score_*`），默认 30 步 `er_sde` CFG 4.5。
+   - `wai-illustrious`（WAI-NSFW-Illustrious v17）：开箱最稳的二次元 SDXL（默认 28 步 `euler_ancestral` CFG 5.5），采用 Danbooru 英文标签。
+   - `noobai-xl`：采用精准 Danbooru / e621 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。NoobAI 只用 `euler`，不要改成 `euler_ancestral`。
+4. **推荐先图后视频**（首帧可控、画质上限最高）：先用 `anima` / `wai-illustrious` / `noobai-xl`（或写实用 `qwen-image-2.1-uncensored`）画出满意且经视觉自检通过的 ~1MP 首帧图，再调用 `i2v` / `extend` 用 `wan2.2-hq`（无声 14B FP16，二次元/NSFW 推荐加 `--lora-preset anime_nsfw` 或 `anime`/`nsfw`）或 `ltx-2.5-uncensored`（原生同步音视频，4–8 步）生成 5s–20s 流畅视频（Wan 不加 `--fast` 为满血 20 步最高画质，加 `--fast` 可快速验构图与动作）。
 5. **自定义 LoRA**：可在部署 `.env` 中设置 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"`，热重启自动拉取到 `ComfyUI/models/loras/`，再通过 `loras` 查询并传给 `--lora`。
 
 ---

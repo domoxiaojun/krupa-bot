@@ -122,7 +122,10 @@ def _parse_nonneg_float_str(env_name: str, default_val: str) -> str:
 COMFYUI_ENABLED = _parse_bool_env("COMFYUI_ENABLED", False)
 COMFYUI_PORT = _parse_positive_int("COMFYUI_PORT", 8188, max_val=65535)
 COMFYUI_REPO = os.environ.get("COMFYUI_REPO", "https://github.com/Comfy-Org/ComfyUI").strip()
-COMFYUI_REF = os.environ.get("COMFYUI_REF", "").strip()
+# Tested on G4 with H3 Image + Ref2VA. Explicit HEAD opts into upstream drift.
+COMFYUI_PIN = "756a14f758682361d57a5332f837080b1624df5f"
+COMFY_VENV = Path("/opt/envs/comfyui")
+COMFYUI_REF = os.environ.get("COMFYUI_REF", "").strip() or COMFYUI_PIN
 COMFYUI_DIR = Path(os.environ.get("COMFYUI_DIR", str(WORK / "ComfyUI")))
 COMFYUI_PACKS = os.environ.get("COMFYUI_PACKS", "all").strip().lower() or "all"
 COMFYUI_ALLOW_MXFP8 = _parse_bool_env("COMFYUI_ALLOW_MXFP8", False)
@@ -267,6 +270,9 @@ COMFYUI_META_PACKS: dict[str, tuple[str, ...]] = {
     "adult_img": ("qwen_image_unc", "noobai"),
     # Plan C / D share Wan 2.2 FP16 with Plan B. They do not download a second video stack.
     "anime": ("noobai", "wan22_hq"),
+    "anime_img": ("anima", "illustrious", "noobai"),
+    "anime_silent": ("anima", "illustrious", "noobai", "wan22_hq"),
+    "anime_audio": ("anima", "illustrious", "noobai", "ltx25_unc"),
     "photo": ("qwen_image_unc", "wan22_hq"),
 }
 
@@ -275,13 +281,12 @@ COMFYUI_LEGACY_PACK_MAP: dict[str, str] = {
     "krea2": "qwen_image",
     "zimage": "qwen_image",
     "chroma": "qwen_image_unc",
-    "illustrious": "noobai",
-    "anima": "noobai",
     "ltx25": "ltx25_unc",
     "wan22_fp8": "wan22_hq",
 }
 
-_COMFYUI_IMAGE_PACKS = ("qwen_image_unc", "qwen_image", "noobai", "h3_image")
+_COMFYUI_IMAGE_PACKS = ("anima", "illustrious", "noobai", "qwen_image_unc", "qwen_image", "h3_image")
+_COMFYUI_LIGHT_ANIME_IMAGE_PACKS = frozenset({"anima", "illustrious", "noobai"})
 
 # Optional comma-separated HuggingFace LoRAs to stage into ComfyUI/models/loras/
 # Strict format: "owner/repo:path/to/lora.safetensors"
@@ -329,9 +334,10 @@ def _is_heavy_video_pack(raw: str = COMFYUI_PACKS) -> bool:
 
 
 def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
-    """Plan C/D Wan canvas is 720p (52 GiB reserve): wan22_hq with no other video pack and <=1 image pack.
+    """Plan C/D Wan canvas is 720p (52 GiB reserve): wan22_hq with no other video pack and either
+    <=1 image pack or only lightweight anime image packs (anima/illustrious/noobai).
 
-    Dual-image + Wan (`adult` = qwen_image_unc + noobai + wan22_hq) stays at 480p (42 GiB reserve).
+    Mixed heavy + anime dual-image + Wan (`adult` = qwen_image_unc + noobai + wan22_hq) stays at 480p (42 GiB reserve).
     """
     if not COMFYUI_ENABLED:
         return False
@@ -343,8 +349,8 @@ def _is_wan_720_profile(raw: str = COMFYUI_PACKS) -> bool:
         return False
     if set(packs) & {"ltx25_unc", "h3_video", "h3_ref"}:
         return False
-    img_count = sum(1 for p in packs if p in _COMFYUI_IMAGE_PACKS)
-    return img_count <= 1
+    img_packs = [p for p in packs if p in _COMFYUI_IMAGE_PACKS]
+    return len(img_packs) <= 1 or all(p in _COMFYUI_LIGHT_ANIME_IMAGE_PACKS for p in img_packs)
 
 
 COMFYUI_HEAVY_VIDEO = _is_heavy_video_pack(COMFYUI_PACKS)
@@ -3564,30 +3570,46 @@ def _pip_install_system_site(
     )
 
 
+_comfy_checkout: Optional[tuple[Path, str]] = None
+
+
 def _ensure_comfyui_repo() -> tuple[Path, str]:
-    """Idempotently clone/update ComfyUI repository under a lock so venv install and model download can run in parallel."""
+    """Resolve exactly once per boot; downloads and dependency install share the checkout."""
+    global _comfy_checkout
     with _COMFY_REPO_LOCK:
+        if _comfy_checkout is not None:
+            return _comfy_checkout
         _ensure_apt_packages(["git", "ffmpeg"])
         comfy_dir = COMFYUI_DIR
-        if (comfy_dir / ".git").is_dir():
-            if COMFYUI_REF:
-                log(f"[boot_g4] checking out ComfyUI ref={COMFYUI_REF} in {comfy_dir}")
-                subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
-                subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"], timeout=60)
-            else:
-                log(f"[boot_g4] reusing existing ComfyUI checkout at {comfy_dir}")
-        else:
-            if comfy_dir.exists():
-                shutil.rmtree(comfy_dir)
-            log(f"[boot_g4] shallow-cloning {COMFYUI_REPO} -> {comfy_dir}")
-            subprocess.check_call(["git", "clone", "--depth", "1", COMFYUI_REPO, str(comfy_dir)], timeout=180)
-            if COMFYUI_REF:
-                subprocess.check_call(["git", "-C", str(comfy_dir), "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
-                subprocess.check_call(["git", "-C", str(comfy_dir), "checkout", "--force", "FETCH_HEAD"], timeout=60)
-        sha = subprocess.check_output(
-            ["git", "-C", str(comfy_dir), "rev-parse", "--short", "HEAD"], text=True, timeout=30
-        ).strip()
-        return comfy_dir, sha
+        git = ["git", "-C", str(comfy_dir)]
+        if not (comfy_dir / ".git").is_dir():
+            # Never delete a pre-existing model directory if a previous clone was interrupted.
+            comfy_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.check_call([*git, "init"], timeout=30)
+            subprocess.check_call([*git, "remote", "add", "origin", COMFYUI_REPO], timeout=30)
+        current = subprocess.run([*git, "rev-parse", "--verify", "HEAD"], capture_output=True,
+                                 text=True, timeout=30).stdout.strip()
+        if current != COMFYUI_REF:
+            subprocess.check_call([*git, "fetch", "--depth", "1", "origin", COMFYUI_REF], timeout=180)
+            subprocess.check_call([*git, "checkout", "--force", "FETCH_HEAD"], timeout=60)
+        sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=30).strip()
+        _comfy_checkout = (comfy_dir, sha)
+        return _comfy_checkout
+
+
+_COMFY_TORCH_PROBE = """import importlib.metadata, importlib.util, json, torch
+assert torch.cuda.is_available()
+present = {}
+for pkg in ('torch', 'torchvision', 'torchaudio', 'torchsde'):
+    if importlib.util.find_spec(pkg) is not None:
+        present[pkg] = importlib.metadata.version(pkg)
+print(json.dumps(present))
+"""
+
+
+def _comfy_deps_signature(sha: str, requirements: bytes, torch_pkgs: dict[str, str]) -> str:
+    identity = json.dumps([sha, sys.version_info[:2], torch_pkgs, "system-pip-v1"], sort_keys=True)
+    return hashlib.sha256(identity.encode() + requirements).hexdigest()
 
 
 def ensure_comfyui_install() -> tuple[Path, str]:
@@ -3595,28 +3617,15 @@ def ensure_comfyui_install() -> tuple[Path, str]:
     comfy_dir, sha = _ensure_comfyui_repo()
     log(f"[boot_g4] ComfyUI@{sha} ready at {comfy_dir}")
 
-    venv_dir = Path("/opt/envs/comfyui")
+    venv_dir = COMFY_VENV
     marker = venv_dir / ".comfy_deps_ok"
     # Always create venv from sys.executable (Colab's system Python) with --system-site-packages
     # so Colab's preinstalled CUDA 13 / sm_120 PyTorch is inherited intact (~3.5 GB saved) and pip works.
     venv_py = _ensure_system_site_venv(venv_dir)
 
-    probe_py = (
-        "import importlib.metadata, importlib.util, json, torch; "
-        "assert torch.cuda.is_available(); "
-        "present = {}; "
-        "for pkg in ('torch', 'torchvision', 'torchaudio', 'torchsde'):\n"
-        "    if importlib.util.find_spec(pkg) is not None:\n"
-        "        try:\n"
-        "            present[pkg] = importlib.metadata.version(pkg)\n"
-        "        except Exception:\n"
-        "            present[pkg] = ''\n"
-        "print(json.dumps(present))"
-    )
-    present_torch_pkgs: dict[str, str] = {}
     probe_proc = _probe_venv_python(
         venv_py,
-        probe_py,
+        _COMFY_TORCH_PROBE,
         label="comfyui system-CUDA-torch probe",
         timeout_sec=300,
         attempts=2,
@@ -3635,8 +3644,11 @@ def ensure_comfyui_install() -> tuple[Path, str]:
         except Exception:  # noqa: BLE001
             present_torch_pkgs = {"torch": ""}
 
-    if not marker.is_file() or os.environ.get("COMFYUI_REINSTALL_DEPS", "0") == "1":
-        req_file = comfy_dir / "requirements.txt"
+    req_file = comfy_dir / "requirements.txt"
+    signature = _comfy_deps_signature(sha, req_file.read_bytes(), present_torch_pkgs)
+    if (not marker.is_file() or marker.read_text().strip() != signature or not has_cuda_torch
+            or os.environ.get("COMFYUI_REINSTALL_DEPS", "0") == "1"):
+        marker.unlink(missing_ok=True)
         filtered_req = WORK / ".comfyui_requirements.txt"
         req_lines: list[str] = []
         if req_file.is_file():
@@ -3658,13 +3670,15 @@ def ensure_comfyui_install() -> tuple[Path, str]:
             f"[boot_g4] installing ComfyUI dependencies "
             f"(reuse_system_cuda_torch={has_cuda_torch}, inherited={sorted(present_torch_pkgs.keys())})"
         )
-        _pip_install_system_site(venv_py, ["-r", str(filtered_req)], timeout_sec=600)
+        # uv pip ignores inherited packages even for transitive requirements (torchsde, kornia).
+        _pip_install_system_site(venv_py, ["-r", str(filtered_req)], timeout_sec=600,
+                                 prefer_uv=not has_cuda_torch)
         _verify_venv_import(
             venv_py,
-            "import torch, av, soundfile; assert torch.cuda.is_available()",
+            "import torch, torchvision, torchsde, av, soundfile; assert torch.cuda.is_available()",
             label="comfyui install verify",
         )
-        marker.write_text(f"{sha}\n", encoding="utf-8")
+        marker.write_text(signature + "\n", encoding="utf-8")
 
     return comfy_dir, str(venv_py)
 
@@ -4707,12 +4721,20 @@ def write_gateway_runner(
     env_lines = (f"# gateway_sha256={gw_hash}",) if gw_hash else ()
     if comfy_enabled:
         env_lines += (f"export COMFYUI_H3_PRECISION={catalog.PRECISION}",)
-        # Include timeouts and ComfyUI input dir in runner change detection and detached launches.
+        # Detached tmux sessions must not inherit stale policy from their server.
+        for name, default in {
+            "COMFYUI_IMAGE_TIMEOUT_SEC": "900", "COMFYUI_VIDEO_QUEUE_TIMEOUT_SEC": "1800",
+            "COMFYUI_VIDEO_STALL_TIMEOUT_SEC": "300", "COMFYUI_VIDEO_HEARTBEAT_SEC": "15",
+            "COMFYUI_VIDEO_LOST_GRACE_SEC": "45", "COMFYUI_AUTO_RESTART": "1",
+            "COMFYUI_OUTPUT_MAX_MB": "4096", "COMFYUI_OUTPUT_MIN_AGE_SEC": "180",
+            "COMFYUI_REUSE_H3": "1",
+        }.items():
+            env_lines += (f"export {name}={shlex.quote(os.environ.get(name) or default)}",)
+        env_lines += (f"export COMFYUI_JOB_STATE={shlex.quote(str(work_dir / 'media_jobs.json'))}",)
         timeout_raw = os.environ.get("COMFYUI_VIDEO_TIMEOUT_SEC", "3600")
         env_lines += (f"export COMFYUI_VIDEO_TIMEOUT_SEC={shlex.quote(timeout_raw)}",)
-        idle_raw = os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "").strip()
-        if idle_raw:
-            env_lines += (f"export COMFYUI_IDLE_UNLOAD_SEC={shlex.quote(idle_raw)}",)
+        idle_raw = os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "").strip() or "300"
+        env_lines += (f"export COMFYUI_IDLE_UNLOAD_SEC={shlex.quote(idle_raw)}",)
         comfy_input_dir = str((Path(os.environ["COMFYUI_DIR"]) if os.environ.get("COMFYUI_DIR", "").strip() else (WORK / "ComfyUI")) / "input")
         env_lines += (f"export COMFYUI_INPUT_DIR={shlex.quote(comfy_input_dir)}",)
     return _write_timestamped_runner(
@@ -5954,6 +5976,7 @@ def run_dry_run() -> int:
             assert f"--kv-pool {eff['kv_pool']}" in cmd_str, f"missing --kv-pool {eff['kv_pool']} in {cmd_str}"
         else:
             assert "--kv-pool" not in cmd_str, f"unexpected --kv-pool in pure-LLM cmd: {cmd_str}"
+        compile(_COMFY_TORCH_PROBE, "<comfy-torch-probe>", "exec")
         # Exhaustive unit checks for resolve_default_kv_pool / parse_kv_pool_setting / binary help probe.
         assert resolve_default_kv_pool(
             comfy_enabled=False, heavy_video=False, rag_enabled=True, kv_dtype="nvfp4", max_context=1048576, max_running=16
@@ -6294,6 +6317,10 @@ def run_dry_run() -> int:
                 assert set(_cw.h3_weights(pack).values()) == {
                     Path(target).name for _, _, target, _ in COMFYUI_PACK_SPECS[pack]}
             for expected_rel in (
+                f"models/diffusion_models/{_cw.DEFAULT_ANIMA_UNET}",
+                f"models/text_encoders/{_cw.DEFAULT_ANIMA_CLIP}",
+                f"models/vae/{_cw.DEFAULT_ANIMA_VAE}",
+                f"models/checkpoints/{_cw.DEFAULT_ILLUSTRIOUS_CKPT}",
                 f"models/diffusion_models/{_cw.DEFAULT_QWEN_IMAGE_UNET}",
                 f"models/diffusion_models/{_cw.DEFAULT_QWEN_IMAGE_UNC_UNET}",
                 f"models/loras/{_cw.DEFAULT_QWEN_IMAGE_UNC_LORA}",
@@ -6311,6 +6338,9 @@ def run_dry_run() -> int:
                 f"models/vae/{_cw.DEFAULT_WAN22_VAE}",
                 f"models/loras/{_cw.DEFAULT_WAN22_I2V_LORA_HIGH}",
                 f"models/loras/{_cw.DEFAULT_WAN22_I2V_LORA_LOW}",
+                f"models/loras/{_cw.DEFAULT_WAN22_NSFW_LORA_HIGH}",
+                f"models/loras/{_cw.DEFAULT_WAN22_NSFW_LORA_LOW}",
+                f"models/loras/{_cw.DEFAULT_WAN22_ANIME_LORA_LOW}",
             ):
                 assert expected_rel in all_targets, f"workflow default missing from COMFYUI_PACK_SPECS: {expected_rel}"
         meta_text = instance_meta_path.read_text(encoding="utf-8")

@@ -26,7 +26,7 @@ const (
 )
 
 var (
-	comfyImagePackOrder = []string{"qwen_image_unc", "qwen_image", "noobai", "h3_image"}
+	comfyImagePackOrder = []string{"qwen_image_unc", "qwen_image", "anima", "illustrious", "noobai", "h3_image"}
 	comfyVideoPackOrder = []string{"wan22_hq", "ltx25_unc", "h3_video", "h3_ref"}
 )
 
@@ -461,14 +461,18 @@ func formatResourceBudgetBlock(est resourceEstimate) []string {
 
 func comfyTokenFeatureDesc(id string) string {
 	switch id {
+	case "anima":
+		return "<b>Anima 二次元</b> · BF16 / v1.1 Aesthetic / 30步｜自然语言+标签双吃、光影构图最强（非商用）"
+	case "illustrious":
+		return "<b>WAI v17 二次元</b> · FP16 / 28步｜二次元无审查开箱最稳、局部重绘与海量 Illustrious LoRA"
 	case "qwen_image_unc":
 		return "<b>Qwen图·无审查</b> · Omni BF16 + 4步 Turbo LoRA｜中文排版、指令编辑，支持模型 LoRA"
 	case "qwen_image":
 		return "<b>Qwen图 2.1</b> · Turbo BF16 / 8步｜中英文文字、海报、单图改写，支持模型 LoRA"
 	case "noobai":
-		return "<b>NoobAI 二次元</b> · FP16 / V-Pred / 30步｜动漫角色与标签、局部重绘、双端 LoRA（禁商用）"
+		return "<b>NoobAI 二次元</b> · FP16 / V-Pred / 30步｜动漫角色与 e621 标签最全、局部重绘、双端 LoRA（禁商用）"
 	case "wan22_hq":
-		return "<b>Wan2.2 FP16</b> · 双专家 / 20步｜无声图生视频；文生需配生图包，4步仅草稿"
+		return "<b>Wan2.2 FP16</b> · 双专家 / 20步｜无声图生视频，内置二次元/NSFW LoRA 预设；文生需配生图包"
 	case "ltx25_unc":
 		return "<b>LTX2.5 音视频</b> · 22B FP8 / 4–8步｜文生和图生，带人声与音效，最长20秒"
 	case "h3_image":
@@ -588,6 +592,10 @@ func comfyTokenShortLabel(id string) string {
 		return "H3 文/图生视频"
 	case "h3_ref":
 		return "H3 素材参考"
+	case "anima":
+		return "Anima 二次元"
+	case "illustrious":
+		return "WAI v17 二次元"
 	case "qwen_image_unc":
 		return "Qwen图·无审查"
 	case "qwen_image":
@@ -623,12 +631,22 @@ func comfyPackShortLabel(packs string) string {
 		return "轻快无审查双图 (Qwen图无审查+NoobAI)"
 	case "anime":
 		return "方案C 二次元 (NoobAI-XL V-Pred + Wan 720p)"
+	case "anime_img":
+		return "二次元生图拉满 (Anima + WAI v17 + NoobAI)"
+	case "anime_silent":
+		return "二次元拉满·无声 (Anima+WAI v17+NoobAI + Wan 720p)"
+	case "anime_audio":
+		return "二次元拉满·有声 (Anima+WAI v17+NoobAI + LTX2.5)"
 	case "photo":
 		return "方案D 写实 (Qwen图无审查 + Wan 720p)"
 	case "all":
 		return "正常全套 (Qwen图2.1+LTX-2.5音视频)"
 	case "adult_omni":
 		return "无审查全能带声 (Qwen图无审查+LTX2.5音视频)"
+	case "anima":
+		return "Anima Aesthetic v1.1 (二次元 DiT)"
+	case "illustrious":
+		return "WAI-NSFW-Illustrious v17 (二次元 SDXL)"
 	case "qwen_image":
 		return "Qwen-Image 2.1 (中文/改图 BF16)"
 	case "qwen_image_unc":

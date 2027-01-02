@@ -28,6 +28,12 @@ func TestComfyUIPacksIsWan720CommaCombos(t *testing.T) {
 	if !ComfyUIPacksIsWan720("noobai,wan22_hq") || !ComfyUIPacksIsWan720("qwen_image_unc,wan22_hq") {
 		t.Fatal("expanded Plan C/D packs must stay 720p")
 	}
+	if !ComfyUIPacksIsWan720("anime_silent") || !ComfyUIPacksIsWan720("anima,illustrious,noobai,wan22_hq") {
+		t.Fatal("lightweight anime trio + wan22_hq must stay 720p")
+	}
+	if ComfyUIPacksIsWan720("anime_audio") || ComfyUIPacksIsWan720("anime_silent,qwen_image_unc") || ComfyUIPacksIsWan720("anime_silent,ltx25_unc") {
+		t.Fatal("anime_audio or mixed heavy image/video with anime_silent must not be 720p")
+	}
 }
 
 func TestEngineFeaturesSummaryPlanCD(t *testing.T) {

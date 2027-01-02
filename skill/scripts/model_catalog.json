@@ -120,6 +120,52 @@
         "path": "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
         "target": "models/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
         "bytes": 1226977424
+      },
+      {
+        "repo": "laoK888/my-wan22-loras",
+        "path": "DR34ML4Y/DR34ML4Y_I2V_14B_HIGH_V2.safetensors",
+        "target": "models/loras/DR34ML4Y_I2V_14B_HIGH_V2.safetensors",
+        "bytes": 306807976
+      },
+      {
+        "repo": "laoK888/my-wan22-loras",
+        "path": "DR34ML4Y/DR34ML4Y_I2V_14B_LOW_V2.safetensors",
+        "target": "models/loras/DR34ML4Y_I2V_14B_LOW_V2.safetensors",
+        "bytes": 306807976
+      },
+      {
+        "repo": "Alex995647/loras-wan-2.2",
+        "path": "anime-style-wan-2-2-i2v/wan2.2_i2v_animestyle_v2_low.safetensors",
+        "target": "models/loras/wan2.2_i2v_animestyle_v2_low.safetensors",
+        "bytes": 153453632
+      }
+    ],
+    "anima": [
+      {
+        "repo": "circlestone-labs/Anima",
+        "path": "split_files/diffusion_models/anima-aesthetic-v1.1.safetensors",
+        "target": "models/diffusion_models/anima-aesthetic-v1.1.safetensors",
+        "bytes": 4182230656
+      },
+      {
+        "repo": "circlestone-labs/Anima",
+        "path": "split_files/text_encoders/qwen_3_06b_base.safetensors",
+        "target": "models/text_encoders/qwen_3_06b_base.safetensors",
+        "bytes": 1192135096
+      },
+      {
+        "repo": "circlestone-labs/Anima",
+        "path": "split_files/vae/qwen_image_vae.safetensors",
+        "target": "models/vae/qwen_image_vae.safetensors",
+        "bytes": 253806246
+      }
+    ],
+    "illustrious": [
+      {
+        "repo": "LyliaEngine/waiIllustriousSDXL_v170",
+        "path": "waiIllustriousSDXL_v170.safetensors",
+        "target": "models/checkpoints/waiIllustriousSDXL_v170.safetensors",
+        "bytes": 6938040682
       }
     ],
     "noobai": [

@@ -217,12 +217,12 @@ func TestMobileFriendlyButtonLayoutAndCallbackCompatibility(t *testing.T) {
 		{
 			"ModelsHub",
 			func() (string, *tgapi.InlineKeyboardMarkup) { return RenderModelsCard(snap, st) },
-			[]string{"combo:plan_b_adult", "combo:plan_c_anime", "combo:plan_d_photo", "combo:plan_a", "combo:pure_unbound", "combo:pure_mxfp8", "tab:models:llm", "tab:models:comfy", "tab:models:audio", "tab:models:rag", "hf:panel", "act:prune_models", "act:restart_basalt", "act:rebuild_basalt"},
+			[]string{"combo:plan_c_anime", "combo:plan_anime_audio", "combo:plan_b_adult", "combo:plan_d_photo", "combo:plan_a", "combo:pure_unbound", "combo:pure_mxfp8", "tab:models:llm", "tab:models:comfy", "tab:models:audio", "tab:models:rag", "hf:panel", "act:prune_models", "act:restart_basalt", "act:rebuild_basalt"},
 		},
 		{
 			"ModelsComfy",
 			func() (string, *tgapi.InlineKeyboardMarkup) { return RenderModelsComfyCard(snap, st) },
-			[]string{"comfy:toggle:qwen_image_unc", "comfy:toggle:qwen_image", "comfy:toggle:noobai", "comfy:toggle:ltx25_unc", "comfy:toggle:wan22_hq", "comfy:set:adult", "comfy:set:adult_omni", "comfy:set:anime", "comfy:set:photo", "comfy:set:omni_img", "comfy:set:off", "comfy:set:all", "hf:panel", "act:restart_basalt", "tab:models", "tab:home"},
+			[]string{"comfy:toggle:anima", "comfy:toggle:illustrious", "comfy:toggle:qwen_image_unc", "comfy:toggle:qwen_image", "comfy:toggle:noobai", "comfy:toggle:ltx25_unc", "comfy:toggle:wan22_hq", "comfy:set:anime_silent", "comfy:set:anime_audio", "comfy:set:adult", "comfy:set:adult_omni", "comfy:set:photo", "comfy:set:omni_img", "comfy:set:off", "comfy:set:all", "hf:panel", "act:restart_basalt", "tab:models", "tab:home"},
 		},
 		{
 			"ModelsRAG",
@@ -410,6 +410,20 @@ func TestResourceBudgetEstimatorWarnsOnVRAMAndDiskOverflow(t *testing.T) {
 	combined := comfyPackDiskGiB("qwen_image,qwen_image_unc", "quality")
 	if combined >= singleSum-5.0 {
 		t.Fatalf("expected shared Qwen-Image encoder/VAE deduplication, singleSum=%.1f combined=%.1f", singleSum, combined)
+	}
+
+	// 4b. Plan B anime-max presets with Muse Glimmer 1.5 Unbound NVFP4 must both be comfortable in VRAM and disk.
+	for _, cid := range []string{"plan_c_anime", "plan_anime_audio"} {
+		spec, ok := lookupComboSpec(cid)
+		if !ok {
+			t.Fatalf("missing combo %q", cid)
+		}
+		var stAnime config.BotStateData
+		spec.Apply(&stAnime)
+		estAnime := estimateComboResources(colab.Snapshot{}, stAnime)
+		if !strings.Contains(estAnime.VRAMLevel, "充裕") || !strings.Contains(estAnime.DiskLevel, "充裕") || len(estAnime.Warnings) != 0 {
+			t.Fatalf("expected %s (Muse Unbound + %s) to be comfortable with zero warnings, got %+v", cid, spec.ComfyUIPacks, estAnime)
+		}
 	}
 
 	// 5. RenderModelsComfyCard, RenderModelsImageCard, RenderModelsVideoCard include feature guide, resource estimate & valid Telegram HTML.

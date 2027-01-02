@@ -221,6 +221,10 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 			pr.Out.Header.Del("X-Api-Key")
 			pr.Out.Header.Del("X-Comfy-Key")
 			pr.Out.Header.Del("X-G4-Instance")
+			pr.Out.Header.Del("X-G4-Media-Instance")
+			if cs.metered && (cs.cleanPath == "/v1/videos/generations" || cs.cleanPath == "/v1/images/generations" || cs.cleanPath == "/v1/images/edits") {
+				pr.Out.Header.Set("X-G4-Media-Instance", cs.instance)
+			}
 			pr.Out.Header.Del("X-G4-Expected-Model")
 			if cs.expected != "" {
 				pr.Out.Header.Set("X-G4-Expected-Model", cs.expected)
@@ -321,15 +325,17 @@ func classifyRoute(method, cleanPath string) routeInfo {
 		if p == "/v1/audio/voices" {
 			return routeInfo{category: CatAudio, metered: false}
 		}
-		if p == "/v1/videos/generations" || strings.HasPrefix(p, "/v1/videos/generations/") {
-			return routeInfo{category: CatVideo, metered: false}
+	}
+	for _, media := range []struct{ base, category string }{
+		{"/v1/videos/generations", CatVideo}, {"/v1/images/generations", CatImage},
+	} {
+		child := strings.HasPrefix(p, media.base+"/")
+		if (m == http.MethodGet || m == http.MethodHead) && (p == media.base || child) {
+			return routeInfo{category: media.category}
 		}
-	}
-	if m == http.MethodDelete && strings.HasPrefix(p, "/v1/videos/generations/") {
-		return routeInfo{category: CatVideo, metered: false, rateLimited: true}
-	}
-	if m == http.MethodPost && strings.HasPrefix(p, "/v1/videos/generations/") && strings.HasSuffix(p, "/cancel") {
-		return routeInfo{category: CatVideo, metered: false, rateLimited: true}
+		if child && (m == http.MethodDelete || (m == http.MethodPost && strings.HasSuffix(p, "/cancel"))) {
+			return routeInfo{category: media.category, rateLimited: true}
+		}
 	}
 
 	if m == http.MethodPost {
@@ -743,6 +749,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidates []InstanceTarget, vKey *APIKey, keyID, keyName, cleanPath string, route routeInfo, actor string) {
 	now := time.Now().UTC()
 	hint := strings.TrimSpace(r.Header.Get("X-G4-Instance"))
+	// New job IDs carry their issuing instance. Always re-check it against the
+	// authenticated candidate list; legacy raw prompt IDs keep header routing.
+	if !route.metered && (route.category == CatImage || route.category == CatVideo) {
+		id := path.Base(strings.TrimSuffix(cleanPath, "/cancel"))
+		if base, owner, ok := strings.Cut(id, "."); ok && owner != "" && (strings.HasPrefix(base, "img_") || strings.HasPrefix(base, "vid_")) {
+			if hint != "" && !strings.EqualFold(hint, owner) {
+				writeJSONError(w, http.StatusConflict, "invalid_request_error", "job belongs to another instance")
+				return
+			}
+			hint = owner
+		}
+	}
 
 	if hint != "" {
 		found := false
@@ -901,7 +919,8 @@ func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidat
 	reqID := p.nextRequestID()
 	canReplay := reqMeta.file != nil || reqMeta.replayBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete
 	maxAttempts := 1
-	if hint == "" && len(ranked) > 1 && canReplay {
+	// A lost response does not imply the GPU failed to enqueue the work.
+	if hint == "" && len(ranked) > 1 && canReplay && route.category != CatVideo && route.category != CatImage {
 		maxAttempts = min(len(ranked), 3)
 	}
 
@@ -1526,7 +1545,7 @@ func inspectRequestBody(r *http.Request, cleanPath string, metered bool) (*inspe
 	}
 
 	if ctErr == nil && mediaType == "multipart/form-data" {
-		if isJSONMeteredPath(cleanPath) {
+		if isJSONMeteredPath(cleanPath) && cleanPath != "/v1/videos/generations" && cleanPath != "/v1/images/generations" {
 			meta.errStatus = http.StatusUnsupportedMediaType
 			meta.errMsg = "multipart/form-data is not supported on JSON endpoints"
 			return meta, r.Body

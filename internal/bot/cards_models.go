@@ -56,6 +56,30 @@ var builtinCombos = []comboSpec{
 		ModelPreset: "muse-glimmer-nvfp4", KVDtype: "nvfp4", RAGEnabled: "0", ComfyUIEnabled: "1", ComfyUIPacks: "h3_image,h3_video",
 		Toast: "Muse + H3 生图和文/图生视频，保留 H3 精度。确认授权后热重启"},
 	{
+		ID:             "plan_c_anime",
+		Label:          "🌸 二次元拉满 · 无声极致",
+		ButtonText:     "🌸 二次元拉满·无声",
+		SelectedText:   "✅ 二次元拉满·无声",
+		ModelPreset:    "muse-glimmer-unbound-nvfp4",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "0",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "anime_silent",
+		Toast:          "已选二次元拉满无声（Muse无审查 + Anima/WAI v17/NoobAI + Wan2.2 FP16 720p + 二次元NSFW LoRA），点「应用配置」生效",
+	},
+	{
+		ID:             "plan_anime_audio",
+		Label:          "🎬 二次元拉满 · 有声长片",
+		ButtonText:     "🎬 二次元拉满·有声",
+		SelectedText:   "✅ 二次元拉满·有声",
+		ModelPreset:    "muse-glimmer-unbound-nvfp4",
+		KVDtype:        "nvfp4",
+		RAGEnabled:     "0",
+		ComfyUIEnabled: "1",
+		ComfyUIPacks:   "anime_audio",
+		Toast:          "已选二次元拉满有声（Muse无审查 + Anima/WAI v17/NoobAI + LTX2.5无审查音视频），点「应用配置」生效",
+	},
+	{
 		ID:             "plan_omni_unc",
 		Label:          "🔥 无审查 · 全能带声",
 		ButtonText:     "🔥 无审查 · 全能带声",
@@ -78,18 +102,6 @@ var builtinCombos = []comboSpec{
 		ComfyUIEnabled: "1",
 		ComfyUIPacks:   "all",
 		Toast:          "已选正常全能带声（Swift+Qwen图2.1+LTX2.5+RAG，免HF），点「应用配置」生效",
-	},
-	{
-		ID:             "plan_c_anime",
-		Label:          "🌸 二次元 · 720p顶配",
-		ButtonText:     "🌸 二次元 · 720p顶配",
-		SelectedText:   "✅ 二次元 · 720p顶配",
-		ModelPreset:    "unbound-nvfp4-q8ple",
-		KVDtype:        "nvfp4",
-		RAGEnabled:     "0",
-		ComfyUIEnabled: "1",
-		ComfyUIPacks:   "anime",
-		Toast:          "已选二次元 720p 顶配（NoobAI+Wan2.2 FP16），点「应用配置」生效",
 	},
 	{
 		ID:             "plan_d_photo",
@@ -152,6 +164,9 @@ var builtinCombos = []comboSpec{
 }
 
 func lookupComboSpec(id string) (comboSpec, bool) {
+	if id == "plan_anime_silent" {
+		id = "plan_c_anime"
+	}
 	for _, c := range builtinCombos {
 		if c.ID == id {
 			return c, true
@@ -630,11 +645,10 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 
 	guideLines := []string{
 		"<b>📚 一键整套方案 · 保存后点应用配置</b>",
+		"• <b>🌸 二次元拉满·无声 / 🎬 二次元拉满·有声</b>（推荐）：Muse 无审查(20G) + 生图三件套(Anima v1.1 + WAI v17 + NoobAI) + 单选 Wan2.2 FP16 720p(含二次元NSFW LoRA) 或 LTX2.5 音视频",
 		"• <b>🎞 MiniMax H3</b>：Muse + 生图编辑 + FL2VA 文/图生有声视频，关闭 RAG。另选 Ref2VA 可换成素材参考。请先核对 H3 许可。",
-		"• <b>🔥 无审查·全能带声</b>（推荐）：Swift-Heretic + Qwen图无审查(4步改图) + LTX2.5音视频 + RAG",
-		"• <b>⚡ 正常·全能带声</b>：Swift正常 + Qwen图2.1(中文排版/改图) + LTX2.5音视频 + RAG",
-		"• <b>🌸 二次元 720p / 📷 写实 720p</b>：NoobAI 或 Qwen图无审查 + Wan2.2 FP16 720p 电影级无声视频",
-		"• <b>🔞 成人经典</b>：Qwen图无审查 + NoobAI + Wan2.2 FP16 (480p) · <b>🎨 轻快纯生图+RAG</b>：Qwen图无审查 + NoobAI（无视频）",
+		"• <b>🔥 无审查·全能带声 / ⚡ 正常·全能带声</b>：Swift NVFP4 + Qwen图(无审查/正常) + LTX2.5音视频 + RAG",
+		"• <b>🔞 成人经典 / 📷 写实 720p</b>：Qwen图无审查 (+ NoobAI) + Wan2.2 FP16；纯生图可在媒体页选「无审查双图」",
 		"• <b>🔓/⚡ 纯对话 MXFP8</b>：MXFP8 最高精度独享显存 + 完整 Q8 RAG（关闭生图视频）",
 	}
 	b.WriteString(tgapi.QuoteBlock(strings.Join(guideLines, "\n")))
@@ -660,9 +674,9 @@ func RenderModelsCard(snap colab.Snapshot, st config.BotStateData) (string, *tga
 	}
 	rows := [][]tgapi.InlineKeyboardButton{
 		{pin, comboBtn("plan_h3", "")},
-		{comboBtn("plan_omni_unc", "primary"), comboBtn("plan_a", "")},
-		{comboBtn("plan_c_anime", ""), comboBtn("plan_d_photo", "")},
-		{comboBtn("plan_b_adult", ""), comboBtn("plan_img_rag", "")},
+		{comboBtn("plan_c_anime", "primary"), comboBtn("plan_anime_audio", "")},
+		{comboBtn("plan_omni_unc", ""), comboBtn("plan_a", "")},
+		{comboBtn("plan_b_adult", ""), comboBtn("plan_d_photo", "")},
 		{comboBtn("pure_unbound", ""), comboBtn("pure_mxfp8", "")},
 		{
 			{Text: "🧠 对话模型 / KV", CallbackData: "tab:models:llm"},
@@ -912,7 +926,7 @@ func renderComfyMediaSubCard(snap colab.Snapshot, st config.BotStateData, kind s
 			infoLines = append(infoLines, "⚠️ 同时选 LTX-2.5 与 Wan2.2 会保留两套视频（两包约97 GiB），建议单选")
 		}
 		if v.comfyOn && v.selected["wan22_hq"] && !config.ComfyUIPacksIsWan720(v.comfyPacks) {
-			infoLines = append(infoLines, "ℹ️ Wan2.2 FP16 搭配多款生图或混选视频时默认 480p；仅搭配至多一款生图且无其他视频包时自动启用 720p")
+			infoLines = append(infoLines, "ℹ️ Wan2.2 FP16 混选重型生图(Qwen/H3)与其他生图或混选视频时默认 480p；仅配单图或纯二次元生图(Anima/WAI/NoobAI)且单选 Wan 时自动启用 720p")
 		}
 	}
 	infoLines = append(infoLines, tgapi.Escape(modelOtherComponentsLine(snap, st, "comfy")), h3PrecisionLine(v.comfyPacks, activeH3Precision(snap, st)))
@@ -1030,11 +1044,10 @@ func RenderModelsComfyCard(snap colab.Snapshot, st config.BotStateData) (string,
 	rows := renderComfyToggleRows(comfyImagePackOrder, "comfy:toggle:", v.comfyOn, v.selected)
 	rows = append(rows, renderComfyToggleRows(comfyVideoPackOrder, "comfy:toggle:", v.comfyOn, v.selected)...)
 	rows = append(rows,
+		[]tgapi.InlineKeyboardButton{presetBtn("🌸 二次元拉满·无声", "anime_silent"), presetBtn("🎬 二次元拉满·有声", "anime_audio")},
 		[]tgapi.InlineKeyboardButton{presetBtn("🔞 成人满血", "adult", "adult_fp8"), presetBtn("🔥 无审查带声", "adult_omni")},
-		[]tgapi.InlineKeyboardButton{presetBtn("🌸 方案C 二次元", "anime"), presetBtn("📷 方案D 写实", "photo")},
-		[]tgapi.InlineKeyboardButton{presetBtn("🎨 无审查双图", "omni_img", "adult_img"), presetBtn("🏛 正常全套", "all")},
-		[]tgapi.InlineKeyboardButton{h3PrecisionButton(), presetBtn("🎞 H3 图 + 视频", "h3_image,h3_video")},
-		[]tgapi.InlineKeyboardButton{{Text: "🖼 生图模型详选", CallbackData: "tab:models:image"}, {Text: "🎬 视频模型详选", CallbackData: "tab:models:video"}},
+		[]tgapi.InlineKeyboardButton{presetBtn("📷 写实 720p", "photo"), presetBtn("🏛 正常全套", "all")},
+		[]tgapi.InlineKeyboardButton{h3PrecisionButton(), presetBtn("🎨 无审查双图", "omni_img", "adult_img")},
 		[]tgapi.InlineKeyboardButton{comfyOffBtn, {Text: "🤗 HF 授权管理", CallbackData: "hf:panel"}},
 	)
 	return b.String(), appendModelSubNav(rows)

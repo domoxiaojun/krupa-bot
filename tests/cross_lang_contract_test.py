@@ -24,7 +24,7 @@ import rag_gateway  # noqa: E402
 class CrossLangContractTests(unittest.TestCase):
     def test_eval05_active_comfy_packs_and_workflows_aligned(self) -> None:
         """Go config.go, boot_g4.py, rag_gateway.py, and comfy_workflows.py must agree on active packs & weights."""
-        expected_base_packs = {"qwen_image_unc", "qwen_image", "noobai", "wan22_hq", "ltx25_unc",
+        expected_base_packs = {"anima", "illustrious", "qwen_image_unc", "qwen_image", "noobai", "wan22_hq", "ltx25_unc",
                                "h3_image", "h3_video", "h3_ref"}
         self.assertEqual(set(boot_g4.COMFYUI_PACK_SPECS.keys()), expected_base_packs)
 
@@ -35,6 +35,10 @@ class CrossLangContractTests(unittest.TestCase):
             for (_repo, _hf_path, rel_target, _size) in specs
         }
         workflow_weights = [
+            comfy_workflows.DEFAULT_ANIMA_UNET,
+            comfy_workflows.DEFAULT_ANIMA_CLIP,
+            comfy_workflows.DEFAULT_ANIMA_VAE,
+            comfy_workflows.DEFAULT_ILLUSTRIOUS_CKPT,
             comfy_workflows.DEFAULT_QWEN_IMAGE_UNET,
             comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_UNET,
             comfy_workflows.DEFAULT_QWEN_IMAGE_UNC_LORA,
@@ -52,6 +56,9 @@ class CrossLangContractTests(unittest.TestCase):
             comfy_workflows.DEFAULT_WAN22_VAE,
             comfy_workflows.DEFAULT_WAN22_I2V_LORA_HIGH,
             comfy_workflows.DEFAULT_WAN22_I2V_LORA_LOW,
+            comfy_workflows.DEFAULT_WAN22_NSFW_LORA_HIGH,
+            comfy_workflows.DEFAULT_WAN22_NSFW_LORA_LOW,
+            comfy_workflows.DEFAULT_WAN22_ANIME_LORA_LOW,
         ]
         for weight in workflow_weights:
             self.assertIn(weight, all_targets, f"workflow weight {weight} missing from boot_g4.COMFYUI_PACK_SPECS")
@@ -67,6 +74,11 @@ class CrossLangContractTests(unittest.TestCase):
             ("wan22_hq,h3_ref", False),
             ("wan22_hq,h3_image", True),
             ("anime", True),
+            ("anime_img", False),
+            ("anime_silent", True),
+            ("anime_audio", False),
+            ("anima,illustrious,noobai,wan22_hq", True),
+            ("anima,illustrious,noobai,wan22_hq,ltx25_unc", False),
             ("photo", True),
             ("adult", False),
             ("all", False),
@@ -165,6 +177,30 @@ class CrossLangContractTests(unittest.TestCase):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn('HEALTHCHECK', dockerfile)
         self.assertIn('CMD ["sh", "-c",', dockerfile)
+
+    def test_comfy_install_reuses_system_torch_and_invalidates_marker(self):
+        from unittest.mock import patch
+        compile(boot_g4._COMFY_TORCH_PROBE, "<probe>", "exec")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            req = root / "requirements.txt"
+            req.write_text("torch\ntorchvision\ntorchsde\nkornia\n")
+            probe = subprocess.CompletedProcess([], 0, '{"torch":"2.14+cu130","torchvision":"0.29+cu130"}')
+            with (patch.object(boot_g4, "WORK", root), patch.object(boot_g4, "COMFY_VENV", root),
+                  patch.object(boot_g4, "_ensure_comfyui_repo", return_value=(root, "sha")),
+                  patch.object(boot_g4, "_ensure_system_site_venv", return_value=root/"python"),
+                  patch.object(boot_g4, "_probe_venv_python", return_value=probe),
+                  patch.object(boot_g4, "_verify_venv_import"),
+                  patch.object(boot_g4, "_pip_install_system_site") as install):
+                boot_g4.ensure_comfyui_install()
+                self.assertFalse(install.call_args.kwargs["prefer_uv"])
+                self.assertEqual((root/".comfyui_requirements.txt").read_text().splitlines(),
+                                 ["torchsde", "kornia", "av", "soundfile"])
+                boot_g4.ensure_comfyui_install()
+                self.assertEqual(install.call_count, 1)
+                req.write_text("torch\nkornia\n")
+                boot_g4.ensure_comfyui_install()
+                self.assertEqual(install.call_count, 2)
 
     def test_h3_catalog_and_quota_contract(self) -> None:
         import itertools

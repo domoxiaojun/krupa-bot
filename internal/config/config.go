@@ -195,7 +195,7 @@ func NormalizeAudioPacks(raw string) (string, bool) {
 	return strings.Join(parts, ","), true
 }
 
-var comfyMetaCanonicalOrder = []string{"all", "adult_omni", "omni_img", "adult", "anime", "photo"}
+var comfyMetaCanonicalOrder = []string{"all", "adult_omni", "omni_img", "adult", "anime_silent", "anime_audio", "anime_img", "anime", "photo"}
 
 // ComfyMetaCanonicalOrder returns a copy of the canonical meta-pack matching priority order.
 func ComfyMetaCanonicalOrder() []string {
@@ -212,30 +212,33 @@ func ComfyMetaPackMembers(metaID string) []string {
 }
 
 var comfyMetaPacks = map[string][]string{
-	"all":        {"qwen_image", "ltx25_unc"},
-	"adult_omni": {"qwen_image_unc", "ltx25_unc"},
-	"omni_img":   {"qwen_image_unc", "noobai"},
-	"adult":      {"qwen_image_unc", "noobai", "wan22_hq"},
-	"adult_fp8":  {"qwen_image_unc", "noobai", "wan22_hq"},
-	"adult_img":  {"qwen_image_unc", "noobai"},
-	"anime":      {"noobai", "wan22_hq"},
-	"photo":      {"qwen_image_unc", "wan22_hq"},
+	"all":          {"qwen_image", "ltx25_unc"},
+	"adult_omni":   {"qwen_image_unc", "ltx25_unc"},
+	"omni_img":     {"qwen_image_unc", "noobai"},
+	"adult":        {"qwen_image_unc", "noobai", "wan22_hq"},
+	"adult_fp8":    {"qwen_image_unc", "noobai", "wan22_hq"},
+	"adult_img":    {"qwen_image_unc", "noobai"},
+	"anime":        {"noobai", "wan22_hq"},
+	"anime_img":    {"anima", "illustrious", "noobai"},
+	"anime_silent": {"anima", "illustrious", "noobai", "wan22_hq"},
+	"anime_audio":  {"anima", "illustrious", "noobai", "ltx25_unc"},
+	"photo":        {"qwen_image_unc", "wan22_hq"},
 }
 
 var comfyLegacyPackMap = map[string]string{
-	"krea2":       "qwen_image",
-	"zimage":      "qwen_image",
-	"chroma":      "qwen_image_unc",
-	"illustrious": "noobai",
-	"anima":       "noobai",
-	"ltx25":       "ltx25_unc",
-	"wan22_fp8":   "wan22_hq",
+	"krea2":     "qwen_image",
+	"zimage":    "qwen_image",
+	"chroma":    "qwen_image_unc",
+	"ltx25":     "ltx25_unc",
+	"wan22_fp8": "wan22_hq",
 }
 
 var comfyValidBasePacks = map[string]bool{
 	"h3_image":       true,
 	"h3_video":       true,
 	"h3_ref":         true,
+	"anima":          true,
+	"illustrious":    true,
 	"qwen_image_unc": true,
 	"qwen_image":     true,
 	"noobai":         true,
@@ -245,9 +248,17 @@ var comfyValidBasePacks = map[string]bool{
 
 var comfyImagePackSet = map[string]bool{
 	"h3_image":       true,
+	"anima":          true,
+	"illustrious":    true,
 	"qwen_image_unc": true,
 	"qwen_image":     true,
 	"noobai":         true,
+}
+
+var comfyLightAnimeImagePackSet = map[string]bool{
+	"anima":       true,
+	"illustrious": true,
+	"noobai":      true,
 }
 
 // ExpandComfyUIPacks expands meta-pack names and migrates legacy removed pack tokens into
@@ -380,11 +391,13 @@ func NormalizeComfyUIPacks(raw string) (string, bool) {
 }
 
 // ComfyUIPacksIsWan720 reports Plan C/D packs, which raise the Comfy VRAM slice for 720p Wan:
-// wan22_hq with no other video pack and <= 1 image pack. Dual-image + Wan (`adult`) stays at 480p.
+// wan22_hq with no other video pack and either <= 1 image pack or only lightweight anime image packs
+// (anima/illustrious/noobai). Mixed heavy + anime dual-image + Wan (`adult`) stays at 480p.
 func ComfyUIPacksIsWan720(raw string) bool {
 	tokens := ExpandComfyUIPacks(raw)
 	hasWanHQ := false
 	imgCount := 0
+	allLightAnime := true
 	for _, t := range tokens {
 		switch t {
 		case "wan22_hq":
@@ -394,10 +407,13 @@ func ComfyUIPacksIsWan720(raw string) bool {
 		default:
 			if comfyImagePackSet[t] {
 				imgCount++
+				if !comfyLightAnimeImagePackSet[t] {
+					allLightAnime = false
+				}
 			}
 		}
 	}
-	return hasWanHQ && imgCount <= 1
+	return hasWanHQ && (imgCount <= 1 || allLightAnime)
 }
 
 func HasH3(packs string) bool {
@@ -428,7 +444,7 @@ func ComfyUIPacksHasHeavyVideo(raw string) bool {
 func ComfyUIPacksIsAdult(raw string) bool {
 	for _, t := range ExpandComfyUIPacks(raw) {
 		switch t {
-		case "qwen_image_unc", "noobai", "wan22_hq":
+		case "qwen_image_unc", "anima", "illustrious", "noobai", "wan22_hq":
 			return true
 		}
 	}

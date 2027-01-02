@@ -434,7 +434,7 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 	if sum := effMuse.EngineFeaturesSummary(); !strings.Contains(sum, "--vision dynamic") || !strings.Contains(sum, "max-running 1") || !strings.Contains(sum, "spec 16") {
 		t.Fatalf("expected museglimmer single-slot summary to force --vision dynamic + spec 16, got %q", sum)
 	}
-	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "adult_omni", "omni_img", "anime", "photo", "qwen_image_unc", "noobai", "wan22_hq", "wan22_fp8", "chroma", "illustrious", "qwen_image,qwen_image_unc"} {
+	for _, adultPack := range []string{"adult", "adult_fp8", "adult_img", "adult_omni", "omni_img", "anime", "anime_img", "anime_silent", "anime_audio", "photo", "anima", "illustrious", "qwen_image_unc", "noobai", "wan22_hq", "wan22_fp8", "chroma", "qwen_image,qwen_image_unc"} {
 		if !ComfyUIPacksIsAdult(adultPack) {
 			t.Fatalf("expected ComfyUIPacksIsAdult(%q)=true", adultPack)
 		}
@@ -460,8 +460,12 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 		{"krea2,ltx25", "all"},
 		{"krea2", "qwen_image"},
 		{"chroma", "qwen_image_unc"},
-		{"illustrious", "noobai"},
-		{"chroma,illustrious", "omni_img"},
+		{"anima", "anima"},
+		{"illustrious", "illustrious"},
+		{"chroma,illustrious", "qwen_image_unc,illustrious"},
+		{"anima,illustrious,noobai", "anime_img"},
+		{"anima,illustrious,noobai,wan22_hq", "anime_silent"},
+		{"anima,illustrious,noobai,ltx25_unc", "anime_audio"},
 		{"ltx25", "ltx25_unc"},
 		{"wan22_fp8", "wan22_hq"},
 		{"adult_fp8", "adult"},
@@ -478,22 +482,22 @@ func TestPlanAPresetsAndComfyUINormalization(t *testing.T) {
 	if got, ok := NormalizeComfyUIPacks("noobai"); !ok || got != "noobai" {
 		t.Fatalf("NormalizeComfyUIPacks(noobai)=%q,%v", got, ok)
 	}
-	for _, pack := range []string{"anime", "photo", "wan22_hq", "noobai,wan22_hq", "qwen_image_unc,wan22_hq", "qwen_image,wan22_hq", "chroma,wan22_hq"} {
+	for _, pack := range []string{"anime", "anime_silent", "anima,illustrious,noobai,wan22_hq", "photo", "wan22_hq", "noobai,wan22_hq", "anima,wan22_hq", "illustrious,wan22_hq", "qwen_image_unc,wan22_hq", "qwen_image,wan22_hq", "chroma,wan22_hq"} {
 		if !ComfyUIPacksIsWan720(pack) {
 			t.Fatalf("expected ComfyUIPacksIsWan720(%q)=true", pack)
 		}
 	}
-	for _, pack := range []string{"adult", "adult_fp8", "wan22_hq", "wan22_fp8", "anime", "photo"} {
+	for _, pack := range []string{"adult", "adult_fp8", "wan22_hq", "wan22_fp8", "anime", "anime_silent", "photo"} {
 		if !ComfyUIPacksHasHeavyVideo(pack) {
 			t.Fatalf("expected ComfyUIPacksHasHeavyVideo(%q)=true", pack)
 		}
 	}
-	for _, pack := range []string{"omni_img", "adult_img", "qwen_image", "ltx25", "all", "none"} {
+	for _, pack := range []string{"omni_img", "adult_img", "anime_img", "anime_audio", "anima", "illustrious", "qwen_image", "ltx25", "all", "none"} {
 		if ComfyUIPacksHasHeavyVideo(pack) {
 			t.Fatalf("expected ComfyUIPacksHasHeavyVideo(%q)=false", pack)
 		}
 	}
-	for _, pack := range []string{"adult", "qwen_image_unc,noobai,wan22_hq", "chroma,illustrious,wan22_hq", "qwen_image_unc", "wan22_hq,ltx25_unc", "all"} {
+	for _, pack := range []string{"adult", "qwen_image_unc,noobai,wan22_hq", "chroma,illustrious,wan22_hq", "anime_audio", "anime_img", "qwen_image_unc", "wan22_hq,ltx25_unc", "anima,illustrious,noobai,wan22_hq,ltx25_unc", "all"} {
 		if ComfyUIPacksIsWan720(pack) {
 			t.Fatalf("expected ComfyUIPacksIsWan720(%q)=false", pack)
 		}

@@ -27,6 +27,12 @@ description: >-
 
 ---
 
+### 媒体任务与部署版本
+
+ComfyUI 默认锁定已验证的 756a14f；`COMFYUI_REF=HEAD` 可显式跟随上游。首次安装探测系统 CUDA Torch，优先沿用现有栈，依赖标记随提交、requirements、Python 和 Torch 变化。已有可工作的独立 Torch 不做原地卸载。
+
+生图和改图支持 `async=true`，按返回的 `poll_url` 查询或 DELETE 取消。图视频共用单槽，单实例最多 32 个活跃任务。相同在途请求返回 409 和旧 ID；不要自动重放。H3 默认尝试复用加载器，显存不足、任务失败或空闲时回收。使用 `COMFYUI_REUSE_H3=0` 可关闭 H3 复用。网关在同一 G4 的 /content/work/media_jobs.json 记录最近 200 个任务状态，不记录提示词和媒体内容。仅网关重启时可继续跟踪已提交的最终 prompt；未提交任务及两阶段中间态需重新提交。机器回收或文件过期后不能恢复产物。
+
 ### 对话模型选择
 
 用 `ctl_g4.sh verify-routing` 验证本机反向隧道，或 `ctl_g4.sh verify-routing domomidoo` 验证 Go 网关指定实例。先校验目录，再检查错误模型被拒绝及 `auto` 的实际回答模型；成功路径发送一次上限 1 个输出 Token 的对话。
