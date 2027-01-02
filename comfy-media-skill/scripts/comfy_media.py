@@ -1037,6 +1037,7 @@ class ComfyMediaClient:
         n: int = 1,
         negative_prompt: str = "",
         loras: list[Any] | None = None,
+        raw_prompt: bool = False,
         output_path: str | None = None,
         free_vram: bool = False,
         detach: bool = False,
@@ -1065,6 +1066,8 @@ class ComfyMediaClient:
             payload["negative_prompt"] = negative_prompt
         if loras:
             payload["loras"] = loras
+        if raw_prompt:
+            payload["raw_prompt"] = True
 
         return self._submit_image("generations", payload, output_path, detach, force)
 
@@ -1147,6 +1150,7 @@ class ComfyMediaClient:
         seed: int | None = None,
         negative_prompt: str = "",
         loras: list[Any] | None = None,
+        raw_prompt: bool = False,
         output_path: str | None = None,
         free_vram: bool = False,
         detach: bool = False,
@@ -1179,6 +1183,8 @@ class ComfyMediaClient:
             payload["negative_prompt"] = negative_prompt
         if loras:
             payload["loras"] = loras
+        if raw_prompt:
+            payload["raw_prompt"] = True
 
         result = self._submit_image("edits", payload, output_path, detach, force)
         result["source_image"] = str(Path(image_path).expanduser().resolve())
@@ -1452,6 +1458,7 @@ class ComfyMediaClient:
         first_frame_model: str = "",
         loras: list[Any] | None = None,
         lora_preset: str = "",
+        raw_prompt: bool = False,
         seed: int | None = None,
         negative_prompt: str = "",
         video_vae: str = "",
@@ -1499,6 +1506,8 @@ class ComfyMediaClient:
             payload["loras"] = loras
         if lora_preset:
             payload["lora_preset"] = lora_preset
+        if raw_prompt:
+            payload["raw_prompt"] = True
         if last_image_path:
             payload["last_image_b64"] = _encode_file_b64(last_image_path)
         for key, paths in (("images", reference_images), ("videos", reference_videos), ("audios", reference_audios)):
@@ -1636,6 +1645,7 @@ class ComfyMediaClient:
         first_frame_model: str = "",
         loras: list[Any] | None = None,
         lora_preset: str = "",
+        raw_prompt: bool = False,
         negative_prompt: str = "",
         seed: int | None = None,
         output_path: str | None = None,
@@ -1758,6 +1768,7 @@ class ComfyMediaClient:
                         first_frame_model=first_frame_model if idx == 0 else "",
                         loras=loras,
                         lora_preset=lora_preset,
+                        raw_prompt=raw_prompt,
                         negative_prompt=negative_prompt,
                         seed=seg_seed,
                         output_path=str(seg_out),
@@ -2211,11 +2222,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "n": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
                 "negative_prompt": {"type": "string"},
                 "loras": {"type": "array", "items": {"type": "string"}, "description": "['name.safetensors:0.8']"},
+                "raw_prompt": {"type": "boolean"},
                 "output_path": {"type": "string"},
                 "return_image": {"type": "boolean", "default": True},
-                "detach": {"type": "boolean", "description": "Return img_ ID for comfy_video_job watch/cancel."},
-                "force": {"type": "boolean", "description": "Allow identical active jobs."},
-                "free_vram": {"type": "boolean", "default": False, "description": "Unload VRAM now (else 300s idle)."},
+                "detach": {"type": "boolean", "description": "Return img_ ID."},
+                "force": {"type": "boolean"},
+                "free_vram": {"type": "boolean", "default": False, "description": "Unload now (else 300s idle)."},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -2243,11 +2255,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "seed": {"type": "integer"},
                 "negative_prompt": {"type": "string"},
                 "loras": {"type": "array", "items": {"type": "string"}},
+                "raw_prompt": {"type": "boolean"},
                 "output_path": {"type": "string"},
                 "return_image": {"type": "boolean", "default": True},
-                "detach": {"type": "boolean", "description": "Return img_ ID for comfy_video_job watch/cancel."},
-                "force": {"type": "boolean", "description": "Allow identical active jobs."},
-                "free_vram": {"type": "boolean", "default": False, "description": "Unload VRAM now (else 300s idle)."},
+                "detach": {"type": "boolean", "description": "Return img_ ID."},
+                "force": {"type": "boolean"},
+                "free_vram": {"type": "boolean", "default": False, "description": "Unload now (else 300s idle)."},
             },
             "required": ["image_path", "prompt"],
             "additionalProperties": False,
@@ -2283,6 +2296,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "first_frame_model": {"type": "string"},
                 "loras": {"type": "array", "items": {"type": "string"}, "description": "['name.safetensors:0.8:both']"},
                 "lora_preset": {"type": "string", "enum": ["none", "nsfw", "anime", "anime_nsfw"]},
+                "raw_prompt": {"type": "boolean"},
                 "strength": {"type": "number", "default": 0.7, "description": "I2V strength 0..1."},
                 "seed": {"type": "integer"},
                 "negative_prompt": {"type": "string"},
@@ -2634,6 +2648,7 @@ def dispatch_mcp_request(
                     n=int(args.get("n", 1)),
                     negative_prompt=str(args.get("negative_prompt") or ""),
                     loras=args.get("loras"),
+                    raw_prompt=bool(args.get("raw_prompt", False)),
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", False)),
                     detach=bool(args.get("detach")), force=bool(args.get("force")),
@@ -2657,6 +2672,7 @@ def dispatch_mcp_request(
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
                     negative_prompt=str(args.get("negative_prompt") or ""),
                     loras=args.get("loras"),
+                    raw_prompt=bool(args.get("raw_prompt", False)),
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", False)),
                     detach=bool(args.get("detach")), force=bool(args.get("force")),
@@ -2687,6 +2703,7 @@ def dispatch_mcp_request(
                     first_frame_model=str(args.get("first_frame_model") or ""),
                     loras=args.get("loras"),
                     lora_preset=str(args.get("lora_preset") or ""),
+                    raw_prompt=bool(args.get("raw_prompt", False)),
                     strength=float(args.get("strength", 0.7)),
                     seed=int(args["seed"]) if args.get("seed") is not None else None,
                     negative_prompt=str(args.get("negative_prompt") or ""),
@@ -3989,8 +4006,10 @@ def build_parser() -> argparse.ArgumentParser:
     for parser in (p_t2i, p_i2i):
         parser.add_argument("--detach", action="store_true", help="Return image job ID for watch/cancel")
         parser.add_argument("--force", action="store_true", help="Allow identical active jobs")
+        parser.add_argument("--raw-prompt", action="store_true", help="Bypass automatic CJK->English prompt compilation")
     for parser in (p_t2v, p_i2v):
         parser.add_argument("--free-vram", action="store_true", default=None)
+        parser.add_argument("--raw-prompt", action="store_true", help="Bypass automatic CJK->English prompt compilation")
         for kind in ("image", "video", "audio"):
             parser.add_argument(f"--ref-{kind}", action="append", help=f"H3 Ref2VA {kind} path (repeatable)")
 
@@ -4122,6 +4141,7 @@ def main(argv: list[str] | None = None) -> int:
                 n=args.n,
                 negative_prompt=args.negative,
                 loras=args.lora or None,
+                raw_prompt=args.raw_prompt,
                 output_path=args.output,
                 free_vram=args.free_vram, detach=args.detach, force=args.force,
             )
@@ -4141,6 +4161,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed if args.seed >= 0 else None,
                 negative_prompt=args.negative,
                 loras=args.lora or None,
+                raw_prompt=args.raw_prompt,
                 output_path=args.output,
                 free_vram=args.free_vram, detach=args.detach, force=args.force,
             )
@@ -4166,6 +4187,7 @@ def main(argv: list[str] | None = None) -> int:
                 first_frame_model=args.first_frame_model,
                 loras=args.lora or None,
                 lora_preset=args.lora_preset,
+                raw_prompt=args.raw_prompt,
                 seed=args.seed if args.seed >= 0 else None,
                 negative_prompt=args.negative,
                 video_vae=args.video_vae,
@@ -4196,6 +4218,7 @@ def main(argv: list[str] | None = None) -> int:
                 fast=args.fast,
                 loras=args.lora or None,
                 lora_preset=args.lora_preset,
+                raw_prompt=args.raw_prompt,
                 strength=args.strength,
                 seed=args.seed if args.seed >= 0 else None,
                 negative_prompt=args.negative,

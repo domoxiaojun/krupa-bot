@@ -42,7 +42,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -846,7 +846,7 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                   "default_size": "2048x2048" if image else "1344x768", "min_size": 512 if image else 320,
                   "max_size": 6144 if image else 1344, "max_pixels": (20 if image else 1) * 1024**2,
                   "max_images": 16 if image else (9 if ref else 2)}
-        caps = {"negative_prompt": False, "loras": False}
+        caps = {"negative_prompt": False, "loras": False, "prompt_language": "zh,en", "auto_translate_zh": False}
         if image:
             params.update(default_cfg=1.0, max_batch_size=1)
             caps.update(text_to_image=True, image_to_image=True, inpainting=False, multi_reference=True)
@@ -887,6 +887,8 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "negative_prompt": True,
                 "loras": True,
                 "lora_targets": ["model"],
+                "prompt_language": "en",
+                "auto_translate_zh": True,
             },
             "parameters": {
                 "precision": "BF16",
@@ -928,6 +930,8 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "negative_prompt": True,
                 "loras": True,
                 "lora_targets": ["model", "clip"],
+                "prompt_language": "en",
+                "auto_translate_zh": True,
             },
             "parameters": {
                 "precision": "FP16",
@@ -966,6 +970,8 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "negative_prompt": True,
                 "loras": True,
                 "lora_targets": ["model", "clip"],
+                "prompt_language": "en",
+                "auto_translate_zh": True,
             },
             "parameters": {
                 "precision": "FP16",
@@ -1007,6 +1013,8 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "negative_prompt_requires_cfg_gt_1": True,
                 "loras": True,
                 "lora_targets": ["model"],
+                "prompt_language": "zh,en",
+                "auto_translate_zh": False,
             },
             "parameters": {
                 "precision": "BF16",
@@ -1049,6 +1057,8 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "negative_prompt_requires_cfg_gt_1": True,
                 "loras": True,
                 "lora_targets": ["model"],
+                "prompt_language": "zh,en",
+                "auto_translate_zh": False,
             },
             "parameters": {
                 "precision": "BF16",
@@ -1128,6 +1138,8 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "tiled_vae": True,
                 "loras": True,
                 "lora_targets": ["both", "high", "low"],
+                "prompt_language": "zh,en",
+                "auto_translate_zh": False,
             },
             "parameters": params,
             "weights": {
@@ -1158,6 +1170,8 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
                 "async": True,
                 "tiled_vae": True,
                 "loras": False,
+                "prompt_language": "en",
+                "auto_translate_zh": True,
             },
             "parameters": {
                 "precision": "FP8_SCALED",
@@ -1945,7 +1959,7 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
             return ("qwen_image", "qwen-image-2.1")
         return ("qwen_image_unc", "qwen-image-2.1-uncensored")
     if m == "anime":
-        for pack, cid in (("anima", "anima"), ("illustrious", "wai-illustrious"), ("noobai", "noobai-xl")):
+        for pack, cid in (("illustrious", "wai-illustrious"), ("anima", "anima"), ("noobai", "noobai-xl")):
             if pack in active_packs:
                 return (pack, cid)
         return ("noobai", "noobai-xl")
@@ -1965,8 +1979,8 @@ def resolve_image_backend(requested_model: str, active_packs: list[str]) -> tupl
         for pack, fam, cid in (
             ("qwen_image_unc", "qwen_image_unc", "qwen-image-2.1-uncensored"),
             ("qwen_image", "qwen_image", "qwen-image-2.1"),
-            ("anima", "anima", "anima"),
             ("illustrious", "illustrious", "wai-illustrious"),
+            ("anima", "anima", "anima"),
             ("noobai", "noobai", "noobai-xl"),
             ("h3_image", "h3_image", "minimax-h3-image"),
         ):
@@ -2364,6 +2378,116 @@ class _ComfyIdleReaperState:
             self.idle_since = now
             return False
         return (now - self.idle_since) >= float(idle_unload_sec)
+
+
+_CJK_PROMPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+_THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
+_PROMPT_PREFIX_RE = re.compile(
+    r"^(?:translated\s+prompt|english\s+prompt|danbooru\s+tags?|prompt|output|result)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_PROMPT_COMPILE_ENGLISH_FAMILIES = frozenset({"anima", "illustrious", "noobai", "ltx25_unc"})
+
+
+def _has_cjk_text(text: str) -> bool:
+    return bool(text and _CJK_PROMPT_RE.search(text))
+
+
+def _needs_prompt_compile(
+    family: str,
+    text: str,
+    *,
+    raw_prompt: bool = False,
+    lora_preset: str = "",
+) -> bool:
+    """Return True when `text` contains CJK and targets an English-trained model (or English LoRA preset)."""
+    if raw_prompt or not text or not _has_cjk_text(text):
+        return False
+    if family in _PROMPT_COMPILE_ENGLISH_FAMILIES:
+        return True
+    if family == "wan22_hq" and lora_preset in ("anime", "nsfw", "anime_nsfw"):
+        return True
+    return False
+
+
+def _build_prompt_compile_messages(
+    family: str,
+    text: str,
+    *,
+    is_negative: bool = False,
+    lora_preset: str = "",
+) -> list[dict[str, str]]:
+    if is_negative:
+        sys_msg = (
+            "Translate the user's negative prompt into concise, comma-separated English negative tags "
+            "for an AI image/video model. Preserve all intent without censoring. "
+            "Output ONLY the comma-separated English tags with no quotes or explanation."
+        )
+    elif family in ("illustrious", "noobai"):
+        sys_msg = (
+            "Compile the user's prompt into concise, comma-separated English Danbooru tags for an anime SDXL model "
+            "(lowercase tags with spaces, start with subject count like 1girl/1boy/2girls, faithfully keep all "
+            "appearance, outfit, pose, expression, background, lighting, framing, and adult/explicit details without "
+            "censoring). Interpret photography words like '写真', '35mm镜头', or '真实肤质' as anime illustration "
+            "composition, depth of field, and refined anime shading—do NOT add photorealistic, candid photograph, "
+            "35mm film, or live action unless the user explicitly asks for a real person or cosplay. Preserve any "
+            "existing English tags, @artist names, or (weight:1.2) syntax. Output ONLY the final tag list with no "
+            "quotes or explanation."
+        )
+    elif family == "anima":
+        sys_msg = (
+            "Translate and adapt the user's prompt into English for Anima Aesthetic v1.1 (an anime illustration model). "
+            "Combine concise anime anchors (e.g. 'anime style, 2d anime illustration, 1girl') with clear natural "
+            "English description of subject, outfit, pose, background, and lighting. Keep all details (including "
+            "adult/explicit content) faithfully without censoring. Do NOT add score_* tags. Interpret words like "
+            "'写真', '35mm镜头', or '真实肤质' as anime film cinematography, bokeh, and cel/painterly anime shading—"
+            "do NOT add photorealistic, candid photograph, 35mm film, or real life unless the user explicitly asks "
+            "for a real human or cosplay. Preserve @artist tags and existing English phrases. Output ONLY the final "
+            "English prompt with no quotes or explanation."
+        )
+    else:
+        anime_hint = (
+            " Keep 2D anime animation language (and preserve trigger words like An1meStyl3 if appropriate) and do NOT "
+            "introduce live-action/photorealistic wording."
+            if (family == "wan22_hq" and lora_preset in ("anime", "anime_nsfw"))
+            else ""
+        )
+        sys_msg = (
+            "Translate the user's video prompt into concise, natural English for an AI video generation model. "
+            "Faithfully preserve all camera movement, character actions, lighting, sound/dialogue cues (including "
+            "[VISUAL]/[SPEECH]/[SOUNDS] markers if present), LoRA triggers, and adult/explicit details without "
+            f"censoring.{anime_hint} Output ONLY the final English prompt with no quotes or explanation."
+        )
+    return [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": text.strip()},
+    ]
+
+
+def _clean_compiled_prompt(raw: str) -> str:
+    """Strip reasoning tags, code fences, labels, and enclosing quotes; return '' if invalid/untranslated."""
+    if not isinstance(raw, str):
+        return ""
+    s = _THINK_BLOCK_RE.sub("", raw).strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        s = "\n".join(lines).strip()
+    s = _PROMPT_PREFIX_RE.sub("", s).strip()
+    s = " ".join(line.strip() for line in s.splitlines() if line.strip())
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'", "`"):
+        s = s[1:-1].strip()
+    if not s:
+        return ""
+    cjk_count = len(_CJK_PROMPT_RE.findall(s))
+    ascii_letters = sum(1 for ch in s if "a" <= ch.lower() <= "z")
+    # Reject responses that failed to translate (mostly CJK or almost no English letters).
+    if ascii_letters < 3 or (cjk_count > 0 and cjk_count * 2 >= ascii_letters):
+        return ""
+    return s
 
 
 def _video_request_fingerprint(
@@ -3333,6 +3457,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
     comfy_enabled = bool(args.comfy_url and args.comfy_url.strip())
     comfy_base = (args.comfy_url or "").strip().rstrip("/")
     comfy_packs = (args.comfy_packs or "all").strip()
+    auto_translate_enabled = os.environ.get("COMFYUI_AUTO_TRANSLATE_PROMPT", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+    try:
+        prompt_compile_timeout_sec = max(2.0, min(60.0, float(os.environ.get("COMFYUI_PROMPT_COMPILE_TIMEOUT_SEC", "12"))))
+    except ValueError:
+        prompt_compile_timeout_sec = 12.0
+    prompt_compile_cache: dict[tuple[str, bool, str, str], tuple[float, str]] = {}
+    prompt_compile_model_cache: dict[str, Any] = {"id": "", "ts": 0.0}
     audio_enabled = bool(getattr(args, "audio_url", "") and str(getattr(args, "audio_url", "")).strip())
     audio_base = str(getattr(args, "audio_url", "") or "").strip().rstrip("/")
     audio_packs = str(getattr(args, "audio_packs", "standard") or "standard").strip()
@@ -4833,6 +4966,98 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 pass
         return comfy_workflows.normalize_loras(raw)
 
+    async def _resolve_local_compile_model(session: "aiohttp.ClientSession") -> str:
+        now = time.monotonic()
+        cached_id = str(prompt_compile_model_cache.get("id") or "")
+        if cached_id and (now - float(prompt_compile_model_cache.get("ts") or 0.0)) < 60.0:
+            return cached_id
+        im = load_instance_meta(instance_meta_file)
+        b_meta = im.get("basalt") if isinstance(im, dict) and isinstance(im.get("basalt"), dict) else {}
+        alias = str(b_meta.get("alias") or "").strip()
+        if alias and alias.lower() != "auto":
+            prompt_compile_model_cache.update(id=alias, ts=now)
+            return alias
+        hdrs = {"Authorization": f"Bearer {expected_key}"} if expected_key else {}
+        st, body = await probe_json(session, f"{basalt_base}/v1/models", headers=hdrs, timeout_sec=2.0)
+        if st == 200 and isinstance(body, dict) and isinstance(body.get("data"), list):
+            for row in body["data"]:
+                if isinstance(row, dict):
+                    mid = str(row.get("id") or "").strip()
+                    if mid and mid.lower() != "auto":
+                        prompt_compile_model_cache.update(id=mid, ts=now)
+                        return mid
+        return cached_id or "auto"
+
+    async def compile_prompt_for_family(
+        session: "aiohttp.ClientSession",
+        family: str,
+        text: str,
+        *,
+        is_negative: bool = False,
+        raw_prompt: bool = False,
+        lora_preset: str = "",
+    ) -> tuple[str, bool]:
+        """Auto-compile CJK prompts into model-native English via co-resident loopback Basalt LLM (fail-open)."""
+        if not auto_translate_enabled or not basalt_base:
+            return text, False
+        if not _needs_prompt_compile(family, text, raw_prompt=raw_prompt, lora_preset=lora_preset):
+            return text, False
+        cache_key = (family, bool(is_negative), lora_preset, text.strip())
+        now = time.monotonic()
+        hit = prompt_compile_cache.get(cache_key)
+        if hit is not None and (now - hit[0]) < 600.0:
+            return hit[1], True
+        try:
+            model_name = await _resolve_local_compile_model(session)
+            hdrs = {"Content-Type": "application/json"}
+            if expected_key:
+                hdrs["Authorization"] = f"Bearer {expected_key}"
+            payload = {
+                "model": model_name,
+                "messages": _build_prompt_compile_messages(
+                    family, text, is_negative=is_negative, lora_preset=lora_preset
+                ),
+                "temperature": 0.2,
+                "max_tokens": 512,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            async with session.post(
+                f"{basalt_base}/v1/chat/completions",
+                headers=hdrs,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=prompt_compile_timeout_sec),
+            ) as resp:
+                raw_body = await resp.read()
+                if resp.status != 200:
+                    print(
+                        f"[rag-gateway] prompt_compile fallback family={family} neg={is_negative} http={resp.status}",
+                        flush=True,
+                    )
+                    return text, False
+                parsed = json.loads(raw_body.decode("utf-8", "replace"))
+            choices = parsed.get("choices") if isinstance(parsed, dict) else None
+            msg = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+            content = str(msg.get("content") or "") if isinstance(msg, dict) else ""
+            compiled = _clean_compiled_prompt(content)
+            if not compiled:
+                print(
+                    f"[rag-gateway] prompt_compile fallback family={family} neg={is_negative} reason=empty_or_untranslated",
+                    flush=True,
+                )
+                return text, False
+            if len(prompt_compile_cache) >= 128:
+                oldest_key = min(prompt_compile_cache.items(), key=lambda kv: kv[1][0])[0]
+                prompt_compile_cache.pop(oldest_key, None)
+            prompt_compile_cache[cache_key] = (now, compiled)
+            return compiled, True
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[rag-gateway] prompt_compile fallback family={family} neg={is_negative} err={type(exc).__name__}",
+                flush=True,
+            )
+            return text, False
+
     def _references(fields: dict, files: dict, family: str, primary: bool) -> dict[str, list[tuple[bytes, str]]]:
         # No client-provided Comfy paths: only upload bytes to generated api_* names.
         refs = {"images": [], "videos": [], "audios": []}
@@ -4908,7 +5133,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 or _opt_int(fields, "n", 1) != 1 or fields.get("video_vae")):
             raise ValueError("H3 uses CFG 1, n=1; no negative prompt, LoRAs, fast mode or VAE override")
 
-    async def execute_image(request, session, fields, files, wf, family, model, seed, meta, free_vram, inputs=()):
+    async def execute_image(
+        request, session, fields, files, wf, family, model, seed, meta, free_vram, inputs=(), *,
+        extra_async_fields: Optional[dict[str, Any]] = None,
+    ):
         # Ignore random upload names and generated seeds. Never store request bodies.
         def fingerprint():
             opts = {k: v for k, v in fields.items() if k not in ("async", "force", "response_format", "free_vram")}
@@ -4928,8 +5156,11 @@ def build_web_app(args: argparse.Namespace) -> Any:
         register_job(rec)
         if _opt_bool(fields, "async"):
             track_media_task(rec, asyncio.create_task(run_direct(rec, session, wf, family)), inputs)
+            async_body = _serialize_video_job_summary(jid, rec)
+            if extra_async_fields:
+                async_body.update(extra_async_fields)
             return web.json_response(
-                _serialize_video_job_summary(jid, rec),
+                async_body,
                 status=202,
                 headers={
                     "X-G4-Served-Model": model,
@@ -4991,8 +5222,18 @@ def build_web_app(args: argparse.Namespace) -> Any:
             seed = _opt_int(fields, "seed")
             neg = str(fields.get("negative_prompt") or "")
             loras = _parse_loras_field(fields)
+            raw_prompt = _opt_bool(fields, "raw_prompt", False) or (not _opt_bool(fields, "auto_translate", True))
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", False)
+
+            orig_prompt = prompt
+            prompt, prompt_compiled = await compile_prompt_for_family(
+                session, family, prompt, raw_prompt=raw_prompt
+            )
+            if neg:
+                neg, _ = await compile_prompt_for_family(
+                    session, family, neg, is_negative=True, raw_prompt=raw_prompt
+                )
 
             if family == "h3_image":
                 _check_h3_options(fields, neg, loras)
@@ -5036,9 +5277,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     seed=seed, negative_prompt=neg, loras=loras, uncensored=is_unc,
                 )
 
+            extra_compile = {"prompt_compiled": True, "revised_prompt": prompt} if prompt_compiled else None
             outputs = await execute_image(request, session, fields, files, wf, family, model_id,
                                           used_seed, {"width": w, "height": h}, free_vram,
-                                          (uploaded_img, *extra_inputs))
+                                          (uploaded_img, *extra_inputs), extra_async_fields=extra_compile)
             if isinstance(outputs, web.StreamResponse):
                 if outputs.status == 202:
                     uploaded_img = None
@@ -5057,15 +5299,20 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     item["b64_json"] = await _b64encode_bytes(img_bytes_out)
                 data_items.append(item)
             log_access(request.method, request.path, f"images_gen({family})", 200, t0)
+            resp_payload: dict[str, Any] = {
+                "created": int(time.time()),
+                "model": model_id,
+                "width": w,
+                "height": h,
+                "seed": used_seed,
+                "data": data_items,
+            }
+            if prompt_compiled:
+                resp_payload["prompt_compiled"] = True
+                resp_payload["revised_prompt"] = prompt
+                resp_payload["original_prompt"] = orig_prompt
             return web.json_response(
-                {
-                    "created": int(time.time()),
-                    "model": model_id,
-                    "width": w,
-                    "height": h,
-                    "seed": used_seed,
-                    "data": data_items,
-                },
+                resp_payload,
                 status=200,
                 headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": str(len(data_items))},
             )
@@ -5144,8 +5391,18 @@ def build_web_app(args: argparse.Namespace) -> Any:
             seed = _opt_int(fields, "seed")
             neg = str(fields.get("negative_prompt") or "")
             loras = _parse_loras_field(fields)
+            raw_prompt = _opt_bool(fields, "raw_prompt", False) or (not _opt_bool(fields, "auto_translate", True))
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", False)
+
+            orig_prompt = prompt
+            prompt, prompt_compiled = await compile_prompt_for_family(
+                session, family, prompt, raw_prompt=raw_prompt
+            )
+            if neg:
+                neg, _ = await compile_prompt_for_family(
+                    session, family, neg, is_negative=True, raw_prompt=raw_prompt
+                )
 
             if family == "h3_image":
                 _check_h3_options(fields, neg, loras)
@@ -5196,8 +5453,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
             meta = {"denoise": effective_denoise}
             if family == "h3_image":
                 meta.update(width=w, height=h)
+            extra_compile = {"prompt_compiled": True, "revised_prompt": prompt} if prompt_compiled else None
             outputs = await execute_image(request, session, fields, files, wf, family, model_id, used_seed,
-                                          meta, free_vram, (uploaded_img, uploaded_mask, *extra_inputs))
+                                          meta, free_vram, (uploaded_img, uploaded_mask, *extra_inputs),
+                                          extra_async_fields=extra_compile)
             if isinstance(outputs, web.StreamResponse):
                 if outputs.status == 202:
                     uploaded_img = uploaded_mask = None
@@ -5217,14 +5476,19 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     item["b64_json"] = await _b64encode_bytes(out_bytes)
                 data_items.append(item)
             log_access(request.method, request.path, f"images_edit({family})", 200, t0)
+            edit_payload: dict[str, Any] = {
+                "created": int(time.time()),
+                "model": model_id,
+                "seed": used_seed,
+                "denoise": effective_denoise,
+                "data": data_items,
+            }
+            if prompt_compiled:
+                edit_payload["prompt_compiled"] = True
+                edit_payload["revised_prompt"] = prompt
+                edit_payload["original_prompt"] = orig_prompt
             return web.json_response(
-                {
-                    "created": int(time.time()),
-                    "model": model_id,
-                    "seed": used_seed,
-                    "denoise": effective_denoise,
-                    "data": data_items,
-                },
+                edit_payload,
                 status=200,
                 headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": str(len(data_items))},
             )
@@ -5672,6 +5936,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
             lora_preset = comfy_workflows.normalize_wan_lora_preset(raw_lora_preset) if is_wan else ""
             if raw_lora_preset and not is_wan:
                 raise ValueError(f"lora_preset is only supported for wan2.2-hq, not {model_id}")
+            raw_prompt = _opt_bool(fields, "raw_prompt", False) or (not _opt_bool(fields, "auto_translate", True))
+            orig_prompt = prompt
+            prompt, prompt_compiled = await compile_prompt_for_family(
+                session, family, prompt, raw_prompt=raw_prompt, lora_preset=lora_preset
+            )
+            if neg:
+                neg, _ = await compile_prompt_for_family(
+                    session, family, neg, is_negative=True, raw_prompt=raw_prompt, lora_preset=lora_preset
+                )
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
             free_vram = _opt_bool(fields, "free_vram", not (is_h3 and reuse_h3))
             async_mode = _opt_bool(fields, "async", False)
@@ -5750,7 +6023,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 ff_req = ff_default
                 ff_family, ff_model_id = resolve_image_backend(ff_req, active_comfy_packs)
                 validate_requested_comfy_pack(ff_family, ff_model_id, active_comfy_packs, media_kind="image")
-                ff_prompt = str(fields.get("first_frame_prompt") or "")
+                raw_ff_prompt = str(fields.get("first_frame_prompt") or "").strip() or orig_prompt
+                ff_prompt, ff_compiled = await compile_prompt_for_family(
+                    session, ff_family, raw_ff_prompt, raw_prompt=raw_prompt
+                )
+                if not ff_compiled and not str(fields.get("first_frame_prompt") or "").strip():
+                    ff_prompt = ""
 
                 req_fp = _video_request_fingerprint(
                     model_id=model_id,
@@ -5833,19 +6111,26 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     )
                     track_media_task(rec, task)
                     log_access(request.method, request.path, "videos_gen(wan22_hq_pipeline_async)", 202, t0)
+                    pipe_async: dict[str, Any] = {
+                        "id": job_id,
+                        "status": "queued",
+                        "phase": str(rec.get("phase") or "queued"),
+                        "poll_url": f"/v1/videos/generations/{job_id}",
+                        "model": model_id,
+                        "first_frame_model": ff_model_id,
+                        "width": w,
+                        "height": h,
+                        "fps": fps,
+                        "fast": fast,
+                    }
+                    if prompt_compiled:
+                        pipe_async["prompt_compiled"] = True
+                        pipe_async["revised_prompt"] = prompt
+                    if ff_compiled and ff_prompt:
+                        pipe_async["first_frame_prompt_compiled"] = True
+                        pipe_async["revised_first_frame_prompt"] = ff_prompt
                     return web.json_response(
-                        {
-                            "id": job_id,
-                            "status": "queued",
-                            "phase": str(rec.get("phase") or "queued"),
-                            "poll_url": f"/v1/videos/generations/{job_id}",
-                            "model": model_id,
-                            "first_frame_model": ff_model_id,
-                            "width": w,
-                            "height": h,
-                            "fps": fps,
-                            "fast": fast,
-                        },
+                        pipe_async,
                         status=202,
                         headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": "1"},
                     )
@@ -5873,8 +6158,22 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         item["b64_json"] = await _b64encode_bytes(vid_bytes)
                     data_items.append(item)
                 log_access(request.method, request.path, "videos_gen(wan22_hq_pipeline)", 200, t0)
+                pipe_sync: dict[str, Any] = {
+                    "created": int(time.time()),
+                    "model": model_id,
+                    "seed": used_seed,
+                    **meta,
+                    "data": data_items,
+                }
+                if prompt_compiled:
+                    pipe_sync["prompt_compiled"] = True
+                    pipe_sync["revised_prompt"] = prompt
+                    pipe_sync["original_prompt"] = orig_prompt
+                if ff_compiled and ff_prompt:
+                    pipe_sync["first_frame_prompt_compiled"] = True
+                    pipe_sync["revised_first_frame_prompt"] = ff_prompt
                 return web.json_response(
-                    {"created": int(time.time()), "model": model_id, "seed": used_seed, **meta, "data": data_items},
+                    pipe_sync,
                     status=200,
                     headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": str(len(data_items))},
                 )
@@ -6089,8 +6388,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
                                  (uploaded_img, *extra_inputs))
                 bg_owns_upload = True
                 log_access(request.method, request.path, f"videos_gen({family}_async)", 202, t0)
+                direct_async = {**_serialize_video_job_summary(job_id, rec), **meta}
+                if prompt_compiled:
+                    direct_async["prompt_compiled"] = True
+                    direct_async["revised_prompt"] = prompt
                 return web.json_response(
-                    {**_serialize_video_job_summary(job_id, rec), **meta},
+                    direct_async,
                     status=202,
                     headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": "1"},
                 )
@@ -6111,14 +6414,19 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     item["b64_json"] = await _b64encode_bytes(vid_bytes)
                 data_items.append(item)
             log_access(request.method, request.path, f"videos_gen({family})", 200, t0)
+            direct_sync: dict[str, Any] = {
+                "created": int(time.time()),
+                "model": model_id,
+                "seed": used_seed,
+                **meta,
+                "data": data_items,
+            }
+            if prompt_compiled:
+                direct_sync["prompt_compiled"] = True
+                direct_sync["revised_prompt"] = prompt
+                direct_sync["original_prompt"] = orig_prompt
             return web.json_response(
-                {
-                    "created": int(time.time()),
-                    "model": model_id,
-                    "seed": used_seed,
-                    **meta,
-                    "data": data_items,
-                },
+                direct_sync,
                 status=200,
                 headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": str(len(data_items))},
             )
@@ -7345,9 +7653,22 @@ def run_self_test() -> int:
     assert resolve_image_backend("auto", _expand_comfy_packs("adult")) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
     assert resolve_image_backend("anime", _expand_comfy_packs("adult")) == ("noobai", "noobai-xl")
     assert resolve_image_backend("anime", ["noobai", "wan22_hq"]) == ("noobai", "noobai-xl")
-    assert resolve_image_backend("anime", _expand_comfy_packs("anime_silent")) == ("anima", "anima")
-    assert resolve_image_backend("auto", _expand_comfy_packs("anime_silent")) == ("anima", "anima")
+    assert resolve_image_backend("anime", _expand_comfy_packs("anime_silent")) == ("illustrious", "wai-illustrious")
+    assert resolve_image_backend("auto", _expand_comfy_packs("anime_silent")) == ("illustrious", "wai-illustrious")
+    assert resolve_image_backend("anima", _expand_comfy_packs("anime_silent")) == ("anima", "anima")
     assert resolve_image_backend("wai", _expand_comfy_packs("anime_silent")) == ("illustrious", "wai-illustrious")
+    # Prompt auto-compile decision & output cleaning checks
+    assert _needs_prompt_compile("anima", "JK女高中生天台夕阳写真") is True
+    assert _needs_prompt_compile("illustrious", "白衬衫黑丝百褶裙") is True
+    assert _needs_prompt_compile("noobai", "猫耳少女") is True
+    assert _needs_prompt_compile("ltx25_unc", "少女转身微笑，风吹起长发") is True
+    assert _needs_prompt_compile("wan22_hq", "少女转身微笑", lora_preset="anime_nsfw") is True
+    assert _needs_prompt_compile("wan22_hq", "少女转身微笑", lora_preset="") is False
+    assert _needs_prompt_compile("qwen_image_unc", "夜市霓虹招牌") is False
+    assert _needs_prompt_compile("anima", "1girl, rooftop sunset") is False
+    assert _needs_prompt_compile("anima", "JK女高中生", raw_prompt=True) is False
+    assert _clean_compiled_prompt("<think>thinking...</think>\n```text\nPrompt: \"1girl, solo, rooftop, sunset\"\n```") == "1girl, solo, rooftop, sunset"
+    assert _clean_compiled_prompt("完全没有翻译的纯中文输出") == ""
     assert resolve_image_backend("realistic", ["qwen_image_unc", "wan22_hq"]) == ("qwen_image_unc", "qwen-image-2.1-uncensored")
     assert resolve_image_backend("photo", ["qwen_image", "ltx25_unc"]) == ("qwen_image", "qwen-image-2.1")
     assert resolve_image_backend("auto", _expand_comfy_packs("all")) == ("qwen_image", "qwen-image-2.1")

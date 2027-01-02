@@ -4728,6 +4728,8 @@ def write_gateway_runner(
             "COMFYUI_VIDEO_LOST_GRACE_SEC": "45", "COMFYUI_AUTO_RESTART": "1",
             "COMFYUI_OUTPUT_MAX_MB": "4096", "COMFYUI_OUTPUT_MIN_AGE_SEC": "180",
             "COMFYUI_REUSE_H3": "1",
+            "COMFYUI_AUTO_TRANSLATE_PROMPT": "1",
+            "COMFYUI_PROMPT_COMPILE_TIMEOUT_SEC": "12",
         }.items():
             env_lines += (f"export {name}={shlex.quote(os.environ.get(name) or default)}",)
         env_lines += (f"export COMFYUI_JOB_STATE={shlex.quote(str(work_dir / 'media_jobs.json'))}",)

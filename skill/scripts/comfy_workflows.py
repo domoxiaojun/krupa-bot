@@ -34,7 +34,8 @@ DEFAULT_ANIMA_UNET = "anima-aesthetic-v1.1.safetensors"
 DEFAULT_ANIMA_CLIP = "qwen_3_06b_base.safetensors"
 DEFAULT_ANIMA_VAE = "qwen_image_vae.safetensors"
 DEFAULT_ANIMA_NEGATIVE = (
-    "worst quality, low quality, artist name, blurry, jpeg artifacts, chromatic aberration, censor"
+    "worst quality, low quality, artist name, blurry, jpeg artifacts, chromatic aberration, "
+    "photo, photorealistic, cosplay, 3d, censor"
 )
 
 # WAI-NSFW-Illustrious v17 (Anime SDXL full FP16 checkpoint)

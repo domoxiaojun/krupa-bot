@@ -183,10 +183,12 @@ args = ["<HOME>/.agents/skills/comfy-media/scripts/comfy_media.py", "mcp"]
 
 1. **按开头的实时选模规则执行**；以下示例只适用于已确认可用的模型。
 2. **画幅务必显式匹配 Prompt**：生图 `3:4` 为 `896×1152`（最高单边 `2048` / NoobAI 为 `1536`，超限直接报 `400`，高清 16:9 推荐 `2048×1152` 或 `1536×864`）；视频 `3:4` 在 720p 方案自动走 `768×1024`（`9:16` 为 `720×1280`、`16:9` 为 `1280×720`），在 480p 方案走 `576×768` / `480×832` / `832×480`——切忌写着 `vertical` 却用横屏画布！
-3. **写实与二次元分别选对提示词风格**：
-   - `qwen-image-2.1` / `qwen-image-2.1-uncensored`：使用完整自然的描述（焦段、光位、材质、景深、中英文文字），无需堆砌 `4K/8K/masterpiece`；原生支持指令改图与 4 步（无审查）/ 8 步（正常）出图。
-   - `anima`（Anima Aesthetic v1.1）：2B 动漫 DiT，同时吃自然语言描述与 Danbooru 标签（画师前缀 `@artist`，不要强加 `score_*`），默认 30 步 `er_sde` CFG 4.5。
-   - `wai-illustrious`（WAI-NSFW-Illustrious v17）：开箱最稳的二次元 SDXL（默认 28 步 `euler_ancestral` CFG 5.5），采用 Danbooru 英文标签。
+3. **写实与二次元分别选对提示词风格（含全自动中文编译机制）**：
+   - **网关全自动中文→英文编译**：当发给英文二次元模型（`wai-illustrious` / `anima` / `noobai-xl`）或 `ltx-2.5-uncensored`（以及带二次元/NSFW `lora_preset` 的 `wan2.2-hq`）的提示词包含中文时，网关会自动调用同机常驻 LLM 按目标模型语法忠实编译成英文并在返回 JSON 附带 `revised_prompt`（如需强制跳过可传 `--raw-prompt` / `raw_prompt=true`；**切勿**对英文二次元模型传 `--raw-prompt` 硬塞裸中文，否则会输出乱码崩图）。
+   - **严禁擅自对二次元模型加写实摄影核弹词**：调用 `wai-illustrious` / `anima` / `noobai-xl` 时，**不要**擅自往提示词里添加 `photorealistic`、`candid photograph`、`35mm film`、`live action`（除非用户明确要求画三次元真人或 Cosplay）；中文里的“写真/镜头感/光影/自然肤质”应转译为二次元动漫插画构图、景深、轮廓光与细腻赛璐璐/厚涂上色。
+   - `qwen-image-2.1` / `qwen-image-2.1-uncensored`：原生中英双语强，可直接传中文自然描述（焦段、光位、材质、景深、中英文文字），无需堆砌 `4K/8K/masterpiece`；原生支持指令改图与 4 步（无审查）/ 8 步（正常）出图。
+   - `wai-illustrious`（WAI-NSFW-Illustrious v17，二次元默认首选）：开箱最稳且极难漂移成真人的二次元 SDXL（默认 28 步 `euler_ancestral` CFG 5.5），采用英文 Danbooru 标签。
+   - `anima`（Anima Aesthetic v1.1）：2B 动漫 DiT，同时吃英文自然语言描述与 Danbooru 标签（画师前缀 `@artist`，不要强加 `score_*`，默认 30 步 `er_sde` CFG 4.5，默认负向词已轻度屏蔽照片/Cosplay/3D）。
    - `noobai-xl`：采用精准 Danbooru / e621 英文标签组合（如 `1girl, mature female, detailed eyes, lighting, camera angle`），网关会自动补齐质量前缀与精选负向词。NoobAI 只用 `euler`，不要改成 `euler_ancestral`。
 4. **推荐先图后视频**（首帧可控、画质上限最高）：先用 `anima` / `wai-illustrious` / `noobai-xl`（或写实用 `qwen-image-2.1-uncensored`）画出满意且经视觉自检通过的 ~1MP 首帧图，再调用 `i2v` / `extend` 用 `wan2.2-hq`（无声 14B FP16，二次元/NSFW 推荐加 `--lora-preset anime_nsfw` 或 `anime`/`nsfw`）或 `ltx-2.5-uncensored`（原生同步音视频，4–8 步）生成 5s–20s 流畅视频（Wan 不加 `--fast` 为满血 20 步最高画质，加 `--fast` 可快速验构图与动作）。
 5. **自定义 LoRA**：可在部署 `.env` 中设置 `COMFYUI_EXTRA_LORAS="owner/repo:path/to/lora.safetensors"`，热重启自动拉取到 `ComfyUI/models/loras/`，再通过 `loras` 查询并传给 `--lora`。

@@ -102,6 +102,7 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         app = web.Application(client_max_size=8 << 20)
         self.chat_bodies = []
         self.chat_preset = gw.catalog.CHAT[0]
+        self.basalt_chat_handler: Any = None
 
         async def health(_req: web.Request) -> web.Response:
             return web.json_response({"status": "ok", "loaded": True})
@@ -115,7 +116,10 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         async def chat(req: web.Request) -> web.Response:
             if req.headers.get("Authorization") != f"Bearer {self.api_key}":
                 return web.json_response({"error": "unauthorized"}, status=401)
-            self.chat_bodies.append(await req.read())
+            raw = await req.read()
+            self.chat_bodies.append(raw)
+            if callable(self.basalt_chat_handler):
+                return await self.basalt_chat_handler(req, raw)
             return web.json_response({"id": "chat-ok", "choices": []})
 
         app.router.add_get("/health", health)
@@ -835,6 +839,109 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bad_mv.status, 400)
             async with sess.get(f"{gw_url}/v1/media/view?filename=ok.mp4&subfolder=video&type=output", headers=headers) as ok_mv:
                 self.assertEqual(ok_mv.status, 200)
+
+    async def test_auto_prompt_compile_for_cjk_anime_models_and_fail_open(self) -> None:
+        _, gw_url = await self._start_gateway("anima,illustrious,noobai,qwen_image_unc")
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        self.comfy_state["mode"] = "image_fast"
+
+        compile_calls: list[dict[str, Any]] = []
+        fail_basalt = False
+
+        async def mock_compile(_req: web.Request, raw: bytes) -> web.Response:
+            if fail_basalt:
+                return web.json_response({"error": "loading"}, status=503)
+            body = json.loads(raw.decode("utf-8"))
+            compile_calls.append(body)
+            sys_txt = body["messages"][0]["content"]
+            if "Anima Aesthetic" in sys_txt:
+                out = '<think>keep anime style</think>\n"anime style, 2d anime illustration, 1girl on rooftop at sunset"'
+            else:
+                out = "1girl, solo, school uniform, pleated skirt, rooftop, sunset, anime illustration"
+            return web.json_response({"id": "cmp", "choices": [{"message": {"content": out}}]})
+
+        self.basalt_chat_handler = mock_compile
+
+        async with aiohttp.ClientSession() as sess:
+            # 1. CJK prompt targeting Anima -> compiled via local Basalt, <think>/quotes stripped, cached on repeat.
+            async with sess.post(
+                f"{gw_url}/v1/images/generations",
+                headers=headers,
+                json={"model": "anima", "prompt": "JK女高中生天台夕阳写真", "response_format": "url"},
+            ) as r1:
+                b1 = await r1.json()
+                self.assertEqual(r1.status, 200, b1)
+                self.assertTrue(b1["prompt_compiled"])
+                self.assertEqual(b1["original_prompt"], "JK女高中生天台夕阳写真")
+                self.assertEqual(b1["revised_prompt"], "anime style, 2d anime illustration, 1girl on rooftop at sunset")
+                wf1 = self.comfy_state["prompts"][-1]["body"]["prompt"]
+                self.assertEqual(wf1["6"]["inputs"]["text"], b1["revised_prompt"])
+                self.assertIn("photorealistic", wf1["anima_neg"]["inputs"]["text"])
+            self.assertEqual(len(compile_calls), 1)
+
+            # Repeat identical CJK prompt hits TTL cache (no second Basalt call).
+            async with sess.post(
+                f"{gw_url}/v1/images/generations",
+                headers=headers,
+                json={"model": "anima", "prompt": "JK女高中生天台夕阳写真", "response_format": "url"},
+            ) as r1b:
+                b1b = await r1b.json()
+                self.assertEqual(r1b.status, 200, b1b)
+                self.assertTrue(b1b["prompt_compiled"])
+            self.assertEqual(len(compile_calls), 1)
+
+            # 2. CJK prompt targeting default `anime` -> routes to wai-illustrious and compiles to Danbooru tags.
+            async with sess.post(
+                f"{gw_url}/v1/images/generations",
+                headers=headers,
+                json={"model": "anime", "prompt": "傍晚天台JK百褶裙", "response_format": "url"},
+            ) as r2:
+                b2 = await r2.json()
+                self.assertEqual(r2.status, 200, b2)
+                self.assertEqual(b2["model"], "wai-illustrious")
+                self.assertTrue(b2["prompt_compiled"])
+                wf2 = self.comfy_state["prompts"][-1]["body"]["prompt"]
+                self.assertIn("1girl, solo", wf2["6"]["inputs"]["text"])
+            self.assertEqual(len(compile_calls), 2)
+
+            # 3. raw_prompt=True bypasses compiler even on CJK + anime model.
+            async with sess.post(
+                f"{gw_url}/v1/images/generations",
+                headers=headers,
+                json={"model": "anima", "prompt": "强制透传中文", "raw_prompt": True, "response_format": "url"},
+            ) as r3:
+                b3 = await r3.json()
+                self.assertEqual(r3.status, 200, b3)
+                self.assertNotIn("prompt_compiled", b3)
+                wf3 = self.comfy_state["prompts"][-1]["body"]["prompt"]
+                self.assertEqual(wf3["6"]["inputs"]["text"], "强制透传中文")
+            self.assertEqual(len(compile_calls), 2)
+
+            # 4. Native Chinese model (qwen-image-2.1-uncensored) never invokes Basalt compiler.
+            async with sess.post(
+                f"{gw_url}/v1/images/generations",
+                headers=headers,
+                json={"model": "qwen-image-2.1-uncensored", "prompt": "夜市拉面霓虹灯招牌", "response_format": "url"},
+            ) as r4:
+                b4 = await r4.json()
+                self.assertEqual(r4.status, 200, b4)
+                self.assertNotIn("prompt_compiled", b4)
+                wf4 = self.comfy_state["prompts"][-1]["body"]["prompt"]
+                self.assertEqual(wf4["6"]["inputs"]["prompt"], "夜市拉面霓虹灯招牌")
+            self.assertEqual(len(compile_calls), 2)
+
+            # 5. Basalt 503 fails open to original prompt without breaking image generation.
+            fail_basalt = True
+            async with sess.post(
+                f"{gw_url}/v1/images/generations",
+                headers=headers,
+                json={"model": "anima", "prompt": "新提示词回退测试", "response_format": "url"},
+            ) as r5:
+                b5 = await r5.json()
+                self.assertEqual(r5.status, 200, b5)
+                self.assertNotIn("prompt_compiled", b5)
+                wf5 = self.comfy_state["prompts"][-1]["body"]["prompt"]
+                self.assertEqual(wf5["6"]["inputs"]["text"], "新提示词回退测试")
 
 
 if __name__ == "__main__":
