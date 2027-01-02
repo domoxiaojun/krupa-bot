@@ -1601,6 +1601,19 @@ func formatEnvValue(val string) string {
 // UpdateWorkEnv atomically upserts keys into WORKDIR/.env (mode 0600).
 // Also seeds missing core deployment keys from process env on first creation.
 func UpdateWorkEnv(workDir string, updates map[string]string) error {
+	return updateWorkEnv(workDir, updates, true)
+}
+
+// UpdateAllocationProject never copies unrelated process settings into an instance.
+func UpdateAllocationProject(workDir, project string) error {
+	backend := "public"
+	if project == "" {
+		backend = "auto"
+	}
+	return updateWorkEnv(workDir, map[string]string{"COLAB_ALLOC_PROJECT": project, "COLAB_ALLOC_BACKEND": backend}, false)
+}
+
+func updateWorkEnv(workDir string, updates map[string]string, seed bool) error {
 	for k, val := range updates {
 		if !envKeyRE.MatchString(k) {
 			return fmt.Errorf("invalid env key %q", k)
@@ -1625,7 +1638,7 @@ func UpdateWorkEnv(workDir string, updates map[string]string) error {
 		}
 	} else if !os.IsNotExist(err) {
 		return err
-	} else {
+	} else if seed {
 		// Seed initial file from process environment when available.
 		for _, k := range []string{
 			"BASALT_KEY", "PUBLIC_HOST", "PUBLIC_URL", "ALLOWED_HOSTS",

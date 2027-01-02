@@ -156,7 +156,8 @@ func (m *Manager) buildSubprocessEnv(stripProxy bool, extra map[string]string) [
 
 	// Overlay optional WORKDIR/.env values for legacy standalone CLI compatibility.
 	for k, v := range m.cfg.DeploymentVars() {
-		if v != "" {
+		// Clearing an instance project explicitly overrides a process default.
+		if v != "" || k == "COLAB_ALLOC_PROJECT" {
 			envMap[k] = v
 		}
 	}

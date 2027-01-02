@@ -41,6 +41,12 @@ func (c *Config) DeploymentVars() map[string]string {
 	}
 	vars := ReadEnvFile(filepath.Join(dir, ".env"))
 	if c.BaseDir != "" && c.WorkDir != "" && c.WorkDir != c.BaseDir {
+		// The root workdir doubles as main. Never pass its billing project
+		// or paired backend to a different instance's Google account.
+		if _, local := vars["COLAB_ALLOC_PROJECT"]; local {
+			delete(vars, "COLAB_ALLOC_PROJECT")
+			delete(vars, "COLAB_ALLOC_BACKEND")
+		}
 		for k, v := range ReadEnvFile(filepath.Join(c.WorkDir, ".env")) {
 			vars[k] = v
 		}

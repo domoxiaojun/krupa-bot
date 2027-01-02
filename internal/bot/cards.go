@@ -1022,6 +1022,7 @@ func renderManageCard(snap colab.Snapshot, alias string, st config.BotStateData)
 			{Text: "🔨 更新推理引擎", CallbackData: "act:rebuild_basalt"},
 		},
 		{
+			{Text: "☁️ Colab 项目 ID", CallbackData: "gcp:open"},
 			{Text: "🛑 停机释放 G4", CallbackData: "confirm:stop", Style: "danger"},
 		},
 	}

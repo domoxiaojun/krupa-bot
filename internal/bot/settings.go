@@ -399,5 +399,6 @@ func renderSettingsCard(st config.BotStateData) (string, *tgapi.InlineKeyboardMa
 	return body, appendNav([][]tgapi.InlineKeyboardButton{
 		{settingsButton("🎛 模型与方案", "tab:models"), settingsButton("🛡 保活与定时", "tab:schedule")},
 		{settingsButton("🔗 API 与维护", "tab:manage"), settingsButton("💳 绑定账号", config.AccountCallback("fleet:acc:", st.ActiveAccount))},
+		{settingsButton("☁️ Colab 项目 ID", "gcp:open")},
 	})
 }

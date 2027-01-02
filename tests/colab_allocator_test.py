@@ -55,20 +55,44 @@ class Replay(unittest.TestCase):
     def spec(self):
         return dict(runtimeSpecs=[dict(key=mod.SPEC, eligible=True)])
 
-    def test_public_restart_same_operation_only_one_post(self):
-        def public(path, **params):
-            if path == "runtimespecs":
-                return self.spec()
-            if path == "runtimes":
-                self.assertEqual(params["runtimeId"], "g4-" + params["requestId"])
-                self.assertEqual(
-                    self.runtime()["name"], "runtimes/" + params["runtimeId"]
-                )
-                return dict(name="operations/abc")
-            self.assertEqual(path, "operations/abc:wait")
-            raise KeyboardInterrupt
+    def test_queries_never_create_runtimes(self):
+        api = mod.Google.__new__(mod.Google)
+        api.client = Mock()
+        api.project = "sample-1234"
+        http = api.client.session.request
+        http.return_value.status_code = 200
+        http.return_value.json.return_value = self.spec()
+        self.assertEqual(
+            mod.Allocator(api, self.path, "acc2", "g4_demo", api.project).run(
+                "public", "probe"
+            ),
+            0,
+        )
+        api.public("runtimes")
+        self.assertEqual(
+            [c.args[:2] for c in http.call_args_list],
+            [("GET", mod.PUBLIC + "runtimespecs"), ("GET", mod.PUBLIC + "runtimes")],
+        )
+        self.assertFalse(self.path.exists())
+        for call in http.call_args_list:
+            self.assertIsNone(call.kwargs["json"])
+            self.assertEqual(call.kwargs["headers"]["X-Goog-User-Project"], api.project)
+        with self.assertRaises(ValueError):
+            api.create_runtime("invalid")
+        self.assertEqual(http.call_count, 2)
+        request = str(mod.uuid.uuid4())
+        http.return_value.elapsed.total_seconds.return_value = 0.25
+        api.create_runtime(request)
+        self.assertEqual(http.call_args.args[:2], ("POST", mod.PUBLIC + "runtimes"))
+        self.assertEqual(
+            http.call_args.kwargs["params"],
+            dict(requestId=request, runtimeId="g4-" + request),
+        )
+        self.assertEqual(http.call_args.kwargs["json"], {"runtimeSpec": mod.SPEC})
 
-        self.api.public.side_effect = public
+    def test_public_restart_same_operation_only_one_post(self):
+        self.api.public.side_effect = [self.spec(), KeyboardInterrupt()]
+        self.api.create_runtime.return_value = dict(name="operations/abc")
         with self.assertRaises(KeyboardInterrupt):
             self.alloc().run("auto")
         self.assertEqual(
@@ -79,18 +103,16 @@ class Replay(unittest.TestCase):
         self.assertEqual(self.alloc().run("auto"), 0)
         self.assertEqual(
             [call.args[0] for call in self.api.public.call_args_list],
-            ["runtimespecs", "runtimes"] + ["operations/abc:wait"] * 3,
+            ["runtimespecs"] + ["operations/abc:wait"] * 3,
         )
         self.api.register.assert_called_once_with("g4_demo", self.gpu)
+        self.api.create_runtime.assert_called_once()
         self.api.submit.assert_not_called()
         self.assertFalse(self.path.exists())
 
     def test_lost_create_response_only_reads_exact_id(self):
-        self.api.public.side_effect = [
-            self.spec(),
-            TimeoutError(),
-            mod.Refusal(404, "UNKNOWN"),
-        ]
+        self.api.create_runtime.side_effect = TimeoutError()
+        self.api.public.side_effect = [self.spec(), mod.Refusal(404, "UNKNOWN")]
         with self.assertRaises(mod.Refusal):
             self.alloc().run("auto")
         self.assertTrue(self.path.exists())
@@ -104,15 +126,12 @@ class Replay(unittest.TestCase):
         self.assertEqual(self.alloc().run("auto", "settle"), 0)
         self.assertEqual(
             [c.args[0] for c in self.api.public.call_args_list],
-            ["runtimespecs", "runtimes", runtime["name"], runtime["name"]],
+            ["runtimespecs", runtime["name"], runtime["name"]],
         )
 
     def test_wait_denied_preserves_identity(self):
-        self.api.public.side_effect = [
-            self.spec(),
-            dict(name="operations/abc"),
-            mod.Refusal(403, "DENYLISTED"),
-        ]
+        self.api.create_runtime.return_value = dict(name="operations/abc")
+        self.api.public.side_effect = [self.spec(), mod.Refusal(403, "DENYLISTED")]
         with self.assertRaises(mod.Refusal):
             self.alloc().run("auto")
         self.assertTrue(self.path.exists())
@@ -125,10 +144,10 @@ class Replay(unittest.TestCase):
             ("DENYLISTED", mod.PAUSE),
             ("QUOTA_EXCEEDED_USAGE_TIME", mod.PAUSE),
         ]:
-            self.api.public.side_effect = [
-                self.spec(),
-                dict(done=True, error=dict(code=9, details=[dict(reason=why)])),
-            ]
+            self.api.public.return_value = self.spec()
+            self.api.create_runtime.return_value = dict(
+                done=True, error=dict(code=9, details=[dict(reason=why)])
+            )
             self.assertEqual(self.alloc().run("public"), rc)
             self.assertIn(why, self.output.getvalue())
             self.assertFalse(self.path.exists())
@@ -218,7 +237,8 @@ class Replay(unittest.TestCase):
             self.assertIn("history=0/1", self.output.getvalue())
 
     def test_incomplete_public_wait_never_resubmits(self):
-        self.api.public.side_effect = [self.spec(), dict(name="operations/job")]
+        self.api.public.return_value = self.spec()
+        self.api.create_runtime.return_value = dict(name="operations/job")
         with patch.object(mod.time, "monotonic", side_effect=[0, 201]):
             self.assertEqual(self.alloc().run("auto"), mod.RETRY)
         self.assertTrue(self.path.exists())

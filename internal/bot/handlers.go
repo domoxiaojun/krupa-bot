@@ -1563,6 +1563,8 @@ func (b *Bot) handleCallback(ctx context.Context, cq *tgapi.CallbackQuery) {
 			return b.renderHomeCard(fresh)
 		})
 
+	case strings.HasPrefix(data, "gcp:"):
+		b.handleProject(ctx, cq)
 	case data == "tab:settings":
 		body, kb := renderSettingsCard(b.state.Snapshot())
 		editCard("", body, kb)

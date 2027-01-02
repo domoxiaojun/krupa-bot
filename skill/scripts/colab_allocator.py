@@ -85,8 +85,18 @@ class Google:
             raise Refusal(403, "NOT_ELIGIBLE")
 
     def public(self, path, **params):
+        """All public queries, including the runtimes collection, are read-only."""
+        return self._request("GET", path, params)
+
+    def create_runtime(self, request):
+        if str(uuid.UUID(request, version=4)) != request:
+            raise ValueError("expected a canonical allocation UUID4")
+        return self._request(
+            "POST", "runtimes", {"requestId": request, "runtimeId": "g4-" + request}
+        )
+
+    def _request(self, method, path, params):
         headers = {"X-Goog-User-Project": self.project} if self.project else {}
-        method = "POST" if path == "runtimes" else "GET"
         response = self.client.session.request(
             method,
             PUBLIC + path,
@@ -281,9 +291,7 @@ class Allocator:
         event("submit=" + backend)
         try:
             if backend == "public":
-                op = self.api.public(
-                    "runtimes", requestId=request, runtimeId="g4-" + request
-                )
+                op = self.api.create_runtime(request)
             else:
                 reply = self.api.submit(request, pending)
         except Refusal as exc:
