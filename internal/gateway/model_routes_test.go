@@ -81,6 +81,29 @@ func routed(t *testing.T, p *Proxy, key, path, body, pin, session string, status
 	return w
 }
 
+func TestMediaJobInstancePin(t *testing.T) {
+	main, peer := testNode(t, "main", 0), testNode(t, "Beta-1", 0)
+	p := routeProxy(t, main, peer)
+	for _, path := range []string{"/v1/images/generations/img_a.Beta-1", "/v1/videos/generations/vid_b.Beta-1"} {
+		routed(t, p, "unit-test", path, "", "", "", 200)
+		routed(t, p, "unit-test", path+"/cancel", "{}", "", "", 200)
+		routed(t, p, "unit-test", path, "", "main", "", 409)
+		routed(t, p, "unit-test", path+"missing", "", "", "", 403)
+	}
+	if peer.requests.Load() != 4 || main.requests.Load() != 0 {
+		t.Fatal("poll/cancel left owner")
+	}
+	for _, method := range []string{"GET", "DELETE", "POST"} {
+		path := "/v1/images/generations/img_123"
+		if method == "POST" {
+			path += "/cancel"
+		}
+		if r := classifyRoute(method, path); r.metered || r.category != CatImage || r.rateLimited != (method != "GET") {
+			t.Fatal(r)
+		}
+	}
+}
+
 func TestStrictModelRouting(t *testing.T) {
 	q, m := testNode(t, "main", 0), testNode(t, "muse", 7)
 	p := routeProxy(t, q, m)

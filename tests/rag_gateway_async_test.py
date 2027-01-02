@@ -57,10 +57,14 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
                 "COMFYUI_VIDEO_STALL_TIMEOUT_SEC",
                 "COMFYUI_AUTO_RESTART",
                 "COMFYUI_VIDEO_LOG_FILE",
+                "COMFYUI_JOB_STATE",
+                "COMFYUI_REUSE_H3",
                 "COMFYUI_IDLE_UNLOAD_SEC",
             )
         }
         os.environ["COMFYUI_VIDEO_LOG_FILE"] = str(self.work / "video_jobs.log")
+        os.environ.pop("COMFYUI_JOB_STATE", None)
+        os.environ["COMFYUI_REUSE_H3"] = "1"
         os.environ["COMFYUI_VIDEO_STALL_TIMEOUT_SEC"] = "0.4"
         os.environ["COMFYUI_AUTO_RESTART"] = "1"
         os.environ["COMFYUI_IDLE_UNLOAD_SEC"] = "1"
@@ -237,8 +241,11 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         async def post_free(req: web.Request) -> web.Response:
             body = await req.json()
             st["free_calls"].append(body)
+            if st.get("reject_free"):
+                return web.Response(status=503)
             if body.get("unload_models"):
                 st["torch_reserved_bytes"] = 64 * 1024**2
+                st["free_gib"] = 95
             return web.json_response({"ok": True})
 
         async def post_interrupt(_req: web.Request) -> web.Response:
@@ -266,7 +273,7 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
                         {
                             "name": "RTX PRO 6000",
                             "vram_total": 96 * 1024**3,
-                            "vram_free": 90 * 1024**3,
+                            "vram_free": st.get("free_gib", 90) * 1024**3,
                             "torch_vram_total": st["torch_reserved_bytes"],
                             "torch_vram_free": 0,
                         }
@@ -330,6 +337,81 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
             payload['reference_videos_b64'] = [audio]
             async with sess.post(root+"/v1/videos/generations", json=payload) as resp:
                 self.assertEqual(resp.status, 400, await resp.text())
+
+    async def test_media_journal_and_image_queue(self) -> None:
+        journal = self.work / "jobs.json"
+        os.environ["COMFYUI_JOB_STATE"] = str(journal)
+        app, root = await self._start_gateway("h3_image,h3_ref")
+        headers = {"Authorization": "Bearer " + self.api_key, "X-G4-Media-Instance": "Beta-1"}
+        async with aiohttp.ClientSession(headers=headers) as s:
+            async def post(path, body, status):
+                async with s.post(root + path, json=body) as resp:
+                    self.assertEqual(resp.status, status, await resp.text())
+                    return await resp.json()
+
+            base = "/v1/images/generations"
+            payload = {"async": True, "prompt": "private test prompt"}
+            self.comfy_state["mode"] = "image_fast"
+            async with app["comfy_sem"]:
+                first = await post(base, payload, 202)
+                self.assertTrue(first["id"].endswith(".Beta-1"))
+                self.assertEqual(first["poll_url"], base + "/" + first["id"])
+                self.assertEqual((await post(base, payload, 409))["id"], first["id"])
+                other = await post(base, dict(payload, force=True), 202)
+                async with s.delete(root + other["poll_url"]) as resp:
+                    self.assertEqual(resp.status, 200)
+            await asyncio.wait_for(asyncio.shield(app["video_jobs"][first["id"]]["task"]), 5)
+            self.assertEqual(app["video_jobs"][other["id"]]["status"], "cancelled")
+            self.assertNotIn(payload["prompt"], journal.read_text())
+            self.assertEqual(len(self.comfy_state["prompts"]), 1)
+            async with s.get(root + "/v1/videos/generations/" + first["id"]) as resp:
+                self.assertEqual(resp.status, 404)
+            async with s.get(root + base) as resp:
+                self.assertEqual(len((await resp.json())["data"]), 2)
+            await self._runners.pop().cleanup()
+            # Crash after ComfyUI accepted work: reattach by prompt_id without another POST.
+            records = json.loads(journal.read_text())
+            records[0].update(status="running", phase="generating_image", outputs=[])
+            journal.write_text(json.dumps(records))
+            app, root = await self._start_gateway("h3_image,h3_ref")
+            for _ in range(60):
+                async with s.get(root + first["poll_url"]) as resp:
+                    result = await resp.json()
+                if result.get("status") == "completed":
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(result["status"], "completed", result)
+            self.assertTrue(result["data"][0]["b64_json"])
+            content_url = result["data"][0]["url"]
+            self.assertTrue(content_url.startswith(first["poll_url"] + "?response_format=content"))
+            async with s.get(root + content_url) as resp:
+                self.assertEqual(await resp.read(), base64.b64decode(result["data"][0]["b64_json"]))
+            async with s.get(root + content_url.replace("index=0", "index=1")) as resp:
+                self.assertEqual(resp.status, 400)
+            self.assertEqual(len(self.comfy_state["prompts"]), 1)
+
+    async def test_h3_warm_switch_and_free_confirmation(self) -> None:
+        app, root = await self._start_gateway("h3_image,h3_ref")
+        st = self.comfy_state
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer " + self.api_key}) as s:
+            st["mode"] = "image_fast"
+            img = {"prompt": "bridge", "response_format": "url"}
+            async with s.post(root + "/v1/images/generations", json=img) as resp:
+                self.assertEqual(resp.status, 200, await resp.text())
+            st["mode"] = "fast_complete"
+            async with s.post(root + "/v1/videos/generations", json=dict(img, image_b64="eA==")) as resp:
+                self.assertEqual(resp.status, 200, await resp.text())
+            self.assertEqual(st["free_calls"], [])
+            st.update(mode="image_fast", free_gib=2, reject_free=True)
+            async with s.post(root + "/v1/images/edits", json=dict(img, image_b64="eA==", **{"async": True})) as resp:
+                self.assertEqual(resp.status, 202, await resp.text())
+                jid = (await resp.json())["id"]
+            rec = app["video_jobs"][jid]
+            if rec["task"]:
+                await asyncio.wait_for(asyncio.shield(rec["task"]), 5)
+            self.assertEqual(rec["status"], "completed")
+            self.assertTrue(st["free_calls"])
+            self.assertFalse(rec["freed"])
 
     async def test_chat_identity_and_hot_switch(self) -> None:
         def publish(preset):
@@ -535,6 +617,28 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.comfy_state["interrupt_calls"], 2)
         self.assertEqual(restart_calls.count("kill-session"), 1, f"expected cooldown to limit restart to 1, got {restart_calls}")
         self.assertEqual(restart_calls.count("new-session"), 1, f"expected 1 restart launch, got {restart_calls}")
+
+    async def test_reaper_adopts_warm_vmm_after_gateway_restart(self):
+        from unittest.mock import patch
+        sample = "/opt/envs/comfyui/bin/python, 64950\n/opt/envs/other/bin/python, 71000\n"
+        with patch.object(subprocess, "check_output", return_value=sample):
+            self.assertEqual(gw._comfy_process_mib(), 64950)
+        st = self.comfy_state
+        st.update(free_gib=11, torch_reserved_bytes=32 << 20)
+        sleep = asyncio.sleep
+
+        async def fast(delay):
+            await sleep(min(delay, 0.04))
+
+        with patch.object(gw, "_comfy_process_mib", return_value=64950), patch.object(gw.asyncio, "sleep", fast):
+            await self._start_gateway("h3_image,h3_ref")
+            for _ in range(60):
+                await sleep(0.05)
+                if st["free_calls"]:
+                    break
+            self.assertEqual(st["free_calls"], [{"unload_models": True, "free_memory": True}])
+            await sleep(0.25)
+            self.assertEqual(len(st["free_calls"]), 1)
 
     async def test_idle_reaper_loop_survives_exception_and_reaps_vram(self) -> None:
         # Force reaper exception on first check, then verify loop stays alive and triggers /free on later tick.

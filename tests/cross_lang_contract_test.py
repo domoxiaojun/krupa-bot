@@ -166,6 +166,30 @@ class CrossLangContractTests(unittest.TestCase):
         self.assertIn('HEALTHCHECK', dockerfile)
         self.assertIn('CMD ["sh", "-c",', dockerfile)
 
+    def test_comfy_install_reuses_system_torch_and_invalidates_marker(self):
+        from unittest.mock import patch
+        compile(boot_g4._COMFY_TORCH_PROBE, "<probe>", "exec")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            req = root / "requirements.txt"
+            req.write_text("torch\ntorchvision\ntorchsde\nkornia\n")
+            probe = subprocess.CompletedProcess([], 0, '{"torch":"2.14+cu130","torchvision":"0.29+cu130"}')
+            with (patch.object(boot_g4, "WORK", root), patch.object(boot_g4, "COMFY_VENV", root),
+                  patch.object(boot_g4, "_ensure_comfyui_repo", return_value=(root, "sha")),
+                  patch.object(boot_g4, "_ensure_system_site_venv", return_value=root/"python"),
+                  patch.object(boot_g4, "_probe_venv_python", return_value=probe),
+                  patch.object(boot_g4, "_verify_venv_import"),
+                  patch.object(boot_g4, "_pip_install_system_site") as install):
+                boot_g4.ensure_comfyui_install()
+                self.assertFalse(install.call_args.kwargs["prefer_uv"])
+                self.assertEqual((root/".comfyui_requirements.txt").read_text().splitlines(),
+                                 ["torchsde", "kornia", "av", "soundfile"])
+                boot_g4.ensure_comfyui_install()
+                self.assertEqual(install.call_count, 1)
+                req.write_text("torch\nkornia\n")
+                boot_g4.ensure_comfyui_install()
+                self.assertEqual(install.call_count, 2)
+
     def test_h3_catalog_and_quota_contract(self) -> None:
         import itertools
         from unittest.mock import patch

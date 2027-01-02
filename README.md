@@ -162,7 +162,7 @@ docker compose logs -f g4bot
 - `h3_image` → `minimax-h3-image`：6 步，默认 2048²，可指定 4096²。支持 1–16 图编辑，不支持蒙版、负面提示或 LoRA。
 - `h3_video` → `minimax-h3`：FL2VA 零图文生、一图首帧、两图首尾帧。`h3_ref` → `minimax-h3-ref`：多素材参考，不锁定首尾帧。两种视频包互斥；共同使用 24 fps、4–15 秒、17k+5 帧、默认 1344×768 和 20 步。参考输入见 [客户端接口](comfy-media-skill/SKILL.md)。
 - 磁盘按 `skill/scripts/model_catalog.json` 中的文件字节数、目标路径去重后除以 2³⁰，语音和自定义权重为估算。约 185 GiB 可用盘另留 10 GiB，启动以实时缺失文件和可用空间为准。共卡预留采用大模型档（无 RAG 52 GiB、开 RAG 42 GiB），不是实测峰值。换精度不主动删历史文件，空间紧张时按现有清理策略回收。
-- 用支持 H3 Image 的 ComfyUI（0.45+，建议当前上游）；旧实例缺节点时指定 `COMFYUI_REF` 更新。公开下载不等于可在任意地区提供 API。使用前核对 [视频许可](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) 和 [图片许可](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE)：美、英、欧盟、韩国不在社区授权范围，向第三方托管 H3-Image 需事先书面授权。
+- ComfyUI 默认固定在已验证 H3 的 `756a14f`，自定义 `COMFYUI_REF` 可覆盖，`HEAD` 才跟随上游。公开下载不等于可在任意地区提供 API。使用前核对 [视频许可](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) 和 [图片许可](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE)：美、英、欧盟、韩国不在社区授权范围，向第三方托管 H3-Image 需事先书面授权。
 
 ## 5.5 方案 A（官方）与方案 B（成人无审查画质满血）+ 跨 Agent Skill & MCP
 
@@ -188,9 +188,10 @@ docker compose logs -f g4bot
 5. **🔓 纯推理 · 无审查 / 🏛 纯推理 · 官方 / 🛡️ 逆向安全 / 💎 Muse Glimmer 1.5**
    - 8 套内置 LLM 预设均公开免 HF 授权：Swift 正常（MXFP8 61.9G / NVFP4 34.4G）、Swift-Heretic 无审查（MXFP8 61.9G / NVFP4+Q8PLE 44.6G）、**Swift-Heretic Dual-Cyber v4 逆向安全**（MXFP8 61.9G / NVFP4+Q8PLE 44.7G，融合 Cyber-Frost-35B + rezraf v3，专为反编译/红蓝队优化）、**Meta Muse Glimmer 1.5 30B 稠密**（原版 / Unbound 无审查 NVFP4 仅 19.3G，~20G 显存支持共卡，DeepSWE 74.1% + 1M 上下文 + 自动 `--vision dynamic`）。
    - **🚀 单槽提速 & 预编译秒启**：支持在「🧠 对话模型与 KV」一键开关 `BASALT_SINGLE_SLOT_BOOST=1`（`max-running=1`，自动为 Qwen4 下发 `--spec 32`、为 Muse Glimmer 下发 `--spec 16` 解锁 32/64x 宽验证），并默认启用 `BASALT_PREBUILT=auto` 自动拉取 `prebuilt-sm120` 预编译包秒启（可由 `.github/workflows/build-prebuilt.yml` 或 `ctl_g4.sh export-prebuilt --publish` 刷新）。
-- **显存与安全硬隔离**：ComfyUI 视频跑完立刻 `/free unload_models=true` 释放显存，图片空闲 **300 秒**（`COMFYUI_IDLE_UNLOAD_SEC=300`）自动卸载回主机内存，并内置视频停滞看门狗（300s）与僵尸软重启自愈及 `ComfyUI/output/` 4 GiB LRU 清理；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。
+- **显存与安全硬隔离**：Wan/LTX 视频默认立即卸载；H3 图视频尽量保留共享编码器的缓存，空闲显存不足 5 GiB 或统计失败时主动释放，`COMFYUI_REUSE_H3=0` 关闭复用。图片和保温的 H3 视频空闲 **300 秒**（`COMFYUI_IDLE_UNLOAD_SEC=300`）自动卸载回主机内存，并内置视频停滞看门狗（300s）与僵尸软重启自愈及 `ComfyUI/output/` 4 GiB LRU 清理；Web UI（`/` 与 `/ws`）强制 `/_comfy_auth/login` Cookie + 同源 `Origin` 防 CSRF，默认复用 `BASALT_KEY`。
 - **同域 OpenAI 兼容媒体接口**（严格 `Bearer` / `x-api-key` 鉴权，自动合并当前方案模型至 `/v1/models`）：
   - `POST https://<域名>/v1/images/generations`（`model`: `auto` / `qwen-image-2.1-uncensored` / `qwen-image-2.1` / `noobai-xl` / `minimax-h3-image` / 语义别名 `realistic` / `anime`，支持 `loras`、`size` 比例预设）
+  - 生图、改图、视频均支持 `async=true`；按 202 的 `poll_url` 查询或 DELETE 取消。相同在途任务返回 409 与已有 ID，`force=true` 可强制提交。多实例 ID 后缀用于绑定原机，须原样保存；同一 G4 仅网关重启时可恢复最终 prompt 的跟踪，不自动重跑未提交任务。
   - `POST https://<域名>/v1/images/edits`（支持 `multipart/form-data` 与 JSON `image_b64`，透明 Alpha / 灰度蒙版自动识别）
   - `POST https://<域名>/v1/videos/generations`（`model`: `auto` / `wan2.2-hq` / `ltx-2.5-uncensored` / `minimax-h3` / `minimax-h3-ref`，按模型支持 `fast`、`style`、`loras`、`async: true` 轮询防 Cloudflare 100s 524）
   - `GET https://<域名>/v1/models`、`GET https://<域名>/v1/models/{id}`（全模式自动补全真实上下文/量化/显存/默认参数与 ComfyUI/Audio 权重就绪状态）、`GET https://<域名>/v1/loras`、`GET https://<域名>/v1/health`

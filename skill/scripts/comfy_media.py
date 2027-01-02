@@ -962,11 +962,14 @@ class ComfyMediaClient:
         *,
         active_only: bool = True,
         limit: int = 10,
+        media: str = "video",
     ) -> dict[str, Any]:
         """List active (or recent) gateway video jobs plus live ComfyUI /queue status."""
+        if media not in ("image", "video"):
+            raise ValueError("Expected image or video")
         eff_limit = max(1, min(int(limit), _MAX_VIDEO_LIST_LIMIT))
         try:
-            res = _http_json("GET", f"{self.base_url}/v1/videos/generations", api_key=self.api_key, timeout=15.0)
+            res = _http_json("GET", f"{self.base_url}/v1/{media}s/generations", api_key=self.api_key, timeout=15.0)
             raw_items = [j for j in (res.get("data") or []) if isinstance(j, dict)]
             if active_only:
                 filtered = [
@@ -1034,6 +1037,8 @@ class ComfyMediaClient:
         loras: list[Any] | None = None,
         output_path: str | None = None,
         free_vram: bool = False,
+        detach: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model or "auto",
@@ -1059,15 +1064,32 @@ class ComfyMediaClient:
         if loras:
             payload["loras"] = loras
 
-        res = _http_json(
-            "POST",
-            f"{self.base_url}/v1/images/generations",
-            api_key=self.api_key,
-            payload=payload,
-            timeout=390.0,
-        )
+        return self._submit_image("generations", payload, output_path, detach, force)
+
+    def _submit_image(self, endpoint, payload, output_path, detach, force):
+        payload.update({"async": True, "force": force})
+        try:
+            res = _http_json("POST", f"{self.base_url}/v1/images/{endpoint}", api_key=self.api_key,
+                             payload=payload, timeout=390.0)
+        except _HTTPErrorResponse as exc:
+            if exc.status != 409 or not isinstance(exc.json_body, dict) or not exc.json_body.get("id"):
+                raise
+            res = {**exc.json_body, "attached": True}
+        # Older gateways ignore async and return the finished response directly.
+        if res.get("data"):
+            return self._save_images(res, output_path)
+        jid = str(res.get("id") or "")
+        if not jid.startswith("img_") or "/" in jid:
+            raise RuntimeError("Image response missing data or job ID")
+        print(f"[comfy-media] image job: {jid}", file=sys.stderr, flush=True)
+        if detach:
+            return res
+        return self.watch_video(jid, output_path=output_path, poll_interval=1.0)
+
+    @staticmethod
+    def _save_images(res, output_path):
         items = res.get("data") or []
-        used_model = str(res.get("model") or model or "image")
+        used_model = str(res.get("model") or "image")
         prefix = used_model.replace(".", "_").replace("-", "_")
         saved: list[dict[str, Any]] = []
         top_w = res.get("width")
@@ -1075,10 +1097,10 @@ class ComfyMediaClient:
         for idx, item in enumerate(items):
             b64 = str(item.get("b64_json") or "")
             if not b64:
-                continue
+                raise RuntimeError("Image result missing b64_json; resume with the original job ID")
             raw = base64.b64decode(b64)
             dst = _resolve_output_path(output_path, prefix=prefix, ext="png", index=idx, total=len(items))
-            dst.write_bytes(raw)
+            _atomic_write_bytes(dst, raw)
             dims = _probe_image_dimensions(raw)
             fw = dims[0] if dims else top_w
             fh = dims[1] if dims else top_h
@@ -1090,12 +1112,16 @@ class ComfyMediaClient:
                 "b64_json": b64,
                 "mime_type": "image/png",
             }
+            if "denoise" in item:
+                rec["denoise"] = item["denoise"]
             if fw is not None:
                 rec["width"] = fw
             if fh is not None:
                 rec["height"] = fh
             saved.append(rec)
         return {
+            "id": res.get("id"),
+            "denoise": res.get("denoise"),
             "model": used_model,
             "width": top_w if top_w is not None else (saved[0].get("width") if saved else None),
             "height": top_h if top_h is not None else (saved[0].get("height") if saved else None),
@@ -1121,6 +1147,8 @@ class ComfyMediaClient:
         loras: list[Any] | None = None,
         output_path: str | None = None,
         free_vram: bool = False,
+        detach: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model or "auto",
@@ -1150,50 +1178,9 @@ class ComfyMediaClient:
         if loras:
             payload["loras"] = loras
 
-        res = _http_json(
-            "POST",
-            f"{self.base_url}/v1/images/edits",
-            api_key=self.api_key,
-            payload=payload,
-            timeout=390.0,
-        )
-        items = res.get("data") or []
-        used_model = str(res.get("model") or model or "edit")
-        prefix = f"{used_model.replace('.', '_').replace('-', '_')}_edit"
-        saved: list[dict[str, Any]] = []
-        top_w = res.get("width")
-        top_h = res.get("height")
-        for idx, item in enumerate(items):
-            b64 = str(item.get("b64_json") or "")
-            if not b64:
-                continue
-            raw = base64.b64decode(b64)
-            dst = _resolve_output_path(output_path, prefix=prefix, ext="png", index=idx, total=len(items))
-            dst.write_bytes(raw)
-            dims = _probe_image_dimensions(raw)
-            fw = dims[0] if dims else top_w
-            fh = dims[1] if dims else top_h
-            rec: dict[str, Any] = {
-                "path": str(dst.resolve()),
-                "bytes": len(raw),
-                "url": item.get("url", ""),
-                "seed": item.get("seed", res.get("seed")),
-                "denoise": item.get("denoise", res.get("denoise")),
-                "b64_json": b64,
-                "mime_type": "image/png",
-            }
-            if fw is not None:
-                rec["width"] = fw
-            if fh is not None:
-                rec["height"] = fh
-            saved.append(rec)
-        return {
-            "model": used_model,
-            "seed": res.get("seed"),
-            "denoise": res.get("denoise"),
-            "source_image": str(Path(image_path).expanduser().resolve()),
-            "files": saved,
-        }
+        result = self._submit_image("edits", payload, output_path, detach, force)
+        result["source_image"] = str(Path(image_path).expanduser().resolve())
+        return result
 
     def _download_video_outputs(
         self,
@@ -1287,7 +1274,10 @@ class ComfyMediaClient:
         if not 0.1 <= poll_sec <= 60.0:
             raise ValueError("Video poll_interval must be between 0.1 and 60.0 seconds")
         encoded = urllib.parse.quote(jid, safe="")
-        poll_path = f"/v1/videos/generations/{encoded}"
+        is_image = jid.startswith("img_")
+        media = "images" if is_image else "videos"
+        poll_path = f"/v1/{media}/generations/{encoded}"
+        fmt = "b64_json" if is_image else "url"
         deadline = time.monotonic() + float(timeout_sec)
         last_prog_sig: tuple[Any, ...] | None = None
         res: dict[str, Any] | None = None
@@ -1300,7 +1290,7 @@ class ComfyMediaClient:
                     try:
                         polled = _http_json(
                             "GET",
-                            f"{self.base_url}{poll_path}?response_format=url",
+                            f"{self.base_url}{poll_path}?response_format={fmt}",
                             api_key=self.api_key,
                             timeout=60.0,
                         )
@@ -1413,6 +1403,8 @@ class ComfyMediaClient:
             ) from exc
 
         assert res is not None
+        if is_image:
+            return self._save_images(res, output_path)
         saved = self._download_video_outputs(
             res, output_path=output_path, model_hint=model_hint, poll_path=poll_path
         )
@@ -1461,7 +1453,7 @@ class ComfyMediaClient:
         negative_prompt: str = "",
         video_vae: str = "",
         output_path: str | None = None,
-        free_vram: bool = True,
+        free_vram: bool | None = None,
         timeout_sec: float | None = None,
         detach: bool = False,
         force: bool = False,
@@ -1476,9 +1468,10 @@ class ComfyMediaClient:
             "strength": strength,
             "fast": bool(fast),
             "response_format": "url",
-            "free_vram": free_vram,
             "async": True,
         }
+        if free_vram is not None:
+            payload["free_vram"] = free_vram
         if force:
             payload["force"] = True
         if size:
@@ -1617,7 +1610,7 @@ class ComfyMediaClient:
         encoded = urllib.parse.quote(jid, safe="")
         return _http_json(
             "DELETE",
-            f"{self.base_url}/v1/videos/generations/{encoded}",
+            f"{self.base_url}/v1/{'images' if jid.startswith('img_') else 'videos'}/generations/{encoded}",
             api_key=self.api_key,
             timeout=15.0,
         )
@@ -2193,13 +2186,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "comfy_generate_image",
-        "description": "Generate PNG(s), save locally, optional preview (1st <=512KiB). 'auto'=server default.",
+        "description": "Save PNG(s); optional preview ≤512 KiB.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Natural-language prompt (Qwen-Image 2.1: Chinese/English; NoobAI/others: see comfy_status).",
+                    "description": "Chinese/English or tags per comfy_status.",
                 },
                 "model": {"type": "string", "default": "auto"},
                 "size": {"type": "string", "description": "WxH or preset (3:4,9:16,16:9,portrait,landscape)."},
@@ -2213,6 +2206,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "loras": {"type": "array", "items": {"type": "string"}, "description": "['name.safetensors:0.8']"},
                 "output_path": {"type": "string"},
                 "return_image": {"type": "boolean", "default": True},
+                "detach": {"type": "boolean", "description": "Return img_ ID for comfy_video_job watch/cancel."},
+                "force": {"type": "boolean", "description": "Allow identical active jobs."},
                 "free_vram": {"type": "boolean", "default": False, "description": "Unload VRAM now (else 300s idle)."},
             },
             "required": ["prompt"],
@@ -2221,14 +2216,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "comfy_edit_image",
-        "description": "Edit/inpaint local image (/v1/images/edits), save PNG, optional preview.",
+        "description": "Edit/inpaint to PNG, optional preview.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "image_path": {"type": "string", "description": "Local PNG/JPG/WEBP."},
                 "prompt": {
                     "type": "string",
-                    "description": "Natural-language edit prompt (Qwen-Image 2.1: Chinese/English; NoobAI/others: see comfy_status).",
+                    "description": "Chinese/English or model-specific tags.",
                 },
                 "model": {"type": "string", "default": "auto"},
                 "reference_images": {"type": "array", "items": {"type": "string"}, "maxItems": 15, "description": "Extra H3 edit image paths."},
@@ -2243,6 +2238,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "loras": {"type": "array", "items": {"type": "string"}},
                 "output_path": {"type": "string"},
                 "return_image": {"type": "boolean", "default": True},
+                "detach": {"type": "boolean", "description": "Return img_ ID for comfy_video_job watch/cancel."},
+                "force": {"type": "boolean", "description": "Allow identical active jobs."},
                 "free_vram": {"type": "boolean", "default": False, "description": "Unload VRAM now (else 300s idle)."},
             },
             "required": ["image_path", "prompt"],
@@ -2257,7 +2254,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Natural-language scene/motion/camera prompt (follow comfy_status: English for Wan/LTX, Chinese/English for Qwen).",
+                    "description": "Natural-language scene, motion and camera per comfy_status.",
                 },
                 "model": {"type": "string", "default": "auto"},
                 "image_path": {"type": "string", "description": "First image for I2V."},
@@ -2283,7 +2280,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "negative_prompt": {"type": "string"},
                 "video_vae": {"type": "string"},
                 "output_path": {"type": "string"},
-                "free_vram": {"type": "boolean", "default": True},
+                "free_vram": {"type": "boolean", "description": "Override automatic model cache policy."},
                 "timeout_sec": {"type": "number", "default": 3900},
                 "detach": {"type": "boolean", "default": False, "description": "Return job_id; watch via comfy_video_job."},
                 "force": {"type": "boolean", "default": False, "description": "Bypass duplicate attach."},
@@ -2324,15 +2321,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "comfy_video_job",
-        "description": "List video jobs/queue, watch a job to download MP4, or cancel a job.",
+        "description": "List image or video jobs, watch to download PNG/MP4, or cancel.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["list", "watch", "cancel"]},
-                "job_id": {"type": "string", "description": "For watch/cancel (vid_... or prompt_id)."},
+                "media": {"type": "string", "enum": ["video", "image"], "description": "list only (default video)."},
+                "job_id": {"type": "string", "description": "For watch/cancel (img_..., vid_... or prompt_id)."},
                 "active_only": {"type": "boolean", "default": True, "description": "list: active only."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "list: max items."},
-                "output_path": {"type": "string", "description": "watch: MP4 path."},
+                "output_path": {"type": "string", "description": "watch: PNG/MP4 path."},
                 "poll_interval": {"type": "number", "minimum": 0.1, "maximum": 60.0, "default": 2.0, "description": "watch: poll sec."},
                 "wait_timeout": {"type": "number", "default": 3900, "description": "watch: timeout sec."},
             },
@@ -2536,6 +2534,7 @@ def _handle_video_job(client: ComfyMediaClient, args: dict[str, Any]) -> dict[st
     action = str(args.get("action") or "").strip().lower()
     if action == "list":
         return client.list_videos(
+            **({"media": args["media"]} if "media" in args else {}),
             active_only=bool(args.get("active_only", True)),
             limit=int(args.get("limit", 10)),
         )
@@ -2628,6 +2627,7 @@ def dispatch_mcp_request(
                     loras=args.get("loras"),
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", False)),
+                    detach=bool(args.get("detach")), force=bool(args.get("force")),
                 )
                 content = _build_image_mcp_content(
                     res,
@@ -2650,6 +2650,7 @@ def dispatch_mcp_request(
                     loras=args.get("loras"),
                     output_path=args.get("output_path"),
                     free_vram=bool(args.get("free_vram", False)),
+                    detach=bool(args.get("detach")), force=bool(args.get("force")),
                 )
                 content = _build_image_mcp_content(
                     res,
@@ -2681,7 +2682,7 @@ def dispatch_mcp_request(
                     negative_prompt=str(args.get("negative_prompt") or ""),
                     video_vae=str(args.get("video_vae") or ""),
                     output_path=args.get("output_path"),
-                    free_vram=bool(args.get("free_vram", True)),
+                    free_vram=bool(args["free_vram"]) if "free_vram" in args else None,
                     timeout_sec=float(args["timeout_sec"]) if args.get("timeout_sec") is not None else None,
                     detach=bool(args.get("detach", False)),
                     force=bool(args.get("force", False)),
@@ -3666,6 +3667,23 @@ def run_self_test() -> int:
         try:
             test_client.cancel_video = lambda jid: (cancelled_ids.append(jid) or {"id": jid, "cancelled": True})  # type: ignore[method-assign]
 
+            def _mock_image(method, url, **kw):
+                if method == "POST":
+                    assert kw["payload"]["async"] is True
+                    if url.endswith("edits"):
+                        raise _HTTPErrorResponse(409, url, b'{"id":"img_test.Beta-1"}')
+                    return {"id": "img_test.Beta-1", "status": "queued"}
+                assert url.endswith("/v1/images/generations/img_test.Beta-1?response_format=b64_json")
+                return {"id": "img_test.Beta-1", "status": "completed", "model": "test",
+                        "data": [{"b64_json": base64.b64encode(tiny_png_bytes).decode()}]}
+
+            globals()["_http_json"] = _mock_image
+            assert test_client.generate_image("prompt", detach=True)["id"] == "img_test.Beta-1"
+            saved_path = Path(td) / "async.png"
+            test_client.generate_image("prompt", output_path=str(saved_path))
+            assert saved_path.read_bytes() == tiny_png_bytes
+            assert test_client.edit_image(str(saved_path), "edit", detach=True)["attached"]
+
             def _mock_owned(method: str, url: str, **_kw: Any) -> dict[str, Any]:
                 if method == "POST":
                     return {"id": "vid_owned1", "status": "queued", "poll_url": "/v1/videos/generations/vid_owned1"}
@@ -3955,22 +3973,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_i2v.add_argument("--no-cancel-on-exit", action="store_true", help="Leave remote job running if this CLI receives SIGTERM/SIGINT")
 
     p_i2v.add_argument("--last-image", help="H3 FL2VA final frame")
+    for parser in (p_t2i, p_i2i):
+        parser.add_argument("--detach", action="store_true", help="Return image job ID for watch/cancel")
+        parser.add_argument("--force", action="store_true", help="Allow identical active jobs")
     for parser in (p_t2v, p_i2v):
+        parser.add_argument("--free-vram", action="store_true", default=None)
         for kind in ("image", "video", "audio"):
             parser.add_argument(f"--ref-{kind}", action="append", help=f"H3 Ref2VA {kind} path (repeatable)")
 
-    p_jobs = sub.add_parser("jobs", help="List active (or recent) gateway async video jobs plus ComfyUI /queue status")
+    p_jobs = sub.add_parser("jobs", help="List gateway image or video jobs and queue status")
+    p_jobs.add_argument("--media", choices=("image", "video"), default="video")
     p_jobs.add_argument("--all", dest="show_all", action="store_true", help="Include recent finished/failed/cancelled jobs (default: active only)")
     p_jobs.add_argument("--limit", type=int, default=10, help="Max jobs to return (default 10, max 50)")
 
-    p_watch = sub.add_parser("watch", help="Attach to an existing async video job and download MP4 on completion")
+    p_watch = sub.add_parser("watch", help="Watch an image/video job and download PNG or MP4")
     p_watch.add_argument("job_id", help="Video job ID (vid_...)")
     p_watch.add_argument("-o", "--output", default=None)
     p_watch.add_argument("--timeout", type=float, default=None, help="Client poll timeout seconds (default COMFY_MEDIA_VIDEO_POLL_SEC or 3900)")
     p_watch.add_argument("--poll-interval", type=float, default=2.0, help="Poll interval seconds (default 2.0)")
     p_watch.add_argument("--cancel-on-exit", action="store_true", help="Also cancel remote job if interrupted (default leaves it running)")
 
-    p_cancel = sub.add_parser("cancel", help="Cancel a queued or running async video job (vid_... or ComfyUI prompt_id)")
+    p_cancel = sub.add_parser("cancel", help="Cancel an image or video job by ID")
     p_cancel.add_argument("job_id", help="Video job ID (vid_...) or raw ComfyUI prompt_id")
 
     p_ext = sub.add_parser("extend", help="Multi-segment seamless long video via last-frame I2V chaining")
@@ -4086,7 +4109,7 @@ def main(argv: list[str] | None = None) -> int:
                 negative_prompt=args.negative,
                 loras=args.lora or None,
                 output_path=args.output,
-                free_vram=args.free_vram,
+                free_vram=args.free_vram, detach=args.detach, force=args.force,
             )
         )
     elif args.cmd == "i2i":
@@ -4105,7 +4128,7 @@ def main(argv: list[str] | None = None) -> int:
                 negative_prompt=args.negative,
                 loras=args.lora or None,
                 output_path=args.output,
-                free_vram=args.free_vram,
+                free_vram=args.free_vram, detach=args.detach, force=args.force,
             )
         )
     elif args.cmd == "t2v":
@@ -4133,7 +4156,7 @@ def main(argv: list[str] | None = None) -> int:
                 video_vae=args.video_vae,
                 output_path=args.output,
                 timeout_sec=args.timeout,
-                detach=args.detach,
+                detach=args.detach, free_vram=args.free_vram,
                 force=args.force,
                 attach_existing=not args.no_attach_existing,
                 cancel_on_exit=not args.no_cancel_on_exit,
@@ -4163,14 +4186,14 @@ def main(argv: list[str] | None = None) -> int:
                 video_vae=args.video_vae,
                 output_path=args.output,
                 timeout_sec=args.timeout,
-                detach=args.detach,
+                detach=args.detach, free_vram=args.free_vram,
                 force=args.force,
                 attach_existing=not args.no_attach_existing,
                 cancel_on_exit=not args.no_cancel_on_exit,
             )
         )
     elif args.cmd == "jobs":
-        res = client.list_videos(active_only=not args.show_all, limit=args.limit)
+        res = client.list_videos(active_only=not args.show_all, limit=args.limit, media=args.media)
     elif args.cmd == "watch":
         res = _strip_b64_for_text(
             client.watch_video(

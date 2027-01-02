@@ -434,19 +434,15 @@ def resolve_route(
             return ("images_edit", "/v1/images/edits")
         if m == "POST" and clean == "/v1/videos/generations":
             return ("videos_gen", "/v1/videos/generations")
-        if m == "GET" and clean in ("/v1/videos/generations", "/v1/videos/generations/"):
-            return ("videos_list", "/v1/videos/generations")
-        if m == "GET" and clean.startswith("/v1/videos/generations/") and len(clean) > len("/v1/videos/generations/"):
-            return ("videos_poll", clean)
-        if m == "DELETE" and clean.startswith("/v1/videos/generations/") and len(clean) > len("/v1/videos/generations/"):
-            return ("videos_cancel", clean)
-        if (
-            m == "POST"
-            and clean.startswith("/v1/videos/generations/")
-            and clean.endswith("/cancel")
-            and len(clean) > len("/v1/videos/generations/") + len("/cancel")
-        ):
-            return ("videos_cancel", clean)
+        for media in ("images", "videos"):
+            base = f"/v1/{media}/generations"
+            if m == "GET" and clean.rstrip("/") == base:
+                return ("videos_list", base)
+            if clean.startswith(base + "/") and clean[len(base)+1:]:
+                if m == "GET":
+                    return ("videos_poll", clean)
+                if m == "DELETE" or (m == "POST" and clean.endswith("/cancel")):
+                    return ("videos_cancel", clean)
         if clean == "/v1" or clean.startswith("/v1/") or clean in _BASALT_EXACT_PATHS:
             return ("basalt", clean)
         return ("comfyui", clean)
@@ -1581,6 +1577,8 @@ def build_comfy_model_entry(
     if spec.get("default_for"):
         entry["default_for"] = spec["default_for"]
 
+    if spec["task"] == "image_generation":
+        entry["capabilities"] = {**entry["capabilities"], "async": True}
     c_meta = (
         instance_meta.get("comfyui")
         if isinstance(instance_meta, dict) and isinstance(instance_meta.get("comfyui"), dict)
@@ -1810,6 +1808,12 @@ def _comfy_queue_prompt_state(qdata: Any, prompt_id: str) -> tuple[bool, bool, i
 _VIDEO_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+def _new_media_id(request, prefix: str) -> str:
+    owner = request.headers.get("X-G4-Media-Instance", "")
+    suffix = "." + owner if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,11}", owner) else ""
+    return f"{prefix}_{secrets.token_hex(8)}{suffix}"
+
+
 def _is_valid_video_job_id(job_id: str) -> bool:
     return bool(job_id) and job_id not in (".", "..") and bool(_VIDEO_JOB_ID_RE.fullmatch(job_id))
 
@@ -1990,6 +1994,30 @@ def _extract_comfy_torch_vram_bytes(sys_stats: Any) -> int:
         if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > peak:
             peak = int(raw)
     return peak
+
+
+def _comfy_process_mib() -> Optional[int]:
+    """One NVML snapshot on gateway handover, not a subprocess per request or tick."""
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"],
+            text=True, timeout=3, stderr=subprocess.DEVNULL,
+        )
+        return max((int(mem.strip()) for line in out.splitlines()
+                    for name, _, mem in [line.rpartition(",")]
+                    if name.strip().startswith("/opt/envs/comfyui/bin/python") and mem.strip().isdigit()),
+                   default=0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _gpu_free_bytes(stats: Any) -> int:
+    devices = stats.get("devices") if isinstance(stats, dict) else None
+    if not isinstance(devices, list):
+        return 0
+    return max((_nonneg_int(d.get("vram_free")) or 0 for d in devices
+                if isinstance(d, dict) and d.get("type", "cuda") == "cuda"), default=0)
 
 
 def _extract_comfy_card_used_vram_bytes(sys_stats: Any) -> Optional[int]:
@@ -2235,7 +2263,8 @@ def _serialize_video_job_summary(
         "status": eff_status,
         "phase": str(rec.get("phase") or eff_status),
         "model": str(rec.get("model") or ""),
-        "poll_url": f"/v1/videos/generations/{job_id}",
+        "poll_url": f"/v1/{'images' if rec.get('kind') == 'image' else 'videos'}/generations/{job_id}",
+        "queue_sec": rec.get("queue_sec"),
         "created": created,
         "elapsed_sec": elapsed_sec,
         "seed": rec.get("seed"),
@@ -3438,7 +3467,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         session: "aiohttp.ClientSession",
         *,
         unload_models: bool = False,
-    ) -> None:
+    ) -> bool:
         pre_ok = False
         pre_torch = 0
         pre_card: Optional[int] = None
@@ -3454,21 +3483,18 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 if resp.status >= 400:
-                    return
+                    return False
         except Exception:  # noqa: BLE001
-            return
+            return False
 
-        if not unload_models or not pre_ok:
-            return
-        # Skip sleep/polling on mock servers without device VRAM stats or when VRAM is already minimal.
-        if pre_torch == 0 and pre_card is None:
-            return
-        if pre_torch < (512 << 20) and (pre_card is None or pre_card < (1 << 30)):
-            return
-
+        if not unload_models:
+            return True
+        if not pre_ok:
+            return False
+        # /free only queues a flag. Do not count a 200 or a stable, still full card as freed.
         t_start = time.monotonic()
-        deadline = t_start + 2.5
-        prev_card: Optional[int] = None
+        deadline = t_start + 4.0
+        prev_card = None
         while time.monotonic() < deadline:
             await asyncio.sleep(0.15)
             if not await comfy_queue_is_idle(session):
@@ -3478,16 +3504,21 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 break
             cur_torch = _extract_comfy_torch_vram_bytes(cur_stats)
             cur_card = _extract_comfy_card_used_vram_bytes(cur_stats)
-            if cur_torch >= (512 << 20):
-                prev_card = cur_card
-                continue
-            if cur_card is None or pre_card is None:
-                break
-            if pre_card - cur_card >= (1 << 30):
-                break
-            if (time.monotonic() - t_start) >= 0.30 and prev_card is not None and abs(cur_card - prev_card) < (64 << 20):
-                break
+            torch_low = cur_torch < (512 << 20)
+            card_drop = pre_card - cur_card if pre_card is not None and cur_card is not None else 0
+            # On G4 the first GiB can disappear in 40 ms while another 60 GiB
+            # are still draining. Wait for a plateau, not just the first drop.
+            stable = prev_card is not None and cur_card is not None and abs(prev_card - cur_card) < (64 << 20)
             prev_card = cur_card
+            if torch_low and ((stable and card_drop >= (1 << 30)) or (pre_card is None and pre_torch >= (512 << 20))):
+                video_job_log("vram_released", card_drop_mib=card_drop >> 20, elapsed_s=round(time.monotonic()-t_start, 2))
+                return True
+        # A concurrent LLM allocation can hide a drop; check the ComfyUI process itself.
+        resident = await asyncio.to_thread(_comfy_process_mib)
+        if resident and resident < 2048:
+            return True
+        video_job_log("vram_release_unconfirmed", pre_card_mib=(pre_card or 0) >> 20)
+        return False
 
     async def comfy_queue_is_idle(session: "aiohttp.ClientSession") -> bool:
         st, qdata = await probe_json(session, f"{comfy_base}/queue", timeout_sec=5.0)
@@ -3505,7 +3536,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
         """Unload ComfyUI models only when ComfyUI's own /queue has no running or pending prompts."""
         if not await comfy_queue_is_idle(session):
             return False
-        await comfy_free_memory(session, unload_models=unload_models)
+        if not await comfy_free_memory(session, unload_models=unload_models):
+            return False
         if unload_models:
             comfy_state["last_family"] = ""
         return True
@@ -3543,7 +3575,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
     except ValueError:
         video_stall_timeout_sec = 300.0
     comfy_auto_restart = os.environ.get("COMFYUI_AUTO_RESTART", "1").strip().lower() not in ("0", "false", "no", "off")
-    comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "300")))
+    try:
+        comfy_idle_unload_sec = max(0, int(os.environ.get("COMFYUI_IDLE_UNLOAD_SEC", "300")))
+        image_timeout_sec = min(86400, max(1, int(os.environ.get("COMFYUI_IMAGE_TIMEOUT_SEC", "900"))))
+    except ValueError:
+        comfy_idle_unload_sec, image_timeout_sec = 300, 900
+    reuse_h3 = os.environ.get("COMFYUI_REUSE_H3", "1").lower() not in ("0", "off", "no", "false")
     try:
         comfy_output_max_mb = max(0, int(os.environ.get("COMFYUI_OUTPUT_MAX_MB", "4096")))
     except ValueError:
@@ -3615,7 +3652,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         comfy_state["idle_task"] = None
 
     def _schedule_idle_unload(session: "aiohttp.ClientSession") -> None:
-        if comfy_idle_unload_sec <= 0:
+        if closing or comfy_idle_unload_sec <= 0:
             return
         _cancel_idle_unload()
         my_gen = int(comfy_state["idle_gen"])
@@ -3646,6 +3683,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
     async def _comfy_idle_reaper_loop(app_ref: "web.Application") -> None:
         """Periodic safety reaper: unloads idle ComfyUI VRAM (PyTorch + aimdo) even after direct Web UI runs."""
+        # A gateway-only restart can inherit tens of GiB of idle aimdo allocations
+        # even with an empty queue and almost zero torch_reserved. Don't learn that
+        # as the idle baseline. Only look at our venv, never the LLM's allocations.
+        resident = await asyncio.to_thread(_comfy_process_mib)
+        if resident is not None and resident >= 2048:
+            reaper_state.note_activity()
+            video_job_log("warm_handover", resident_mib=resident)
         poll_interval = float(min(30, max(5, comfy_idle_unload_sec // 2)))
         while True:
             try:
@@ -3915,11 +3959,19 @@ def build_web_app(args: argparse.Namespace) -> Any:
     ) -> str:
         _cancel_idle_unload()
         await comfy_drain_stale_prompts(session, wait_sec=30.0)
-        # When switching ComfyUI model families (e.g. Qwen-Image 2.1 <-> LTX-2.5 / Wan 2.2), unload previous
-        # weights proactively so multiple large backbones never co-reside inside the shared VRAM budget.
+        # H3 graphs share the exact CLIPLoader node. Leave eviction to ComfyUI's
+        # normal memory manager when there is headroom; never force GPU residency.
         last_family = str(comfy_state.get("last_family") or "")
-        if family and last_family and last_family != family:
-            await comfy_free_if_idle(session, unload_models=True)
+        if last_family and family:
+            shared = reuse_h3 and family in catalog.H3_PACKS and last_family in catalog.H3_PACKS
+            if shared:
+                ok, stats = await check_comfy_status(session, timeout_sec=1.5)
+                free = _gpu_free_bytes(stats) if ok else 0
+                shared = free >= (5 << 30)
+                video_job_log("cache_decision", previous=last_family, family=family,
+                              free_mib=free >> 20, reuse=shared)
+            if not shared and (last_family != family or family in catalog.H3_PACKS):
+                await comfy_free_if_idle(session)
         if family:
             comfy_state["last_family"] = family
 
@@ -3984,6 +4036,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
             ws_state: dict[str, Any] = {}
             last_sig: Any = None
             last_node: str = ""
+            node_started = time.monotonic()
             last_log_mono = 0.0
             backoff = 0.5
             while True:
@@ -4013,6 +4066,11 @@ def build_web_app(args: argparse.Namespace) -> Any:
                                 and cur_node
                                 and cur_node != last_node
                             ):
+                                now = time.monotonic()
+                                if last_node:
+                                    video_job_log("node_done", job_id=job_record.get("id", ""), stage=stage,
+                                                  node=last_node, elapsed_s=round(now - node_started, 3))
+                                node_started = now
                                 last_node = cur_node
                                 job_record["active_node"] = cur_node
                                 job_record["last_activity_mono"] = time.monotonic()
@@ -4229,6 +4287,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                             fields["missing_s"] = round(now_mono - first_missing_mono, 1)
                         _vwait("heartbeat", **fields)
         except asyncio.CancelledError:
+            if closing and journal and job_record and not job_record.get("cancel_requested") and stage != "keyframe":
+                raise
             _vwait("wait_cancelled", elapsed_s=round(time.monotonic() - wait_start, 1))
             drained = await asyncio.shield(comfy_cancel_prompt(session, prompt_id, reason="cancelled", wait_sec=30.0))
             if not drained:
@@ -4259,17 +4319,17 @@ def build_web_app(args: argparse.Namespace) -> Any:
         job_record: Optional[dict[str, Any]] = None,
         stage: str = "",
     ) -> list[dict[str, str]]:
-        sem: asyncio.Semaphore = app["comfy_sem"]
         is_video_family = family in _COMFY_VIDEO_FAMILIES
         ws_task: Optional[asyncio.Task[None]] = None
-        async with sem:
+        succeeded = False
+        async with video_sem_slot(job_record, stage or family):
             reaper_state.note_activity()
             if job_record is not None and job_record.get("cancel_requested"):
                 raise asyncio.CancelledError
             try:
                 if job_record is not None:
                     job_record["status"] = "running"
-                    job_record["phase"] = "generating_video" if is_video_family else job_record.get("phase", "running")
+                    job_record["phase"] = "generating_video" if is_video_family else "generating_image"
                     if not job_record.get("started_at"):
                         job_record["started_at"] = time.time()
                     job_record["progress"] = None
@@ -4298,6 +4358,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 target_ref["prompt_id"] = prompt_id
                 if job_record is not None:
                     job_record["prompt_id"] = prompt_id
+                    checkpoint()
                     video_job_log(
                         "prompt_submitted",
                         job_id=str(job_record.get("id") or ""),
@@ -4311,21 +4372,24 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     timeout_sec=timeout_sec,
                     job_record=job_record,
                     stage=stage or family,
+                    stall_timeout_sec=None if is_video_family else 0,
                     done_event=done_event,
                     ws_connected_event=ws_connected_event,
                 )
+                succeeded = True
             finally:
                 if ws_task is not None:
                     ws_task.cancel()
                     await asyncio.gather(ws_task, return_exceptions=True)
                     ws_task = None
-                if free_vram or is_video_family:
-                    if is_video_family:
-                        await asyncio.shield(comfy_free_if_idle(session, unload_models=True))
-                    else:
-                        await asyncio.shield(comfy_free_memory(session, unload_models=False))
-                        _schedule_idle_unload(session)
-                else:
+                release = free_vram or not succeeded or (is_video_family and family in catalog.H3_PACKS and not reuse_h3)
+                if not release and family in catalog.H3_PACKS:
+                    ok, stats = await check_comfy_status(session, timeout_sec=1.5)
+                    release = not ok or _gpu_free_bytes(stats) < (5 << 30)
+                freed = not closing and release and await asyncio.shield(comfy_free_if_idle(session))
+                if job_record is not None:
+                    job_record["freed"] = freed
+                if not freed:
                     _schedule_idle_unload(session)
                 await asyncio.shield(_maybe_prune_comfy_output())
             return outputs
@@ -4362,10 +4426,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 raise TimeoutError(msg) from exc
             acquired = True
             if job_record is not None:
-                video_job_log("slot_acquired", job_id=job_id, stage=stage, wait_s=round(time.monotonic() - t0, 1))
+                job_record["queue_sec"] = round(time.monotonic() - t0, 3)
+                video_job_log("slot_acquired", job_id=job_id, stage=stage, wait_s=job_record["queue_sec"])
             yield
         finally:
             if acquired:
+                activity_state["last_business_activity_ts"] = time.time()
                 sem.release()
 
     def _cleanup_temp_comfy_input(filename: Optional[str]) -> None:
@@ -4441,7 +4507,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 raise RuntimeError(f"ComfyUI /view HTTP {resp.status}")
             return raw
 
-    def _output_view_url(request: "web.Request", desc: dict[str, str]) -> str:
+    def _output_view_url(request: "web.Request", desc: dict[str, str], index: int = 0) -> str:
+        # /view follows the site's UI tunnel, not necessarily the issuing replica.
+        jid = request.get("media_job_id", "")
+        if "." in jid:
+            media = "images" if jid.startswith("img_") else "videos"
+            return f"/v1/{media}/generations/{jid}?response_format=content&index={index}"
         qs = urllib.parse.urlencode(
             {
                 "filename": desc["filename"],
@@ -4578,6 +4649,30 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 or _opt_int(fields, "n", 1) != 1 or fields.get("video_vae")):
             raise ValueError("H3 uses CFG 1, n=1; no negative prompt, LoRAs, fast mode or VAE override")
 
+    async def execute_image(request, session, fields, files, wf, family, model, seed, meta, free_vram, inputs=()):
+        # Ignore random upload names and generated seeds. Never store request bodies.
+        def fingerprint():
+            opts = {k: v for k, v in fields.items() if k not in ("async", "force", "response_format", "free_vram")}
+            digests = {k: hashlib.sha256(data).hexdigest() for k, (data, _) in files.items()}
+            return hashlib.sha256(json.dumps([request.path, model, opts, digests], sort_keys=True).encode()).hexdigest()
+
+        fp = await asyncio.to_thread(fingerprint)
+        jobs = app["video_jobs"]
+        dup = _find_active_duplicate_video_job(jobs, fp)
+        if dup and not _opt_bool(fields, "force"):
+            return web.json_response({**_serialize_video_job_summary(*dup),
+                                      "error": {"code": "duplicate_image_job", "message": "Image job already active"}}, status=409)
+        jid = _new_media_id(request, "img")
+        rec = dict(id=jid, kind="image", status="queued", phase="queued", model=model, seed=seed,
+                   created=int(time.time()), meta=meta, fingerprint=fp, free_vram=free_vram,
+                   response_format=str(fields.get("response_format") or "b64_json"))
+        register_job(rec)
+        if _opt_bool(fields, "async"):
+            track_media_task(rec, asyncio.create_task(run_direct(rec, session, wf, family)), inputs)
+            return web.json_response(_serialize_video_job_summary(jid, rec), status=202)
+        request["media_job_id"] = jid
+        return await run_direct(rec, session, wf, family)
+
     async def handle_images_gen(
         request: "web.Request",
         session: "aiohttp.ClientSession",
@@ -4635,16 +4730,17 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     seed=seed, negative_prompt=neg, loras=loras, uncensored=is_unc,
                 )
 
-            outputs = await comfy_execute_workflow(
-                session, wf, family=family, timeout_sec=360.0, free_vram=free_vram
-            )
+            outputs = await execute_image(request, session, fields, _files, wf, family, model_id,
+                                          used_seed, {"width": w, "height": h}, free_vram)
+            if isinstance(outputs, web.StreamResponse):
+                return outputs
             data_items: list[dict[str, Any]] = []
             for desc in outputs:
                 item: dict[str, Any] = {
                     "revised_prompt": prompt,
                     "seed": used_seed,
                     "filename": desc["filename"],
-                    "url": _output_view_url(request, desc),
+                    "url": _output_view_url(request, desc, len(data_items)),
                 }
                 if resp_fmt != "url":
                     img_bytes = await comfy_fetch_output_bytes(session, desc)
@@ -4662,6 +4758,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 },
                 status=200,
             )
+        except web.HTTPException:
+            raise
         except ValueError as exc:
             log_access(request.method, request.path, "images_gen", 400, t0)
             return web.json_response({"error": {"message": str(exc)}}, status=400)
@@ -4764,9 +4862,16 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     loras=loras, uncensored=is_unc,
                 )
 
-            outputs = await comfy_execute_workflow(
-                session, wf, family=family, timeout_sec=360.0, free_vram=free_vram
-            )
+            meta = {"denoise": effective_denoise}
+            if family == "h3_image":
+                meta.update(width=w, height=h)
+            outputs = await execute_image(request, session, fields, files, wf, family, model_id, used_seed,
+                                          meta, free_vram, (uploaded_img, uploaded_mask, *extra_inputs))
+            if isinstance(outputs, web.StreamResponse):
+                if outputs.status == 202:
+                    uploaded_img = uploaded_mask = None
+                    extra_inputs.clear()
+                return outputs
             data_items: list[dict[str, Any]] = []
             for desc in outputs:
                 item: dict[str, Any] = {
@@ -4774,7 +4879,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "seed": used_seed,
                     "denoise": effective_denoise,
                     "filename": desc["filename"],
-                    "url": _output_view_url(request, desc),
+                    "url": _output_view_url(request, desc, len(data_items)),
                 }
                 if resp_fmt != "url":
                     out_bytes = await comfy_fetch_output_bytes(session, desc)
@@ -4791,6 +4896,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 },
                 status=200,
             )
+        except web.HTTPException:
+            raise
         except ValueError as exc:
             log_access(request.method, request.path, "images_edit", 400, t0)
             return web.json_response({"error": {"message": str(exc)}}, status=400)
@@ -4988,6 +5095,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     vid_target["prompt_id"] = vid_pid
                     if job_record is not None:
                         job_record["prompt_id"] = vid_pid
+                        job_record["inputs"] = [tmp_name]
+                        checkpoint()
                         video_job_log(
                             "prompt_submitted",
                             job_id=str(job_record.get("id") or job_id),
@@ -5026,8 +5135,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     for kf_desc in kf_outs:
                         _cleanup_temp_comfy_output(kf_desc)
                     kf_outs = []
-                    _cleanup_temp_comfy_input(tmp_name)
-                    if free_vram:
+                    if not closing:
+                        _cleanup_temp_comfy_input(tmp_name)
+                        checkpoint()
+                    if free_vram and not closing:
                         await asyncio.shield(comfy_free_if_idle(session, unload_models=True))
                     else:
                         _schedule_idle_unload(session)
@@ -5065,122 +5176,122 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 _cleanup_temp_comfy_output(kf_desc)
             _cleanup_temp_comfy_input(tmp_name)
 
-    async def _run_direct_video_bg(
-        session: "aiohttp.ClientSession",
-        *,
-        workflow: dict[str, Any],
-        family: str,
-        free_vram: bool,
-        job_record: dict[str, Any],
-        uploaded_input: Optional[str] = None,
-    ) -> None:
-        """Background runner for async direct video jobs: serializes via comfy_sem and guarantees /free."""
-        ws_task: Optional[asyncio.Task[None]] = None
-        job_id = str(job_record.get("id") or "")
+    # A small, per-instance journal. Persist identifiers/descriptors, never prompts,
+    # workflows, exception text or media bytes. No auto-replay after an uncertain POST.
+    journal = os.environ.get("COMFYUI_JOB_STATE", "").strip()
+    closing = False
+    durable_fields = ("id", "kind", "status", "phase", "model", "seed", "meta", "created",
+                      "started_at", "finished_at", "queue_sec", "prompt_id", "outputs", "fingerprint",
+                      "response_format", "free_vram", "cancel_requested", "inputs", "freed")
+
+    def checkpoint():
+        if not journal or closing:
+            return
+        # Bounded local atomic rename, only on transitions (not progress ticks or polls).
+        jobs = app["video_jobs"]
+        tmp = Path(journal + f".{os.getpid()}.tmp")
         try:
-            if job_record.get("cancel_requested"):
-                raise asyncio.CancelledError
-            async with video_sem_slot(job_record, "direct_video"):
-                reaper_state.note_activity()
-                try:
-                    if job_record.get("cancel_requested"):
-                        raise asyncio.CancelledError
-                    job_record["status"] = "running"
-                    job_record["phase"] = "generating_video"
-                    job_record["started_at"] = int(time.time())
-                    job_record["progress"] = None
-                    job_record["last_activity_mono"] = time.monotonic()
-                    # Proactively evict any cached image or prior video weights before loading heavy video DiTs.
-                    await comfy_free_if_idle(session, unload_models=True)
-                    video_job_log(
-                        "phase_start",
-                        job_id=job_id,
-                        stage="video",
-                        family=family,
-                        model=job_record.get("model"),
-                    )
-                    cid = f"g4gw-{secrets.token_hex(6)}"
-                    target_ref: dict[str, str] = {"prompt_id": ""}
-                    vid_done = asyncio.Event()
-                    vid_ws_conn = asyncio.Event()
-                    ws_task = _start_ws_progress_watcher(
-                        session,
-                        client_id=cid,
-                        target_ref=target_ref,
-                        job_record=job_record,
-                        stage="video",
-                        done_event=vid_done,
-                        ws_connected_event=vid_ws_conn,
-                    )
-                    pid = await comfy_submit_workflow(session, workflow, family=family, client_id=cid)
-                    target_ref["prompt_id"] = pid
-                    job_record["prompt_id"] = pid
-                    video_job_log(
-                        "prompt_submitted",
-                        job_id=job_id,
-                        stage="video",
-                        prompt_id=pid,
-                        family=family,
-                    )
-                    outputs = await comfy_wait_prompt(
-                        session,
-                        pid,
-                        timeout_sec=video_timeout_sec,
-                        job_record=job_record,
-                        stage="video",
-                        done_event=vid_done,
-                        ws_connected_event=vid_ws_conn,
-                    )
-                    job_record["status"] = "completed"
-                    job_record["phase"] = "completed"
-                    job_record["outputs"] = outputs
-                    job_record["finished_at"] = time.time()
-                    video_job_log(
-                        "completed",
-                        job_id=job_id,
-                        model=job_record.get("model"),
-                        elapsed_s=_video_job_elapsed_sec(job_record),
-                        outputs=",".join(d.get("filename", "") for d in outputs)[:200],
-                    )
-                finally:
-                    if ws_task is not None:
-                        ws_task.cancel()
-                        await asyncio.gather(ws_task, return_exceptions=True)
-                        ws_task = None
-                    _cleanup_temp_comfy_input(uploaded_input)
-                    if free_vram:
-                        await asyncio.shield(comfy_free_if_idle(session, unload_models=True))
-                        job_record["freed"] = True
-                    else:
+            data = [{k: rec[k] for k in durable_fields if k in rec} for rec in jobs.values()]
+            with open(tmp, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+                json.dump(data, f, separators=(",", ":"))
+            os.replace(tmp, journal)
+        except (OSError, TypeError, ValueError) as exc:
+            video_job_log("checkpoint_failed", error=type(exc).__name__)
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+    def register_job(rec):
+        jobs = app["video_jobs"]
+        if sum(j.get("status") in ("queued", "running") for j in jobs.values()) >= 32:
+            raise web.HTTPTooManyRequests(text="Media queue full", headers={"Retry-After": "30"})
+        jobs[rec["id"]] = rec
+        _prune_video_jobs(jobs)
+        checkpoint()
+
+    async def reattach(rec):
+        # ComfyUI survives a gateway-only restart. Follow /history and /queue
+        # without sending a second /prompt or starting a new generation.
+        session = app["http_client"]
+        async with app["comfy_sem"]:
+            limit = image_timeout_sec if rec["kind"] == "image" else video_timeout_sec
+            age = max(0, time.time() - float(rec.get("started_at") or rec["created"]))
+            try:
+                outputs = await comfy_wait_prompt(session, rec["prompt_id"], timeout_sec=max(5, limit - age),
+                                                  job_record=rec, stage="resume", stall_timeout_sec=0)
+                rec.update(status="completed", phase="completed", outputs=outputs, finished_at=time.time())
+            finally:
+                if not closing:
+                    activity_state["last_business_activity_ts"] = time.time()
+                    if rec.get("free_vram") or rec["status"] != "completed":
+                        rec["freed"] = await comfy_free_if_idle(session)
+                    if not rec.get("freed"):
                         _schedule_idle_unload(session)
-                    await asyncio.shield(_maybe_prune_comfy_output())
+
+    def restore_jobs():
+        if not journal or not Path(journal).is_file():
+            return
+        try:
+            records = json.loads(Path(journal).read_text(encoding="utf-8"))
+            if not isinstance(records, list):
+                raise ValueError("bad media journal")
+            for rec in records[-200:]:
+                if not isinstance(rec, dict) or not isinstance(rec.get("id"), str) or not _is_valid_video_job_id(rec["id"]):
+                    continue
+                app["video_jobs"][rec["id"]] = rec
+                if rec.get("status") in ("queued", "running"):
+                    if rec.get("prompt_id") and rec.get("phase") in ("generating_image", "generating_video"):
+                        track_media_task(rec, asyncio.create_task(reattach(rec)), rec.get("inputs", ()))
+                    else:
+                        rec.update(status="failed", phase="failed", finished_at=time.time(),
+                                   error="Gateway restarted before final prompt submission; not replayed")
+                        for name in rec.pop("inputs", ()):
+                            _cleanup_temp_comfy_input(name)
+            checkpoint()
+        except (OSError, TypeError, ValueError) as exc:
+            video_job_log("journal_read_failed", error=type(exc).__name__)
+
+    async def run_direct(rec, session, workflow, family):
+        image = rec["kind"] == "image"
+        try:
+            outputs = await comfy_execute_workflow(
+                session, workflow, family=family, job_record=rec,
+                timeout_sec=image_timeout_sec if image else video_timeout_sec,
+                free_vram=rec["free_vram"], stage="image" if image else "video",
+            )
+            rec.update(status="completed", phase="completed", outputs=outputs)
+            return outputs
         except asyncio.CancelledError:
-            job_record["status"] = "cancelled"
-            job_record["phase"] = "cancelled"
-            job_record["cancel_requested"] = True
-            job_record["error"] = "Cancelled by request"
-            job_record["finished_at"] = time.time()
-            video_job_log(
-                "cancelled",
-                job_id=job_id,
-                model=job_record.get("model"),
-                elapsed_s=_video_job_elapsed_sec(job_record),
-            )
+            rec.update(status="cancelled", phase="cancelled", cancel_requested=True, error="Cancelled")
             raise
-        except Exception as exc:  # noqa: BLE001
-            job_record["status"] = "failed"
-            job_record["phase"] = "failed"
-            job_record["error"] = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            job_record["finished_at"] = time.time()
-            video_job_log(
-                "failed",
-                job_id=job_id,
-                model=job_record.get("model"),
-                elapsed_s=_video_job_elapsed_sec(job_record),
-                error=job_record["error"],
-            )
+        except Exception as exc:
+            rec.update(status="failed", phase="failed", error=f"{type(exc).__name__}: {exc}")
+            raise
         finally:
-            _cleanup_temp_comfy_input(uploaded_input)
+            rec["finished_at"] = time.time()
+            checkpoint()
+            video_job_log(rec["status"], job_id=rec["id"], model=rec["model"],
+                          elapsed_s=_video_job_elapsed_sec(rec), error=rec.get("error", ""))
+
+    def track_media_task(rec, task, inputs=()):
+        rec["task"] = task
+        rec["inputs"] = [name for name in inputs if name]
+        app["bg_tasks"].add(task)
+        checkpoint()
+
+        def done(t):
+            app["bg_tasks"].discard(t)
+            rec["task"] = None
+            if t.cancelled():
+                # Cancellation can race with the first invocation of the coroutine.
+                rec.update(status="cancelled", phase="cancelled", finished_at=time.time())
+            elif (exc := t.exception()) is not None:
+                rec.update(status="failed", phase="failed", finished_at=time.time(), error=str(exc))
+            if not closing:
+                for name in rec.pop("inputs", ()):
+                    _cleanup_temp_comfy_input(name)
+                checkpoint()
+
+        task.add_done_callback(done)
 
     async def handle_videos_gen(
         request: "web.Request",
@@ -5216,7 +5327,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
             neg = str(fields.get("negative_prompt") or "")
             loras = _parse_loras_field(fields)
             resp_fmt = str(fields.get("response_format") or "b64_json").strip().lower()
-            free_vram = _opt_bool(fields, "free_vram", True)
+            free_vram = _opt_bool(fields, "free_vram", not (is_h3 and reuse_h3))
             async_mode = _opt_bool(fields, "async", False)
             force_submit = _opt_bool(fields, "force", False)
             jobs: dict[str, dict[str, Any]] = app["video_jobs"]
@@ -5318,7 +5429,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     if dup is not None:
                         return _duplicate_conflict_response(dup[0], dup[1])
 
-                job_id = f"vid_{secrets.token_hex(8)}"
+                job_id = _new_media_id(request, "vid")
+                request["media_job_id"] = job_id
                 rec: dict[str, Any] = {
                     "id": job_id,
                     "kind": "pipeline",
@@ -5339,8 +5451,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "progress": None,
                     "task": None,
                 }
-                jobs[job_id] = rec
-                _prune_video_jobs(jobs, max_entries=200)
+                register_job(rec)
                 video_job_log(
                     "submit",
                     job_id=job_id,
@@ -5373,31 +5484,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                             free_vram=free_vram, job_record=rec,
                         )
                     )
-                    rec["task"] = task
-
-                    def _on_bg_done(t: asyncio.Task[Any], _rec: dict[str, Any] = rec) -> None:
-                        _rec["task"] = None
-                        app["bg_tasks"].discard(t)
-                        if t.cancelled():
-                            video_job_log(
-                                "background_task_cancelled",
-                                job_id=str(_rec.get("id") or ""),
-                                status=_rec.get("status"),
-                                phase=_rec.get("phase"),
-                            )
-                        else:
-                            exc = t.exception()
-                            if exc is not None:
-                                video_job_log(
-                                    "background_task_error",
-                                    job_id=str(_rec.get("id") or ""),
-                                    status=_rec.get("status"),
-                                    phase=_rec.get("phase"),
-                                    error=f"{type(exc).__name__}: {exc}",
-                                )
-
-                    app["bg_tasks"].add(task)
-                    task.add_done_callback(_on_bg_done)
+                    track_media_task(rec, task)
                     log_access(request.method, request.path, "videos_gen(wan22_hq_pipeline_async)", 202, t0)
                     return web.json_response(
                         {
@@ -5602,7 +5689,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     filename_prefix="video/api_ltx25_unc",
                 )
 
-            job_id = f"vid_{secrets.token_hex(8)}"
+            job_id = _new_media_id(request, "vid")
+            request["media_job_id"] = job_id
             rec = {
                 "id": job_id,
                 "kind": "direct_bg",
@@ -5622,8 +5710,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 "progress": None,
                 "task": None,
             }
-            jobs[job_id] = rec
-            _prune_video_jobs(jobs, max_entries=200)
+            register_job(rec)
             video_job_log(
                 "submit",
                 job_id=job_id,
@@ -5647,107 +5734,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 )
 
             if async_mode:
-                task = asyncio.create_task(
-                    _run_direct_video_bg(
-                        session,
-                        workflow=wf,
-                        family=family,
-                        free_vram=free_vram,
-                        job_record=rec,
-                        uploaded_input=uploaded_img,
-                    )
-                )
+                track_media_task(rec, asyncio.create_task(run_direct(rec, session, wf, family)),
+                                 (uploaded_img, *extra_inputs))
                 bg_owns_upload = True
-                rec["task"] = task
-
-                def _on_direct_bg_done(t: asyncio.Task[Any], _rec: dict[str, Any] = rec) -> None:
-                    # Also covers cancellation before the background coroutine starts.
-                    for name in extra_inputs:
-                        _cleanup_temp_comfy_input(name)
-                    _cleanup_temp_comfy_input(uploaded_img)
-                    _rec["task"] = None
-                    app["bg_tasks"].discard(t)
-                    if t.cancelled():
-                        video_job_log(
-                            "background_task_cancelled",
-                            job_id=str(_rec.get("id") or ""),
-                            status=_rec.get("status"),
-                            phase=_rec.get("phase"),
-                        )
-                    else:
-                        exc = t.exception()
-                        if exc is not None:
-                            video_job_log(
-                                "background_task_error",
-                                job_id=str(_rec.get("id") or ""),
-                                status=_rec.get("status"),
-                                phase=_rec.get("phase"),
-                                error=f"{type(exc).__name__}: {exc}",
-                            )
-
-                app["bg_tasks"].add(task)
-                task.add_done_callback(_on_direct_bg_done)
                 log_access(request.method, request.path, f"videos_gen({family}_async)", 202, t0)
-                return web.json_response(
-                    {
-                        "id": job_id,
-                        "status": "queued",
-                        "phase": str(rec.get("phase") or "queued"),
-                        "poll_url": f"/v1/videos/generations/{job_id}",
-                        "model": model_id,
-                        "seed": used_seed,
-                        **meta,
-                    },
-                    status=202,
-                )
+                return web.json_response({**_serialize_video_job_summary(job_id, rec), **meta}, status=202)
 
-            try:
-                outputs = await comfy_execute_workflow(
-                    session,
-                    wf,
-                    family=family,
-                    timeout_sec=video_timeout_sec,
-                    free_vram=free_vram,
-                    job_record=rec,
-                    stage="video",
-                )
-                rec["status"] = "completed"
-                rec["phase"] = "completed"
-                rec["outputs"] = outputs
-                rec["finished_at"] = time.time()
-                video_job_log(
-                    "completed",
-                    job_id=job_id,
-                    model=model_id,
-                    elapsed_s=_video_job_elapsed_sec(rec),
-                    outputs=",".join(d.get("filename", "") for d in outputs)[:200],
-                )
-            except asyncio.CancelledError:
-                rec["status"] = "cancelled"
-                rec["phase"] = "cancelled"
-                rec["cancel_requested"] = True
-                rec["error"] = "Cancelled (client disconnected)"
-                rec["finished_at"] = time.time()
-                video_job_log(
-                    "cancelled",
-                    job_id=job_id,
-                    model=model_id,
-                    elapsed_s=_video_job_elapsed_sec(rec),
-                )
-                raise
-            except Exception as exc:
-                rec["status"] = "failed"
-                rec["phase"] = "failed"
-                rec["error"] = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-                rec["finished_at"] = time.time()
-                video_job_log(
-                    "failed",
-                    job_id=job_id,
-                    model=model_id,
-                    elapsed_s=_video_job_elapsed_sec(rec),
-                    error=rec["error"],
-                )
-                raise
+            outputs = await run_direct(rec, session, wf, family)
             data_items = []
             for desc in outputs:
                 item = {
@@ -5773,6 +5766,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 },
                 status=200,
             )
+        except web.HTTPException:
+            raise
         except ValueError as exc:
             log_access(request.method, request.path, "videos_gen", 400, t0)
             return web.json_response({"error": {"message": str(exc)}}, status=400)
@@ -5798,7 +5793,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         active_items: list[dict[str, Any]] = []
         recent_items: list[dict[str, Any]] = []
         for jid, rec in jobs.items():
-            if not isinstance(rec, dict):
+            if not isinstance(rec, dict) or (rec.get("kind") == "image") != request.path.startswith("/v1/images/"):
                 continue
             item = _serialize_video_job_summary(jid, rec, now=now_ts)
             if item["status"] in ("queued", "running", "cancelling"):
@@ -5844,10 +5839,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
         clean_path: str,
         t0: int,
     ) -> "web.StreamResponse":
-        prompt_id = clean_path.split("/v1/videos/generations/", 1)[1].strip("/")
+        image = clean_path.startswith("/v1/images/")
+        prompt_id = clean_path.split("/generations/", 1)[1].strip("/")
         if not _is_valid_video_job_id(prompt_id):
             return web.json_response({"error": {"message": "invalid job id"}}, status=400)
         jobs: dict[str, dict[str, Any]] = app["video_jobs"]
+        if image != prompt_id.startswith("img_"):
+            return web.json_response({"error": {"message": "wrong media type"}}, status=404)
         tracked = prompt_id in jobs
         job_meta = jobs.get(prompt_id) or {}
         resp_fmt = (
@@ -5856,7 +5854,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         )
         try:
             # Handle gateway-managed background video jobs (2-stage pipeline or async direct video)
-            if tracked and job_meta.get("kind") in ("pipeline", "direct_bg"):
+            if tracked and job_meta.get("kind") in ("pipeline", "direct_bg", "image"):
                 pstatus = str(job_meta.get("status") or "running")
                 elapsed_sec = _video_job_elapsed_sec(job_meta, time.time())
                 if pstatus == "failed":
@@ -5904,13 +5902,20 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         running_payload["progress"] = job_meta["progress"]
                     return web.json_response(running_payload, status=200)
                 outputs = job_meta.get("outputs") or []
+                request["media_job_id"] = prompt_id
+                if resp_fmt == "content":
+                    index = _nonneg_int(request.query.get("index", "0"))
+                    if index is None or index >= len(outputs):
+                        return web.json_response({"error": {"message": "invalid output index"}}, status=400)
+                    return web.Response(body=await comfy_fetch_output_bytes(session, outputs[index]),
+                                        content_type="image/png" if image else "video/mp4")
             else:
-                if not tracked and prompt_id.startswith("vid_"):
+                if not tracked and prompt_id.startswith(("vid_", "img_")):
                     log_access(request.method, request.path, "videos_poll", 404, t0)
                     return web.json_response(
                         {
                             "error": {
-                                "message": f"video job {prompt_id!r} not found (expired or gateway restarted)",
+                                "message": f"media job {prompt_id!r} not found or expired",
                                 "code": "job_not_found",
                             }
                         },
@@ -5947,9 +5952,9 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
                 if str(status_obj.get("status_str") or "").lower() == "error":
                     if job_meta.get("free_vram", True) and not job_meta.get("freed"):
-                        await comfy_free_if_idle(session, unload_models=True)
+                        confirmed = await comfy_free_if_idle(session, unload_models=True)
                         if prompt_id in jobs:
-                            jobs[prompt_id]["freed"] = True
+                            jobs[prompt_id]["freed"] = confirmed
                     msgs = status_obj.get("messages") or []
                     return web.json_response(
                         {
@@ -5964,17 +5969,17 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     return web.json_response({"id": prompt_id, "status": "running"}, status=200)
 
                 if job_meta.get("free_vram", True) and not job_meta.get("freed"):
-                    await comfy_free_if_idle(session, unload_models=True)
+                    confirmed = await comfy_free_if_idle(session, unload_models=True)
                     if prompt_id in jobs:
-                        jobs[prompt_id]["freed"] = True
+                        jobs[prompt_id]["freed"] = confirmed
 
             data_items: list[dict[str, Any]] = []
             for desc in outputs:
                 item: dict[str, Any] = {
                     "filename": desc["filename"],
                     "subfolder": desc.get("subfolder", ""),
-                    "mime_type": "video/mp4",
-                    "url": _output_view_url(request, desc),
+                    "mime_type": "image/png" if image else "video/mp4",
+                    "url": _output_view_url(request, desc, len(data_items)),
                     "seed": job_meta.get("seed"),
                     **(job_meta.get("meta") or {}),
                 }
@@ -6005,7 +6010,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
         clean_path: str,
         t0: int,
     ) -> "web.StreamResponse":
-        raw_tail = clean_path.split("/v1/videos/generations/", 1)[1].strip("/")
+        raw_tail = clean_path.split("/generations/", 1)[1].strip("/")
         if raw_tail.endswith("/cancel"):
             raw_tail = raw_tail[: -len("/cancel")].strip("/")
         job_id = raw_tail
@@ -6013,6 +6018,9 @@ def build_web_app(args: argparse.Namespace) -> Any:
             return web.json_response({"error": {"message": "invalid job id"}}, status=400)
         jobs: dict[str, dict[str, Any]] = app["video_jobs"]
         job_meta = jobs.get(job_id)
+        if (clean_path.startswith("/v1/images/") != job_id.startswith("img_")
+                or (job_meta is None and job_id.startswith(("img_", "vid_")))):
+            return web.json_response({"error": {"message": "media job not found"}}, status=404)
         try:
             if job_meta is not None:
                 cur_status = str(job_meta.get("status") or "running")
@@ -6028,6 +6036,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     )
                 already_cancelling = bool(job_meta.get("cancel_requested"))
                 job_meta["cancel_requested"] = True
+                checkpoint()
                 wake_ev = job_meta.get("_wake_event")
                 if isinstance(wake_ev, asyncio.Event):
                     wake_ev.set()
@@ -6627,12 +6636,18 @@ def build_web_app(args: argparse.Namespace) -> Any:
         app["comfy_sem"] = asyncio.Semaphore(1)
         app["video_jobs"] = {}
         app["bg_tasks"] = set()
+        if comfy_enabled:
+            restore_jobs()
         if comfy_enabled and comfy_idle_unload_sec > 0:
             reaper_task = asyncio.create_task(_comfy_idle_reaper_loop(app))
             app["bg_tasks"].add(reaper_task)
             reaper_task.add_done_callback(lambda t: app["bg_tasks"].discard(t))
 
     async def on_cleanup(app: "web.Application") -> None:
+        nonlocal closing
+        if comfy_enabled:
+            checkpoint()
+        closing = True
         _cancel_idle_unload()
         for cache in (basalt_aux_cache, embed_props_cache, rerank_props_cache, comfy_aux_cache):
             cache.cancel_all()

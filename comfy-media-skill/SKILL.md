@@ -8,6 +8,13 @@ description: >-
 
 本 Skill 封装了单文件零依赖工具 [scripts/comfy_media.py](./scripts/comfy_media.py)（v2.3.0），直接对接同域 G4 统一网关（`/v1/models`、`/v1/models/{id}`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/loras` 与原生 ComfyUI `/prompt` + `/view`）。
 
+### 图视频统一任务
+
+- CLI 的 `t2i` / `i2i` 和 MCP 的 `comfy_generate_image` / `comfy_edit_image` 自动异步提交并等待结果；需要立即返回 ID 时用 `--detach` / `detach=true`。兼容未升级的同步响应。重复在途请求会接管旧任务；确实需要并行排队相同参数才用 force。
+- 用 `jobs --media image` 列出图片任务，`watch img_… -o result.png` 下载，`cancel img_…` 取消。MCP 复用 comfy_video_job，list 传 media=image，watch/cancel 按 ID 自动识别。多实例请保留 ID 的点号后缀。
+- HTTP：POST /v1/images/generations 或 /v1/images/edits 带 async=true；202 返回 poll_url，GET /v1/images/generations/{id} 查询，DELETE 取消。不传 async 保持同步。网关只恢复已提交最终 prompt 的跟踪和仍在磁盘的结果，不会自动重放丢失的排队任务。
+- free_vram 省略时由服务端决定：H3 图与视频允许复用，Wan/LTX 视频默认立即回收。需要用完即释放时指定 true。
+
 ### H3 多素材（先按实时能力选模）
 
 - `comfy_edit_image`：`image_path` 为待编辑图，`reference_images` 是至多 15 个额外本地图片路径的数组；`size` 可设 4096x4096。CLI：`i2i source.png "保留构图，参考第二张的配色" --model minimax-h3-image --ref-image style.png`。
@@ -134,7 +141,7 @@ python3 "$SCRIPT" workflow ./my_api_workflow.json --upload __INPUT_IMG__=./ref.p
 - `comfy_generate_image`（支持 `size`/`width`/`height`/`steps`/`cfg`/`loras`，自动落盘 + 在 512 KiB 预算内内联回传首张预览图）
 - `comfy_edit_image`（支持 `mask_path`/`mask_channel`/`denoise`/`loras`，自动落盘 + 预算内联预览图）
 - `comfy_generate_video`（支持 `steps`/`cfg`/`fast`/`detach`/`force`/`style`/`first_frame_prompt`/`first_frame_model`/`loras`/`video_vae`/`timeout_sec`；自动走 `async` + `response_format=url` 轮询防 CF 524，409 重复提交自动接管；`wan2.2-hq` 无图自动两段式 T2I→I2V）
-- `comfy_video_job`（统一视频任务管理：`action="list"` 默认 `active_only=true, limit=10`；`action="watch"` 断点接管并下载 MP4；`action="cancel"` 立即中断释放 GPU）
+- `comfy_video_job`（统一图视频任务管理：`action="list"` 默认 `active_only=true, limit=10`；`action="watch"` 断点接管并下载 PNG/MP4；`action="cancel"` 立即中断释放 GPU）
 - `comfy_extend_video`（多段尾帧无缝长视频续写，15s–30s+；支持 `resume_dir`/`force`/`width`/`height`/`fps`/`fast`/`style`/`first_frame_model`/`negative_prompt`/`loras`/`timeout_sec`）
 - `comfy_run_workflow`（任意自定义 ComfyUI API JSON）
 - `audio_tts`（Qwen3-TTS 语音合成：内置音色+情感指令 / 零样本克隆 / 自然语言捏声）
