@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import json
 import os
 import shutil
 import subprocess
@@ -94,22 +95,30 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     async def _start_mock_basalt(self) -> str:
-        app = web.Application()
+        app = web.Application(client_max_size=8 << 20)
+        self.chat_bodies = []
+        self.chat_preset = gw.catalog.CHAT[0]
 
         async def health(_req: web.Request) -> web.Response:
             return web.json_response({"status": "ok", "loaded": True})
 
         async def models(_req: web.Request) -> web.Response:
-            return web.json_response({"object": "list", "data": [{"id": "qwen4", "object": "model"}]})
+            return web.json_response({"object": "list", "data": [{"id": self.chat_preset["Alias"], "object": "model"}]})
+
+        async def props(_req: web.Request) -> web.Response:
+            return web.json_response({"model_alias": self.chat_preset["Alias"], "model_path": self.chat_preset["FileName"]})
 
         async def chat(req: web.Request) -> web.Response:
             if req.headers.get("Authorization") != f"Bearer {self.api_key}":
                 return web.json_response({"error": "unauthorized"}, status=401)
+            self.chat_bodies.append(await req.read())
             return web.json_response({"id": "chat-ok", "choices": []})
 
         app.router.add_get("/health", health)
         app.router.add_get("/v1/models", models)
-        app.router.add_post("/v1/chat/completions", chat)
+        app.router.add_get("/props", props)
+        for path in gw._CHAT_PATHS:
+            app.router.add_post(path, chat)
         runner, url = await _start_app(app)
         self._runners.append(runner)
         return url
@@ -291,7 +300,7 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
             comfy_url=self.comfy_url,
             comfy_packs=packs,
             comfy_key_file=comfy_key_file,
-            instance_meta_file="",
+            instance_meta_file=str(self.work / "identity.json"),
             api_key_file=str(self.key_file),
             allowed_hosts="127.0.0.1,localhost",
         )
@@ -321,6 +330,44 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
             payload['reference_videos_b64'] = [audio]
             async with sess.post(root+"/v1/videos/generations", json=payload) as resp:
                 self.assertEqual(resp.status, 400, await resp.text())
+
+    async def test_chat_identity_and_hot_switch(self) -> None:
+        def publish(preset):
+            self.chat_preset = preset
+            (self.work / "identity.json").write_text(json.dumps({"basalt": {
+                "alias": preset["Alias"], "weight_file": preset["FileName"], "hf_repo": preset["HFRepo"],
+            }}), encoding="utf-8")
+
+        publish(gw.catalog.CHAT[-1])
+        _, url = await self._start_gateway()
+        exact = gw.catalog.chat_route_id(self.chat_preset)
+        async with aiohttp.ClientSession(headers={"Authorization": f"Bearer {self.api_key}"}) as sess:
+            for path in gw._CHAT_PATHS:
+                for name, code in (("auto", 200), (exact, 200), ("qwen4", 503), ("typo", 404), ("", 400)):
+                    async with sess.post(url + path, json={"model": name}) as response:
+                        self.assertEqual(response.status, code, await response.text())
+                        if code == 200:
+                            self.assertEqual(response.headers["X-G4-Served-Model"], "muse-glimmer")
+                            self.assertEqual(json.loads(self.chat_bodies[-1])["model"], "muse-glimmer")
+            async with sess.get(url + "/v1/models/" + exact) as response:
+                self.assertEqual((await response.json())["id"], exact)
+            path = url + "/v1/chat/completions"
+            raw = b'{"messages":[{"model":"qwen4","content":"' + b'x' * (3 << 20) + b'\\\""}],"mod\\u0065l":"auto"}'
+            async with sess.post(path, data=raw) as response:
+                self.assertEqual(response.status, 200, await response.text())
+                self.assertEqual(self.chat_bodies[-1], raw.replace(b'"auto"', b'"muse-glimmer"'))
+            count = len(self.chat_bodies)
+            async with sess.post(path, data=raw[:-1]+b',"model":"qwen4"}') as response:
+                self.assertEqual(response.status, 400)
+            publish(gw.catalog.CHAT[-2])  # same family, different weight file
+            async with sess.post(path, json={"model": "auto"}, headers={"X-G4-Expected-Model": exact}) as response:
+                self.assertEqual(response.status, 503)
+            publish(gw.catalog.CHAT[0])
+            async with sess.post(path, json={"model": "muse-glimmer"}) as response:
+                self.assertEqual(response.status, 503)
+            self.assertEqual(len(self.chat_bodies), count)
+            async with sess.post(path, json={"model": "qwen4"}) as response:
+                self.assertEqual(response.status, 200, await response.text())
 
     async def test_h3_routes_and_reference_graphs(self) -> None:
         _, url = await self._start_gateway("h3_image,h3_video")

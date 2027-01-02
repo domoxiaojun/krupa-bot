@@ -774,6 +774,9 @@ func RenderHomeCardForInstance(snap colab.Snapshot, st config.BotStateData, inst
 		fmt.Sprintf("对话: %s · <code>%s KV</code>", tgapi.Escape(modelDesc), tgapi.Escape(activeKVDtype(snap, st))),
 		ragSummaryLine(snap, st),
 	}
+	if snap.ModelsOK && snap.ObservedPreset != "" {
+		svcLines = append(svcLines, "实测权重: "+tgapi.Code(snap.ObservedPreset))
+	}
 	if comfyLine := comfySummaryLine(snap, st); comfyLine != "" {
 		svcLines = append(svcLines, comfyLine)
 	}
@@ -973,6 +976,13 @@ func renderManageCard(snap colab.Snapshot, alias string, st config.BotStateData)
 		fmt.Sprintf("凭据状态: 密钥 %s · 隧道 %s · HF %s",
 			yesNoIcon(snap.Env.HasBasaltKey), yesNoIcon(snap.Env.HasTunnelToken), yesNoIcon(snap.Env.HasHFToken)),
 	}
+	if snap.ModelsOK && len(snap.Models) > 0 {
+		infoLines = append(infoLines, "在线模型: "+tgapi.Code(snap.Models[0]))
+		if snap.ObservedPreset != "" {
+			infoLines = append(infoLines, "精确调用: "+tgapi.Code(snap.ObservedPreset))
+		}
+	}
+	infoLines = append(infoLines, "<code>auto</code> 跟随部署 · 指定模型不跨家族 · 固定实例用 <code>X-G4-Instance</code>")
 	if outInfo := instanceOutputInfo(snap); outInfo != "" {
 		infoLines = append(infoLines, outInfo)
 	}

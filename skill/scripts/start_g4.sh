@@ -1619,6 +1619,9 @@ ids = [m.get("id") for m in d.get("data", [])]
 print("models:", ids)
 exp = os.environ["EXPECTED_ALIAS"]
 assert exp in ids, f"expected alias {exp!r} in {ids!r}"
+chat = next(m for m in d["data"] if m.get("id") == exp)
+if chat.get("presets"):
+    print("chat route:", exp, "exact:", ", ".join(chat["presets"]))
 if os.environ.get("RAG_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
     for rag_alias in (os.environ["EXPECTED_EMBED"], os.environ["EXPECTED_RERANK"]):
         assert rag_alias in ids, f"expected RAG alias {rag_alias!r} in {ids!r}"

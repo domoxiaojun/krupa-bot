@@ -98,6 +98,10 @@ func TestProxyRateLimitsConcurrencyAndDailyQuota(t *testing.T) {
 	var blockNext atomic.Bool
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4","task":"chat","weights":{"file":"qwen4.basalt"}}]}`))
+			return
+		}
 		if blockNext.Load() {
 			inFlightEntered <- struct{}{}
 			<-gate
@@ -216,6 +220,10 @@ func TestProxyTransparentFailoverAndCircuitBreaker(t *testing.T) {
 	var betaLastBody atomic.Value
 
 	mainUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4","task":"chat","weights":{"file":"qwen4.basalt"}}]}`))
+			return
+		}
 		mainHits.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"error":"overloaded"}`))
@@ -223,6 +231,10 @@ func TestProxyTransparentFailoverAndCircuitBreaker(t *testing.T) {
 	defer mainUpstream.Close()
 
 	betaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4","task":"chat","weights":{"file":"qwen4.basalt"}}]}`))
+			return
+		}
 		betaHits.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		betaLastBody.Store(string(raw))

@@ -230,7 +230,7 @@
                 </div>
                 <div>
                   <label class="field-label" for="pg-model">目标模型</label>
-                  <input id="pg-model" type="text" list="pg-model-list" value="qwen4" placeholder="如 qwen4" />
+                  <input id="pg-model" type="text" list="pg-model-list" value="auto" placeholder="auto / 家族 / 精确权重" />
                   <datalist id="pg-model-list"></datalist>
                 </div>
               </div>
@@ -262,7 +262,7 @@
               <div class="pg-actions">
                 <button id="btn-pg-run" class="btn btn-primary" type="button">▶ 发送流式测速</button>
                 <button id="btn-pg-stop" class="btn btn-danger hidden" type="button">⏹ 停止生成</button>
-                <span id="pg-models-hint" class="muted"></span>
+                <span id="pg-models-hint" class="muted" role="status">auto 跟随部署；填模型家族或精确权重可限制路由。</span>
               </div>
             </div>
           </div>
@@ -279,6 +279,7 @@
               <div class="pg-metric"><div class="kpi-label">总耗时</div><div id="pg-m-total" class="pg-metric-val mono">-</div></div>
               <div class="pg-metric"><div class="kpi-label">Tokens (入/出)</div><div id="pg-m-tok" class="pg-metric-val mono">-</div></div>
             </div>
+            <div id="pg-model-route" class="muted mono" role="status"></div>
             <details id="pg-reasoning-wrap" class="pg-reasoning hidden">
               <summary>深度思考过程 (reasoning)</summary>
               <pre id="pg-reasoning-text" class="pg-pre muted"></pre>
@@ -343,7 +344,7 @@
         <div>
           <label class="field-label">绑定实例（不选 = 全部实例自适应路由）</label>
           <div class="check-row" id="kf-instances"></div>
-          <div class="field-hint">留空将由自适应路由器在所有健康实例间负载均衡与自动 Failover；也可用请求头 <code>X-G4-Instance</code> 指定节点。</div>
+          <div class="field-hint">留空在有权提供目标模型的健康实例间分配请求，同权重副本可故障切换；也可用请求头 <code>X-G4-Instance</code> 指定节点。</div>
         </div>
         <div>
           <label class="field-label">允许的能力（不选表示全部放行）</label>
@@ -356,7 +357,7 @@
           </div>
         </div>
         <div>
-          <label class="field-label" for="kf-models">允许的模型白名单（逗号分隔，支持 * 通配，留空不限）</label>
+          <label class="field-label" for="kf-models">允许的模型（逗号分隔，支持 *；留空不限。使用 auto 还需允许目标模型）</label>
           <input id="kf-models" type="text" placeholder="例如：qwen*, wan2.2-hq" />
         </div>
         <div class="grid-3-tight">
@@ -412,7 +413,7 @@
           </div>
           <div>
             <label class="field-label" for="cw-model">默认模型</label>
-            <input id="cw-model" type="text" value="qwen4" />
+            <input id="cw-model" type="text" value="auto" />
           </div>
         </div>
         <div class="seg-group" id="cw-client-group">

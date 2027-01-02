@@ -193,6 +193,9 @@ func (r *fleetGatewayResolver) resolveInstanceTarget(name string, cfg *config.Co
 	if st != nil {
 		target.Account = st.Snapshot().ActiveAccount
 	}
+	if mgr != nil {
+		target.Catalog = &mgr.ModelCatalog
+	}
 	if includeStatus && mgr != nil {
 		snap, hasCache, _ := mgr.CachedSnapshotStatus()
 		if hasCache {
@@ -201,7 +204,10 @@ func (r *fleetGatewayResolver) resolveInstanceTarget(name string, cfg *config.Co
 			}
 			target.PublicURL = snap.PublicURL
 			target.HealthLatencyMs = snap.HealthLatencyMS
-			if snap.ModelAlias != "" {
+			target.ObservedPreset = snap.ObservedPreset
+			if snap.ModelsOK && len(snap.Models) > 0 {
+				target.ModelAlias = snap.Models[0]
+			} else if snap.ModelAlias != "" {
 				target.ModelAlias = snap.ModelAlias
 			} else if snap.Preset.Alias != "" {
 				target.ModelAlias = snap.Preset.Alias
@@ -245,6 +251,19 @@ func (r *fleetGatewayResolver) resolveInstanceTarget(name string, cfg *config.Co
 						Load1m:         h.Load1m,
 						UptimeSec:      int64(h.UptimeSec),
 					}
+				}
+			}
+		}
+	}
+	if includeStatus && target.Catalog != nil {
+		if rows, fresh := target.Catalog.Current(target.UpstreamURL, target.BasaltKey, false); fresh {
+			target.Online = len(rows) > 0
+			target.ObservedPreset = ""
+			for _, row := range rows {
+				if row.Task == "chat" {
+					target.ModelAlias = row.ID
+					target.ObservedPreset = row.Exact
+					break
 				}
 			}
 		}

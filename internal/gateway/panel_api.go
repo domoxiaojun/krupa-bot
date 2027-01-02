@@ -3,7 +3,6 @@ package gateway
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
@@ -15,7 +14,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -659,83 +657,30 @@ func (h *PanelHandler) handleAudit(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *PanelHandler) selectUpstreamForPanel(instanceHint string) (InstanceTarget, bool) {
-	if h.proxy != nil {
-		return h.proxy.SelectTargetForPanel(instanceHint)
-	}
-	hint := strings.TrimSpace(instanceHint)
-	if hint != "" {
-		return h.resolver.ResolveInstance(hint)
-	}
-	return h.resolver.DefaultInstance()
-}
-
-func (h *PanelHandler) panelHTTPClient() *http.Client {
-	if h.proxy != nil {
-		return h.proxy.UpstreamClient()
-	}
-	return &http.Client{Timeout: 15 * time.Second}
-}
-
 func (h *PanelHandler) handleModels(w http.ResponseWriter, r *http.Request) {
-	hint := strings.TrimSpace(r.URL.Query().Get("instance"))
-	target, ok := h.selectUpstreamForPanel(hint)
-	if !ok || target.UpstreamURL == "" {
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "没有可用实例"})
+	if h.proxy == nil {
+		writePanelJSON(w, 503, map[string]any{"error": "网关未启动"})
 		return
-	}
-	base, err := url.Parse(target.UpstreamURL)
-	if err != nil || base.Host == "" {
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "实例上游地址无效"})
-		return
-	}
-	base.Path = "/v1/models"
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
-	if err != nil {
-		writePanelJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	req.Host = "127.0.0.1"
-	if target.BasaltKey != "" {
-		req.Header.Set("Authorization", "Bearer "+target.BasaltKey)
 	}
 	t0 := time.Now()
-	resp, err := h.panelHTTPClient().Do(req)
-	latencyMs := time.Since(t0).Milliseconds()
-	if err != nil {
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{
-			"ok":         false,
-			"instance":   target.Name,
-			"latency_ms": latencyMs,
-			"error":      "上游实例暂不可达: " + err.Error(),
-		})
+	hint := strings.TrimSpace(r.URL.Query().Get("instance"))
+	targets := h.resolver.ListInstances()
+	if hint != "" {
+		t, ok := h.resolver.ResolveInstance(hint)
+		if !ok {
+			writePanelJSON(w, 404, map[string]any{"error": "没有此实例"})
+			return
+		}
+		targets = []InstanceTarget{t}
+	} else {
+		hint = "全部实例"
+	}
+	rows, online, _, _ := h.proxy.directory(r.Context(), targets, nil, "")
+	if !online {
+		writePanelJSON(w, 503, map[string]any{"error": "没有可用实例"})
 		return
 	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{
-			"ok":         false,
-			"instance":   target.Name,
-			"latency_ms": latencyMs,
-			"status":     resp.StatusCode,
-			"error":      fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode),
-		})
-		return
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "上游模型 JSON 解析失败"})
-		return
-	}
-	writePanelJSONReq(w, r, http.StatusOK, map[string]any{
-		"ok":         true,
-		"instance":   target.Name,
-		"latency_ms": latencyMs,
-		"data":       payload["data"],
-	})
+	writePanelJSONReq(w, r, 200, map[string]any{"ok": true, "instance": hint, "latency_ms": time.Since(t0).Milliseconds(), "data": rows})
 }
 
 func (h *PanelHandler) handlePlaygroundChat(w http.ResponseWriter, r *http.Request, claims *SessionClaims) {
@@ -759,18 +704,13 @@ func (h *PanelHandler) handlePlaygroundChat(w http.ResponseWriter, r *http.Reque
 		writePanelJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请输入测试提示词"})
 		return
 	}
-	target, ok := h.selectUpstreamForPanel(reqBody.Instance)
-	if !ok || target.UpstreamURL == "" {
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "没有可用实例"})
+	if h.proxy == nil {
+		writePanelJSON(w, 503, map[string]any{"error": "网关未启动"})
 		return
 	}
 	model := strings.TrimSpace(reqBody.Model)
 	if model == "" {
-		if target.ModelAlias != "" {
-			model = target.ModelAlias
-		} else {
-			model = "qwen4"
-		}
+		model = "auto"
 	}
 	maxTokens := reqBody.MaxTokens
 	if maxTokens <= 0 || maxTokens > 4096 {
@@ -796,152 +736,24 @@ func (h *PanelHandler) handlePlaygroundChat(w http.ResponseWriter, r *http.Reque
 		writePanelJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	base, err := url.Parse(target.UpstreamURL)
-	if err != nil || base.Host == "" {
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "实例上游地址无效"})
-		return
-	}
-	base.Path = "/v1/chat/completions"
-
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, base.String(), bytes.NewReader(encoded))
+	const path = "/v1/chat/completions"
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, path, bytes.NewReader(encoded))
 	if err != nil {
-		writePanelJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		writePanelJSON(w, 500, map[string]any{"error": "创建请求失败"})
 		return
 	}
-	upReq.Host = "127.0.0.1"
+	upReq.Host = r.Host
 	upReq.Header.Set("Content-Type", "application/json")
 	upReq.Header.Set("Accept", "text/event-stream")
-	if target.BasaltKey != "" {
-		upReq.Header.Set("Authorization", "Bearer "+target.BasaltKey)
-	}
-
+	upReq.Header.Set("X-G4-Instance", strings.TrimSpace(reqBody.Instance))
 	actor := "panel"
 	if claims != nil && claims.Actor != "" {
 		actor = claims.Actor
 	}
-	start := time.Now()
-	recordObs := func(status int, mw *meteringResponseWriter, errMsg string) {
-		if h.store == nil {
-			return
-		}
-		resolvedModel := model
-		var respBytes, promptTok, compTok, cachedTok, totalTok int64
-		var usageKnown, clientAborted bool
-		if mw != nil {
-			if mw.model != "" {
-				resolvedModel = mw.model
-			}
-			respBytes = mw.respBytes
-			usageKnown = mw.usageKnown
-			promptTok = mw.promptTokens
-			compTok = mw.completionTokens
-			cachedTok = mw.cachedTokens
-			totalTok = mw.totalTokens
-			clientAborted = mw.clientAborted
-			if errMsg == "" {
-				errMsg = mw.errMsg
-			}
-		}
-		if len(errMsg) > 200 {
-			errMsg = errMsg[:200]
-		}
-		h.store.RecordUsage(UsageEvent{
-			Timestamp:        start.UTC(),
-			KeyID:            "panel:playground",
-			KeyName:          "在线测速台",
-			Instance:         target.Name,
-			Method:           http.MethodPost,
-			Path:             "/v1/chat/completions",
-			Category:         CatChat,
-			Model:            resolvedModel,
-			StatusCode:       status,
-			DurationMs:       time.Since(start).Milliseconds(),
-			ReqBytes:         int64(len(encoded)),
-			RespBytes:        respBytes,
-			Stream:           true,
-			UsageKnown:       usageKnown,
-			PromptTokens:     promptTok,
-			CompletionTokens: compTok,
-			CachedTokens:     cachedTok,
-			TotalTokens:      totalTok,
-			ClientAborted:    clientAborted,
-			Error:            errMsg,
-		})
-		detail := fmt.Sprintf("model=%s status=%d tokens=%d", resolvedModel, status, totalTok)
-		if errMsg != "" {
-			detail += " err=" + errMsg
-		}
-		h.store.RecordAudit(actor, "playground.chat", target.Name, detail)
-	}
-
-	resp, err := h.panelHTTPClient().Do(upReq)
-	if err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, context.Canceled) {
-			status = 499
-		}
-		recordObs(status, nil, err.Error())
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{
-			"ok":       false,
-			"instance": target.Name,
-			"error":    "连接上游失败: " + err.Error(),
-		})
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		errSummary := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
-		recordObs(resp.StatusCode, nil, errSummary)
-		writePanelJSON(w, http.StatusBadGateway, map[string]any{
-			"ok":       false,
-			"instance": target.Name,
-			"status":   resp.StatusCode,
-			"error":    "上游错误 " + errSummary,
-		})
-		return
-	}
-
-	mw := newMeteringResponseWriter(w, true, CatChat)
-	mw.startTime = start
-	setPanelSecurityHeaders(mw, false)
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "text/event-stream; charset=utf-8"
-	}
-	mw.Header().Set("Content-Type", ct)
-	mw.Header().Set("Cache-Control", "no-cache, no-store")
-	mw.Header().Set("X-Accel-Buffering", "no")
-	mw.Header().Set("X-G4-Instance", target.Name)
-	mw.WriteHeader(http.StatusOK)
-
-	buf := make([]byte, 8192)
-	var streamErr string
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := mw.Write(buf[:n]); werr != nil {
-				mw.clientAborted = true
-				streamErr = "client disconnected"
-				break
-			}
-			mw.Flush()
-		}
-		if rerr != nil {
-			if rerr != io.EOF {
-				if r.Context().Err() != nil {
-					mw.clientAborted = true
-					streamErr = "client disconnected"
-				} else {
-					streamErr = rerr.Error()
-				}
-			}
-			break
-		}
-	}
-	mw.finalize()
-	recordObs(resp.StatusCode, mw, streamErr)
+	setPanelSecurityHeaders(w, false)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	h.proxy.serveAuthorized(w, upReq, h.resolver.ListInstances(), nil, "panel:playground", "在线测速台", path, classifyRoute(http.MethodPost, path), actor)
 }
 
 func (h *PanelHandler) handleListKeys(w http.ResponseWriter, r *http.Request) {
@@ -1132,7 +944,7 @@ func (h *PanelHandler) handleLogsExport(w http.ResponseWriter, r *http.Request) 
 		"timestamp", "key_id", "key_name", "instance", "category", "model",
 		"method", "path", "status", "duration_ms", "prompt_tokens",
 		"completion_tokens", "cached_tokens", "total_tokens", "media_count",
-		"req_bytes", "resp_bytes", "stream", "error",
+		"req_bytes", "resp_bytes", "stream", "error", "requested_model", "resolved_model", "model_preset", "route_mode", "affinity_hit", "failed_over",
 	})
 	for _, ev := range logs {
 		_ = cw.Write([]string{
@@ -1154,7 +966,7 @@ func (h *PanelHandler) handleLogsExport(w http.ResponseWriter, r *http.Request) 
 			strconv.FormatInt(ev.ReqBytes, 10),
 			strconv.FormatInt(ev.RespBytes, 10),
 			strconv.FormatBool(ev.Stream),
-			sanitizeCSVCell(ev.Error),
+			sanitizeCSVCell(ev.Error), sanitizeCSVCell(ev.RequestedModel), sanitizeCSVCell(ev.ResolvedModel), sanitizeCSVCell(ev.ModelPreset), sanitizeCSVCell(ev.RouteMode), strconv.FormatBool(ev.AffinityHit), strconv.FormatBool(ev.FailedOver),
 		})
 	}
 	cw.Flush()

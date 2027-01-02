@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"colab-g4-tgbot/internal/modelroute"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -27,7 +28,7 @@ import (
 
 const (
 	maxJSONInspectBytes         = 2 << 20  // 2 MiB for full JSON model/stream inspection
-	maxJSONPrefixPeekBytes      = 64 << 10 // 64 KiB prefix cap for >2 MiB JSON & initial read alloc
+	maxJSONPrefixPeekBytes      = 64 << 10 // 64 KiB initial allocation cap; oversized requests use spill.go
 	maxRespSniffBytes           = 1 << 20  // 1 MiB for non-SSE JSON response usage sniffing
 	maxSSELineBytes             = 256 << 10
 	maxMultipartMemBytes        = 2 << 20  // 2 MiB in-memory multipart spool before spilling to temp file
@@ -70,6 +71,9 @@ type InstanceHostInfo struct {
 
 // InstanceTarget describes an upstream Colab instance reachable from g4bot.
 type InstanceTarget struct {
+	Catalog         *modelroute.Cache `json:"-"`
+	models          []modelroute.Entry
+	chosen          *modelroute.Entry
 	Name            string            `json:"name"`
 	Account         string            `json:"account"`
 	Route           string            `json:"route"`
@@ -80,6 +84,7 @@ type InstanceTarget struct {
 	PublicURL       string            `json:"public_url,omitempty"`
 	ModelAlias      string            `json:"model_alias,omitempty"`
 	ModelLabel      string            `json:"model_label,omitempty"`
+	ObservedPreset  string            `json:"observed_preset,omitempty"`
 	HealthLatencyMs int64             `json:"health_latency_ms,omitempty"`
 	CCUBalance      *float64          `json:"ccu_balance,omitempty"`
 	CCURatePerHr    *float64          `json:"ccu_rate_per_hr,omitempty"`
@@ -141,6 +146,8 @@ type probeFlight struct {
 type proxyCallStateKey struct{}
 
 type proxyCallState struct {
+	expected     string
+	catalog      *modelroute.Cache
 	upstreamURL  *url.URL
 	upstreamKey  string
 	basaltKey    string
@@ -156,10 +163,10 @@ type proxyCallState struct {
 
 // Proxy handles /v1/* authentication, multi-instance adaptive routing, rate limiting, and usage metering.
 type Proxy struct {
+	affinity     affinityCache
 	store        *Store
 	resolver     InstanceResolver
 	transport    *http.Transport
-	client       *http.Client
 	bufPool      *proxyBufferPool
 	reverseProxy *httputil.ReverseProxy
 	limiter      *KeyLimiter
@@ -192,7 +199,6 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 		store:         store,
 		resolver:      resolver,
 		transport:     tr,
-		client:        &http.Client{Transport: tr},
 		bufPool:       newProxyBufferPool(),
 		limiter:       NewKeyLimiter(),
 		router:        NewRouterTelemetry(),
@@ -215,6 +221,10 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 			pr.Out.Header.Del("X-Api-Key")
 			pr.Out.Header.Del("X-Comfy-Key")
 			pr.Out.Header.Del("X-G4-Instance")
+			pr.Out.Header.Del("X-G4-Expected-Model")
+			if cs.expected != "" {
+				pr.Out.Header.Set("X-G4-Expected-Model", cs.expected)
+			}
 			pr.Out.Header.Del("Cookie")
 			if cs.metered {
 				// Prevent upstream from returning compressed responses that would defeat
@@ -230,6 +240,13 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 				}
 			}
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			cs, _ := resp.Request.Context().Value(proxyCallStateKey{}).(*proxyCallState)
+			if cs != nil && (resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 || resp.Header.Get("X-G4-Model-Changed") == "1") {
+				cs.catalog.Invalidate()
+			}
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
 			cs, _ := req.Context().Value(proxyCallStateKey{}).(*proxyCallState)
 			if errors.Is(proxyErr, context.Canceled) {
@@ -240,6 +257,7 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 				return
 			}
 			if cs != nil {
+				cs.catalog.Invalidate()
 				if cs.upstreamKey != "" {
 					p.invalidateUpstreamHealth(cs.upstreamKey)
 				}
@@ -275,31 +293,6 @@ func (p *Proxy) GlobalInFlight() int64 {
 		return 0
 	}
 	return p.limiter.GlobalInFlight()
-}
-
-// UpstreamClient returns the pooled HTTP client used to talk to loopback upstream tunnels.
-func (p *Proxy) UpstreamClient() *http.Client {
-	if p == nil || p.client == nil {
-		return http.DefaultClient
-	}
-	return p.client
-}
-
-// SelectTargetForPanel picks an instance for panel playground / model discovery calls.
-func (p *Proxy) SelectTargetForPanel(instanceHint string) (InstanceTarget, bool) {
-	if p == nil || p.resolver == nil {
-		return InstanceTarget{}, false
-	}
-	hint := strings.TrimSpace(instanceHint)
-	if hint != "" {
-		return p.resolver.ResolveInstance(hint)
-	}
-	candidates := orderMainFirst(p.resolver.ListInstances())
-	if len(candidates) == 0 {
-		return p.resolver.DefaultInstance()
-	}
-	ranked := p.rankCandidates(candidates)
-	return ranked[0], true
 }
 
 type routeInfo struct {
@@ -341,7 +334,7 @@ func classifyRoute(method, cleanPath string) routeInfo {
 
 	if m == http.MethodPost {
 		switch p {
-		case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses":
+		case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/messages/count_tokens":
 			return routeInfo{category: CatChat, metered: true, rateLimited: true}
 		case "/v1/embeddings", "/v1/rerank", "/v1/reranking":
 			return routeInfo{category: CatRAG, metered: true, rateLimited: true}
@@ -677,7 +670,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cleanPath := path.Clean("/" + r.URL.Path)
+	cleanPath := strings.TrimSuffix(path.Clean("/"+r.URL.Path), "/")
 	route := classifyRoute(r.Method, cleanPath)
 
 	// Unauthenticated health probe: route across all known instances (main first)
@@ -743,13 +736,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p.serveAuthorized(w, r, candidates, vKey, keyID, keyName, cleanPath, route, "")
+}
+
+// Called only after API-key authentication or by the authenticated panel.
+func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidates []InstanceTarget, vKey *APIKey, keyID, keyName, cleanPath string, route routeInfo, actor string) {
+	now := time.Now().UTC()
 	hint := strings.TrimSpace(r.Header.Get("X-G4-Instance"))
-	var ranked []InstanceTarget
+
 	if hint != "" {
 		found := false
 		for _, t := range candidates {
 			if strings.EqualFold(t.Name, hint) {
-				ranked = []InstanceTarget{t}
+				candidates = []InstanceTarget{t}
 				found = true
 				break
 			}
@@ -758,22 +757,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("API key is not allowed to use instance %q", hint))
 			return
 		}
-	} else {
-		ranked = p.rankCandidates(candidates)
-	}
-	if len(ranked) == 0 || ranked[0].Name == "" {
-		writeJSONError(w, http.StatusBadGateway, "upstream_error", "no reachable instance found")
-		return
-	}
-	target := ranked[0]
-	if vKey == nil {
-		keyID = "master:" + target.Name
-		keyName = "主密钥 (" + target.Name + ")"
-	}
 
-	if target.UpstreamURL == "" {
-		writeJSONError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("instance %q has no upstream URL", target.Name))
+	}
+	if len(candidates) == 0 {
+		writeJSONError(w, 503, "upstream_error", "no configured instances")
 		return
+	}
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && (cleanPath == "/v1/models" || strings.HasPrefix(cleanPath, "/v1/models/")) {
+		p.serveDirectory(w, r, candidates, vKey, cleanPath)
+		return
+	}
+	if vKey == nil && actor == "" {
+		keyID = "master:" + candidates[0].Name
 	}
 
 	// Enforce capability whitelist on virtual keys across both metered and non-metered endpoints
@@ -834,7 +829,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseSlot()
 
-	// Inspect bounded request body BEFORE lifting the HTTP server's read deadline, so
+	// Inspect the bounded request body BEFORE lifting the HTTP server's read deadline, so
 	// slow-loris / empty-body clients with forged Content-Length are bounded by ReadTimeout.
 	reqMeta, reqBody := inspectRequestBody(r, cleanPath, route.metered)
 	r.Body = reqBody
@@ -878,8 +873,33 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var ranked []InstanceTarget
+	var session affinityID
+	var sticky bool
+	if route.metered {
+		ranked = p.matchTargets(w, r, candidates, vKey, route.category, cleanPath, reqMeta.model)
+		if len(ranked) == 0 {
+			return
+		}
+		if route.category == CatChat && hint == "" {
+			session = sessionID(r, keyID, reqMeta.model, reqMeta.cacheKey)
+			sticky = p.preferSession(session, ranked)
+		}
+		// Once selected, retries may change replicas but never weights, even for auto.
+		first := identity(ranked[0])
+		filtered := ranked[:1]
+		for _, t := range ranked[1:] {
+			if first != "" && identity(t) == first {
+				filtered = append(filtered, t)
+			}
+		}
+		ranked = filtered
+	} else {
+		ranked = p.rankCandidates(candidates)
+	}
+	target := ranked[0]
 	reqID := p.nextRequestID()
-	canReplay := reqMeta.replayBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete
+	canReplay := reqMeta.file != nil || reqMeta.replayBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete
 	maxAttempts := 1
 	if hint == "" && len(ranked) > 1 && canReplay {
 		maxAttempts = min(len(ranked), 3)
@@ -910,19 +930,43 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		target = cand
-		if vKey == nil {
+		if vKey == nil && actor == "" {
 			keyID = "master:" + target.Name
 			keyName = "主密钥 (" + target.Name + ")"
 		}
-		if attempt > 0 && reqMeta.replayBytes != nil {
+		if reqMeta.file != nil {
+			r.Body = io.NopCloser(io.NewSectionReader(reqMeta.file, 0, reqMeta.fixedSize))
+			r.ContentLength = reqMeta.fixedSize
+		} else if attempt > 0 && reqMeta.replayBytes != nil {
 			r.Body = io.NopCloser(bytes.NewReader(reqMeta.replayBytes))
 			r.ContentLength = int64(len(reqMeta.replayBytes))
 		}
 
+		resolved, preset, expected := "", "", ""
+		if m := target.chosen; m != nil {
+			resolved, preset = m.ID, m.Exact
+			if route.category == CatChat {
+				expected = m.Exact
+				if expected == "" {
+					expected = m.ID
+				}
+			}
+		}
 		isLastAttempt := attempt+1 >= maxAttempts
 		applyObsHeaders := func(h http.Header) {
 			h.Set("X-G4-Instance", target.Name)
 			h.Set("X-G4-Request-Id", reqID)
+			if resolved != "" {
+				h.Set("X-G4-Requested-Model", reqMeta.model)
+				h.Set("X-G4-Resolved-Model", resolved)
+				h.Set("X-G4-Route-Mode", routeMode(reqMeta.model, target))
+				if preset != "" {
+					h.Set("X-G4-Model-Preset", preset)
+				}
+				if sticky && !failedOver {
+					h.Set("X-G4-Affinity", "hit")
+				}
+			}
 			if failedOver {
 				h.Set("X-G4-Failover", "1")
 			}
@@ -961,6 +1005,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			attemptStart := time.Now()
 			callState := &proxyCallState{
+				expected: expected, catalog: target.Catalog,
 				upstreamURL: upstreamURL,
 				upstreamKey: upstreamURL.Host,
 				basaltKey:   target.BasaltKey,
@@ -1020,9 +1065,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	resolved, preset := "", ""
+	if target.chosen != nil {
+		resolved, preset = target.chosen.ID, target.chosen.Exact
+	}
 	model := mw.model
 	if model == "" {
+		model = resolved
+	}
+	if model == "" {
 		model = reqMeta.model
+	}
+	if mw.model != "" && route.category == CatChat && mw.model != resolved {
+		target.Catalog.Invalidate()
 	}
 	status := mw.status
 	if status == 0 {
@@ -1046,7 +1101,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		errMsg = errMsg[:200]
 	}
 
+	if status >= 200 && status < 300 && !mw.clientAborted && model == resolved {
+		p.affinity.remember(session, target)
+	}
+	if actor != "" {
+		p.store.RecordAudit(actor, "playground.chat", target.Name, fmt.Sprintf("model=%s status=%d tokens=%d", model, status, mw.totalTokens))
+	}
 	p.store.RecordUsage(UsageEvent{
+		RequestedModel: reqMeta.model, ResolvedModel: resolved, ModelPreset: preset, RouteMode: routeMode(reqMeta.model, target), AffinityHit: sticky && !failedOver, FailedOver: failedOver,
 		Timestamp:        start.UTC(),
 		KeyID:            keyID,
 		KeyName:          keyName,
@@ -1088,6 +1150,8 @@ func (p *Proxy) forwardPlain(w http.ResponseWriter, r *http.Request, target Inst
 }
 
 type inspectedReq struct {
+	file               *os.File
+	cacheKey           string
 	model              string
 	stream             bool
 	includeUsageOK     bool
@@ -1120,7 +1184,7 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 
 func isJSONMeteredPath(cleanPath string) bool {
 	switch cleanPath {
-	case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses",
+	case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/messages/count_tokens",
 		"/v1/embeddings", "/v1/rerank", "/v1/reranking",
 		"/v1/images/generations", "/v1/videos/generations", "/v1/audio/speech":
 		return true
@@ -1474,32 +1538,8 @@ func inspectRequestBody(r *http.Request, cleanPath string, metered bool) (*inspe
 	jsonEndpoint := isJSONMeteredPath(cleanPath)
 
 	if isExplicitJSON || jsonEndpoint {
-		// Large known-length JSON (>2 MiB, e.g. 1M context): peek only the first 64 KiB
-		// to extract top-level "model"/"stream"/"stream_options" without buffering megabytes.
 		if r.ContentLength > maxJSONInspectBytes {
-			prefix, _, err := readBoundedWithSlack(r.Body, maxJSONPrefixPeekBytes, maxJSONPrefixPeekBytes, 0)
-			if err != nil && len(prefix) == 0 {
-				if os.IsTimeout(err) {
-					meta.errStatus = http.StatusRequestTimeout
-					meta.errMsg = "timeout reading request body"
-				} else {
-					meta.errStatus = http.StatusBadRequest
-					meta.errMsg = "failed reading request body"
-				}
-				return meta, r.Body
-			}
-			if startsWithJSONObject(prefix) {
-				scanned := scanTopLevelJSONPrefix(prefix)
-				meta.model = scanned.model
-				meta.stream = scanned.stream
-				meta.includeUsageOK = scanned.includeUsageTrue && scanned.streamOptionsCount == 1
-			} else if jsonEndpoint && !isExplicitJSON && rawCT != "" && mediaType != "text/plain" {
-				meta.errStatus = http.StatusUnsupportedMediaType
-				meta.errMsg = "Content-Type must be application/json"
-			}
-			c := &countingReadCloser{ReadCloser: &multiReadCloser{r: io.MultiReader(bytes.NewReader(prefix), r.Body), c: r.Body}}
-			meta.counter = c
-			return meta, c
+			return inspectSpilledJSON(r, nil, meta)
 		}
 
 		buf, exceeded, err := readBoundedWithSlack(r.Body, r.ContentLength, maxJSONInspectBytes, len(streamOptionsPatch))
@@ -1518,7 +1558,12 @@ func inspectRequestBody(r *http.Request, cleanPath string, metered bool) (*inspe
 		if !exceeded {
 			_ = r.Body.Close()
 			if startsWithJSONObject(buf) {
-				if scanned, ok := scanTopLevelJSONMeta(buf); ok {
+				scanned, ok := scanTopLevelJSONMeta(buf)
+				if !ok || scanned.modelCount > 1 || scanned.invalidModel {
+					meta.errStatus = 400
+					meta.errMsg = "invalid JSON or ambiguous model"
+				} else {
+					meta.cacheKey = scanned.cacheKey
 					meta.model = scanned.model
 					meta.stream = scanned.stream
 					meta.includeUsageOK = scanned.includeUsageTrue && scanned.streamOptionsCount == 1
@@ -1544,21 +1589,7 @@ func inspectRequestBody(r *http.Request, cleanPath string, metered bool) (*inspe
 			return meta, io.NopCloser(bytes.NewReader(buf))
 		}
 
-		// Chunked payload exceeded 2 MiB: extract top-level metadata from the first 64 KiB
-		// and stitch already-read prefix back to the streaming body.
-		peekLen := min(len(buf), maxJSONPrefixPeekBytes)
-		if startsWithJSONObject(buf[:peekLen]) {
-			scanned := scanTopLevelJSONPrefix(buf[:peekLen])
-			meta.model = scanned.model
-			meta.stream = scanned.stream
-			meta.includeUsageOK = scanned.includeUsageTrue && scanned.streamOptionsCount == 1
-		} else if jsonEndpoint && !isExplicitJSON && rawCT != "" && mediaType != "text/plain" {
-			meta.errStatus = http.StatusUnsupportedMediaType
-			meta.errMsg = "Content-Type must be application/json"
-		}
-		c := &countingReadCloser{ReadCloser: &multiReadCloser{r: io.MultiReader(bytes.NewReader(buf), r.Body), c: r.Body}}
-		meta.counter = c
-		return meta, c
+		return inspectSpilledJSON(r, buf, meta)
 	}
 
 	c := &countingReadCloser{ReadCloser: r.Body}

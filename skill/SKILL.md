@@ -27,6 +27,12 @@ description: >-
 
 ---
 
+### 对话模型选择
+
+用 `ctl_g4.sh verify-routing` 验证本机反向隧道，或 `ctl_g4.sh verify-routing domomidoo` 验证 Go 网关指定实例。先校验目录，再检查错误模型被拒绝及 `auto` 的实际回答模型；成功路径发送一次上限 1 个输出 Token 的对话。
+
+先用同一 API Key 查询 `GET /v1/models`。需要跟随部署用 `auto`；指定 `qwen4` 或 `muse-glimmer` 不会跨家族；固定具体权重请使用条目 `presets` 中的名称。多实例入口可传 `X-G4-Instance` 固定实例或 `X-G4-Session-ID` 优先复用会话。同一请求在开始响应后不会自动重放。400 检查 model 是否缺失或重复；403 检查实例、能力和模型白名单（auto 也要允许实际目标）；404 未注册；503 目标不在线或部署已变化，重新查目录，不要偷换模型。升级时同步更新 rag_gateway.py、model_catalog.py 和 model_catalog.json。
+
 ## 1. 工作目录与配置准备
 
 在项目工作目录（默认 `$PWD`，或通过 `COLAB_WORKDIR=/path/to/workdir` 指定）准备 `.env` 及对应模式的隧道凭据（权限均为 `0600`，切勿放入 Skill 目录或提交 Git）：

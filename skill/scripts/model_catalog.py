@@ -6,6 +6,18 @@ import os
 from pathlib import Path
 
 _DATA = json.loads(Path(__file__).with_suffix('.json').read_text(encoding='utf-8'))
+CHAT = _DATA['chat']
+
+
+def chat_route_id(preset: dict) -> str:
+    prefix = preset['Alias'] + '-'
+    return preset['ID'] if preset['ID'].startswith(prefix) else prefix + preset['ID']
+
+
+def chat_preset(filename: str, repo: str = '') -> dict | None:
+    return next((p for p in CHAT if p['FileName'] == filename and (not repo or repo == p['HFRepo'])), None)
+
+
 SIZES = _DATA['sizes']
 H3 = _DATA['h3']
 PRESETS = _DATA['presets']

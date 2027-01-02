@@ -7,6 +7,9 @@ import (
 )
 
 type scannedChatMeta struct {
+	modelCount         int
+	invalidModel       bool
+	cacheKey           string
 	model              string
 	stream             bool
 	hasStreamOptions   bool
@@ -64,7 +67,10 @@ func scanTopLevelJSONMeta(buf []byte) (scannedChatMeta, bool) {
 			return res, false
 		}
 
-		// Determine if this top-level key is one of the 3 keys we care about.
+		if hasEsc && len(rawKey) > 4096 {
+			return res, false
+		}
+		// Only unescape bounded routing fields. Nested prompt data stays opaque.
 		var keyKind uint8
 		const (
 			keyOther         uint8 = 0
@@ -110,16 +116,24 @@ func scanTopLevelJSONMeta(buf []byte) (scannedChatMeta, bool) {
 
 		switch keyKind {
 		case keyModel:
-			if buf[valStart] == '"' && valEnd > valStart+1 {
-				inner := buf[valStart+1 : valEnd-1]
-				if bytes.IndexByte(inner, '\\') < 0 {
-					res.model = strings.TrimSpace(string(inner))
-				} else {
-					var m string
-					if json.Unmarshal(buf[valStart:valEnd], &m) == nil {
-						res.model = strings.TrimSpace(m)
-					}
-				}
+			res.modelCount++
+			if buf[valStart] != '"' || valEnd-valStart > 2048 {
+				res.invalidModel = true
+				break
+			}
+			inner := buf[valStart+1 : valEnd-1]
+			if bytes.IndexByte(inner, '\\') < 0 {
+				res.model = string(inner)
+			} else if json.Unmarshal(buf[valStart:valEnd], &res.model) != nil {
+				res.invalidModel = true
+			}
+			res.model = strings.TrimSpace(res.model)
+			if !validModelName(res.model) {
+				res.invalidModel = true
+			}
+		case keyOther:
+			if string(rawKey) == "prompt_cache_key" && valEnd-valStart <= 1024 && buf[valStart] == '"' {
+				_ = json.Unmarshal(buf[valStart:valEnd], &res.cacheKey)
 			}
 		case keyStream:
 			val := buf[valStart:valEnd]
@@ -155,133 +169,6 @@ func scanTopLevelJSONMeta(buf []byte) (scannedChatMeta, bool) {
 		return res, false
 	}
 	return res, false
-}
-
-// scanTopLevelJSONPrefix extracts top-level "model", "stream", and "stream_options"
-// from a possibly truncated prefix (e.g., first 64 KiB of a >2 MiB 1M-context payload).
-// It stops gracefully if a value crosses the prefix boundary without losing fields
-// already parsed at the top level.
-func scanTopLevelJSONPrefix(buf []byte) scannedChatMeta {
-	res := scannedChatMeta{
-		closingBraceIdx:    -1,
-		streamOptionsStart: -1,
-		streamOptionsEnd:   -1,
-	}
-	n := len(buf)
-	i := skipJSONWS(buf, 0)
-	if i >= n || buf[i] != '{' {
-		return res
-	}
-	i = skipJSONWS(buf, i+1)
-	if i >= n || buf[i] == '}' {
-		return res
-	}
-
-	for i < n {
-		if buf[i] != '"' {
-			return res
-		}
-		keyStart := i
-		keyEnd, hasEsc, ok := scanJSONStringEnd(buf, i)
-		if !ok {
-			return res
-		}
-		rawKey := buf[keyStart+1 : keyEnd]
-		i = skipJSONWS(buf, keyEnd+1)
-		if i >= n || buf[i] != ':' {
-			return res
-		}
-		i = skipJSONWS(buf, i+1)
-		if i >= n {
-			return res
-		}
-
-		var keyKind uint8
-		const (
-			keyOther         uint8 = 0
-			keyModel         uint8 = 1
-			keyStream        uint8 = 2
-			keyStreamOptions uint8 = 3
-		)
-		if !hasEsc {
-			switch len(rawKey) {
-			case 5:
-				if string(rawKey) == "model" {
-					keyKind = keyModel
-				}
-			case 6:
-				if string(rawKey) == "stream" {
-					keyKind = keyStream
-				}
-			case 14:
-				if string(rawKey) == "stream_options" {
-					keyKind = keyStreamOptions
-				}
-			}
-		} else {
-			var decodedKey string
-			if json.Unmarshal(buf[keyStart:keyEnd+1], &decodedKey) == nil {
-				switch decodedKey {
-				case "model":
-					keyKind = keyModel
-				case "stream":
-					keyKind = keyStream
-				case "stream_options":
-					keyKind = keyStreamOptions
-				}
-			}
-		}
-
-		valStart := i
-		valEnd, ok := skipJSONValue(buf, i)
-		if !ok {
-			return res
-		}
-		res.fieldCount++
-
-		switch keyKind {
-		case keyModel:
-			if buf[valStart] == '"' && valEnd > valStart+1 {
-				inner := buf[valStart+1 : valEnd-1]
-				if bytes.IndexByte(inner, '\\') < 0 {
-					res.model = strings.TrimSpace(string(inner))
-				} else {
-					var m string
-					if json.Unmarshal(buf[valStart:valEnd], &m) == nil {
-						res.model = strings.TrimSpace(m)
-					}
-				}
-			}
-		case keyStream:
-			val := buf[valStart:valEnd]
-			if bytes.Equal(val, []byte("true")) {
-				res.stream = true
-			} else if bytes.Equal(val, []byte("false")) {
-				res.stream = false
-			}
-		case keyStreamOptions:
-			res.hasStreamOptions = true
-			res.streamOptionsCount++
-			res.streamOptionsStart = valStart
-			res.streamOptionsEnd = valEnd
-			res.includeUsageTrue = streamOptionsHasIncludeUsageTrue(buf[valStart:valEnd])
-		}
-
-		i = skipJSONWS(buf, valEnd)
-		if i >= n {
-			return res
-		}
-		if buf[i] == ',' {
-			i = skipJSONWS(buf, i+1)
-			continue
-		}
-		if buf[i] == '}' {
-			res.closingBraceIdx = i
-			return res
-		}
-		return res
-	}
-	return res
 }
 
 // streamOptionsHasIncludeUsageTrue returns true iff buf is a valid JSON object
@@ -348,6 +235,13 @@ func streamOptionsHasIncludeUsageTrue(buf []byte) bool {
 		return false
 	}
 	return false
+}
+
+func validModelName(s string) bool {
+	if len(s) > 256 || s == "" {
+		return false
+	}
+	return strings.IndexFunc(s, func(c rune) bool { return c < 32 || c == 127 }) < 0
 }
 
 func skipJSONWS(buf []byte, i int) int {

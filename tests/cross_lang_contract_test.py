@@ -103,7 +103,17 @@ class CrossLangContractTests(unittest.TestCase):
             "muse-glimmer-nvfp4",
             "muse-glimmer-unbound-nvfp4",
         ):
-            self.assertIn(f'"{preset_id}"', cfg_go, f"preset {preset_id} missing from internal/config/config.go")
+            self.assertIn(preset_id, {p["ID"] for p in rag_gateway.catalog.CHAT})
+        self.assertIn("catalog.ChatPresets()", cfg_go)
+        self.assertGreaterEqual(len(rag_gateway.catalog.CHAT), 8)
+        routes = set()
+        for preset in rag_gateway.catalog.CHAT:
+            exact = rag_gateway.catalog.chat_route_id(preset)
+            self.assertNotIn(exact, routes)
+            self.assertTrue(exact.startswith(preset["Alias"] + "-"))
+            self.assertIn(preset["FileName"], rag_gateway.catalog.SIZES)
+            self.assertEqual(rag_gateway.catalog.chat_preset(preset["FileName"], preset["HFRepo"]), preset)
+            routes.add(exact)
         wf_yml = (ROOT / ".github" / "workflows" / "build-prebuilt.yml").read_text(encoding="utf-8")
         self.assertIn("qwen4exp;museglimmer", wf_yml)
         self.assertIn(boot_g4.BASALT_MIN_COMMIT, wf_yml)

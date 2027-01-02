@@ -143,6 +143,12 @@ type UsageEvent struct {
 	Path             string    `json:"path"`
 	Category         string    `json:"category"`
 	Model            string    `json:"model"`
+	RequestedModel   string    `json:"requested_model,omitempty"`
+	ResolvedModel    string    `json:"resolved_model,omitempty"`
+	ModelPreset      string    `json:"model_preset,omitempty"`
+	RouteMode        string    `json:"route_mode,omitempty"`
+	AffinityHit      bool      `json:"affinity_hit,omitempty"`
+	FailedOver       bool      `json:"failed_over,omitempty"`
 	StatusCode       int       `json:"status"`
 	DurationMs       int64     `json:"duration_ms"`
 	ReqBytes         int64     `json:"req_bytes"`
@@ -2067,7 +2073,7 @@ func (s *Store) QueryLogs(f LogFilter) []UsageEvent {
 		if f.Category != "" && ev.Category != f.Category {
 			continue
 		}
-		if f.Model != "" && !strings.Contains(strings.ToLower(ev.Model), strings.ToLower(f.Model)) {
+		if f.Model != "" && !strings.Contains(strings.ToLower(ev.Model+"\n"+ev.RequestedModel+"\n"+ev.ModelPreset+"\n"+ev.ResolvedModel), strings.ToLower(f.Model)) {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(f.Status)) {

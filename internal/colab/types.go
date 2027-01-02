@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"colab-g4-tgbot/internal/config"
+	"colab-g4-tgbot/internal/modelroute"
 )
 
 var (
@@ -459,6 +460,7 @@ type Snapshot struct {
 	ModelsStatus     int
 	ModelsErr        string
 	Models           []string
+	ObservedPreset   string
 	SSHRoute         *ModelRoute `json:"ssh_route,omitempty"`
 	Accounts         []AccountUsage
 	Keepalive        *KeepaliveResult
@@ -521,11 +523,12 @@ type logResult struct {
 
 // Manager coordinates colab CLI operations, background tasks, and 3-layer keepalive.
 type Manager struct {
-	oauthMu    sync.Mutex
-	cfg        *config.Config
-	state      *config.BotState
-	httpClient *http.Client
-	startedAt  time.Time
+	ModelCatalog modelroute.Cache
+	oauthMu      sync.Mutex
+	cfg          *config.Config
+	state        *config.BotState
+	httpClient   *http.Client
+	startedAt    time.Time
 
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
@@ -638,6 +641,7 @@ func (m *Manager) emitTaskEvent(event, account string) {
 
 // InvalidateSnapshotCache forces the next CollectSnapshotCached call to run a fresh probe.
 func (m *Manager) InvalidateSnapshotCache() {
+	m.ModelCatalog.Invalidate()
 	m.snapMu.Lock()
 	m.snapCachedAt = time.Time{}
 	m.snapMu.Unlock()

@@ -80,6 +80,7 @@ Commands:
                                               Print last N lines (default 50, >= 1) from remote/local logs (all = key logs of video/gateway/comfyui/audio/boot)
   attach-ssh [account] [session]              Attach the container SSH route to an existing Cloudflare deployment
   verify-ssh                                  Check the reverse tunnel and model authentication
+  verify-routing [instance]                   Check strict local routing (instance pins the fleet gateway; emits one 1-token chat)
   smoke                                       Run auth (401/200) + OpenAI + Anthropic + /health smoke checks against ENDPOINT_URL
 EOF
 }
@@ -761,6 +762,55 @@ PY
   return "$logs_rc"
 }
 
+cmd_verify_routing() {
+  : "${BASALT_KEY:?BASALT_KEY required}"
+  # A fixed loopback destination, no redirects and no authorization in argv.
+  # Never send a request to the old, permissive server unless it advertises auto.
+  BASALT_KEY="$BASALT_KEY" ROUTE_PORT="$SSH_TUNNEL_REMOTE_PORT" ROUTE_INSTANCE="${1:-}" \
+    uv run --offline --no-project python -B - <<'PY'
+import http.client, json, os
+
+instance = os.environ['ROUTE_INSTANCE']
+port = 18092 if instance else int(os.environ['ROUTE_PORT'])
+headers = {'Authorization': 'Bearer ' + os.environ['BASALT_KEY'], 'Content-Type': 'application/json'}
+if instance:
+    headers['X-G4-Instance'] = instance
+
+
+def call(path, expected, model=None):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+    try:
+        body = None if model is None else json.dumps({'model': model, 'messages': [{'role': 'user', 'content': 'OK'}], 'max_tokens': 1})
+        conn.request('GET' if model is None else 'POST', path, body, headers)
+        response = conn.getresponse()
+        print(path, model or '', 'status:', response.status, 'served:', response.getheader('X-G4-Served-Model', '-'))
+        if response.status != expected:
+            raise SystemExit('routing status mismatch')
+        if model == 'auto' and instance and response.getheader('X-G4-Instance') != instance:
+            raise SystemExit('routing instance mismatch')
+        return json.loads(response.read(2 << 20))
+    finally:
+        conn.close()
+
+
+rows = call('/v1/models', 200)['data']
+print('models:', ', '.join(m['id'] for m in rows))
+chat = [m for m in rows if m.get('task') == 'chat' and m['id'] != 'auto']
+if len(chat) != 1 or not any(m['id'] == 'auto' and m.get('dynamic') for m in rows):
+    raise SystemExit('expected a single upgraded instance')
+entry = chat[0]
+for preset in entry.get('presets', []):
+    assert call('/v1/models/' + preset, 200)['id'] == preset
+path = '/v1/chat/completions'
+call(path, 404, 'g4-unregistered-probe')
+if entry['id'] in ('qwen4', 'muse-glimmer'):
+    call(path, 503, 'qwen4' if entry['id'] == 'muse-glimmer' else 'muse-glimmer')
+if call(path, 200, 'auto').get('model') != entry['id']:
+    raise SystemExit('served model does not match catalog')
+print('routing OK:', entry['id'], entry.get('presets', []))
+PY
+}
+
 cmd_smoke() {
   : "${BASALT_KEY:?BASALT_KEY required in $WORKDIR/.env or environment}"
   local auth_hdr="Authorization: Bearer ${BASALT_KEY}"
@@ -785,6 +835,9 @@ d = json.loads(Path(os.environ["MODELS_JSON"]).read_text())
 ids = [m.get("id") for m in d.get("data", [])]
 print("models:", ids)
 assert os.environ["EXPECTED_ALIAS"] in ids
+chat = next(m for m in d["data"] if m.get("id") == os.environ["EXPECTED_ALIAS"])
+if chat.get("presets"):
+    print("chat route:", chat["id"], "exact:", ", ".join(chat["presets"]))
 if os.environ.get("RAG_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
     for rag_alias in (os.environ["EXPECTED_EMBED"], os.environ["EXPECTED_RERANK"]):
         assert rag_alias in ids, f"expected RAG alias {rag_alias!r} in {ids!r}"
@@ -1641,6 +1694,7 @@ case "$sub" in
     ;;
   attach-ssh) shift; cmd_attach_ssh "$@" ;;
   verify-ssh) verify_ssh_endpoint ;;
+  verify-routing) shift; cmd_verify_routing "$@" ;;
   restart-basalt)
     shift
     cmd_restart_basalt "restart" "$@"

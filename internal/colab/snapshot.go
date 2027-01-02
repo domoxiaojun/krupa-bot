@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"colab-g4-tgbot/internal/config"
+	"colab-g4-tgbot/internal/modelroute"
 )
 
 type cachedAccountEntry struct {
@@ -634,7 +635,11 @@ func (m *Manager) probeEndpoint(ctx context.Context, base, path, key string) ([]
 		return nil, 0, shortNetErr(err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	limit := int64(65536)
+	if path == "/v1/models" {
+		limit = modelroute.MaxBytes
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if resp.StatusCode != http.StatusOK {
 		return nil, resp.StatusCode, modelHTTPFailure(resp, body, key)
 	}
@@ -644,35 +649,31 @@ func (m *Manager) probeEndpoint(ctx context.Context, base, path, key string) ([]
 	return body, resp.StatusCode, ""
 }
 
-func (m *Manager) probeModels(ctx context.Context, base, key, expected string) ([]string, int, string) {
+// Keep the observed chat identity distinct from the desired preset during a hot switch.
+func (m *Manager) probeModels(ctx context.Context, base, key string) ([]string, string, int, string) {
 	if key == "" {
-		return nil, 0, "未配置 BASALT_KEY"
+		return nil, "", 0, "未配置 BASALT_KEY"
 	}
 	body, status, detail := m.probeEndpoint(ctx, base, "/v1/models", key)
 	if detail != "" {
-		return nil, status, detail
+		return nil, "", status, detail
 	}
-	var parsed struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+	rows := modelroute.Parse(body)
+	if len(rows) == 0 {
+		return nil, "", status, "HTTP 200，模型列表为空或格式异常"
 	}
-	if json.Unmarshal(body, &parsed) != nil || parsed.Data == nil {
-		return nil, status, "HTTP 200，模型列表格式异常"
+	if strings.HasPrefix(base, "http://127.0.0.1:") {
+		m.ModelCatalog.Observe(base, key, rows)
 	}
-	var models []string
-	for _, item := range parsed.Data {
-		if item.ID != "" {
-			models = append(models, item.ID)
+	models := make([]string, 0, len(rows))
+	exact := ""
+	for _, item := range rows {
+		models = append(models, item.ID)
+		if item.Task == "chat" && exact == "" {
+			exact = item.Exact
 		}
 	}
-	if len(models) == 0 {
-		return nil, status, "HTTP 200，模型列表为空"
-	}
-	if expected != "" && !slices.Contains(models, expected) {
-		return models, status, "HTTP 200，未找到此实例的模型 " + expected
-	}
-	return models, status, ""
+	return models, exact, status, ""
 }
 
 func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Snapshot {
@@ -843,13 +844,13 @@ func (m *Manager) collectSnapshotLive(ctx context.Context, forceRefresh bool) Sn
 			defer wg.Done()
 			var status int
 			var detail string
-			sshModels, status, detail = m.probeModels(ctx, eff.SSHTunnelURL, eff.BasaltKey, "")
+			sshModels, _, status, detail = m.probeModels(ctx, eff.SSHTunnelURL, eff.BasaltKey)
 			snap.SSHRoute = &ModelRoute{URL: eff.SSHTunnelURL, Status: status, OK: detail == "", Err: detail}
 		}()
 	}
 	go func() {
 		defer wg.Done()
-		snap.Models, snap.ModelsStatus, snap.ModelsErr = m.probeModels(ctx, eff.PublicURL, eff.BasaltKey, "")
+		snap.Models, snap.ObservedPreset, snap.ModelsStatus, snap.ModelsErr = m.probeModels(ctx, eff.PublicURL, eff.BasaltKey)
 		snap.ModelsOK = snap.ModelsErr == ""
 	}()
 

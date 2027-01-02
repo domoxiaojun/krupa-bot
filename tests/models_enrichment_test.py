@@ -453,7 +453,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             by_id = {m["id"]: m for m in payload["data"]}
             self.assertEqual(
                 list(by_id.keys()),
-                ["qwen4", "qwen3-embed", "qwen3-rerank", "qwen-image-2.1-uncensored", "noobai-xl", "wan2.2-hq"],
+                ["qwen4", "qwen3-embed", "qwen3-rerank", "qwen-image-2.1-uncensored", "noobai-xl", "wan2.2-hq", "auto"],
             )
             q = by_id["qwen4"]
             self.assertEqual(q["max_model_len"], 1048576)
@@ -541,6 +541,7 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r.status, 200)
                 empty_body = await r.json()
                 self.assertNotIn("qwen4", [m["id"] for m in empty_body["data"]])
+                self.assertNotIn("auto", [m["id"] for m in empty_body["data"]])
             self.assertEqual(self.state["counts"]["props"], props_before_empty, "empty data must skip /props")
             self.state["empty_data"] = False
 
@@ -550,7 +551,8 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
             async with client.get(f"{self.pure_url}/v1/models", headers=hdrs) as r:
                 self.assertEqual(r.status, 200)
                 pure_body = await r.json()
-                self.assertEqual([m["id"] for m in pure_body["data"]], ["org/custom-qwen4"])
+                self.assertEqual([m["id"] for m in pure_body["data"]], ["org/custom-qwen4", "auto"])
+                self.assertTrue(pure_body["data"][-1]["dynamic"])
                 self.assertEqual(pure_body["data"][0]["meta"]["n_layer"], 40)
             async with client.get(f"{self.pure_url}/v1/models/org%2Fcustom-qwen4", headers=hdrs) as r:
                 self.assertEqual(r.status, 200)

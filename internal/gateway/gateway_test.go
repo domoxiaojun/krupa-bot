@@ -214,6 +214,10 @@ func TestProxyMultiInstanceMeteringAndHardening(t *testing.T) {
 	)
 
 	mainUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4-main","task":"chat","weights":{"file":"qwen4-main.basalt"}},{"id":"qwen4-anth","task":"chat","weights":{"file":"qwen4-anth.basalt"}},{"id":"no-usage-model","task":"chat","weights":{"file":"no-usage-model.basalt"}},{"id":"chroma1-hd","task":"image_generation"},{"id":"wan2.2-hq","task":"video_generation"}]}`))
+			return
+		}
 		mu.Lock()
 		mainSawAuth = r.Header.Get("Authorization")
 		mu.Unlock()
@@ -273,6 +277,10 @@ func TestProxyMultiInstanceMeteringAndHardening(t *testing.T) {
 	defer mainUpstream.Close()
 
 	betaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4-beta","task":"chat","weights":{"file":"qwen4-beta.basalt"}}]}`))
+			return
+		}
 		mu.Lock()
 		betaSawAuth = r.Header.Get("Authorization")
 		mu.Unlock()
@@ -1682,6 +1690,10 @@ func TestProxyErrAbortHandlerNoInFlightLeakAndRecordsUsage(t *testing.T) {
 	// Upstream emits 200 SSE headers + one usage chunk, then abruptly hijacks & closes
 	// the TCP connection mid-chunked-stream so httputil.ReverseProxy panics with http.ErrAbortHandler.
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4-abort","task":"chat"}]}`))
+			return
+		}
 		hj, ok := w.(http.Hijacker)
 		if !ok {
 			t.Errorf("upstream ResponseWriter not hijackable")
@@ -1847,6 +1859,10 @@ func TestProxyStreamOptionsForceAndAcceptEncodingStripped(t *testing.T) {
 		sawIncludeTrue bool
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4","task":"chat"}]}`))
+			return
+		}
 		ae := r.Header.Get("Accept-Encoding")
 		body, _ := io.ReadAll(r.Body)
 		var req map[string]any
@@ -1984,6 +2000,10 @@ func TestProxyStreamOptionsForceAndAcceptEncodingStripped(t *testing.T) {
 
 func TestProxyVideoAndAudioCapabilityWhitelistRPMAndWriteGuard(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4","task":"chat"}]}`))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -2075,6 +2095,10 @@ func TestProxyMultipartModelHardeningAndLargeFileAhead(t *testing.T) {
 		lastUpstreamBody []byte
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen-image-2.1","task":"image_generation"}]}`))
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		lastUpstreamBody = raw
@@ -2297,6 +2321,10 @@ func TestProxyClientAbort499NotSuccessAndFailPenaltyCap(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen4","task":"chat"}]}`))
+			return
+		}
 		select {
 		case started <- struct{}{}:
 		default:

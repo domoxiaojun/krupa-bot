@@ -216,7 +216,16 @@ Bot 的所有 HTTP 路由均在同一端口（默认 `18092`，绑定到宿主�
 | `GET /api/v1/status` | `Authorization: Bearer <BOT_API_KEY>`（未设置时返回 503） | 用 `?instance=beta` 查询指定实例的账号、算力与压测快照；加 `refresh=1` 强制重采 |
 | `POST /telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` + `update_id` 去重 | 仅在 `TG_MODE=webhook` 时挂载接收 Telegram 推送 |
 | `GET /panel/` & `/panel/api/*` | Telegram Mini App (`initData` HMAC + `TG_ALLOWED_USERS`) 或 Web 登录 (`PANEL_ADMIN_KEY` / `BOT_API_KEY`) | **G4 Studio 旗舰指挥台**（Web UI + TG Mini App，预压缩 Gzip + ETag、暗/亮双主题、⌘K 快捷命令）：实时 SSE 请求脉搏、P50/P95 延迟与 KV Cache 命中率、集群 GPU/路由健康态势、虚拟 Key 限流配额与一键轮换、全客户端一键接入向导（cURL/OpenAI/Claude Code/Codex/OpenWebUI/MCP）、在线流式测速台 Playground 与 CSV/JSON 导出及审计日志 |
-| `ANY /v1/*` | 虚拟 Key (`sk-g4-...`) 或原有主密钥 (`BASALT_KEY`) | **多实例自适应路由反代**：零分配大请求扫描（12.7 GB/s）、RPM/并发/日 Token 配额保护、最少并发 + EWMA 延迟智能调度、断路器与透明自动 Failover（502/503/504 无感切流）、`X-G4-Instance` / `X-G4-Request-Id` / `Server-Timing` 全链路观测头。虚拟 Key 默认绑定**全部实例**（支持 `X-G4-Instance: <实例名>` 显式指定），主密钥同样优先自动择优连通实例 |
+| `ANY /v1/*` | 虚拟 Key (`sk-g4-...`) 或原有主密钥 (`BASALT_KEY`) | **多实例自适应路由反代**：有界请求元数据扫描、RPM/并发/日 Token 配额保护、最少并发 + EWMA 延迟智能调度、断路器与同权重故障切换（仅可重放、尚未输出的请求）、`X-G4-Instance` / `X-G4-Request-Id` / `Server-Timing` 全链路观测头。虚拟 Key 默认绑定**全部实例**（支持 `X-G4-Instance: <实例名>` 显式指定），主密钥同样优先自动择优连通实例 |
+
+### 模型路由与旧客户端迁移
+
+- 需要跟随 Telegram 部署时，把客户端的固定模型名改成 `auto`。多实例时按授权范围、可达性、熔断和负载选择；要始终跟随某台实例，使用仅绑定该实例的 Key，或传 `X-G4-Instance: domomidoo`。固定实例不绕过模型校验，也不切到别的实例。
+- `qwen4` / `muse-glimmer` 只匹配相应家族。精确指定权重时用 `GET /v1/models` 中的 `presets`（如 `qwen4-official-mxfp8`、`muse-glimmer-unbound-nvfp4`）。同一请求重试不跨权重，即使使用 auto。已注册但离线返回 503，未知 404，权限不足 403，对话缺少、重复或非法模型名 400。虚拟 Key 白名单同时限制入口名称和实际目标，例：`auto,muse-glimmer`。只允许 auto 不会授权所有权重。
+- Go 网关合并已授权的在线模型并按 ID 去重；权重不同的同一家族只汇总可选预设，不承诺单一实例的上下文和能力。`GET /v1/models/{id}` 可查看精确预设。实例列表与 TG 共享探测快照，正常有效期 15 秒，切换或失败会失效；实例侧复核本地身份，部署变化时拒绝旧目标。
+- 对话入口覆盖 Chat Completions、Completions、Responses、Messages 和 Messages count_tokens。传稳定的 `X-G4-Session-ID`（也识别 X-Session-ID、Session-ID 或 JSON prompt_cache_key）可在同一个 Key 和模型选择下优先复用健康副本。只保存摘要和目标，最多 4096 项，空闲 30 分钟过期。未提供标识时不做会话绑定。
+- 响应头 `X-G4-Requested-Model`、`X-G4-Resolved-Model`、`X-G4-Served-Model`、`X-G4-Model-Preset` 分别对应请求、已选目标、实例确认和权重（可识别时）。Web 日志可查命中实例、会话复用和故障切换。超过 2 MiB 的 JSON 会暂存到匿名临时文件，完整检查顶层字段后再转发，最大 512 MiB。大流式 Chat 请求如受日 Token 配额限制，请显式传 `stream_options.include_usage=true`。
+- 权重预设唯一来源为 `skill/scripts/model_catalog.json` 的 chat 区，Go 嵌入和实例 Python 共用。升级时须同步更新实例网关和这份清单；不需重新下载模型。
 
 ### 切换方式
 - **默认 Polling 模式**（零域名零配置）：`TG_MODE=polling`，启动时会自动 `deleteWebhook`。

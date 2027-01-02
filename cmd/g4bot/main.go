@@ -193,6 +193,7 @@ func buildHTTPMuxWithLifecycle(
 			}
 			if ctx != nil {
 				go gwStore.StartRetentionLoop(ctx)
+				go gwProxy.RefreshModels(ctx)
 			}
 			cleanup = func() {
 				if cerr := gwStore.Close(); cerr != nil {

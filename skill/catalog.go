@@ -15,7 +15,32 @@ type asset struct {
 	Bytes  int64
 }
 
+// ChatPreset is shared by the bot, router and the standalone Colab gateway.
+type ChatPreset struct {
+	ID, Label, Desc, HFRepo, FileName, Alias string
+}
+
+func (p ChatPreset) RouteID() string {
+	if strings.HasPrefix(p.ID, p.Alias+"-") {
+		return p.ID
+	}
+	return p.Alias + "-" + p.ID
+}
+
+func ChatPresets() []ChatPreset { return append([]ChatPreset(nil), data.Chat...) }
+
+// MatchChat only recognizes a preset when the active weight file agrees.
+func MatchChat(file, repo string) (ChatPreset, bool) {
+	for _, p := range data.Chat {
+		if p.FileName == file && (repo == "" || repo == p.HFRepo) {
+			return p, true
+		}
+	}
+	return ChatPreset{}, false
+}
+
 var data struct {
+	Chat    []ChatPreset
 	Sizes   map[string]int64
 	Packs   map[string][]asset
 	H3      map[string]map[string]asset
@@ -25,6 +50,16 @@ var data struct {
 func init() {
 	if err := json.Unmarshal(manifest, &data); err != nil {
 		panic(err)
+	}
+	if len(data.Chat) == 0 {
+		panic("empty chat catalog")
+	}
+	ids := map[string]bool{}
+	for _, p := range data.Chat {
+		if p.Alias == "" || p.ID == "" || p.FileName == "" || p.Alias == "auto" || ids[p.RouteID()] {
+			panic("invalid or duplicate chat preset: " + p.ID)
+		}
+		ids[p.RouteID()] = true
 	}
 }
 

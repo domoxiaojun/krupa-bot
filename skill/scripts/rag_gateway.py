@@ -1285,6 +1285,8 @@ def enrich_basalt_model_entry(
         weights["size_bytes"] = f_size
     if weights:
         entry["weights"] = weights
+    if preset := catalog.chat_preset(weight_file, hf_repo):
+        entry["presets"] = [catalog.chat_route_id(preset)]
 
     # Extend Basalt runtime block non-destructively with real engine + instance parameters
     b_block = dict(entry["basalt"]) if isinstance(entry.get("basalt"), dict) else {}
@@ -1557,6 +1559,8 @@ def build_comfy_model_entry(
 
     weights_map = dict(spec["weights"])
     aliases = list(spec["aliases"])
+    if pack in ("qwen_image_unc", "qwen_image") and resolve_image_backend("photo", active_packs)[0] == pack:
+        aliases.extend(["photo", "realistic"])
     if pack == "noobai" and "anime" not in aliases:
         aliases.append("anime")
 
@@ -1644,6 +1648,8 @@ def find_model_entry(models_payload: Mapping[str, Any], raw_model_id: str) -> Op
     for item in items:
         if not isinstance(item, dict):
             continue
+        if item.get("task") == "chat" and target in (item.get("presets") or []):
+            return {**item, "id": target}
         aliases = item.get("aliases")
         if isinstance(aliases, list) and any(isinstance(a, str) and a.lower() == target_low for a in aliases):
             return item
@@ -2904,6 +2910,139 @@ def is_local_sys_request(headers: Mapping[str, str]) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+_CHAT_PATHS = frozenset(("/v1/chat/completions", "/v1/completions", "/v1/messages",
+                         "/v1/responses", "/v1/messages/count_tokens"))
+_CHAT_NAMES = {name for p in catalog.CHAT for name in (p["Alias"], catalog.chat_route_id(p))}
+_STRUCT = re.compile(rb'["{}\[\]]')
+_COLON = re.compile(rb'\s*:\s*')
+
+
+def _chat_field(data: Any) -> tuple[str, int, int]:
+    """Locate the sole top-level model string, ignoring prompt/tool contents.
+
+    Works on bytes and read-only file mappings. Never decode a giant messages
+    array, and don't let a second or escaped model key override authorization.
+    The upstream JSON parser remains authoritative for non-routing fields.
+    """
+    if not re.match(rb'\s*\{', data):
+        raise ValueError("expected a JSON object")
+    pos = depth = 0
+    result = None
+    while match := _STRUCT.search(data, pos):
+        i = match.start()
+        char = data[i]
+        pos = i + 1
+        if char != 34:
+            depth += 1 if char in (123, 91) else -1
+            if depth == 0:
+                if not _ONLY_SPACE.fullmatch(data, pos):
+                    raise ValueError("trailing data")
+                break
+            continue
+        end = _quote_end(data, pos)
+        pos = end + 1
+        if depth != 1 or end - i > 64:
+            continue
+        sep = _COLON.match(data, pos)
+        if sep is None or json.loads(data[i:pos]) != "model":
+            continue
+        start = sep.end()
+        if result is not None or data[start:start+1] != b'"':
+            raise ValueError("ambiguous or invalid model")
+        pos = _quote_end(data, start + 1) + 1
+        if pos - start > 2048:
+            raise ValueError("model name too long")
+        name = json.loads(data[start:pos]).strip()
+        if not name or len(name.encode("utf-8")) > 256 or not name.isprintable():
+            raise ValueError("invalid model")
+        result = (name, start, pos)
+    if depth or result is None:
+        raise ValueError("specify a model, or use auto")
+    return result
+
+
+_ONLY_SPACE = re.compile(rb'\s*')
+
+
+def _quote_end(data: Any, start: int) -> int:
+    while True:
+        end = data.find(b'"', start)
+        if end < 0:
+            raise ValueError("unterminated JSON string")
+        p = end
+        while p > start and data[p - 1] == 92:
+            p -= 1
+        if (end - p) % 2 == 0:
+            return end
+        start = end + 1
+
+
+def _chat_identity(alias: str, file: str, repo: str) -> tuple[str, str, str]:
+    preset = catalog.chat_preset(file, repo)
+    exact = catalog.chat_route_id(preset) if preset else ""
+    family = preset["Alias"] if preset else alias
+    if alias == "auto" or (alias in _CHAT_NAMES and alias not in (exact, family)):
+        raise ValueError("inconsistent model identity")
+    return alias, family, exact
+
+
+def _spooled_chat_field(f: Any) -> tuple[str, int, int]:
+    import mmap
+    f.flush()
+    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        return _chat_field(data)
+
+
+async def _read_chat(request: Any) -> tuple[Any, int, tuple[str, int, int]]:
+    """Bound heap use for large or chunked requests. Caller closes the spool."""
+    import tempfile
+    buf = bytearray()
+    spool = None
+    size = 0
+    try:
+        async for chunk in request.content.iter_chunked(256 << 10):
+            size += len(chunk)
+            if size > 512 << 20:
+                raise OverflowError("request exceeds 512 MiB")
+            if spool is None and size <= 2 << 20:
+                buf.extend(chunk)
+                continue
+            if spool is None:
+                spool = tempfile.TemporaryFile()
+                await asyncio.to_thread(spool.write, buf)
+                buf.clear()
+            await asyncio.to_thread(spool.write, chunk)
+        if spool is not None:
+            field = await asyncio.to_thread(_spooled_chat_field, spool)
+            return spool, size, field
+        field = await asyncio.to_thread(_chat_field, buf) if size > 65536 else _chat_field(buf)
+        return buf, size, field
+    except BaseException:
+        if spool is not None:
+            spool.close()
+        raise
+
+
+async def _chat_chunks(source: Any, start: int, end: int, alias: bytes) -> Any:
+    # Preserve every byte other than the model field, including tool arguments.
+    if isinstance(source, bytearray):
+        yield memoryview(source)[:start]
+        yield alias
+        yield memoryview(source)[end:]
+        return
+    source.seek(0)
+    while start:
+        chunk = await asyncio.to_thread(source.read, min(start, 256 << 10))
+        if not chunk:
+            raise OSError("short read from request spool")
+        start -= len(chunk)
+        yield chunk
+    yield alias
+    source.seek(end)
+    while chunk := await asyncio.to_thread(source.read, 256 << 10):
+        yield chunk
+
+
 def build_web_app(args: argparse.Namespace) -> Any:
     """Build and configure the aiohttp web.Application for the unified gateway."""
     try:
@@ -3034,6 +3173,41 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 if not t.done():
                     t.cancel()
             self._inflight.clear()
+
+    # This server has one Basalt process. Reconfirm its live name on cold start,
+    # metadata replacement or expiry. Do not serve stale metadata on an error.
+    chat_identity_lock = asyncio.Lock()
+    chat_snapshot: tuple[Any, float, tuple[str, str, str]] | None = None
+
+    async def current_chat(session: Any, host: str) -> tuple[str, str, str]:
+        nonlocal chat_snapshot
+        async with chat_identity_lock:
+            meta = load_instance_meta(instance_meta_file)
+            if (chat_snapshot and meta is chat_snapshot[0] and
+                    time.monotonic() < chat_snapshot[1]):
+                return chat_snapshot[2]
+            headers = {"Authorization": f"Bearer {expected_key}"}
+            if host:
+                headers["Host"] = host
+            status, reply = await probe_json(session, f"{basalt_base}/v1/models", headers=headers)
+            items = (reply or {}).get("data")
+            if status != 200 or not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+                raise ValueError("model unavailable")
+            alias = str(items[0].get("id") or "")
+            info = meta.get("basalt") or {}
+            if not alias or (info.get("alias") and info["alias"] != alias):
+                raise ValueError("transition in progress")
+            file = _safe_basename(info.get("weight_file"))
+            if file and not items[0].get("asleep"):
+                code, props = await probe_json(session, f"{basalt_base}/props", headers=headers)
+                if code != 200 or not props:
+                    raise ValueError("model identity unavailable")
+                observed = _safe_basename(props.get("model_path"))
+                if (observed and observed != file) or props.get("model_alias", alias) != alias:
+                    raise ValueError("transition in progress")
+            identity = _chat_identity(alias, file, str(info.get("hf_repo") or ""))
+            chat_snapshot = (meta, time.monotonic() + 10, identity)
+            return identity
 
     basalt_aux_cache = _SingleflightTTLCache(ttl_sec=15.0)
     embed_props_cache = _SingleflightTTLCache(ttl_sec=30.0)
@@ -5955,7 +6129,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 log_access(method, path, "health", status_code, t0)
             return web.json_response(payload, status=status_code)
 
-        if route in ("models", "model_retrieve", "sys_hw", "sys_logs", "loras_list", "embed", "rerank", "audio", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
+        is_chat = (route == "basalt" and method == "POST" and path.rstrip("/") in _CHAT_PATHS)
+        if is_chat or route in ("models", "model_retrieve", "sys_hw", "sys_logs", "loras_list", "embed", "rerank", "audio", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
             if not check_auth(request.headers, expected_key):
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
@@ -6264,6 +6439,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 comfy_probe=c_probe_obj,
                 instance_meta=inst_meta,
             )
+            if any(row.get("task") == "chat" for row in merged["data"]):
+                merged["data"].append({"id": "auto", "object": "model", "task": "chat", "dynamic": True, "owned_by": "g4"})
+                if "models" in merged:
+                    merged["models"] = list(merged["data"])
             if route == "model_retrieve":
                 # Use raw_path (pre-decoding) so model IDs containing `%` are percent-decoded exactly once.
                 raw_wire_path = (request.raw_path or "").split("?", 1)[0]
@@ -6326,6 +6505,48 @@ def build_web_app(args: argparse.Namespace) -> Any:
         if method.upper() not in ("GET", "HEAD"):
             req_body = request.content
 
+        chat_source = None
+        served_alias = ""
+        if is_chat:
+            def reject(status: int, code: str, message: str) -> Any:
+                if chat_source is not None and not isinstance(chat_source, bytearray):
+                    chat_source.close()
+                log_access(method, path, route, status, t0)
+                return web.json_response(
+                    {"error": {"type": code, "code": code, "param": "model", "message": message}},
+                    status=status, headers={"X-G4-Model-Changed": "1"} if status == 503 else None,
+                )
+
+            try:
+                chat_source, size, (requested, start, end) = await _read_chat(request)
+            except OverflowError:
+                return reject(413, "invalid_request_error", "request exceeds 512 MiB")
+            except (ValueError, UnicodeError):
+                return reject(400, "invalid_request_error", "specify one non-empty model, or use auto")
+            except OSError:
+                return reject(503, "model_unavailable", "request spool unavailable")
+            try:
+                served_alias, family, exact = await current_chat(session, request.headers.get("Host", ""))
+            except ValueError:
+                return reject(503, "model_unavailable", "cannot verify active deployment")
+            except BaseException:
+                if not isinstance(chat_source, bytearray):
+                    chat_source.close()
+                raise
+            expected = request.headers.get("X-G4-Expected-Model")
+            if expected and expected != (exact or served_alias):
+                return reject(503, "model_unavailable", "deployment changed; refresh model catalog")
+            if requested not in ("auto", served_alias, family, exact):
+                if requested in _CHAT_NAMES:
+                    return reject(503, "model_unavailable", "requested model is not active")
+                return reject(404, "model_not_found", "unknown model")
+            canonical = json.dumps(served_alias).encode()
+            req_body = _chat_chunks(chat_source, start, end, canonical)
+            for key in list(fwd_headers):
+                if key.lower() in ("content-length", "content-encoding", "x-g4-expected-model"):
+                    del fwd_headers[key]
+            fwd_headers["Content-Length"] = str(size - (end - start) + len(canonical))
+
         is_comfy_prompt_post = (
             route == "comfyui"
             and method.upper() == "POST"
@@ -6354,6 +6575,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 resp_headers = filter_hop_by_hop_headers(
                     upstream.headers, keep_host=True, drop_content_length=False
                 )
+                if served_alias and 200 <= upstream.status < 300:
+                    resp_headers["X-G4-Served-Model"] = served_alias
                 stream_resp = web.StreamResponse(
                     status=upstream.status,
                     reason=upstream.reason,
@@ -6382,6 +6605,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 status=502,
             )
         finally:
+            if chat_source is not None and not isinstance(chat_source, bytearray):
+                chat_source.close()
             if is_comfy_prompt_post:
                 _schedule_idle_unload(session)
 

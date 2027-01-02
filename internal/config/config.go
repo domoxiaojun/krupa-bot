@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"colab-g4-tgbot/skill"
 )
 
 var (
@@ -50,82 +52,10 @@ func matchAccount(peers []string, name string) string {
 
 var reWebhookSecret = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
 
-// ModelPreset defines a curated HuggingFace Basalt model preset.
-type ModelPreset struct {
-	ID       string
-	Label    string
-	Desc     string
-	HFRepo   string
-	FileName string
-	Alias    string
-}
+// ModelPreset is shared with the remote gateway via skill/scripts/model_catalog.json.
+type ModelPreset = catalog.ChatPreset
 
-var BuiltinModelPresets = []ModelPreset{
-	{
-		ID:       "official-mxfp8",
-		Label:    "⚡ Swift MXFP8",
-		Desc:     "Swift 正常版 · MXFP8 (思考减半 · 纯推理独享)",
-		HFRepo:   "ukisai/Swift-Qwen4-35B-A3B-Basalt",
-		FileName: "Swift-Qwen4-35B-A3B-MXFP8.basalt",
-		Alias:    "qwen4",
-	},
-	{
-		ID:       "official-nvfp4",
-		Label:    "⚡ Swift NVFP4",
-		Desc:     "Swift 正常版 · NVFP4 (思考减半 · 可共卡)",
-		HFRepo:   "ukisai/Swift-Qwen4-35B-A3B-Basalt",
-		FileName: "Swift-Qwen4-35B-A3B-NVFP4.basalt",
-		Alias:    "qwen4",
-	},
-	{
-		ID:       "unbound-mxfp8",
-		Label:    "🔓 无审查 MXFP8",
-		Desc:     "Swift-Heretic v3 无审查 · MXFP8 (多语言修复 · 纯推理)",
-		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt",
-		FileName: "Swift-Qwen4-35B-A3B-Heretic-MXFP8-Multilingual-Fix.basalt",
-		Alias:    "qwen4",
-	},
-	{
-		ID:       "unbound-nvfp4-q8ple",
-		Label:    "🔓 无审查 NVFP4+Q8",
-		Desc:     "Swift-Heretic v3 无审查 · NVFP4+Q8 PLE (多语言修复 · 可共卡)",
-		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Multilingual-Fix-Basalt",
-		FileName: "Swift-Qwen4-35B-A3B-Heretic-NVFP4-Q8PLE-Multilingual-Fix.basalt",
-		Alias:    "qwen4",
-	},
-	{
-		ID:       "cyber-mxfp8",
-		Label:    "🛡️ 逆向安全 MXFP8",
-		Desc:     "Swift-Heretic Dual-Cyber v4 · MXFP8 (逆向/反编译/红蓝队 · 纯推理)",
-		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Cyber-Multilingual-Fix-Basalt",
-		FileName: "Swift-Qwen4-35B-A3B-Heretic-Cyber-MXFP8-Multilingual-Fix.basalt",
-		Alias:    "qwen4",
-	},
-	{
-		ID:       "cyber-nvfp4-q8ple",
-		Label:    "🛡️ 逆向安全 NVFP4+Q8",
-		Desc:     "Swift-Heretic Dual-Cyber v4 · NVFP4+Q8 PLE (逆向/反编译 · 可共卡)",
-		HFRepo:   "CreeJee/Swift-Qwen4-35B-A3B-Heretic-Cyber-Multilingual-Fix-Basalt",
-		FileName: "Swift-Qwen4-35B-A3B-Heretic-Cyber-NVFP4-Q8PLE-Multilingual-Fix.basalt",
-		Alias:    "qwen4",
-	},
-	{
-		ID:       "muse-glimmer-nvfp4",
-		Label:    "💎 Muse NVFP4 原版",
-		Desc:     "Meta Muse Glimmer 1.5 30B 稠密原版 · NVFP4 (DeepSWE 74.1% · 1M · 可共卡)",
-		HFRepo:   "jesdga/Muse-Glimmer-1.5-Basalt",
-		FileName: "Muse-Glimmer-1.5-30B-NVFP4.basalt",
-		Alias:    "muse-glimmer",
-	},
-	{
-		ID:       "muse-glimmer-unbound-nvfp4",
-		Label:    "🔓 Muse NVFP4 无审查",
-		Desc:     "Muse Glimmer 1.5 30B Unbound · NVFP4 (反编译/Vibe Coding · 1M · 可共卡)",
-		HFRepo:   "nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt",
-		FileName: "Muse-Glimmer-1.5-30B-Unbound-NVFP4.basalt",
-		Alias:    "muse-glimmer",
-	},
-}
+var BuiltinModelPresets = catalog.ChatPresets()
 
 // KVDtypeOption defines a selectable KV cache precision for Basalt.
 type KVDtypeOption struct {

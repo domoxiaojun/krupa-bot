@@ -518,7 +518,7 @@
     if (fc && ev.category !== fc) return false;
     if (fs === "ok" && !(ev.status >= 200 && ev.status < 400)) return false;
     if (fs === "error" && (ev.status >= 200 && ev.status < 400)) return false;
-    if (fm && !(ev.model || "").toLowerCase().includes(fm)) return false;
+    if (fm && ![ev.model, ev.requested_model, ev.resolved_model, ev.model_preset].some(m => (m || "").toLowerCase().includes(fm))) return false;
     return true;
   }
 
@@ -536,7 +536,7 @@
         <span class="pulse-dot ${dotCls}"></span>
         <span class="muted mono">${esc(fmtShortTime(ev.ts))}</span>
         <span class="badge badge-info">${esc(ev.instance || "main")}</span>
-        <strong class="mono">${esc(ev.model || ev.path)}</strong>
+        <strong class="mono">${esc(routeLabel(ev))}</strong>
         <span class="muted">${esc(fmtLatency(ev.duration_ms))}</span>
         <span class="muted mono">${esc(tok)}</span>
       </button>`;
@@ -920,7 +920,7 @@
               <span class="fleet-name">${esc(n.name)}</span>
               <span class="badge badge-info">${esc(n.route || "ssh")}</span>
             </div>
-            <div class="fleet-sub">账号 ${esc(n.account || "-")} · 算力 ${esc(ccuTxt)}${n.model_label ? " · " + esc(n.model_label) : ""}</div>
+            <div class="fleet-sub">账号 ${esc(n.account || "-")} · 算力 ${esc(ccuTxt)}${n.observed_preset ? " · " + esc(n.observed_preset) : n.model_label ? " · " + esc(n.model_label) : ""}</div>
           </div>
           <div class="fleet-badges">${statusBadge}${cbBadge}</div>
         </div>
@@ -1038,6 +1038,11 @@
     return q;
   }
 
+  function routeLabel(ev) {
+    const model = ev.model || ev.resolved_model || ev.path;
+    return ev.requested_model && ev.requested_model !== model ? ev.requested_model + " → " + model : model;
+  }
+
   function renderLogsTable() {
     const tbl = $("tbl-logs");
     const head = `<thead><tr><th>时间</th><th>Key</th><th>实例</th><th>类别</th><th>模型</th><th>接口</th><th>状态</th><th class="num">耗时</th><th class="num">Tokens</th><th>备注/错误</th></tr></thead>`;
@@ -1054,7 +1059,7 @@
         <td>${esc(ev.key_name || ev.key_id)}</td>
         <td><span class="badge badge-info">${esc(ev.instance || "main")}</span></td>
         <td>${esc(ev.category)}</td>
-        <td class="mono">${esc(ev.model || "-")}</td>
+        <td class="mono">${esc(routeLabel(ev))}</td>
         <td class="mono muted">${esc(ev.method)} ${esc(ev.path)}</td>
         <td>${stBadge}</td>
         <td class="num">${fmtLatency(ev.duration_ms)}</td>
@@ -1121,6 +1126,10 @@
       ["API Key", `${ev.key_name || ev.key_id} (${ev.key_id})`, false],
       ["命中实例", ev.instance || "main", false],
       ["接口路径", `${ev.method} ${ev.path}`, true],
+      ["请求模型", ev.requested_model || "未记录", false],
+      ["路由目标", ev.resolved_model || "未记录", false],
+      ["权重预设", ev.model_preset || "-", true],
+      ["路由方式", [({auto: "自动", exact: "精确权重", family: "家族", model: "指定模型"})[ev.route_mode], ev.affinity_hit && "会话复用", ev.failed_over && "同模型切换"].filter(Boolean).join(" · ") || "-", false],
       ["模型 / 类别", `${ev.model || "-"} · ${ev.category || "-"}`, false],
       ["总耗时", fmtLatency(ev.duration_ms), false],
       ["Tokens (入 / 出 / 缓存)", ev.usage_known ? `${fmtExact(ev.prompt_tokens)} / ${fmtExact(ev.completion_tokens)} / ${fmtExact(ev.cached_tokens)} (命中 ${hitRate})` : "-", true],
@@ -1191,7 +1200,7 @@
   function renderConnectSnippet() {
     const base = ($("cw-base-url").value.trim() || window.location.origin).replace(/\/+$/, "");
     const key = $("cw-api-key").value.trim() || "sk-g4-YOUR_VIRTUAL_KEY";
-    const model = $("cw-model").value.trim() || "qwen4";
+    const model = $("cw-model").value.trim() || "auto";
     let code = "";
     switch (state.cwClient) {
       case "claude":
@@ -1263,13 +1272,11 @@ curl -N "${base}/v1/chat/completions" \\
     try {
       const q = inst ? "?instance=" + encodeURIComponent(inst) : "";
       const res = await api("models" + q);
-      const list = Array.isArray(res.data) ? res.data : [];
-      const dl = $("pg-model-list");
-      dl.innerHTML = list.map((m) => `<option value="${esc(m.id)}"></option>`).join("");
-      if (list.length > 0 && !$("pg-model").value.trim()) {
-        $("pg-model").value = list[0].id;
-      }
-      hint.textContent = `已从 ${res.instance} 同步 ${list.length} 个模型 (${res.latency_ms}ms)`;
+      const list = (res.data || []).filter(m => m.task === "chat");
+      const ids = [...new Set(list.flatMap(m => [m.id, ...(m.presets || [])]))];
+      $("pg-model-list").innerHTML = ids.map(id => '<option value="' + esc(id) + '"></option>').join("");
+      if (!$("pg-model").value.trim()) $("pg-model").value = "auto";
+      hint.textContent = res.instance + " · " + ids.length + " 个可用对话名称（含权重与 auto）";
     } catch (err) {
       hint.textContent = err.message;
       toast(err.message);
@@ -1296,6 +1303,7 @@ curl -N "${base}/v1/chat/completions" \\
     $("pg-reasoning-text").textContent = "";
     $("pg-reasoning-wrap").classList.add("hidden");
     $("pg-m-inst").textContent = "...";
+    $("pg-model-route").textContent = "";
     $("pg-m-ttft").textContent = "...";
     $("pg-m-tps").textContent = "...";
     $("pg-m-total").textContent = "...";
@@ -1303,7 +1311,7 @@ curl -N "${base}/v1/chat/completions" \\
 
     const payload = {
       instance: $("pg-instance").value,
-      model: $("pg-model").value.trim() || "qwen4",
+      model: $("pg-model").value.trim() || "auto",
       system: $("pg-system").value.trim(),
       prompt,
       max_tokens: Number($("pg-max-tokens").value || 512),
@@ -1327,11 +1335,12 @@ curl -N "${base}/v1/chat/completions" \\
       });
       const hitInst = res.headers.get("X-G4-Instance") || payload.instance || "auto";
       $("pg-m-inst").textContent = hitInst;
+      if (res.ok) $("pg-model-route").textContent = [payload.model, res.headers.get("X-G4-Served-Model") || res.headers.get("X-G4-Resolved-Model"), res.headers.get("X-G4-Model-Preset")].filter(Boolean).join(" → ");
 
       const ct = (res.headers.get("Content-Type") || "").toLowerCase();
       if (!res.ok || ct.includes("application/json")) {
         const errData = await res.json().catch(() => ({ error: "HTTP " + res.status }));
-        throw new Error(errData.error || "测速失败 (" + res.status + ")");
+        throw new Error(errData.error?.message || errData.error || "测速失败 (" + res.status + ")");
       }
 
       const reader = res.body.getReader();
