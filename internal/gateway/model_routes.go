@@ -381,6 +381,134 @@ func intersectStrings(a, b []string) []string {
 	return out
 }
 
+var reasoningEffortOrder = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+var taskToTopLevelType = map[string]string{
+	"embedding":        "embedding",
+	"rerank":           "rerank",
+	"text_to_speech":   "speech",
+	"speech_to_text":   "transcription",
+	"image_generation": "image",
+	"video_generation": "video",
+}
+
+func orderReasoningLevels(levels []string) []string {
+	var seen []string
+	for _, raw := range levels {
+		lv := strings.ToLower(strings.TrimSpace(raw))
+		if lv != "" && !slices.Contains(seen, lv) {
+			seen = append(seen, lv)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for _, lv := range reasoningEffortOrder {
+		if slices.Contains(seen, lv) {
+			out = append(out, lv)
+		}
+	}
+	for _, lv := range seen {
+		if !slices.Contains(out, lv) {
+			out = append(out, lv)
+		}
+	}
+	return out
+}
+
+func rowInputOutputModalities(row map[string]any) (inMods, outMods []string) {
+	if s, ok := stringSliceField(row["input_modalities"]); ok && len(s) > 0 {
+		inMods = s
+	}
+	if s, ok := stringSliceField(row["output_modalities"]); ok && len(s) > 0 {
+		outMods = s
+	}
+	if arch, ok := row["architecture"].(map[string]any); ok {
+		if len(inMods) == 0 {
+			if s, ok := stringSliceField(arch["input_modalities"]); ok && len(s) > 0 {
+				inMods = s
+			}
+		}
+		if len(outMods) == 0 {
+			if s, ok := stringSliceField(arch["output_modalities"]); ok && len(s) > 0 {
+				outMods = s
+			}
+		}
+	}
+	return inMods, outMods
+}
+
+func rowReasoningEfforts(row map[string]any) []string {
+	if r, ok := row["reasoning"].(map[string]any); ok {
+		if s, ok := stringSliceField(r["supported_efforts"]); ok && len(s) > 0 {
+			return s
+		}
+	}
+	if s, ok := stringSliceField(row["supported_reasoning_levels"]); ok && len(s) > 0 {
+		return s
+	}
+	return nil
+}
+
+func rowEndpoints(row map[string]any) []string {
+	if s, ok := stringSliceField(row["endpoints"]); ok && len(s) > 0 {
+		return s
+	}
+	if s, ok := stringSliceField(row["supported_endpoints"]); ok && len(s) > 0 {
+		return s
+	}
+	return nil
+}
+
+// normalizeModelRowCompat ensures top-level fields consumed by OpenRouter/Codex/Magpie
+// clients (input_modalities, output_modalities, supports_images, supported_reasoning_levels,
+// supported_endpoints, type) are present even when proxying an older backend instance.
+func normalizeModelRowCompat(row map[string]any) {
+	if row == nil {
+		return
+	}
+	task, _ := row["task"].(string)
+	inMods, outMods := rowInputOutputModalities(row)
+	if task == "chat" {
+		if caps, ok := row["capabilities"].(map[string]any); ok {
+			if vis, ok := caps["vision"].(bool); ok {
+				if len(inMods) == 0 {
+					inMods = []string{"text"}
+				}
+				if vis && !slices.Contains(inMods, "image") {
+					inMods = append(inMods, "image")
+				}
+			}
+		}
+		if len(inMods) > 0 {
+			if !slices.Contains(inMods, "text") {
+				inMods = append([]string{"text"}, inMods...)
+			}
+			if len(outMods) == 0 {
+				outMods = []string{"text"}
+			}
+			row["supports_images"] = slices.Contains(inMods, "image")
+		}
+	}
+	if len(inMods) > 0 {
+		row["input_modalities"] = inMods
+	}
+	if len(outMods) > 0 {
+		row["output_modalities"] = outMods
+	}
+	if eps := rowEndpoints(row); len(eps) > 0 {
+		row["supported_endpoints"] = eps
+	}
+	if effs := rowReasoningEfforts(row); len(effs) > 0 {
+		if ordered := orderReasoningLevels(effs); len(ordered) > 0 {
+			row["supported_reasoning_levels"] = ordered
+		}
+	}
+	if topType, ok := taskToTopLevelType[task]; ok {
+		if cur, _ := row["type"].(string); cur == "" {
+			row["type"] = topType
+		}
+	}
+}
+
 // intersectHeterogeneousChatRow retains only lower-bound / intersection metadata
 // guaranteed by EVERY replica in the family, dropping per-replica weight/runtime facts.
 func intersectHeterogeneousChatRow(a, b map[string]any, id string) map[string]any {
@@ -398,48 +526,36 @@ func intersectHeterogeneousChatRow(a, b map[string]any, id string) map[string]an
 			out["max_model_len"] = minCtx
 		}
 	}
-	if ea, okA := stringSliceField(a["endpoints"]); okA {
-		if eb, okB := stringSliceField(b["endpoints"]); okB {
-			if inter := intersectStrings(ea, eb); len(inter) > 0 {
-				out["endpoints"] = inter
+	if ea, eb := rowEndpoints(a), rowEndpoints(b); len(ea) > 0 && len(eb) > 0 {
+		if inter := intersectStrings(ea, eb); len(inter) > 0 {
+			out["endpoints"] = inter
+		}
+	}
+	inA, outA := rowInputOutputModalities(a)
+	inB, outB := rowInputOutputModalities(b)
+	if len(inA) > 0 && len(inB) > 0 {
+		if inInter := intersectStrings(inA, inB); len(inInter) > 0 {
+			outInter := intersectStrings(outA, outB)
+			if len(outInter) == 0 {
+				outInter = []string{"text"}
+			}
+			out["architecture"] = map[string]any{
+				"input_modalities":  inInter,
+				"output_modalities": outInter,
 			}
 		}
 	}
-	if archA, okA := a["architecture"].(map[string]any); okA {
-		if archB, okB := b["architecture"].(map[string]any); okB {
-			inA, okIA := stringSliceField(archA["input_modalities"])
-			inB, okIB := stringSliceField(archB["input_modalities"])
-			outA, _ := stringSliceField(archA["output_modalities"])
-			outB, _ := stringSliceField(archB["output_modalities"])
-			if okIA && okIB {
-				if inInter := intersectStrings(inA, inB); len(inInter) > 0 {
-					outInter := intersectStrings(outA, outB)
-					if len(outInter) == 0 {
-						outInter = []string{"text"}
-					}
-					out["architecture"] = map[string]any{
-						"input_modalities":  inInter,
-						"output_modalities": outInter,
-					}
-				}
+	if effA, effB := rowReasoningEfforts(a), rowReasoningEfforts(b); len(effA) > 0 && len(effB) > 0 {
+		if effInter := intersectStrings(effA, effB); len(effInter) > 0 {
+			rMerged := map[string]any{"supported_efforts": effInter}
+			rA, _ := a["reasoning"].(map[string]any)
+			rB, _ := b["reasoning"].(map[string]any)
+			defA, _ := rA["default_effort"].(string)
+			defB, _ := rB["default_effort"].(string)
+			if defA != "" && defA == defB && slices.Contains(effInter, defA) {
+				rMerged["default_effort"] = defA
 			}
-		}
-	}
-	if rA, okA := a["reasoning"].(map[string]any); okA {
-		if rB, okB := b["reasoning"].(map[string]any); okB {
-			effA, okEA := stringSliceField(rA["supported_efforts"])
-			effB, okEB := stringSliceField(rB["supported_efforts"])
-			if okEA && okEB {
-				if effInter := intersectStrings(effA, effB); len(effInter) > 0 {
-					rMerged := map[string]any{"supported_efforts": effInter}
-					defA, _ := rA["default_effort"].(string)
-					defB, _ := rB["default_effort"].(string)
-					if defA != "" && defA == defB && slices.Contains(effInter, defA) {
-						rMerged["default_effort"] = defA
-					}
-					out["reasoning"] = rMerged
-				}
-			}
+			out["reasoning"] = rMerged
 		}
 	}
 	if spA, okA := stringSliceField(a["supported_parameters"]); okA {
@@ -481,6 +597,7 @@ func intersectHeterogeneousChatRow(a, b map[string]any, id string) map[string]an
 			}
 		}
 	}
+	normalizeModelRowCompat(out)
 	return out
 }
 
@@ -565,6 +682,7 @@ func (p *Proxy) directory(ctx context.Context, targets []InstanceTarget, key *AP
 		if len(g.presets) > 0 {
 			g.row["presets"] = g.presets
 		}
+		normalizeModelRowCompat(g.row)
 		rows = append(rows, g.row)
 	}
 	if canAuto && (want == "" || want == "auto") {

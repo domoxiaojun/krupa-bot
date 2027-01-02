@@ -593,36 +593,76 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
                 comfy_workflows.DEFAULT_WAN22_NSFW_LORA_HIGH,
             )
 
-            # 11. Effort & vision enrichment parity + asleep file_meta vision fallback + audio task/aliases
+            # 11. Effort & vision enrichment parity + top-level Magpie/Codex compat fields + dynamic vision sleep fallback + audio task/aliases
             self.assertEqual(
                 q["reasoning"]["supported_efforts"],
                 ["max", "xhigh", "high", "medium", "low", "none"],
             )
+            self.assertEqual(
+                q["supported_reasoning_levels"],
+                ["none", "low", "medium", "high", "xhigh", "max"],
+            )
+            self.assertEqual(q["input_modalities"], ["text", "image", "video"])
+            self.assertEqual(q["output_modalities"], ["text"])
+            self.assertTrue(q["supports_images"])
+            self.assertEqual(q["supported_endpoints"], q["endpoints"])
             self.assertTrue(q["capabilities"]["reasoning_effort"])
             self.assertIn("reasoning_effort", q["supported_parameters"])
             self.assertIn("tools", q["supported_parameters"])
 
+            # Dynamic vision while idle/unloaded (/props vision=False, /v1/status available=False) must still advertise image input.
             asleep_muse = gw.enrich_basalt_model_entry(
                 {"id": "muse-glimmer", "object": "model", "asleep": True},
                 props={
                     "model_alias": "muse-glimmer",
+                    "modalities": {"vision": False},
                     "chat_template_caps": {
                         "supports_reasoning_effort": True,
                         "reasoning_effort_levels": ["low", "medium", "high", "xhigh"],
                     },
                 },
+                status={"vision": {"enabled": True, "mode": "dynamic", "available": False}},
                 instance_meta={"basalt": {"alias": "muse-glimmer", "vision_mode": "dynamic"}},
                 file_meta={"has_vision_mmproj": True},
             )
             self.assertTrue(asleep_muse["capabilities"]["vision"])
+            self.assertTrue(asleep_muse["supports_images"])
+            self.assertEqual(asleep_muse["input_modalities"], ["text", "image"])
+            self.assertEqual(asleep_muse["output_modalities"], ["text"])
             self.assertIn("image", asleep_muse["architecture"]["input_modalities"])
             self.assertEqual(asleep_muse["reasoning"]["supported_efforts"], ["xhigh", "high", "medium", "low"])
+            self.assertEqual(asleep_muse["supported_reasoning_levels"], ["low", "medium", "high", "xhigh"])
+            self.assertIn("/v1/responses", asleep_muse["supported_endpoints"])
+
+            # Explicit --vision off must strip image modality and report supports_images=False.
+            off_muse = gw.enrich_basalt_model_entry(
+                {"id": "muse-glimmer", "object": "model", "architecture": {"input_modalities": ["text", "image"]}},
+                instance_meta={"basalt": {"alias": "muse-glimmer", "vision_mode": "off"}},
+                file_meta={"has_vision_mmproj": True},
+            )
+            self.assertFalse(off_muse["capabilities"]["vision"])
+            self.assertFalse(off_muse["supports_images"])
+            self.assertEqual(off_muse["input_modalities"], ["text"])
+
+            # Non-chat models expose top-level type + modalities for client auto-sorting (image/video/embedding/rerank/speech/transcription).
+            self.assertEqual(anima_entry["type"], "image")
+            self.assertEqual(anima_entry["output_modalities"], ["image"])
+            self.assertEqual(wan_entry["type"], "video")
+            self.assertEqual(wan_entry["output_modalities"], ["video"])
+            self.assertEqual(by_id["qwen3-embed"]["type"], "embedding")
+            self.assertEqual(by_id["qwen3-embed"]["output_modalities"], ["embedding"])
+            self.assertEqual(by_id["qwen3-rerank"]["type"], "rerank")
+            self.assertEqual(by_id["qwen3-rerank"]["output_modalities"], ["scores"])
 
             tts_entry = gw.build_audio_model_entry("qwen3-tts")
             asr_entry = gw.build_audio_model_entry("qwen3-asr")
             self.assertEqual(tts_entry["task"], "text_to_speech")
+            self.assertEqual(tts_entry["type"], "speech")
+            self.assertEqual(tts_entry["output_modalities"], ["audio"])
             self.assertIn("tts-1", tts_entry["aliases"])
             self.assertEqual(asr_entry["task"], "speech_to_text")
+            self.assertEqual(asr_entry["type"], "transcription")
+            self.assertEqual(asr_entry["input_modalities"], ["audio"])
             self.assertIn("whisper-1", asr_entry["aliases"])
 
 

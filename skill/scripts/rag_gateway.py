@@ -1187,6 +1187,62 @@ def _comfy_pack_spec(pack: str, active_packs: list[str]) -> dict[str, Any]:
         }
     raise ValueError(f"unsupported ComfyUI pack: {pack!r}")
 
+_REASONING_EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_TASK_TO_TOP_LEVEL_TYPE: dict[str, str] = {
+    "embedding": "embedding",
+    "rerank": "rerank",
+    "text_to_speech": "speech",
+    "speech_to_text": "transcription",
+    "image_generation": "image",
+    "video_generation": "video",
+}
+
+
+def _order_reasoning_levels(efforts: Sequence[Any]) -> list[str]:
+    """Normalize and order reasoning effort levels low->high (matching Codex/Magpie)."""
+    seen: list[str] = []
+    for raw in efforts:
+        if not isinstance(raw, str):
+            continue
+        lv = raw.strip().lower()
+        if lv and lv not in seen:
+            seen.append(lv)
+    ordered = [lv for lv in _REASONING_EFFORT_ORDER if lv in seen]
+    for lv in seen:
+        if lv not in ordered:
+            ordered.append(lv)
+    return ordered
+
+
+def _apply_model_top_level_compat(entry: dict[str, Any]) -> dict[str, Any]:
+    """Project standard top-level fields read by OpenRouter/Codex/Magpie/models.dev clients."""
+    arch = entry.get("architecture") if isinstance(entry.get("architecture"), dict) else {}
+    in_mods = [str(x) for x in (arch.get("input_modalities") or []) if isinstance(x, str) and x]
+    out_mods = [str(x) for x in (arch.get("output_modalities") or []) if isinstance(x, str) and x]
+    if in_mods:
+        entry["input_modalities"] = in_mods
+    if out_mods:
+        entry["output_modalities"] = out_mods
+    if entry.get("task") == "chat" and in_mods:
+        entry["supports_images"] = "image" in in_mods
+
+    eps = [str(x) for x in (entry.get("endpoints") or []) if isinstance(x, str) and x]
+    if eps:
+        entry["supported_endpoints"] = eps
+
+    reasoning = entry.get("reasoning") if isinstance(entry.get("reasoning"), dict) else {}
+    raw_efforts = reasoning.get("supported_efforts")
+    if isinstance(raw_efforts, list) and raw_efforts:
+        levels = _order_reasoning_levels(raw_efforts)
+        if levels:
+            entry["supported_reasoning_levels"] = levels
+
+    top_type = _TASK_TO_TOP_LEVEL_TYPE.get(str(entry.get("task") or ""))
+    if top_type and not entry.get("type"):
+        entry["type"] = top_type
+    return entry
+
+
 def enrich_basalt_model_entry(
     item: dict[str, Any],
     *,
@@ -1299,28 +1355,47 @@ def enrich_basalt_model_entry(
 
     vision_mode_low = str(m_obj.get("vision_mode") or "").strip().lower()
     file_has_vision = bool(f_obj.get("has_vision_mmproj")) and vision_mode_low != "off"
-    vision_on = bool(p_mods.get("vision")) if "vision" in p_mods else (
-        bool(s_vis.get("available")) if "available" in s_vis else (("image" in in_mods) or file_has_vision)
+    dynamic_vision = vision_mode_low == "dynamic" or str(s_vis.get("mode") or "").strip().lower() == "dynamic"
+    if vision_mode_low == "off":
+        vision_on = False
+    elif dynamic_vision and (
+        file_has_vision
+        or bool(s_vis.get("enabled"))
+        or bool(s_vis.get("available"))
+        or bool(p_mods.get("vision"))
+        or ("image" in in_mods)
+    ):
+        vision_on = True
+    elif "vision" in p_mods:
+        vision_on = bool(p_mods.get("vision"))
+    elif "available" in s_vis:
+        vision_on = bool(s_vis.get("available"))
+    else:
+        vision_on = ("image" in in_mods) or file_has_vision
+    video_on = False if vision_mode_low == "off" else (
+        bool(p_mods.get("video")) if "video" in p_mods else ("video" in in_mods)
     )
-    video_on = bool(p_mods.get("video")) if "video" in p_mods else ("video" in in_mods)
-    if vision_on or video_on or arch_obj:
-        merged_in_mods = list(in_mods) if in_mods else ["text"]
-        if "text" not in merged_in_mods:
-            merged_in_mods.insert(0, "text")
-        if vision_on and "image" not in merged_in_mods:
-            merged_in_mods.append("image")
-        if video_on and "video" not in merged_in_mods:
-            merged_in_mods.append("video")
-        out_mods = (
-            [str(x) for x in arch_obj.get("output_modalities", []) if isinstance(x, str) and x]
-            if isinstance(arch_obj.get("output_modalities"), list)
-            else []
-        )
-        entry["architecture"] = {
-            **arch_obj,
-            "input_modalities": merged_in_mods,
-            "output_modalities": out_mods or ["text"],
-        }
+    merged_in_mods = list(in_mods) if in_mods else ["text"]
+    if "text" not in merged_in_mods:
+        merged_in_mods.insert(0, "text")
+    if vision_on and "image" not in merged_in_mods:
+        merged_in_mods.append("image")
+    elif not vision_on and "image" in merged_in_mods:
+        merged_in_mods = [m for m in merged_in_mods if m != "image"]
+    if video_on and "video" not in merged_in_mods:
+        merged_in_mods.append("video")
+    elif not video_on and "video" in merged_in_mods:
+        merged_in_mods = [m for m in merged_in_mods if m != "video"]
+    out_mods = (
+        [str(x) for x in arch_obj.get("output_modalities", []) if isinstance(x, str) and x]
+        if isinstance(arch_obj.get("output_modalities"), list)
+        else []
+    )
+    entry["architecture"] = {
+        **arch_obj,
+        "input_modalities": merged_in_mods,
+        "output_modalities": out_mods or ["text"],
+    }
 
     caps: dict[str, Any] = {
         "chat": True,
@@ -1517,7 +1592,7 @@ def enrich_basalt_model_entry(
     if b_block:
         entry["basalt"] = b_block
 
-    return entry
+    return _apply_model_top_level_compat(entry)
 
 
 def enrich_llama_model_entry(
@@ -1614,7 +1689,7 @@ def enrich_llama_model_entry(
         rt["profile"] = str(rag_meta["profile"])
     if rt:
         out["llamacpp"] = rt
-    return out
+    return _apply_model_top_level_compat(out)
 
 
 _UNSET = object()
@@ -1758,7 +1833,7 @@ def build_comfy_model_entry(
     if idle_sec is not None:
         c_info["idle_unload_sec"] = idle_sec
     entry["comfyui"] = c_info
-    return entry
+    return _apply_model_top_level_compat(entry)
 
 
 def find_model_entry(models_payload: Mapping[str, Any], raw_model_id: str) -> Optional[dict[str, Any]]:
@@ -2508,7 +2583,7 @@ def build_audio_model_entry(
         entry["aliases"] = list(spec["aliases"])
     if spec.get("default_for"):
         entry["default_for"] = list(spec["default_for"])
-    return entry
+    return _apply_model_top_level_compat(entry)
 
 
 def merge_models_payload(
@@ -7711,7 +7786,12 @@ def run_self_test() -> int:
     assert find_model_entry(enriched, "does-not-exist") is None
     slash_payload = {"object": "list", "data": [{"id": "org/model", "object": "model"}]}
     assert find_model_entry(slash_payload, "org%2Fmodel")["id"] == "org/model"  # type: ignore[index]
-    assert len(json.dumps(enriched).encode("utf-8")) < 16384, "enriched /v1/models payload should stay compact (<16 KiB)"
+    assert len(json.dumps(enriched["data"], separators=(",", ":")).encode("utf-8")) < 10240, (
+        "enriched /v1/models data array should stay compact (<10 KiB)"
+    )
+    assert len(json.dumps(enriched, separators=(",", ":")).encode("utf-8")) < 20480, (
+        "enriched /v1/models mirrored payload should stay compact (<20 KiB)"
+    )
 
     # Queue inspection & ComfyUI /ws progress parsing checks
     sample_q = {

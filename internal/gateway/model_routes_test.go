@@ -291,6 +291,28 @@ func TestFleetMediaRoutingHeterogeneousEffortsAndOversizedMediaCount(t *testing.
 	if len(inMods) != 2 || inMods[0] != "text" || inMods[1] != "image" {
 		t.Fatalf("expected intersected input_modalities [text image], got %+v", archMap)
 	}
+	// Top-level Magpie/Codex/OpenRouter compat fields projected on heterogeneous & single rows.
+	topLevels, _ := museRow["supported_reasoning_levels"].([]any)
+	if len(topLevels) != 4 || topLevels[0] != "low" || topLevels[1] != "medium" || topLevels[2] != "high" || topLevels[3] != "xhigh" {
+		t.Fatalf("expected low->high supported_reasoning_levels, got %+v", museRow["supported_reasoning_levels"])
+	}
+	topInMods, _ := museRow["input_modalities"].([]any)
+	topOutMods, _ := museRow["output_modalities"].([]any)
+	if len(topInMods) != 2 || topInMods[0] != "text" || topInMods[1] != "image" || len(topOutMods) != 1 || topOutMods[0] != "text" || museRow["supports_images"] != true {
+		t.Fatalf("unexpected top-level modalities/supports_images on muse row: %+v", museRow)
+	}
+	byID := map[string]map[string]any{}
+	for _, row := range catResp.Data {
+		if id, _ := row["id"].(string); id != "" {
+			byID[id] = row
+		}
+	}
+	if byID["wan2.2-hq"]["type"] != "video" || byID["noobai-xl"]["type"] != "image" || byID["qwen3-tts"]["type"] != "speech" {
+		t.Fatalf("expected top-level media type tags, got wan=%v noob=%v tts=%v", byID["wan2.2-hq"]["type"], byID["noobai-xl"]["type"], byID["qwen3-tts"]["type"])
+	}
+	if se, _ := byID["wan2.2-hq"]["supported_endpoints"].([]any); len(se) != 1 || se[0] != "/v1/videos/generations" {
+		t.Fatalf("expected top-level supported_endpoints on wan2.2-hq, got %+v", byID["wan2.2-hq"]["supported_endpoints"])
+	}
 
 	// 2. Restricted virtual key without "auto" in AllowedModels still routes media "auto" & OpenAI TTS aliases.
 	_, vKey, err := store.CreateKey(CreateKeyInput{
