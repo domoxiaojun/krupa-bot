@@ -143,6 +143,80 @@ type probeFlight struct {
 	ok   bool
 }
 
+type videoJobPin struct {
+	instance string
+	until    time.Time
+}
+
+type videoJobCache struct {
+	sync.Mutex
+	pins map[string]videoJobPin
+}
+
+func (c *videoJobCache) remember(jobID, instance string) {
+	jobID = strings.TrimSpace(jobID)
+	instance = strings.TrimSpace(instance)
+	if jobID == "" || instance == "" || len(jobID) > 256 {
+		return
+	}
+	c.Lock()
+	defer c.Unlock()
+	if c.pins == nil {
+		c.pins = make(map[string]videoJobPin)
+	}
+	now := time.Now()
+	if len(c.pins) >= 2048 {
+		for k, v := range c.pins {
+			if now.After(v.until) {
+				delete(c.pins, k)
+			}
+		}
+		if len(c.pins) >= 2048 {
+			for k := range c.pins {
+				delete(c.pins, k)
+				break
+			}
+		}
+	}
+	c.pins[jobID] = videoJobPin{instance: instance, until: now.Add(24 * time.Hour)}
+}
+
+func (c *videoJobCache) lookup(jobID string) string {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return ""
+	}
+	c.Lock()
+	defer c.Unlock()
+	pin, ok := c.pins[jobID]
+	if !ok {
+		return ""
+	}
+	if time.Now().After(pin.until) {
+		delete(c.pins, jobID)
+		return ""
+	}
+	return pin.instance
+}
+
+func extractVideoJobID(cleanPath string) string {
+	for _, prefix := range []string{"/v1/videos/generations/", "/v1/images/generations/"} {
+		if !strings.HasPrefix(cleanPath, prefix) {
+			continue
+		}
+		tail := strings.TrimPrefix(cleanPath, prefix)
+		tail = strings.TrimSuffix(tail, "/cancel")
+		tail = strings.Trim(tail, "/")
+		if tail == "" || strings.Contains(tail, "/") {
+			return ""
+		}
+		return tail
+	}
+	return ""
+}
+
+const catMediaView = "media_view"
+
 type proxyCallStateKey struct{}
 
 type proxyCallState struct {
@@ -164,6 +238,7 @@ type proxyCallState struct {
 // Proxy handles /v1/* authentication, multi-instance adaptive routing, rate limiting, and usage metering.
 type Proxy struct {
 	affinity     affinityCache
+	videoJobs    videoJobCache
 	store        *Store
 	resolver     InstanceResolver
 	transport    *http.Transport
@@ -216,13 +291,19 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 			}
 			pr.SetURL(cs.upstreamURL)
 			pr.Out.Host = "127.0.0.1"
+			if cs.cleanPath == "/v1/media/view" && pr.Out.URL.RawQuery != "" {
+				q := pr.Out.URL.Query()
+				q.Del("instance")
+				pr.Out.URL.RawQuery = q.Encode()
+			}
 			// Strip all client credentials so virtual keys never leak upstream.
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("X-Api-Key")
 			pr.Out.Header.Del("X-Comfy-Key")
 			pr.Out.Header.Del("X-G4-Instance")
+			pr.Out.Header.Del("X-G4-Gateway-Instance")
 			pr.Out.Header.Del("X-G4-Media-Instance")
-			if cs.metered && (cs.cleanPath == "/v1/videos/generations" || cs.cleanPath == "/v1/images/generations" || cs.cleanPath == "/v1/images/edits") {
+			if !cs.plain && cs.instance != "" && cs.metered && (cs.cleanPath == "/v1/videos/generations" || cs.cleanPath == "/v1/images/generations" || cs.cleanPath == "/v1/images/edits") {
 				pr.Out.Header.Set("X-G4-Media-Instance", cs.instance)
 			}
 			pr.Out.Header.Del("X-G4-Expected-Model")
@@ -239,8 +320,22 @@ func NewProxy(store *Store, resolver InstanceResolver) *Proxy {
 				if cs.basaltKey != "" {
 					pr.Out.Header.Set("Authorization", "Bearer "+cs.basaltKey)
 				}
-				if pr.In.Host != "" {
-					pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
+				if cs.instance != "" {
+					pr.Out.Header.Set("X-G4-Gateway-Instance", cs.instance)
+				}
+				xfHost := strings.TrimSpace(strings.Split(pr.In.Header.Get("X-Forwarded-Host"), ",")[0])
+				if xfHost == "" {
+					xfHost = pr.In.Host
+				}
+				if xfHost != "" {
+					pr.Out.Header.Set("X-Forwarded-Host", xfHost)
+				}
+				xfProto := strings.TrimSpace(strings.Split(pr.In.Header.Get("X-Forwarded-Proto"), ",")[0])
+				if xfProto == "" && pr.In.TLS != nil {
+					xfProto = "https"
+				}
+				if xfProto != "" {
+					pr.Out.Header.Set("X-Forwarded-Proto", xfProto)
 				}
 			}
 		},
@@ -321,6 +416,9 @@ func classifyRoute(method, cleanPath string) routeInfo {
 	if m == http.MethodGet || m == http.MethodHead {
 		if p == "/v1/models" || strings.HasPrefix(p, "/v1/models/") || p == "/v1/loras" {
 			return routeInfo{category: CatOther, metered: false}
+		}
+		if p == "/v1/media/view" {
+			return routeInfo{category: catMediaView, metered: false}
 		}
 		if p == "/v1/audio/voices" {
 			return routeInfo{category: CatAudio, metered: false}
@@ -605,6 +703,7 @@ type failoverProbeWriter struct {
 	hdr          http.Header
 	committed    bool
 	suppress     bool
+	retryOn404   bool
 	retryStatus  int
 	retryableErr error
 	onCommit     func(h http.Header)
@@ -629,7 +728,7 @@ func (f *failoverProbeWriter) WriteHeader(code int) {
 	if f.committed || f.suppress {
 		return
 	}
-	if code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout {
+	if code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout || (f.retryOn404 && code == http.StatusNotFound) {
 		f.suppress = true
 		f.retryStatus = code
 		return
@@ -749,16 +848,31 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidates []InstanceTarget, vKey *APIKey, keyID, keyName, cleanPath string, route routeInfo, actor string) {
 	now := time.Now().UTC()
 	hint := strings.TrimSpace(r.Header.Get("X-G4-Instance"))
-	// New job IDs carry their issuing instance. Always re-check it against the
-	// authenticated candidate list; legacy raw prompt IDs keep header routing.
-	if !route.metered && (route.category == CatImage || route.category == CatVideo) {
-		id := path.Base(strings.TrimSuffix(cleanPath, "/cancel"))
-		if base, owner, ok := strings.Cut(id, "."); ok && owner != "" && (strings.HasPrefix(base, "img_") || strings.HasPrefix(base, "vid_")) {
-			if hint != "" && !strings.EqualFold(hint, owner) {
-				writeJSONError(w, http.StatusConflict, "invalid_request_error", "job belongs to another instance")
+	if cleanPath == "/v1/media/view" {
+		if qInst := strings.TrimSpace(r.URL.Query().Get("instance")); qInst != "" {
+			if hint != "" && !strings.EqualFold(hint, qInst) {
+				writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "conflicting X-G4-Instance header and instance query parameter")
 				return
 			}
-			hint = owner
+			hint = qInst
+		}
+	}
+
+	// New job IDs carry their issuing instance. Always re-check it against the
+	// authenticated candidate list; legacy/unpinned job IDs fall back to cache/probing.
+	videoJobID := ""
+	videoJobPinned := false
+	if !route.metered && (route.category == CatImage || route.category == CatVideo) {
+		videoJobID = extractVideoJobID(cleanPath)
+		if videoJobID != "" {
+			if base, owner, ok := strings.Cut(videoJobID, "."); ok && owner != "" && (strings.HasPrefix(base, "img_") || strings.HasPrefix(base, "vid_")) {
+				if hint != "" && !strings.EqualFold(hint, owner) {
+					writeJSONError(w, http.StatusConflict, "invalid_request_error", "job belongs to another instance")
+					return
+				}
+				hint = owner
+				videoJobPinned = true
+			}
 		}
 	}
 
@@ -776,6 +890,16 @@ func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidat
 			return
 		}
 
+	} else if videoJobID != "" {
+		if pinned := p.videoJobs.lookup(videoJobID); pinned != "" {
+			for _, t := range candidates {
+				if strings.EqualFold(t.Name, pinned) {
+					candidates = []InstanceTarget{t}
+					videoJobPinned = true
+					break
+				}
+			}
+		}
 	}
 	if len(candidates) == 0 {
 		writeJSONError(w, 503, "upstream_error", "no configured instances")
@@ -790,10 +914,22 @@ func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidat
 	}
 
 	// Enforce capability whitelist on virtual keys across both metered and non-metered endpoints
-	// (e.g., video poll/delete/cancel, audio voices).
-	if vKey != nil && route.category != CatOther && !MatchesCapability(vKey, route.category) {
-		writeJSONError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("API key is not allowed to access %s endpoints", route.category))
-		return
+	// (e.g., video poll/delete/cancel, audio voices, media view, loras).
+	if vKey != nil {
+		if route.category == catMediaView {
+			if !MatchesCapability(vKey, CatImage) && !MatchesCapability(vKey, CatVideo) {
+				writeJSONError(w, http.StatusForbidden, "permission_error", "API key is not allowed to access image/video media endpoints")
+				return
+			}
+		} else if cleanPath == "/v1/loras" {
+			if !MatchesCapability(vKey, CatImage) && !MatchesCapability(vKey, CatVideo) {
+				writeJSONError(w, http.StatusForbidden, "permission_error", "API key is not allowed to access image/video LoRA endpoints")
+				return
+			}
+		} else if route.category != CatOther && !MatchesCapability(vKey, route.category) {
+			writeJSONError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("API key is not allowed to access %s endpoints", route.category))
+			return
+		}
 	}
 
 	// Block write methods on unknown/unclassified endpoints for virtual keys so callers cannot
@@ -885,8 +1021,9 @@ func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidat
 		return
 	}
 
-	// Enforce model whitelist on virtual keys for metered calls.
-	if vKey != nil && route.metered && !MatchesModel(vKey, reqMeta.model) {
+	// Enforce explicit chat "auto" whitelist on virtual keys; concrete models, media "auto",
+	// and canonical model aliases are checked against resolved Entry IDs inside matchTargets.
+	if vKey != nil && route.metered && route.category == CatChat && strings.EqualFold(strings.TrimSpace(reqMeta.model), "auto") && !MatchesModel(vKey, "auto") {
 		writeJSONError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("API key is not allowed to use model %q", reqMeta.model))
 		return
 	}
@@ -894,6 +1031,7 @@ func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidat
 	var ranked []InstanceTarget
 	var session affinityID
 	var sticky bool
+	probeVideoJob404 := false
 	if route.metered {
 		ranked = p.matchTargets(w, r, candidates, vKey, route.category, cleanPath, reqMeta.model)
 		if len(ranked) == 0 {
@@ -913,14 +1051,31 @@ func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidat
 		}
 		ranked = filtered
 	} else {
-		ranked = p.rankCandidates(candidates)
+		filteredCands := candidates
+		switch {
+		case route.category == CatImage:
+			filteredCands = p.filterTargetsByCategories(r.Context(), candidates, vKey, CatImage)
+		case route.category == CatVideo:
+			filteredCands = p.filterTargetsByCategories(r.Context(), candidates, vKey, CatVideo)
+		case route.category == CatAudio:
+			filteredCands = p.filterTargetsByCategories(r.Context(), candidates, vKey, CatAudio)
+		case route.category == catMediaView || cleanPath == "/v1/loras":
+			filteredCands = p.filterTargetsByCategories(r.Context(), candidates, vKey, CatImage, CatVideo)
+		}
+		ranked = p.rankCandidates(filteredCands)
+		if videoJobID != "" && hint == "" && !videoJobPinned && len(ranked) > 1 {
+			probeVideoJob404 = true
+		}
 	}
 	target := ranked[0]
 	reqID := p.nextRequestID()
 	canReplay := reqMeta.file != nil || reqMeta.replayBytes != nil || r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete
 	maxAttempts := 1
-	// A lost response does not imply the GPU failed to enqueue the work.
-	if hint == "" && len(ranked) > 1 && canReplay && route.category != CatVideo && route.category != CatImage {
+	// A lost POST response does not imply the GPU failed to enqueue media work;
+	// only unpinned GET/DELETE/cancel job probes fan out across media nodes.
+	if probeVideoJob404 {
+		maxAttempts = len(ranked)
+	} else if hint == "" && len(ranked) > 1 && canReplay && route.category != CatVideo && route.category != CatImage {
 		maxAttempts = min(len(ranked), 3)
 	}
 
@@ -1037,10 +1192,15 @@ func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidat
 
 			if !isLastAttempt {
 				probeRW := newFailoverProbeWriter(mw, applyObsHeaders)
+				probeRW.retryOn404 = probeVideoJob404
 				callState.probeRW = probeRW
 				p.reverseProxy.ServeHTTP(probeRW, r.WithContext(context.WithValue(r.Context(), proxyCallStateKey{}, callState)))
 
 				if !probeRW.committed && (probeRW.suppress || probeRW.retryableErr != nil) {
+					if probeRW.retryOn404 && probeRW.retryStatus == http.StatusNotFound && probeRW.retryableErr == nil {
+						shouldContinue = true
+						return
+					}
 					errText := http.StatusText(probeRW.retryStatus)
 					if probeRW.retryableErr != nil {
 						errText = probeRW.retryableErr.Error()
@@ -1081,7 +1241,13 @@ func (p *Proxy) serveAuthorized(w http.ResponseWriter, r *http.Request, candidat
 	mw.finalize()
 
 	if !route.metered {
+		if videoJobID != "" && mw.status >= 200 && mw.status < 300 {
+			p.videoJobs.remember(videoJobID, target.Name)
+		}
 		return
+	}
+	if (route.category == CatVideo || route.category == CatImage) && mw.jobID != "" && target.Name != "" {
+		p.videoJobs.remember(mw.jobID, target.Name)
 	}
 
 	resolved, preset := "", ""
@@ -1545,7 +1711,7 @@ func inspectRequestBody(r *http.Request, cleanPath string, metered bool) (*inspe
 	}
 
 	if ctErr == nil && mediaType == "multipart/form-data" {
-		if isJSONMeteredPath(cleanPath) && cleanPath != "/v1/videos/generations" && cleanPath != "/v1/images/generations" {
+		if isJSONMeteredPath(cleanPath) && cleanPath != "/v1/images/generations" && cleanPath != "/v1/videos/generations" && cleanPath != "/v1/audio/speech" {
 			meta.errStatus = http.StatusUnsupportedMediaType
 			meta.errMsg = "multipart/form-data is not supported on JSON endpoints"
 			return meta, r.Body
@@ -1641,8 +1807,11 @@ type meteringResponseWriter struct {
 	sseOverflow bool
 	jsonBuf     bytes.Buffer
 	jsonCapped  bool
+	dataScan    topLevelDataCounter
 
+	jobID            string
 	model            string
+	servedModelHdr   string
 	usageKnown       bool
 	promptTokens     int64
 	completionTokens int64
@@ -1651,6 +1820,106 @@ type meteringResponseWriter struct {
 	mediaCount       int
 	clientAborted    bool
 	errMsg           string
+}
+
+type topLevelDataCounter struct {
+	inStr      bool
+	esc        bool
+	depth      int
+	keyBuf     [8]byte
+	keyLen     int
+	keyOver    bool
+	readingKey bool
+	afterKey   bool
+	wantColon  bool
+	inDataArr  bool
+	count      int
+}
+
+func (dc *topLevelDataCounter) feed(chunk []byte) {
+	for _, c := range chunk {
+		if dc.inStr {
+			if dc.esc {
+				dc.esc = false
+				if dc.readingKey {
+					dc.keyOver = true
+				}
+				continue
+			}
+			if c == '\\' {
+				dc.esc = true
+				continue
+			}
+			if c == '"' {
+				dc.inStr = false
+				if dc.readingKey {
+					dc.readingKey = false
+					dc.wantColon = !dc.keyOver && dc.keyLen == 4 && string(dc.keyBuf[:4]) == "data"
+				}
+				continue
+			}
+			if dc.readingKey && !dc.keyOver {
+				if dc.keyLen < len(dc.keyBuf) {
+					dc.keyBuf[dc.keyLen] = c
+					dc.keyLen++
+				} else {
+					dc.keyOver = true
+				}
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '"':
+			dc.inStr = true
+			if dc.depth == 1 && !dc.afterKey && !dc.inDataArr {
+				dc.readingKey = true
+				dc.keyLen = 0
+				dc.keyOver = false
+			}
+			dc.wantColon = false
+		case ':':
+			if dc.depth == 1 {
+				dc.afterKey = true
+			}
+		case ',':
+			if dc.depth == 1 {
+				dc.afterKey = false
+				dc.wantColon = false
+			}
+		case '{':
+			if dc.inDataArr && dc.depth == 2 {
+				dc.count++
+			}
+			dc.depth++
+			dc.wantColon = false
+		case '}':
+			if dc.depth > 0 {
+				dc.depth--
+			}
+			if dc.depth == 1 {
+				dc.afterKey = false
+			}
+			dc.wantColon = false
+		case '[':
+			if dc.depth == 1 && dc.afterKey && dc.wantColon {
+				dc.inDataArr = true
+			}
+			dc.depth++
+			dc.wantColon = false
+		case ']':
+			if dc.inDataArr && dc.depth == 2 {
+				dc.inDataArr = false
+			}
+			if dc.depth > 0 {
+				dc.depth--
+			}
+			dc.wantColon = false
+		default:
+			dc.wantColon = false
+		}
+	}
 }
 
 func newMeteringResponseWriter(w http.ResponseWriter, metered bool, category string) *meteringResponseWriter {
@@ -1678,6 +1947,14 @@ func (m *meteringResponseWriter) WriteHeader(code int) {
 		ct := strings.ToLower(m.Header().Get("Content-Type"))
 		m.isSSE = strings.Contains(ct, "text/event-stream")
 		m.isJSON = strings.Contains(ct, "application/json")
+		if sm := strings.TrimSpace(m.Header().Get("X-G4-Served-Model")); sm != "" {
+			m.servedModelHdr = sm
+		}
+		if mcStr := strings.TrimSpace(m.Header().Get("X-G4-Media-Count")); mcStr != "" {
+			if mc, err := strconv.Atoi(mcStr); err == nil && mc > 0 {
+				m.mediaCount = mc
+			}
+		}
 		if !m.startTime.IsZero() {
 			ttfb := time.Since(m.startTime).Milliseconds()
 			if ttfb < 0 {
@@ -1705,17 +1982,22 @@ func (m *meteringResponseWriter) Write(p []byte) (int, error) {
 	chunk := p[:n]
 	if m.isSSE {
 		m.feedSSE(chunk)
-	} else if m.isJSON && !m.jsonCapped {
-		remain := maxRespSniffBytes - m.jsonBuf.Len()
-		if remain > 0 {
-			if len(chunk) > remain {
-				m.jsonBuf.Write(chunk[:remain])
-				m.jsonCapped = true
+	} else if m.isJSON {
+		if m.category == CatImage || m.category == CatVideo {
+			m.dataScan.feed(chunk)
+		}
+		if !m.jsonCapped {
+			remain := maxRespSniffBytes - m.jsonBuf.Len()
+			if remain > 0 {
+				if len(chunk) > remain {
+					m.jsonBuf.Write(chunk[:remain])
+					m.jsonCapped = true
+				} else {
+					m.jsonBuf.Write(chunk)
+				}
 			} else {
-				m.jsonBuf.Write(chunk)
+				m.jsonCapped = true
 			}
-		} else {
-			m.jsonCapped = true
 		}
 	}
 	return n, err
@@ -1793,9 +2075,16 @@ func (m *meteringResponseWriter) finalize() {
 	if m.isJSON && m.jsonBuf.Len() > 0 && !m.jsonCapped {
 		m.extractUsageFromJSON(m.jsonBuf.Bytes())
 	}
+	if m.mediaCount == 0 && m.dataScan.count > 0 && (m.category == CatImage || m.category == CatVideo) {
+		m.mediaCount = m.dataScan.count
+	}
+	if m.model == "" && m.servedModelHdr != "" {
+		m.model = m.servedModelHdr
+	}
 }
 
 type usageEnvelope struct {
+	ID       string          `json:"id"`
 	Model    string          `json:"model"`
 	Usage    *rawUsage       `json:"usage"`
 	Message  *nestedMessage  `json:"message"`
@@ -1837,6 +2126,9 @@ func (m *meteringResponseWriter) extractUsageFromJSON(data []byte) {
 	var env usageEnvelope
 	if err := json.Unmarshal(data, &env); err != nil {
 		return
+	}
+	if env.ID != "" && m.jobID == "" {
+		m.jobID = strings.TrimSpace(env.ID)
 	}
 	if env.Model != "" && m.model == "" {
 		m.model = strings.TrimSpace(env.Model)

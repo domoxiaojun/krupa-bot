@@ -409,7 +409,7 @@ def _normalize_media_download_url(base_url: str, raw_url: str) -> str:
     parsed = urllib.parse.urlsplit(u)
     base_parsed = urllib.parse.urlsplit(base_clean)
     host = (parsed.hostname or "").lower()
-    if parsed.path.startswith("/view") and (
+    if (parsed.path.startswith("/view") or parsed.path.startswith("/v1/media/view")) and (
         host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
         or parsed.netloc != base_parsed.netloc
         or parsed.scheme != base_parsed.scheme

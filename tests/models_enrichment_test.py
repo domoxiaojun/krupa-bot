@@ -593,6 +593,38 @@ class ModelsEnrichmentLiveTest(unittest.IsolatedAsyncioTestCase):
                 comfy_workflows.DEFAULT_WAN22_NSFW_LORA_HIGH,
             )
 
+            # 11. Effort & vision enrichment parity + asleep file_meta vision fallback + audio task/aliases
+            self.assertEqual(
+                q["reasoning"]["supported_efforts"],
+                ["max", "xhigh", "high", "medium", "low", "none"],
+            )
+            self.assertTrue(q["capabilities"]["reasoning_effort"])
+            self.assertIn("reasoning_effort", q["supported_parameters"])
+            self.assertIn("tools", q["supported_parameters"])
+
+            asleep_muse = gw.enrich_basalt_model_entry(
+                {"id": "muse-glimmer", "object": "model", "asleep": True},
+                props={
+                    "model_alias": "muse-glimmer",
+                    "chat_template_caps": {
+                        "supports_reasoning_effort": True,
+                        "reasoning_effort_levels": ["low", "medium", "high", "xhigh"],
+                    },
+                },
+                instance_meta={"basalt": {"alias": "muse-glimmer", "vision_mode": "dynamic"}},
+                file_meta={"has_vision_mmproj": True},
+            )
+            self.assertTrue(asleep_muse["capabilities"]["vision"])
+            self.assertIn("image", asleep_muse["architecture"]["input_modalities"])
+            self.assertEqual(asleep_muse["reasoning"]["supported_efforts"], ["xhigh", "high", "medium", "low"])
+
+            tts_entry = gw.build_audio_model_entry("qwen3-tts")
+            asr_entry = gw.build_audio_model_entry("qwen3-asr")
+            self.assertEqual(tts_entry["task"], "text_to_speech")
+            self.assertIn("tts-1", tts_entry["aliases"])
+            self.assertEqual(asr_entry["task"], "speech_to_text")
+            self.assertIn("whisper-1", asr_entry["aliases"])
+
 
 if __name__ == "__main__":
     unittest.main()

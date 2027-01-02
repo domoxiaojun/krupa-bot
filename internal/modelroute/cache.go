@@ -69,7 +69,7 @@ func Parse(body []byte) []Entry {
 			continue
 		}
 		e.Raw = raw
-		if e.Runtime.Backend == "qwen3-audio-server" {
+		if e.Runtime.Backend == "qwen3-audio-server" || e.Task == "speech_to_text" || e.Task == "text_to_speech" || e.Task == "tts" || e.Task == "asr" || e.Task == "automatic_speech_recognition" {
 			e.Task = "audio"
 		}
 		if e.Task == "" {
