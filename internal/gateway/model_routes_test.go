@@ -160,8 +160,155 @@ func TestStickyAndSameWeightFailover(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &listing); err != nil {
 		t.Fatal(err)
 	}
-	if listing.Data[0]["heterogeneous"] != true || listing.Data[0]["context_length"] != nil {
+	if listing.Data[0]["heterogeneous"] != true || listing.Data[0]["weights"] != nil || listing.Data[0]["context_length"] != float64(8192) {
 		t.Fatal(w.Body.String())
+	}
+}
+
+func TestFleetMediaRoutingHeterogeneousEffortsAndOversizedMediaCount(t *testing.T) {
+	p0, p1 := config.BuiltinModelPresets[6], config.BuiltinModelPresets[7] // muse-glimmer official & unbound
+	mainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			fmt.Fprintf(w, `{"data":[{"id":"muse-glimmer","task":"chat","weights":{"file":%q,"hf_repo":%q},"context_length":1048576,"architecture":{"input_modalities":["text","image","video"],"output_modalities":["text"]},"reasoning":{"supported_efforts":["xhigh","high","medium","low"],"default_effort":"high"},"capabilities":{"chat":true,"vision":true,"reasoning":true,"supported_efforts":["xhigh","high","medium","low"]},"supported_parameters":["max_tokens","reasoning","reasoning_effort"]}]}`, p0.FileName, p0.HFRepo)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"message":"not on main"}}`))
+	}))
+	t.Cleanup(mainSrv.Close)
+
+	var media1ViewQuery atomic.Value
+	media1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/models":
+			fmt.Fprintf(w, `{"data":[`+
+				`{"id":"muse-glimmer","task":"chat","weights":{"file":%q,"hf_repo":%q},"context_length":524288,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"reasoning":{"supported_efforts":["xhigh","high","medium","low"],"default_effort":"high"},"capabilities":{"chat":true,"vision":true,"reasoning":true,"supported_efforts":["xhigh","high","medium","low"]},"supported_parameters":["max_tokens","reasoning","reasoning_effort","tools"]},`+
+				`{"id":"qwen-image-2.1-uncensored","task":"image_generation","default_for":["image"],"endpoints":["/v1/images/generations","/v1/images/edits"]},`+
+				`{"id":"noobai-xl","task":"image_generation","aliases":["anime"],"endpoints":["/v1/images/generations","/v1/images/edits"]},`+
+				`{"id":"wan2.2-hq","task":"video_generation","default_for":["video"],"endpoints":["/v1/videos/generations"]},`+
+				`{"id":"qwen3-tts","task":"text_to_speech","aliases":["tts-1","tts-1-hd"],"default_for":["tts"],"endpoints":["/v1/audio/speech","/v1/audio/voices"]}`+
+				`]}`, p1.FileName, p1.HFRepo)
+		case r.Method == "POST" && r.URL.Path == "/v1/images/generations":
+			bigB64 := strings.Repeat("A", 420*1024)
+			fmt.Fprintf(w, `{"created":1,"model":"noobai-xl","data":[{"b64_json":%q},{"b64_json":%q},{"b64_json":%q}]}`, bigB64, bigB64, bigB64)
+		case r.Method == "POST" && r.URL.Path == "/v1/videos/generations":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"id":"vid_job1","status":"queued","model":"wan2.2-hq"}`))
+		case r.Method == "GET" && r.URL.Path == "/v1/videos/generations/vid_job1":
+			_, _ = w.Write([]byte(`{"id":"vid_job1","status":"running","model":"wan2.2-hq"}`))
+		case r.Method == "GET" && r.URL.Path == "/v1/videos/generations/vid_on_media2":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"job_not_found","message":"not here"}}`))
+		case r.Method == "GET" && r.URL.Path == "/v1/media/view":
+			media1ViewQuery.Store(r.URL.RawQuery)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("PNGDATA"))
+		case r.Method == "POST" && r.URL.Path == "/v1/audio/speech":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.Header().Set("X-G4-Served-Model", "qwen3-tts")
+			_, _ = w.Write([]byte("ID3AUDIO"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(media1Srv.Close)
+
+	media2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"ltx-2.5-uncensored","task":"video_generation","default_for":["video"],"endpoints":["/v1/videos/generations"]}]}`))
+		case r.Method == "GET" && r.URL.Path == "/v1/videos/generations/vid_on_media2":
+			_, _ = w.Write([]byte(`{"id":"vid_on_media2","status":"completed","model":"ltx-2.5-uncensored","data":[{"url":"/view?filename=v2.mp4"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(media2Srv.Close)
+
+	store, err := NewStore(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	res := &stubResolver{
+		instances: map[string]InstanceTarget{
+			"main":   {Name: "main", UpstreamURL: mainSrv.URL, BasaltKey: "unit-test", Catalog: &modelroute.Cache{}},
+			"media1": {Name: "media1", UpstreamURL: media1Srv.URL, BasaltKey: "unit-test", Catalog: &modelroute.Cache{}},
+			"media2": {Name: "media2", UpstreamURL: media2Srv.URL, BasaltKey: "unit-test", Catalog: &modelroute.Cache{}},
+		},
+		order: []string{"main", "media1", "media2"},
+	}
+	p := NewProxy(store, res)
+
+	// 1. Heterogeneous muse-glimmer family preserves guaranteed lower-bound context, modalities & efforts.
+	wModels := routed(t, p, "unit-test", "/v1/models", "", "", "", 200)
+	var catResp struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(wModels.Body.Bytes(), &catResp); err != nil {
+		t.Fatal(err)
+	}
+	museRow := catResp.Data[0]
+	if museRow["id"] != "muse-glimmer" || museRow["heterogeneous"] != true || museRow["weights"] != nil {
+		t.Fatalf("unexpected heterogeneous muse row: %+v", museRow)
+	}
+	if museRow["context_length"] != float64(524288) {
+		t.Fatalf("expected lower-bound context_length 524288, got %v", museRow["context_length"])
+	}
+	reasoningMap, _ := museRow["reasoning"].(map[string]any)
+	effs, _ := reasoningMap["supported_efforts"].([]any)
+	if len(effs) != 4 || effs[0] != "xhigh" || effs[3] != "low" {
+		t.Fatalf("expected intersected supported_efforts, got %+v", reasoningMap)
+	}
+	archMap, _ := museRow["architecture"].(map[string]any)
+	inMods, _ := archMap["input_modalities"].([]any)
+	if len(inMods) != 2 || inMods[0] != "text" || inMods[1] != "image" {
+		t.Fatalf("expected intersected input_modalities [text image], got %+v", archMap)
+	}
+
+	// 2. Restricted virtual key without "auto" in AllowedModels still routes media "auto" & OpenAI TTS aliases.
+	_, vKey, err := store.CreateKey(CreateKeyInput{
+		Name:                "media-limited",
+		AllowedCapabilities: []string{CatImage, CatVideo, CatAudio},
+		AllowedModels:       []string{"noobai-xl", "wan2.2-hq", "qwen3-tts"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wImg := routed(t, p, vKey, "/v1/images/generations", `{"model":"auto","prompt":"1girl"}`, "", "", 200)
+	if wImg.Header().Get("X-G4-Instance") != "media1" || wImg.Header().Get("X-G4-Resolved-Model") != "noobai-xl" {
+		t.Fatalf("unexpected image route headers: %+v", wImg.Header())
+	}
+	// Oversized (>1 MiB) 3-image b64_json payload must accurately record MediaCount=3.
+	imgLogs := store.QueryLogs(LogFilter{Category: CatImage, Limit: 5})
+	if len(imgLogs) != 1 || imgLogs[0].MediaCount != 3 || imgLogs[0].Model != "noobai-xl" {
+		t.Fatalf("expected MediaCount=3 on >1MiB image response, got %+v", imgLogs)
+	}
+
+	wTTS := routed(t, p, vKey, "/v1/audio/speech", `{"model":"tts-1","input":"hello"}`, "", "", 200)
+	if wTTS.Header().Get("X-G4-Instance") != "media1" || wTTS.Header().Get("X-G4-Resolved-Model") != "qwen3-tts" {
+		t.Fatalf("unexpected tts route headers: %+v", wTTS.Header())
+	}
+
+	// 3. Async video job affinity + uncached multi-video-node 404 probe fallback + /v1/media/view instance routing.
+	wVid := routed(t, p, vKey, "/v1/videos/generations", `{"model":"auto","prompt":"waves","async":true}`, "", "", 202)
+	if wVid.Header().Get("X-G4-Instance") != "media1" {
+		t.Fatalf("expected video submit on media1, got %s", wVid.Header().Get("X-G4-Instance"))
+	}
+	wPoll1 := routed(t, p, vKey, "/v1/videos/generations/vid_job1", "", "", "", 200)
+	if wPoll1.Header().Get("X-G4-Instance") != "media1" {
+		t.Fatalf("expected pinned poll on media1 (not main), got %s", wPoll1.Header().Get("X-G4-Instance"))
+	}
+	wPoll2 := routed(t, p, "unit-test", "/v1/videos/generations/vid_on_media2", "", "", "", 200)
+	if wPoll2.Header().Get("X-G4-Instance") != "media2" {
+		t.Fatalf("expected 404-probed poll to land on media2, got %s", wPoll2.Header().Get("X-G4-Instance"))
+	}
+	wView := routed(t, p, vKey, "/v1/media/view?instance=media1&filename=out.png&type=output", "", "", "", 200)
+	if wView.Header().Get("X-G4-Instance") != "media1" || media1ViewQuery.Load() != "filename=out.png&type=output" {
+		t.Fatalf("unexpected media view routing: inst=%s query=%v", wView.Header().Get("X-G4-Instance"), media1ViewQuery.Load())
 	}
 }
 

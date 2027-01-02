@@ -428,6 +428,8 @@ def resolve_route(
     if comfy_enabled:
         if m == "GET" and clean == "/v1/loras":
             return ("loras_list", "/v1/loras")
+        if m in ("GET", "HEAD") and clean == "/v1/media/view":
+            return ("media_view", "/view")
         if m == "POST" and clean == "/v1/images/generations":
             return ("images_gen", "/v1/images/generations")
         if m == "POST" and clean == "/v1/images/edits":
@@ -1208,13 +1210,37 @@ def enrich_basalt_model_entry(
     so_obj = s_obj.get("structured_output") if isinstance(s_obj.get("structured_output"), dict) else {}
     p_basalt = p_obj.get("basalt") if isinstance(p_obj.get("basalt"), dict) else {}
     p_b_caps = [str(x) for x in (p_basalt.get("capabilities") or [])] if isinstance(p_basalt.get("capabilities"), list) else []
-    reasoning_obj = entry.get("reasoning") if isinstance(entry.get("reasoning"), dict) else {}
-    efforts = reasoning_obj.get("supported_efforts") if isinstance(reasoning_obj.get("supported_efforts"), list) else []
+    reasoning_obj = dict(entry["reasoning"]) if isinstance(entry.get("reasoning"), dict) else {}
+    raw_efforts = reasoning_obj.get("supported_efforts")
+    efforts = [str(x) for x in raw_efforts if isinstance(x, str) and x] if isinstance(raw_efforts, list) else []
+    if not efforts and isinstance(tpl_caps.get("reasoning_effort_levels"), list):
+        efforts = [str(x) for x in reversed(tpl_caps["reasoning_effort_levels"]) if isinstance(x, str) and x]
 
+    vision_mode_low = str(m_obj.get("vision_mode") or "").strip().lower()
+    file_has_vision = bool(f_obj.get("has_vision_mmproj")) and vision_mode_low != "off"
     vision_on = bool(p_mods.get("vision")) if "vision" in p_mods else (
-        bool(s_vis.get("available")) if "available" in s_vis else ("image" in in_mods)
+        bool(s_vis.get("available")) if "available" in s_vis else (("image" in in_mods) or file_has_vision)
     )
     video_on = bool(p_mods.get("video")) if "video" in p_mods else ("video" in in_mods)
+    if vision_on or video_on or arch_obj:
+        merged_in_mods = list(in_mods) if in_mods else ["text"]
+        if "text" not in merged_in_mods:
+            merged_in_mods.insert(0, "text")
+        if vision_on and "image" not in merged_in_mods:
+            merged_in_mods.append("image")
+        if video_on and "video" not in merged_in_mods:
+            merged_in_mods.append("video")
+        out_mods = (
+            [str(x) for x in arch_obj.get("output_modalities", []) if isinstance(x, str) and x]
+            if isinstance(arch_obj.get("output_modalities"), list)
+            else []
+        )
+        entry["architecture"] = {
+            **arch_obj,
+            "input_modalities": merged_in_mods,
+            "output_modalities": out_mods or ["text"],
+        }
+
     caps: dict[str, Any] = {
         "chat": True,
         "completions": True,
@@ -1230,6 +1256,12 @@ def enrich_basalt_model_entry(
         caps["reasoning"] = True
         if "supports_reasoning_effort" in tpl_caps:
             caps["reasoning_effort"] = bool(tpl_caps["supports_reasoning_effort"])
+        elif efforts:
+            caps["reasoning_effort"] = any(e != "none" for e in efforts)
+    if efforts:
+        reasoning_obj["supported_efforts"] = list(efforts)
+        entry["reasoning"] = reasoning_obj
+        caps["supported_efforts"] = list(efforts)
     if "supports_preserve_reasoning" in tpl_caps:
         caps["preserve_reasoning"] = bool(tpl_caps["supports_preserve_reasoning"])
     if "supports_system_role" in tpl_caps:
@@ -1245,6 +1277,22 @@ def enrich_basalt_model_entry(
         if flag in p_b_caps:
             caps[flag] = True
     entry["capabilities"] = caps
+
+    sup_params: list[str] = []
+    if caps.get("tools"):
+        sup_params.append("tools")
+    if caps.get("parallel_tool_calls"):
+        sup_params.append("parallel_tool_calls")
+    if caps.get("reasoning"):
+        sup_params.append("reasoning")
+    if caps.get("reasoning_effort"):
+        sup_params.append("reasoning_effort")
+    if caps.get("structured_outputs"):
+        sup_params.append("structured_outputs")
+    if caps.get("logprobs"):
+        sup_params.append("logprobs")
+    if sup_params:
+        entry["supported_parameters"] = sup_params
 
     # Real sampling defaults from Basalt /props
     dgs = p_obj.get("default_generation_settings") if isinstance(p_obj.get("default_generation_settings"), dict) else {}
@@ -1808,6 +1856,7 @@ def _comfy_queue_prompt_state(qdata: Any, prompt_id: str) -> tuple[bool, bool, i
 
 
 _VIDEO_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_GATEWAY_INSTANCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def _is_valid_video_job_id(job_id: str) -> bool:
@@ -2257,6 +2306,9 @@ def _serialize_video_job_summary(
 _AUDIO_MODEL_CATALOG: dict[str, dict[str, Any]] = {
     "qwen3-asr": {
         "owned_by": "qwen",
+        "task": "speech_to_text",
+        "aliases": ["whisper-1", "asr", "stt"],
+        "default_for": ["stt"],
         "hf_repo": "Qwen/Qwen3-ASR-1.7B",
         "architecture": {"input_modalities": ["audio"], "output_modalities": ["text"]},
         "endpoints": ["/v1/audio/transcriptions", "/v1/audio/translations"],
@@ -2264,6 +2316,9 @@ _AUDIO_MODEL_CATALOG: dict[str, dict[str, Any]] = {
     },
     "qwen3-tts": {
         "owned_by": "qwen",
+        "task": "text_to_speech",
+        "aliases": ["tts-1", "tts-1-hd", "tts"],
+        "default_for": ["tts"],
         "hf_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
         "architecture": {"input_modalities": ["text"], "output_modalities": ["audio"]},
         "endpoints": ["/v1/audio/speech", "/v1/audio/voices"],
@@ -2271,6 +2326,8 @@ _AUDIO_MODEL_CATALOG: dict[str, dict[str, Any]] = {
     },
     "qwen3-tts-clone": {
         "owned_by": "qwen",
+        "task": "text_to_speech",
+        "aliases": ["tts-clone"],
         "hf_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
         "architecture": {"input_modalities": ["text", "audio"], "output_modalities": ["audio"]},
         "endpoints": ["/v1/audio/speech"],
@@ -2278,6 +2335,8 @@ _AUDIO_MODEL_CATALOG: dict[str, dict[str, Any]] = {
     },
     "qwen3-tts-design": {
         "owned_by": "qwen",
+        "task": "text_to_speech",
+        "aliases": ["tts-design"],
         "hf_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
         "architecture": {"input_modalities": ["text"], "output_modalities": ["audio"]},
         "endpoints": ["/v1/audio/speech"],
@@ -2298,10 +2357,11 @@ def build_audio_model_entry(
     active_model = h.get("active_model")
     loaded_models = h.get("loaded_models") if isinstance(h.get("loaded_models"), list) else []
     residency_mode = str(h.get("residency") or meta_audio.get("residency") or "ondemand")
-    return {
+    entry: dict[str, Any] = {
         "id": model_id,
         "object": "model",
         "owned_by": spec.get("owned_by", "qwen"),
+        "task": spec.get("task", "text_to_speech"),
         "hf_repo": spec.get("hf_repo", ""),
         "architecture": dict(spec.get("architecture", {"input_modalities": ["text"], "output_modalities": ["audio"]})),
         "endpoints": list(spec.get("endpoints", ["/v1/audio/speech"])),
@@ -2315,6 +2375,11 @@ def build_audio_model_entry(
             "supported_formats": h.get("supported_formats", ["wav", "mp3", "opus", "aac", "flac", "pcm"]),
         },
     }
+    if spec.get("aliases"):
+        entry["aliases"] = list(spec["aliases"])
+    if spec.get("default_for"):
+        entry["default_for"] = list(spec["default_for"])
+    return entry
 
 
 def merge_models_payload(
@@ -3388,15 +3453,19 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
     def public_base_url(request: "web.Request") -> str:
         proto = "https" if is_https_request(request) else "http"
+        req_host_raw = request.headers.get("Host", "").strip()
+        req_host_norm = normalize_host(req_host_raw)
+        is_loopback_host = req_host_norm in ("127.0.0.1", "localhost", "::1")
         xf_host = request.headers.get("X-Forwarded-Host", "").split(",", 1)[0].strip()
         if (
             xf_host
-            and check_allowed_host(xf_host, allowed_hosts)
+            and normalize_host(xf_host)
             and not any(ch in xf_host for ch in ("/", "\\", "@", " ", "\t", "\r", "\n"))
+            and (check_allowed_host(xf_host, allowed_hosts) or is_loopback_host)
         ):
             host = xf_host
         else:
-            host = request.headers.get("Host", "").strip()
+            host = req_host_raw
         return f"{proto}://{host}" if host else ""
 
     def _decode_b64_payload(raw_val: str) -> bytes:
@@ -4442,6 +4511,21 @@ def build_web_app(args: argparse.Namespace) -> Any:
             return raw
 
     def _output_view_url(request: "web.Request", desc: dict[str, str]) -> str:
+        gw_inst = (
+            request.headers.get("X-G4-Gateway-Instance", "").strip()
+            or request.headers.get("X-G4-Media-Instance", "").strip()
+        )
+        base = public_base_url(request)
+        if gw_inst and _GATEWAY_INSTANCE_RE.fullmatch(gw_inst):
+            qs = urllib.parse.urlencode(
+                {
+                    "instance": gw_inst,
+                    "filename": desc["filename"],
+                    "subfolder": desc.get("subfolder", ""),
+                    "type": desc.get("type", "output"),
+                }
+            )
+            return f"{base}/v1/media/view?{qs}" if base else f"/v1/media/view?{qs}"
         qs = urllib.parse.urlencode(
             {
                 "filename": desc["filename"],
@@ -4449,7 +4533,6 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 "type": desc.get("type", "output"),
             }
         )
-        base = public_base_url(request)
         return f"{base}/view?{qs}" if base else f"/view?{qs}"
 
     async def _read_media_request(request: "web.Request") -> tuple[dict[str, Any], dict[str, tuple[bytes, str]]]:
@@ -4468,11 +4551,12 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     continue
                 if part.filename:
                     data = await part.read(decode=False)
-                    if name in ("image", "image[]") and ("image" in files or "image[]" in files):
-                        name = "reference_images"
-                    if name in ("reference_images", "reference_videos", "reference_audios"):
-                        name += f":{len(files)}"
-                    files[name] = (data, part.filename)
+                    base_name = name[:-2] if name.endswith("[]") else name
+                    if base_name == "image" and "image" in files:
+                        base_name = "reference_images"
+                    if base_name in ("reference_images", "reference_videos", "reference_audios"):
+                        base_name = f"{base_name}:{len(files)}"
+                    files[base_name] = (data, part.filename)
                 else:
                     text = await part.text()
                     fields[name] = text
@@ -4583,13 +4667,30 @@ def build_web_app(args: argparse.Namespace) -> Any:
         session: "aiohttp.ClientSession",
         t0: int,
     ) -> "web.StreamResponse":
+        uploaded_img: Optional[str] = None
+        extra_inputs: list[str] = []
         try:
-            fields, _files = await _read_media_request(request)
+            fields, files = await _read_media_request(request)
             prompt = str(fields.get("prompt") or "").strip()
             if not prompt:
                 return web.json_response({"error": {"message": "prompt is required"}}, status=400)
             family, model_id = resolve_image_backend(str(fields.get("model") or "auto"), active_comfy_packs)
             validate_requested_comfy_pack(family, model_id, active_comfy_packs, media_kind="image")
+            if "mask" in files or fields.get("mask_b64"):
+                raise ValueError("mask inputs require POST /v1/images/edits")
+            img_bytes: Optional[bytes] = None
+            img_fname = "input.png"
+            if "image" in files:
+                img_bytes, img_fname = files["image"]
+            elif fields.get("image_b64"):
+                img_bytes = _decode_b64_payload(str(fields["image_b64"]))
+            elif fields.get("image") and isinstance(fields.get("image"), str):
+                img_bytes = _decode_b64_payload(str(fields["image"]))
+            refs = _references(fields, files, family, bool(img_bytes))
+            if (img_bytes or any(refs.values())) and family != "h3_image":
+                raise ValueError("image/reference inputs require POST /v1/images/edits")
+            if family == "h3_image" and len(refs["images"]) + int(bool(img_bytes)) > 16:
+                raise ValueError("H3 Image supports at most 16 reference images")
             if family == "h3_image":
                 default_size, step_align, size_min, size_max = (2048, 2048), 32, 512, 6144
             elif family == "noobai":
@@ -4616,8 +4717,15 @@ def build_web_app(args: argparse.Namespace) -> Any:
 
             if family == "h3_image":
                 _check_h3_options(fields, neg, loras)
+                h3_imgs: list[str] = []
+                if img_bytes:
+                    uploaded_img = await comfy_upload_image(session, img_bytes, img_fname)
+                    h3_imgs.append(uploaded_img)
+                if refs["images"]:
+                    names = await _upload_refs(session, refs, extra_inputs)
+                    h3_imgs.extend(names["images"])
                 wf, used_seed = comfy_workflows.build_h3_image_workflow(
-                    prompt, width=w, height=h, seed=seed, steps=_opt_int(fields, "steps", 6))
+                    prompt, width=w, height=h, images=h3_imgs, seed=seed, steps=_opt_int(fields, "steps", 6))
             elif family == "noobai":
                 steps = _opt_int(fields, "steps", 30) or 30
                 cfg_val = _opt_float(fields, "cfg", 4.5)
@@ -4647,8 +4755,8 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "url": _output_view_url(request, desc),
                 }
                 if resp_fmt != "url":
-                    img_bytes = await comfy_fetch_output_bytes(session, desc)
-                    item["b64_json"] = await _b64encode_bytes(img_bytes)
+                    img_bytes_out = await comfy_fetch_output_bytes(session, desc)
+                    item["b64_json"] = await _b64encode_bytes(img_bytes_out)
                 data_items.append(item)
             log_access(request.method, request.path, f"images_gen({family})", 200, t0)
             return web.json_response(
@@ -4661,6 +4769,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "data": data_items,
                 },
                 status=200,
+                headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": str(len(data_items))},
             )
         except ValueError as exc:
             log_access(request.method, request.path, "images_gen", 400, t0)
@@ -4671,6 +4780,10 @@ def build_web_app(args: argparse.Namespace) -> Any:
         except Exception as exc:  # noqa: BLE001
             log_access(request.method, request.path, "images_gen", 502, t0)
             return web.json_response({"error": {"message": str(exc)}}, status=502)
+        finally:
+            _cleanup_temp_comfy_input(uploaded_img)
+            for name in extra_inputs:
+                _cleanup_temp_comfy_input(name)
 
     async def handle_images_edit(
         request: "web.Request",
@@ -4790,6 +4903,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "data": data_items,
                 },
                 status=200,
+                headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": str(len(data_items))},
             )
         except ValueError as exc:
             log_access(request.method, request.path, "images_edit", 400, t0)
@@ -5090,8 +5204,6 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     job_record["started_at"] = int(time.time())
                     job_record["progress"] = None
                     job_record["last_activity_mono"] = time.monotonic()
-                    # Proactively evict any cached image or prior video weights before loading heavy video DiTs.
-                    await comfy_free_if_idle(session, unload_models=True)
                     video_job_log(
                         "phase_start",
                         job_id=job_id,
@@ -5413,6 +5525,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                             "fast": fast,
                         },
                         status=202,
+                        headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": "1"},
                     )
 
                 outputs, used_seed, meta = await _run_t2i_then_wan_i2v(
@@ -5441,6 +5554,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                 return web.json_response(
                     {"created": int(time.time()), "model": model_id, "seed": used_seed, **meta, "data": data_items},
                     status=200,
+                    headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": str(len(data_items))},
                 )
 
             fast = False
@@ -5699,6 +5813,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                         **meta,
                     },
                     status=202,
+                    headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": "1"},
                 )
 
             try:
@@ -5772,6 +5887,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
                     "data": data_items,
                 },
                 status=200,
+                headers={"X-G4-Served-Model": model_id, "X-G4-Media-Count": str(len(data_items))},
             )
         except ValueError as exc:
             log_access(request.method, request.path, "videos_gen", 400, t0)
@@ -6130,7 +6246,7 @@ def build_web_app(args: argparse.Namespace) -> Any:
             return web.json_response(payload, status=status_code)
 
         is_chat = (route == "basalt" and method == "POST" and path.rstrip("/") in _CHAT_PATHS)
-        if is_chat or route in ("models", "model_retrieve", "sys_hw", "sys_logs", "loras_list", "embed", "rerank", "audio", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
+        if is_chat or route in ("models", "model_retrieve", "sys_hw", "sys_logs", "loras_list", "media_view", "embed", "rerank", "audio", "images_gen", "images_edit", "videos_gen", "videos_list", "videos_poll", "videos_cancel"):
             if not check_auth(request.headers, expected_key):
                 log_access(method, path, route, 401, t0)
                 return web.json_response({"error": {"message": "unauthorized"}}, status=401)
@@ -6191,6 +6307,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
             return await handle_videos_cancel(request, session, upstream_path, t0)
 
         rebuilt_view_query: Optional[str] = None
+        if route == "media_view":
+            cand_query = _validate_and_rebuild_view_query(request.query_string)
+            if cand_query is None:
+                log_access(method, path, "media_view", 400, t0)
+                return web.json_response({"error": {"message": "invalid media view query"}}, status=400)
+            rebuilt_view_query = cand_query
+
         if route == "comfyui":
             ok, auth_kind = check_comfy_auth(request.headers, comfy_key)
             if not ok and method.upper() in ("GET", "HEAD") and upstream_path == "/view":
@@ -6480,13 +6603,13 @@ def build_web_app(args: argparse.Namespace) -> Any:
             for hkey in [k for k in fwd_headers if k.lower() in ("authorization", "x-api-key", "cookie")]:
                 del fwd_headers[hkey]
             fwd_headers["Authorization"] = f"Bearer {expected_key}"
-        elif route == "comfyui":
+        elif route in ("comfyui", "media_view"):
             target_base = comfy_base
             fwd_headers = filter_hop_by_hop_headers(
                 request.headers, keep_host=False, drop_content_length=False
             )
             # Strip gateway auth headers, cookies, and client Origin (already verified by gateway) before forwarding to local ComfyUI.
-            for hkey in [k for k in fwd_headers if k.lower() in ("authorization", "x-api-key", "x-comfy-key", "cookie", "origin")]:
+            for hkey in [k for k in fwd_headers if k.lower() in ("authorization", "x-api-key", "x-comfy-key", "cookie", "origin", "x-g4-gateway-instance", "x-g4-media-instance")]:
                 del fwd_headers[hkey]
         else:
             target_base = basalt_base

@@ -697,6 +697,40 @@ class RagGatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(eresp.status, 200, ebody)
                 self.assertEqual(ebody["denoise"], 1.0)
                 self.assertEqual(ebody["data"][0]["denoise"], 1.0)
+                self.assertEqual(eresp.headers.get("X-G4-Media-Count"), "1")
+
+            # 6. Gateway-proxied media URL uses X-Forwarded-Proto/Host + /v1/media/view?instance=... and validates query.
+            gw_fwd_headers = {
+                **headers,
+                "X-Forwarded-Host": "fokrupa.domob.org",
+                "X-Forwarded-Proto": "https",
+                "X-G4-Gateway-Instance": "media1",
+            }
+            async with sess.post(
+                f"{gw_url}/v1/images/generations",
+                headers=gw_fwd_headers,
+                json={"model": "qwen-image-2.1", "prompt": "sunset", "response_format": "url"},
+            ) as gresp:
+                gbody = await gresp.json()
+                self.assertEqual(gresp.status, 200, gbody)
+                self.assertTrue(
+                    gbody["data"][0]["url"].startswith("https://fokrupa.domob.org/v1/media/view?"),
+                    gbody["data"][0]["url"],
+                )
+                self.assertIn("instance=media1", gbody["data"][0]["url"])
+
+            # Non-H3 /v1/images/generations rejects reference image_b64 instead of silently dropping it.
+            async with sess.post(
+                f"{gw_url}/v1/images/generations",
+                headers=headers,
+                json={"model": "qwen-image-2.1", "prompt": "sunset", "image_b64": tiny_png_b64},
+            ) as bad_gen:
+                self.assertEqual(bad_gen.status, 400)
+
+            async with sess.get(f"{gw_url}/v1/media/view?filename=ok.mp4&type=input", headers=headers) as bad_mv:
+                self.assertEqual(bad_mv.status, 400)
+            async with sess.get(f"{gw_url}/v1/media/view?filename=ok.mp4&subfolder=video&type=output", headers=headers) as ok_mv:
+                self.assertEqual(ok_mv.status, 200)
 
 
 if __name__ == "__main__":

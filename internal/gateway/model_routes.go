@@ -135,7 +135,7 @@ func modelCategory(m *modelroute.Entry) string {
 		return CatChat
 	case "rerank", "embedding":
 		return CatRAG
-	case "audio":
+	case "audio", "speech_to_text", "text_to_speech", "tts", "asr", "automatic_speech_recognition":
 		return CatAudio
 	case "image_generation":
 		return CatImage
@@ -157,32 +157,55 @@ func matchesEntry(m *modelroute.Entry, name string) bool {
 	if m.Task == "chat" {
 		return name == "auto" || name == m.Family || name != "" && name == m.Exact
 	}
-	return slices.Contains(m.Aliases, name)
+	if strings.EqualFold(name, m.ID) {
+		return true
+	}
+	for _, a := range m.Aliases {
+		if strings.EqualFold(name, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func isGenericMediaDefault(name, cat string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if cat == CatImage {
+		return n == "" || n == "auto" || n == "default" || slices.Contains([]string{"dall-e-2", "dall-e-3", "gpt-image", "gpt-image-1"}, n)
+	}
+	if cat == CatVideo {
+		return n == "" || n == "auto" || n == "default" || slices.Contains([]string{"sora", "sora-2", "video"}, n)
+	}
+	if cat == CatAudio {
+		return n == "" || n == "auto" || n == "default"
+	}
+	return false
 }
 
 // Only infer the per-instance default advertised by that backend. In
 // particular MCP sends "auto" for media, which is not the chat auto row.
 func requestMatches(m *modelroute.Entry, name, cat string) bool {
 	if cat == CatImage || cat == CatVideo {
-		n := strings.ToLower(name)
-		if n == "" || n == "auto" || n == "default" || (cat == CatImage && slices.Contains([]string{"dall-e-2", "dall-e-3", "gpt-image", "gpt-image-1"}, n)) || (cat == CatVideo && slices.Contains([]string{"sora", "sora-2", "video"}, n)) {
+		n := strings.ToLower(strings.TrimSpace(name))
+		if isGenericMediaDefault(n, cat) {
 			return slices.Contains(m.DefaultFor, cat)
 		}
 		return matchesEntry(m, n)
 	}
 	if cat == CatAudio {
-		switch name {
-		case "tts-1", "tts-1-hd", "tts":
-			return m.ID == "qwen3-tts"
-		case "whisper-1", "asr":
-			return m.ID == "qwen3-asr"
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "tts-1", "tts-1-hd", "gpt-4o-mini-tts", "tts":
+			return m.ID == "qwen3-tts" || matchesEntry(m, name)
+		case "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe", "asr", "stt":
+			return m.ID == "qwen3-asr" || matchesEntry(m, name)
 		case "tts-design", "voice-design":
-			return m.ID == "qwen3-tts-design"
+			return m.ID == "qwen3-tts-design" || matchesEntry(m, name)
 		case "tts-clone", "voice-clone":
-			return m.ID == "qwen3-tts-clone"
-		case "":
-			return m.ID == "qwen3-asr" || m.ID == "qwen3-tts"
+			return m.ID == "qwen3-tts-clone" || matchesEntry(m, name)
+		case "", "auto", "default":
+			return m.ID == "qwen3-asr" || m.ID == "qwen3-tts" || len(m.DefaultFor) > 0
 		}
+		return matchesEntry(m, name)
 	}
 	return name == "" || matchesEntry(m, name)
 }
@@ -219,33 +242,76 @@ func (p *Proxy) matchTargets(w http.ResponseWriter, r *http.Request, targets []I
 		modelError(w, 400, "invalid_request_error", "a non-empty model is required; use auto to follow deployment")
 		return nil
 	}
+	if category == CatChat && strings.EqualFold(strings.TrimSpace(name), "auto") && !MatchesModel(key, "auto") {
+		modelMiss(w, name, true, true)
+		return nil
+	}
 	p.discover(r.Context(), targets, false)
+	genericMedia := isGenericMediaDefault(name, category)
 	var matched []InstanceTarget
 	var denied, known bool
 	for _, t := range targets {
+		var fallback *modelroute.Entry
+		picked := false
 		for j := range t.models {
 			m := &t.models[j]
-			if modelCategory(m) != category || !requestMatches(m, name, category) {
+			if modelCategory(m) != category || !supportsPath(m, path) {
+				continue
+			}
+			directMatch := requestMatches(m, name, category)
+			if !directMatch && !genericMedia {
 				continue
 			}
 			known = true
-			if !permitsModel(key, m) {
+			aliasAllowed := category != CatChat && !genericMedia && MatchesModel(key, name) && MatchesCapability(key, category)
+			if !permitsModel(key, m) && !aliasAllowed {
 				denied = true
 				continue
 			}
-			if !supportsPath(m, path) {
-				continue
+			if directMatch {
+				t.chosen = m
+				matched = append(matched, t)
+				picked = true
+				break
 			}
-			t.chosen = m
+			if fallback == nil {
+				fallback = m
+			}
+		}
+		if !picked && fallback != nil {
+			t.chosen = fallback
 			matched = append(matched, t)
-			break
 		}
 	}
 	if len(matched) == 0 {
+		if key != nil && len(key.AllowedModels) > 0 && !MatchesModel(key, name) {
+			denied = true
+		}
 		modelMiss(w, name, denied, known || name == "")
 		return nil
 	}
 	return p.rankCandidates(matched)
+}
+
+func (p *Proxy) filterTargetsByCategories(ctx context.Context, targets []InstanceTarget, key *APIKey, cats ...string) []InstanceTarget {
+	if len(targets) <= 1 || len(cats) == 0 {
+		return targets
+	}
+	p.discover(ctx, targets, false)
+	var out []InstanceTarget
+	for _, t := range targets {
+		for j := range t.models {
+			m := &t.models[j]
+			if slices.Contains(cats, modelCategory(m)) && (key == nil || permitsModel(key, m)) {
+				out = append(out, t)
+				break
+			}
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	return targets
 }
 
 func routeMode(name string, t InstanceTarget) string {
@@ -262,6 +328,160 @@ func routeMode(name string, t InstanceTarget) string {
 		return "family"
 	}
 	return "model"
+}
+
+func positiveRowInt(v any) (int64, bool) {
+	switch x := v.(type) {
+	case float64:
+		if x > 0 && float64(int64(x)) == x {
+			return int64(x), true
+		}
+	case int64:
+		if x > 0 {
+			return x, true
+		}
+	case int:
+		if x > 0 {
+			return int64(x), true
+		}
+	}
+	return 0, false
+}
+
+func stringSliceField(v any) ([]string, bool) {
+	switch raw := v.(type) {
+	case []string:
+		out := make([]string, 0, len(raw))
+		for _, s := range raw {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			s, ok := item.(string)
+			if ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func intersectStrings(a, b []string) []string {
+	var out []string
+	for _, s := range a {
+		if slices.Contains(b, s) && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// intersectHeterogeneousChatRow retains only lower-bound / intersection metadata
+// guaranteed by EVERY replica in the family, dropping per-replica weight/runtime facts.
+func intersectHeterogeneousChatRow(a, b map[string]any, id string) map[string]any {
+	out := map[string]any{
+		"id":            id,
+		"object":        "model",
+		"task":          "chat",
+		"owned_by":      "g4",
+		"heterogeneous": true,
+	}
+	if ca, okA := positiveRowInt(a["context_length"]); okA {
+		if cb, okB := positiveRowInt(b["context_length"]); okB {
+			minCtx := min(ca, cb)
+			out["context_length"] = minCtx
+			out["max_model_len"] = minCtx
+		}
+	}
+	if ea, okA := stringSliceField(a["endpoints"]); okA {
+		if eb, okB := stringSliceField(b["endpoints"]); okB {
+			if inter := intersectStrings(ea, eb); len(inter) > 0 {
+				out["endpoints"] = inter
+			}
+		}
+	}
+	if archA, okA := a["architecture"].(map[string]any); okA {
+		if archB, okB := b["architecture"].(map[string]any); okB {
+			inA, okIA := stringSliceField(archA["input_modalities"])
+			inB, okIB := stringSliceField(archB["input_modalities"])
+			outA, _ := stringSliceField(archA["output_modalities"])
+			outB, _ := stringSliceField(archB["output_modalities"])
+			if okIA && okIB {
+				if inInter := intersectStrings(inA, inB); len(inInter) > 0 {
+					outInter := intersectStrings(outA, outB)
+					if len(outInter) == 0 {
+						outInter = []string{"text"}
+					}
+					out["architecture"] = map[string]any{
+						"input_modalities":  inInter,
+						"output_modalities": outInter,
+					}
+				}
+			}
+		}
+	}
+	if rA, okA := a["reasoning"].(map[string]any); okA {
+		if rB, okB := b["reasoning"].(map[string]any); okB {
+			effA, okEA := stringSliceField(rA["supported_efforts"])
+			effB, okEB := stringSliceField(rB["supported_efforts"])
+			if okEA && okEB {
+				if effInter := intersectStrings(effA, effB); len(effInter) > 0 {
+					rMerged := map[string]any{"supported_efforts": effInter}
+					defA, _ := rA["default_effort"].(string)
+					defB, _ := rB["default_effort"].(string)
+					if defA != "" && defA == defB && slices.Contains(effInter, defA) {
+						rMerged["default_effort"] = defA
+					}
+					out["reasoning"] = rMerged
+				}
+			}
+		}
+	}
+	if spA, okA := stringSliceField(a["supported_parameters"]); okA {
+		if spB, okB := stringSliceField(b["supported_parameters"]); okB {
+			if inter := intersectStrings(spA, spB); len(inter) > 0 {
+				out["supported_parameters"] = inter
+			}
+		}
+	}
+	if cA, okA := a["capabilities"].(map[string]any); okA {
+		if cB, okB := b["capabilities"].(map[string]any); okB {
+			cMerged := map[string]any{}
+			for k, vA := range cA {
+				vB, exists := cB[k]
+				if !exists {
+					continue
+				}
+				switch tA := vA.(type) {
+				case bool:
+					if tB, ok := vB.(bool); ok {
+						cMerged[k] = tA && tB
+					}
+				case string:
+					if tB, ok := vB.(string); ok && tA != "" && tA == tB {
+						cMerged[k] = tA
+					}
+				default:
+					if sA, okSA := stringSliceField(vA); okSA {
+						if sB, okSB := stringSliceField(vB); okSB {
+							if inter := intersectStrings(sA, sB); len(inter) > 0 {
+								cMerged[k] = inter
+							}
+						}
+					}
+				}
+			}
+			if len(cMerged) > 0 {
+				out["capabilities"] = cMerged
+			}
+		}
+	}
+	return out
 }
 
 // Discovery and inference use the same permissions and identities. A family
@@ -328,7 +548,11 @@ func (p *Proxy) directory(ctx context.Context, targets []InstanceTarget, key *AP
 				groups[id] = g
 				ids = append(ids, id)
 			} else if m.Task == "chat" && g.identity != identity(t) {
-				g.row = map[string]any{"id": id, "object": "model", "task": "chat", "owned_by": "g4", "heterogeneous": true}
+				var nextRow map[string]any
+				if json.Unmarshal(m.Raw, &nextRow) != nil {
+					nextRow = map[string]any{}
+				}
+				g.row = intersectHeterogeneousChatRow(g.row, nextRow, id)
 			}
 			if m.Exact != "" && MatchesModel(key, m.Exact) && !slices.Contains(g.presets, m.Exact) {
 				g.presets = append(g.presets, m.Exact)
